@@ -16,7 +16,9 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
+use vectorcraft_doc::{
+    Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
+};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -196,6 +198,10 @@ pub struct DocSettings {
     pub bleed: [f64; 4],
     pub background: Background,
     pub color_mode: ColorMode,
+    /// The canvas the document draws on ([`vectorcraft_doc::Document::canvas`]): standard in every
+    /// built-in preset and in a saved or Recent preset from before it.
+    #[serde(skip_serializing_if = "CanvasKind::is_standard")]
+    pub canvas: CanvasKind,
     /// 1 to 2400 ppi (a saved preset's value outside that range is read as the nearer end).
     #[serde(deserialize_with = "de_ppi")]
     pub raster_effects_ppi: f64,
@@ -227,6 +233,7 @@ impl Default for DocSettings {
             bleed: [0.0; 4],
             background: Background::Transparent,
             color_mode: ColorMode::Rgb,
+            canvas: CanvasKind::Standard,
             raster_effects_ppi: 72.0,
             preview_mode: PreviewMode::Default,
             align_new_objects_to_pixel_grid: false,
@@ -301,6 +308,7 @@ impl DocSettings {
             "bleed": self.bleed,
             "backgroundContents": self.background.id(),
             "colorMode": color_mode_id(self.color_mode),
+            "canvas": self.canvas.key(),
             "rasterEffectsPpi": self.raster_effects_ppi,
             "previewMode": self.preview_mode.id(),
             "alignNewObjectsToPixelGrid": self.align_new_objects_to_pixel_grid,
@@ -362,6 +370,9 @@ impl DocSettings {
                 _ => return Err(bad(cmd, format!("colorMode must be rgb or cmyk, not `{m}`"))),
             };
         }
+        if let Some(c) = p.get("canvas") {
+            self.canvas = canvas_param(c, cmd)?;
+        }
         if let Some(v) = p.get("rasterEffectsPpi").filter(|v| !v.is_null()) {
             self.raster_effects_ppi = v
                 .as_f64()
@@ -378,7 +389,7 @@ impl DocSettings {
             Some(v) => self.profile = Some(profile_name(v, cmd)?.to_string()),
         }
         let extent = self.boards().iter().fold(Rect::ZERO, |a, r| a.union(*r));
-        if extent.width().max(extent.height()) + self.bleed.iter().fold(0.0f64, |a, b| a.max(*b)) * 2.0 > crate::MAX_COORD {
+        if extent.width().max(extent.height()) + self.bleed.iter().fold(0.0f64, |a, b| a.max(*b)) * 2.0 > self.canvas.coord_limit() {
             return Err(bad(cmd, "the artboards don't fit on the canvas: fewer artboards, less spacing or a smaller size"));
         }
         Ok(self)
@@ -460,6 +471,7 @@ impl DocSettings {
         d.setup.bleed = self.bleed;
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
+        d.canvas = self.canvas;
         d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
         d.artboards = self
             .boards()
@@ -507,9 +519,17 @@ impl DocSettings {
         d.images = profile.images;
         d.svg_filters = profile.svg_filters;
         d.spot_use_lab = profile.spot_use_lab;
-        d.ruler_origin = profile.ruler_origin;
+        // A profile on an infinite canvas can hold ruler origins past a standard canvas's limit: a
+        // standard document made from it keeps its own origin for each of those instead.
+        if d.within_limit(profile.ruler_origin) {
+            d.ruler_origin = profile.ruler_origin;
+        }
         d.rulers = profile.rulers;
-        d.artboard_ruler_origins = profile.artboard_ruler_origins.into_iter().filter(|(id, _)| d.artboards.iter().any(|a| a.id == *id)).collect();
+        let origins = profile
+            .artboard_ruler_origins
+            .into_iter()
+            .filter(|(id, offset)| d.artboards.iter().any(|a| a.id == *id && d.within_limit(craft_geom::Point::new(a.rect.x0, a.rect.y0) + *offset)));
+        d.artboard_ruler_origins = origins.collect();
         d.transparency_grid = profile.transparency_grid;
         d.print_setup = profile.print_setup;
         d.color_profiles = profile.color_profiles;
@@ -602,6 +622,12 @@ pub(crate) fn side_error(cmd: &str, units: Unit) -> crate::EngineError {
 }
 /// Largest artboard spacing, points.
 pub(crate) const MAX_SPACING: f64 = 1.0e5;
+
+/// The `canvas` param of `file.new` and `document.setup`: `"standard"` or `"infinite"`, else an
+/// error under `cmd`.
+pub(crate) fn canvas_param(v: &Value, cmd: &str) -> Result<CanvasKind> {
+    v.as_str().and_then(CanvasKind::from_key).ok_or_else(|| bad(cmd, format!("canvas must be standard or infinite, not {v}")))
+}
 
 pub fn color_mode_id(m: ColorMode) -> &'static str {
     match m {
@@ -1006,10 +1032,10 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Put `settings` first in Recent (one entry per size and units).
+/// Put `settings` first in Recent (one entry per size, units and canvas kind).
 fn remember(s: &mut Session, settings: &DocSettings) {
     let recent = &mut s.prefs.recent_new_docs;
-    recent.retain(|r| (r.width, r.height, r.units) != (settings.width, settings.height, settings.units));
+    recent.retain(|r| (r.width, r.height, r.units, r.canvas) != (settings.width, settings.height, settings.units, settings.canvas));
     recent.insert(0, settings.clone());
     recent.truncate(RECENT);
 }

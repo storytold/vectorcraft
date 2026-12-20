@@ -319,7 +319,7 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
     let r = f(&mut path)?;
-    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()));
     if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
         return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
     }

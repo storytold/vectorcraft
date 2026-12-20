@@ -433,7 +433,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
             let _ = flatten_expanded_noting_in(art, &set.flatten, &regions);
         },
     );
-    let (flat, gradients) = flat?;
+    let (flat, flat_notes) = flat?;
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn =
         super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
@@ -441,8 +441,12 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }
-    if gradients {
+    if flat_notes.gradients {
         enc.warnings.push(GRADIENTS_RASTERIZED.into());
+    }
+    // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
+    if flat_notes.undecoded {
+        enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
     }
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
@@ -451,7 +455,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         let editable = if set.editable {
             let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
             let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
-            enc.warnings.extend(warnings);
+            for w in warnings {
+                if !enc.warnings.contains(&w) {
+                    enc.warnings.push(w);
+                }
+            }
             Some(editing)
         } else {
             None

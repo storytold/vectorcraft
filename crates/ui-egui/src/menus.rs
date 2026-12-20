@@ -81,7 +81,7 @@ pub(crate) use context::shown_labels;
 use entries::flatten;
 pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};
 pub use invoke::{click_target, invoke};
-pub(crate) use invoke::{graph_dialog, select_in_story, story_start};
+pub(crate) use invoke::{graph_dialog, story_start};
 #[cfg(test)]
 pub(crate) use labels::effect_item_label;
 pub use labels::{CONTEXT_LABELS, DYNAMIC_LABELS, display_label, dynamic_label, item_shortcut, menu_strings};

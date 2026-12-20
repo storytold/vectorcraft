@@ -709,6 +709,8 @@ impl Session {
         if std::mem::take(&mut self.checking_before_edit) {
             return Err(EngineError::Cancelled);
         }
+        // Taken before the typing settles, whose own edit would use them up.
+        let held_keys = self.held_keys.take();
         // An edit made while typing (the Transform panel) is a step of its own: inside the typing
         // session, the next keystroke's preview would start again from before it (#1881).
         if !self.previewing && cmd::typing_in_progress(self) {
@@ -730,9 +732,14 @@ impl Session {
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
+        // Checks made without the document use its limit (an infinite canvas reaches further).
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
+            // An edit that makes the canvas infinite is laid out with its limit; one that makes it
+            // standard keeps the infinite limit, so the checks see what ends past the standard one.
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
@@ -741,6 +748,9 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
+            // The whole key moves, with the objects in it that the edit did not name. A clipping
+            // group measures as its mask, so each object inside the key is checked on its own.
+            let held_ids = held_keys.as_ref().map(|keys| keys.hold(doc)).unwrap_or_default();
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;
@@ -751,6 +761,7 @@ impl Session {
             spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
             if !doc_sane(&st.doc, &st.selection)
                 || !objects_in_range(&st.doc, &spread.edited)
+                || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
             {
@@ -2108,7 +2119,7 @@ impl Session {
             // selected): Transform Again moves the selected anchors and the objects selected whole
             // by the same distance. A drag that ends where it began leaves the last transform.
             let mut options = serde_json::json!({ "copy": false });
-            for key in ["patterns", "interpolate"] {
+            for key in ["patterns", "interpolate", "drawn"] {
                 if let Some(v) = preview.1.get(key) {
                     options[key] = v.clone();
                 }

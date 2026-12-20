@@ -378,6 +378,21 @@ fn recent_remembers_the_last_sizes() {
     assert_eq!(presets(&mut s, "Recent").len(), 12);
 }
 
+#[test]
+fn recent_keeps_both_canvas_kinds_for_the_same_size_and_units() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"preset": "Letter", "canvas": "infinite"})).unwrap();
+    s.execute("file.new", &json!({"preset": "Letter", "canvas": "standard"})).unwrap();
+    let recent = presets(&mut s, "Recent");
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["name"], "Letter");
+    assert_eq!(recent[1]["name"], "Letter");
+    assert_eq!(recent[0]["size"], recent[1]["size"]);
+    assert_eq!(recent[0]["units"], recent[1]["units"]);
+    assert_eq!(recent[0]["canvas"], "standard");
+    assert_eq!(recent[1]["canvas"], "infinite");
+}
+
 /// A saved preset or a Recent entry whose size, artboards, spacing or bleed the preferences hold
 /// outside the range `file.new` takes reads as the nearer end of that range (a size of 0 or less
 /// reads as 1 pt), so `file.new` makes a document from it.
