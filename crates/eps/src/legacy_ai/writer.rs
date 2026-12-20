@@ -1189,10 +1189,12 @@ impl<'a> Writer<'a> {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let scale = t.xf.determinant().abs().sqrt();
         self.line("u");
+        let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
+        let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for g in layout.glyphs.iter().chain(&layout.ruby).filter(|g| g.run == i) {
+            for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
                 bp.extend(g.outline.iter());
             }
             if bp.elements().is_empty() {

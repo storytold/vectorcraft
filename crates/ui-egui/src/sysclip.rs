@@ -13,6 +13,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Mutex, OnceLock};
 
 use craft::platform::clipboard::{CRAFT_OBJECTS, ClipCopy, ClipFormat, Clipboard, ClipboardError, ClipboardLimits, CopyPart, Flavor, RGBA8, Written};
+use craft::ui::runtime::overlay::OpenFilter;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
@@ -178,121 +179,131 @@ fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option
     }
 }
 
+/// The forms of [`pasted_with_losses`] for one dropped feature and for any other count. `{first}`
+/// is a [`feature_label`].
+pub(crate) const PASTED_WITH_LOSSES: [&str; 2] = ["Pasted without {n} feature: {first}", "Pasted without {n} features: {first}"];
+
+/// The [`feature_label`] of a feature this version has no words for.
+pub(crate) const UNKNOWN_FEATURE: &str = "Unknown feature: {name}";
+
 /// The status bar's line after a paste that dropped `n` features, the first of them `first`.
 pub(crate) fn pasted_with_losses(n: usize, first: &str) -> String {
-    crate::i18n::msg_n(n as u64, "Pasted without {n} feature: {first}", "Pasted without {n} features: {first}", &[("first", first)])
+    let [one, other] = PASTED_WITH_LOSSES;
+    crate::i18n::msg_n(n as u64, one, other, &[("first", first)])
 }
 
-/// What an objects paste couldn't keep, as the status bar names it.
+/// What an objects paste couldn't keep, as the status bar names it: in English, and translated
+/// where the status bar draws it ([`crate::i18n::note`]).
 pub(crate) fn feature_label(feature: &Feature) -> String {
     let label = match feature {
-        Feature::BlendMode => tl!("Blend modes"),
-        Feature::Opacity => tl!("Opacity"),
-        Feature::Isolate => tl!("Isolated blending"),
-        Feature::Knockout => tl!("Knockout groups"),
-        Feature::ClipGroup => tl!("Clipping masks"),
-        Feature::MultipleFills => tl!("Multiple fills"),
-        Feature::MultipleStrokes => tl!("Multiple strokes"),
-        Feature::Gradient => tl!("Gradients"),
-        Feature::RadialGradient => tl!("Radial gradients"),
-        Feature::GradientMidpoint => tl!("Gradient midpoints"),
-        Feature::CmykColour => tl!("CMYK colors"),
-        Feature::LabColour => tl!("Lab colors"),
-        Feature::SpotColour => tl!("Spot colors"),
-        Feature::Profile => tl!("Color profiles"),
-        Feature::StrokeAlign => tl!("Stroke alignment"),
-        Feature::Dash => tl!("Dashed strokes"),
-        Feature::Arrowheads => tl!("Arrowheads"),
-        Feature::Image => tl!("Images"),
-        Feature::ImageClip => tl!("Image clipping"),
-        Feature::ImageLink => tl!("Linked images"),
-        Feature::Swatch => tl!("Swatches"),
-        Feature::Font => tl!("Fonts"),
-        Feature::Text => tl!("Type"),
-        Feature::TextOnPath => tl!("Type on a path"),
-        Feature::ThreadedText => tl!("Threaded type"),
-        Feature::TextColumns => tl!("Text columns"),
-        Feature::TextInsets => tl!("Text insets"),
-        Feature::VerticalAlign => tl!("Vertical alignment"),
-        Feature::FirstBaseline => tl!("First baseline"),
-        Feature::Tracking => tl!("Tracking"),
-        Feature::Kerning => tl!("Kerning"),
-        Feature::BaselineShift => tl!("Baseline shift"),
-        Feature::CharScale => tl!("Character scaling"),
-        Feature::TextStroke => tl!("Stroked type"),
-        Feature::TextDecoration => tl!("Underline and strikethrough"),
-        Feature::Caps => tl!("Capitals"),
-        Feature::CharPosition => tl!("Superscript and subscript"),
-        Feature::OpenTypeFeatures => tl!("OpenType features"),
-        Feature::VariationAxes => tl!("Variable font axes"),
-        Feature::TextAlign => tl!("Text alignment"),
-        Feature::ParagraphSpacing => tl!("Paragraph spacing"),
-        Feature::TabStops => tl!("Tab stops"),
-        Feature::TabLeaders => tl!("Tab leaders"),
-        Feature::RightToLeft => tl!("Right-to-left type"),
-        Feature::Hyphenation => tl!("Hyphenation"),
-        Feature::CharStyle => tl!("Character styles"),
-        Feature::ParaStyle => tl!("Paragraph styles"),
-        Feature::Table => tl!("Tables"),
-        Feature::InlineTable => tl!("Tables in text"),
-        Feature::MergedCells => tl!("Merged cells"),
-        Feature::RowHeightRule => tl!("Row height rules"),
-        Feature::UnknownNodeKind => tl!("Objects of an unknown kind"),
-        Feature::UnknownPaint => tl!("Paint of an unknown kind"),
-        Feature::UnknownTextFrame => tl!("Text frames of an unknown kind"),
-        Feature::GradientShape => tl!("Gradient shapes"),
-        Feature::ColourSpace => tl!("Color spaces"),
-        Feature::FillRule => tl!("Fill rules"),
-        Feature::StrokeCap => tl!("Stroke caps"),
-        Feature::StrokeJoin => tl!("Stroke joins"),
-        Feature::Leading => tl!("Leading"),
-        Feature::TextDirection => tl!("Text direction"),
-        Feature::ImageFormat => tl!("Image formats"),
+        Feature::BlendMode => tl_later!("Blend modes"),
+        Feature::Opacity => tl_later!("Opacity"),
+        Feature::Isolate => tl_later!("Isolated blending"),
+        Feature::Knockout => tl_later!("Knockout groups"),
+        Feature::ClipGroup => tl_later!("Clipping masks"),
+        Feature::MultipleFills => tl_later!("Multiple fills"),
+        Feature::MultipleStrokes => tl_later!("Multiple strokes"),
+        Feature::Gradient => tl_later!("Gradients"),
+        Feature::RadialGradient => tl_later!("Radial gradients"),
+        Feature::GradientMidpoint => tl_later!("Gradient midpoints"),
+        Feature::CmykColour => tl_later!("CMYK colors"),
+        Feature::LabColour => tl_later!("Lab colors"),
+        Feature::SpotColour => tl_later!("Spot colors"),
+        Feature::Profile => tl_later!("Color profiles"),
+        Feature::StrokeAlign => tl_later!("Stroke alignment"),
+        Feature::Dash => tl_later!("Dashed strokes"),
+        Feature::Arrowheads => tl_later!("Arrowheads"),
+        Feature::Image => tl_later!("Images"),
+        Feature::ImageClip => tl_later!("Image clipping"),
+        Feature::ImageLink => tl_later!("Linked images"),
+        Feature::Swatch => tl_later!("Swatches"),
+        Feature::Font => tl_later!("Fonts"),
+        Feature::Text => tl_later!("Type"),
+        Feature::TextOnPath => tl_later!("Type on a path"),
+        Feature::ThreadedText => tl_later!("Threaded type"),
+        Feature::TextColumns => tl_later!("Text columns"),
+        Feature::TextInsets => tl_later!("Text insets"),
+        Feature::VerticalAlign => tl_later!("Vertical alignment"),
+        Feature::FirstBaseline => tl_later!("First baseline"),
+        Feature::Tracking => tl_later!("Tracking"),
+        Feature::Kerning => tl_later!("Kerning"),
+        Feature::BaselineShift => tl_later!("Baseline shift"),
+        Feature::CharScale => tl_later!("Character scaling"),
+        Feature::TextStroke => tl_later!("Stroked type"),
+        Feature::TextDecoration => tl_later!("Underline and strikethrough"),
+        Feature::Caps => tl_later!("Capitals"),
+        Feature::CharPosition => tl_later!("Superscript and subscript"),
+        Feature::OpenTypeFeatures => tl_later!("OpenType features"),
+        Feature::VariationAxes => tl_later!("Variable font axes"),
+        Feature::TextAlign => tl_later!("Text alignment"),
+        Feature::ParagraphSpacing => tl_later!("Paragraph spacing"),
+        Feature::TabStops => tl_later!("Tab stops"),
+        Feature::TabLeaders => tl_later!("Tab leaders"),
+        Feature::RightToLeft => tl_later!("Right-to-left type"),
+        Feature::Hyphenation => tl_later!("Hyphenation"),
+        Feature::CharStyle => tl_later!("Character styles"),
+        Feature::ParaStyle => tl_later!("Paragraph styles"),
+        Feature::Table => tl_later!("Tables"),
+        Feature::InlineTable => tl_later!("Tables in text"),
+        Feature::MergedCells => tl_later!("Merged cells"),
+        Feature::RowHeightRule => tl_later!("Row height rules"),
+        Feature::UnknownNodeKind => tl_later!("Objects of an unknown kind"),
+        Feature::UnknownPaint => tl_later!("Paint of an unknown kind"),
+        Feature::UnknownTextFrame => tl_later!("Text frames of an unknown kind"),
+        Feature::GradientShape => tl_later!("Gradient shapes"),
+        Feature::ColourSpace => tl_later!("Color spaces"),
+        Feature::FillRule => tl_later!("Fill rules"),
+        Feature::StrokeCap => tl_later!("Stroke caps"),
+        Feature::StrokeJoin => tl_later!("Stroke joins"),
+        Feature::Leading => tl_later!("Leading"),
+        Feature::TextDirection => tl_later!("Text direction"),
+        Feature::ImageFormat => tl_later!("Image formats"),
         Feature::Other(name) => match requirement(name) {
-            Some(Requirement::Effects) => tl!("Effects"),
-            Some(Requirement::OpacityMask) => tl!("Opacity masks"),
-            Some(Requirement::PaintBlend) => tl!("Paint blend modes"),
-            Some(Requirement::PaintOrder) => tl!("Paint order"),
-            Some(Requirement::ContainerPaint) => tl!("Paint on groups, images, or text"),
-            Some(Requirement::Pattern) => tl!("Patterns"),
-            Some(Requirement::FreeformGradient) => tl!("Freeform gradients"),
-            Some(Requirement::ContourGradient) => tl!("Contour gradients"),
-            Some(Requirement::ConicGradient) => tl!("Conic gradients"),
-            Some(Requirement::DiamondGradient) => tl!("Diamond gradients"),
-            Some(Requirement::GradientSpread) => tl!("Gradient spread"),
-            Some(Requirement::GradientMethod) => tl!("Gradient interpolation"),
-            Some(Requirement::StrokeGradient) => tl!("Gradients on strokes"),
-            Some(Requirement::Brush) => tl!("Brushes"),
-            Some(Requirement::WidthProfile) => tl!("Width profiles"),
-            Some(Requirement::DashCorners) => tl!("Dash corner alignment"),
-            Some(Requirement::ArrowheadShape) => tl!("Arrowhead shapes"),
-            Some(Requirement::ArrowheadTip) => tl!("Arrowhead tip alignment"),
-            Some(Requirement::LiveObject) => tl!("Live objects"),
-            Some(Requirement::Text) => tl!("Text"),
-            Some(Requirement::VerticalText) => tl!("Vertical text"),
-            Some(Requirement::CharRotation) => tl!("Character rotation"),
-            Some(Requirement::EastAsianType) => tl!("East Asian typography"),
-            Some(Requirement::MiddleEasternType) => tl!("Middle Eastern typography"),
-            Some(Requirement::Ruby) => tl!("Ruby annotations"),
-            Some(Requirement::TextLayout) => tl!("Text layout options"),
-            Some(Requirement::Lists) => tl!("Lists"),
-            Some(Requirement::InlineArt) => tl!("Inline artwork"),
-            Some(Requirement::GlyphAlternate) => tl!("Alternate glyphs"),
-            Some(Requirement::FontHeight) => tl!("Font height reference"),
-            Some(Requirement::FileFonts) => tl!("Document fonts"),
-            Some(Requirement::CharStrokeStyle) => tl!("Character stroke styles"),
-            Some(Requirement::AreaTypeOptions) => tl!("Area text options"),
-            Some(Requirement::PathTypeOptions) => tl!("Text on a path options"),
-            Some(Requirement::TextWrap) => tl!("Text wrap"),
-            Some(Requirement::TypePathPaint) => tl!("Paint on text paths"),
-            Some(Requirement::ImagePixels) => tl!("Image pixels"),
-            Some(Requirement::ImageColorize) => tl!("Image colorization"),
-            Some(Requirement::ImageColorMask) => tl!("Image color masks"),
-            Some(Requirement::ImageDistort) => tl!("Image distortion"),
-            Some(Requirement::ImagePixelated) => tl!("Pixelated image rendering"),
-            Some(Requirement::ClipPaint) => tl!("Paint on clipping paths"),
-            Some(Requirement::ClipOverlap) => tl!("Clipping by overlap"),
-            Some(Requirement::Perspective) => tl!("Perspective projection"),
+            Some(Requirement::Effects) => tl_later!("Effects"),
+            Some(Requirement::OpacityMask) => tl_later!("Opacity masks"),
+            Some(Requirement::PaintBlend) => tl_later!("Paint blend modes"),
+            Some(Requirement::PaintOrder) => tl_later!("Paint order"),
+            Some(Requirement::ContainerPaint) => tl_later!("Paint on groups, images, or text"),
+            Some(Requirement::Pattern) => tl_later!("Patterns"),
+            Some(Requirement::FreeformGradient) => tl_later!("Freeform gradients"),
+            Some(Requirement::ContourGradient) => tl_later!("Contour gradients"),
+            Some(Requirement::ConicGradient) => tl_later!("Conic gradients"),
+            Some(Requirement::DiamondGradient) => tl_later!("Diamond gradients"),
+            Some(Requirement::GradientSpread) => tl_later!("Gradient spread"),
+            Some(Requirement::GradientMethod) => tl_later!("Gradient interpolation"),
+            Some(Requirement::StrokeGradient) => tl_later!("Gradients on strokes"),
+            Some(Requirement::Brush) => tl_later!("Brushes"),
+            Some(Requirement::WidthProfile) => tl_later!("Width profiles"),
+            Some(Requirement::DashCorners) => tl_later!("Dash corner alignment"),
+            Some(Requirement::ArrowheadShape) => tl_later!("Arrowhead shapes"),
+            Some(Requirement::ArrowheadTip) => tl_later!("Arrowhead tip alignment"),
+            Some(Requirement::ArrowheadSubpath) => tl_later!("Arrowhead subpaths"),
+            Some(Requirement::LiveObject) => tl_later!("Live objects"),
+            Some(Requirement::Text) => tl_later!("Text"),
+            Some(Requirement::VerticalText) => tl_later!("Vertical text"),
+            Some(Requirement::CharRotation) => tl_later!("Character rotation"),
+            Some(Requirement::EastAsianType) => tl_later!("East Asian typography"),
+            Some(Requirement::MiddleEasternType) => tl_later!("Middle Eastern typography"),
+            Some(Requirement::Ruby) => tl_later!("Ruby annotations"),
+            Some(Requirement::TextLayout) => tl_later!("Text layout options"),
+            Some(Requirement::Lists) => tl_later!("Lists"),
+            Some(Requirement::InlineArt) => tl_later!("Inline artwork"),
+            Some(Requirement::GlyphAlternate) => tl_later!("Alternate glyphs"),
+            Some(Requirement::FontHeight) => tl_later!("Font height reference"),
+            Some(Requirement::FileFonts) => tl_later!("Document fonts"),
+            Some(Requirement::CharStrokeStyle) => tl_later!("Character stroke styles"),
+            Some(Requirement::AreaTypeOptions) => tl_later!("Area text options"),
+            Some(Requirement::PathTypeOptions) => tl_later!("Text on a path options"),
+            Some(Requirement::TextWrap) => tl_later!("Text wrap"),
+            Some(Requirement::TypePathPaint) => tl_later!("Paint on text paths"),
+            Some(Requirement::ImagePixels) => tl_later!("Image pixels"),
+            Some(Requirement::ImageColorize) => tl_later!("Image colorization"),
+            Some(Requirement::ImageColorMask) => tl_later!("Image color masks"),
+            Some(Requirement::ImageDistort) => tl_later!("Image distortion"),
+            Some(Requirement::ImagePixelated) => tl_later!("Pixelated image rendering"),
+            Some(Requirement::ClipPaint) => tl_later!("Paint on clipping paths"),
+            Some(Requirement::ClipOverlap) => tl_later!("Clipping by overlap"),
+            Some(Requirement::Perspective) => tl_later!("Perspective projection"),
             None => return unknown_feature(name),
         },
         other => return unknown_feature(other.name()),
@@ -304,7 +315,7 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
 /// app named itself. The name shows with its control characters left out.
 fn unknown_feature(name: &str) -> String {
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
-    crate::i18n::fmt(tl!("Unknown feature: {name}"), &[("name", &name)])
+    crate::i18n::fmt(UNKNOWN_FEATURE, &[("name", &name)])
 }
 
 /// Reads formats from the same clipboard snapshot on the paste worker.
@@ -419,7 +430,9 @@ pub struct PasteOrigin {
     /// screen.
     pub(crate) document: Option<u64>,
     /// Whether a drawing tool's open value box had the keyboard.
-    pub(crate) value_box: bool,
+    pub value_box: bool,
+    /// Whether a modal dialog or a menu had the keys ([`VectorcraftApp::dialog_has_keys`]).
+    pub(crate) dialog: bool,
 }
 
 /// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after
@@ -660,10 +673,95 @@ fn non_bitmap_paste_order() -> Vec<&'static str> {
 
 #[cfg(test)]
 mod deferred_tests {
+    use craft::platform::clipboard::{ClipboardBackend, ClipboardImage, MemoryClipboard, TryLaterRead};
+    use std::path::PathBuf;
+    use vectorcraft_engine::Session;
+
     use super::{
-        BITMAP, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, PNG, PUBLIC_ORDER, SystemPaste, TEXT, channel,
-        defer_system_flavour, non_bitmap_paste_order,
+        BITMAP, BUSY, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG, SystemPaste,
+        TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
     };
+
+    /// Like an X11 owner offering a Craft Objects clipboard while a read of its other formats fails at preparation.
+    struct PublicPreparation {
+        held: MemoryClipboard,
+        failure: Option<ClipboardError>,
+    }
+
+    impl ClipboardBackend for PublicPreparation {
+        fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+            self.held.write(flavors)
+        }
+        fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+            self.held.read(mimes, limit)
+        }
+        fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+            self.held.read_image(limit)
+        }
+        fn read_files(&mut self, limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
+            self.held.read_files(limit)
+        }
+        fn has(&mut self, mimes: &[&str]) -> bool {
+            self.held.has(mimes)
+        }
+        fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
+            if mimes == PUBLIC_ORDER
+                && let Some(error) = &self.failure
+            {
+                return Err(error.clone());
+            }
+            self.held.try_read_later(mimes, limit)
+        }
+    }
+
+    fn prepared_copy(flavors: &[Flavor], failure: Option<ClipboardError>) -> VectorcraftApp {
+        let mut held = MemoryClipboard::default();
+        held.write(flavors).unwrap();
+        let services = crate::Services { clipboard: Some(Box::new(PublicPreparation { held, failure })), ..Default::default() };
+        VectorcraftApp::new(Session::new(), services)
+    }
+
+    fn source_copy() -> Flavor {
+        use serde_json::json;
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let id = session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap()["id"].clone();
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        session.execute("edit.copy", &json!({})).unwrap();
+        Flavor::new(OBJECTS, session.clipboard.to_objects_bundle().unwrap())
+    }
+
+    #[test]
+    fn deferred_native_copy_survives_public_preparation_error() {
+        let mut app = prepared_copy(&[source_copy()], Some(ClipboardError::Other("incorrect public format type".into())));
+        let make = app.read_copy_later().expect("native copy remains available").expect("deferred native copy");
+        let (Ok(Some(SystemPaste::Copy(clip, _))), forget) = make() else { panic!("the native copy must paste") };
+        assert!(clip.has_art());
+        assert!(!forget);
+    }
+
+    #[test]
+    fn deferred_native_copy_reports_public_error_if_no_copy_decodes() {
+        let mut app = prepared_copy(&[Flavor::new(OBJECTS, b"not a bundle".to_vec())], Some(ClipboardError::Undecodable));
+        let make = app.read_copy_later().expect("deferred invalid copy").unwrap();
+        assert_eq!(make().0.err().as_deref(), Some(UNREADABLE));
+    }
+
+    #[test]
+    fn deferred_native_copy_keeps_terminal_public_errors() {
+        for (failure, message) in [(ClipboardError::Busy, BUSY), (ClipboardError::Other(OFFER_CHANGED.into()), OFFER_CHANGED)] {
+            let mut app = prepared_copy(&[source_copy()], Some(failure));
+            assert!(matches!(app.read_copy_later(), Err(error) if error.to_string() == message));
+        }
+    }
+
+    #[test]
+    fn deferred_native_copy_still_uses_valid_public_fallback() {
+        let mut app = prepared_copy(&[Flavor::new(OBJECTS, b"not a bundle".to_vec()), Flavor::new(SVG, b"<svg/>".to_vec())], None);
+        let make = app.read_copy_later().unwrap().unwrap();
+        let (Ok(Some(SystemPaste::Flavour(svg))), _) = make() else { panic!("the SVG must be used") };
+        assert_eq!(svg.mime, SVG);
+    }
 
     /// `make`'s flavour; these tests offer no copy.
     fn run(make: MakeFlavour) -> (Result<Option<Flavour>, String>, bool) {
@@ -1418,15 +1516,22 @@ impl VectorcraftApp {
     pub(crate) fn note_paste_origin(&mut self, ctx: &egui::Context) {
         crate::canvas::value_box::note_has_keys(self, ctx);
         let document = crate::menus::shown_document(self);
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.shown-document"), document));
+        // The layers this pass shows are known only once it has ended, so `paste_origin` looks at them.
+        let dialogs = (self.modal_pending(), crate::panel_docking::panel_layers(self).to_vec());
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("clipboard.shown-document"), document);
+            data.insert_temp(egui::Id::unique("clipboard.dialogs"), dialogs);
+        });
     }
 
     /// Where a paste that comes now goes, as the window's last pass left it, for a host that takes a paste between passes
     /// and reads its file later ([`Self::paste_from_host`]).
     pub fn paste_origin(ctx: &egui::Context) -> PasteOrigin {
+        let (modal, flyouts) = ctx.data(|data| data.get_temp::<(bool, Vec<egui::Id>)>(egui::Id::unique("clipboard.dialogs"))).unwrap_or_default();
         PasteOrigin {
             document: ctx.data(|data| data.get_temp::<Option<u64>>(egui::Id::unique("clipboard.shown-document"))).flatten(),
             value_box: crate::canvas::value_box::had_keys(ctx),
+            dialog: modal || crate::layer_open(ctx, OpenFilter::Modal, &flyouts),
         }
     }
 
@@ -1435,6 +1540,7 @@ impl VectorcraftApp {
     /// unless a field or the Type tool has the keyboard, as with the paste keys. `origin` is [`Self::paste_origin`] as
     /// the paste came. While the Home screen covers the document, nothing is pasted, as with the paste keys
     /// ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
+    /// While a modal dialog or a menu has the keys, or when one had them as the paste came, nothing is pasted either.
     /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
     /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
     /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
@@ -1450,6 +1556,10 @@ impl VectorcraftApp {
             .filter(|id| id.starts_with("edit.paste"))
             .unwrap_or_else(|| "edit.paste".to_string());
         if crate::menus::hidden_by_home(self, &command) {
+            return;
+        }
+        // While a run holds the documents, the command below is refused, and the status bar says why.
+        if (origin.dialog || self.dialog_has_keys()) && !crate::plugin_runs::holds_documents(self) {
             return;
         }
         if origin.document != crate::menus::shown_document(self) {
@@ -1586,7 +1696,13 @@ impl VectorcraftApp {
         if copies.is_empty() {
             return Ok(None);
         }
-        let rest = self.read_system_flavour_later().map_err(ClipboardError::Other)?;
+        // Preparing a public-format fallback can fail even while a native copy is available. Keep
+        // that failure for use only if none of the captured copies decodes. A busy or replaced
+        // offer still stops the paste immediately.
+        let rest = match self.read_system_flavour_later() {
+            Err(error) if matches!(error.as_str(), BUSY | OFFER_CHANGED) => return Err(ClipboardError::Other(error)),
+            rest => rest,
+        };
         Ok(Some(Box::new(move || {
             for read in copies {
                 match read() {
@@ -1599,6 +1715,10 @@ impl VectorcraftApp {
                     Err(e) => log::debug!("the clipboard's copy can't be read: {e}"),
                 }
             }
+            let rest = match rest {
+                Ok(rest) => rest,
+                Err(error) => return (Err(error), false),
+            };
             match rest.map(|rest| rest()) {
                 Some((Ok(None), forget)) => (Err(unreadable("no copy on offer decodes")), forget),
                 Some(read) => read,

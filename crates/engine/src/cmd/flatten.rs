@@ -52,7 +52,7 @@ mod options;
 mod presets;
 mod report;
 
-pub(crate) use analysis::{carry, outlined_text_in_place, see_through_images};
+pub(crate) use analysis::{carry, in_clipping_path, outline_text_in_place, see_through_images};
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text};
 #[cfg(test)]

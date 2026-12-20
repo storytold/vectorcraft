@@ -2261,6 +2261,41 @@ fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() 
     assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
 }
 
+/// Clipping type of the editing data, outlined: the group or layer it clips looks as it did, its
+/// underline, strikethrough, color glyph art, strokes and frame left out of the region it clips to,
+/// and the layer's ruler guides stay last.
+#[test]
+fn outlined_clipping_type_of_the_editing_data_keeps_its_region_and_paint() {
+    use crate::tests_typeclip::{TypeClip, as_clipping_layer, picture, same_look, type_clips};
+
+    let _fonts = crate::adding_fonts();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let mut wrong = vec![];
+    for TypeClip { name, session: s, mask } in type_clips() {
+        for layer in [false, true] {
+            let mut doc = Document::clone(&s.doc().unwrap().doc);
+            let guide = layer.then(|| as_clipping_layer(&mut doc, mask));
+            let mut type_id = None;
+            doc.walk(|n| type_id = type_id.or(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+            doc.node_mut(type_id.unwrap()).unwrap().locked = true;
+            let before = picture(&doc);
+            let (doc, _) = load::outlined_if_asked(doc, vec![], &opts);
+            doc.walk(|n| assert!(!matches!(n.kind, NodeKind::Text(_)), "{name}: outlined"));
+            vectorcraft_testkit::invariants::check_document(&doc).unwrap();
+            if name.contains("in None") {
+                let mut locked = false;
+                doc.walk(|n| locked |= n.is_clipping_path() && n.locked);
+                assert!(locked, "{name}: the clipping path stays locked");
+            }
+            if layer {
+                assert_eq!(doc.layers[0].children().unwrap().last().map(|n| n.id), guide, "{name}: the ruler guide stays last");
+            }
+            wrong.extend(same_look(&format!("{name}, layer {layer}"), &before, &picture(&doc)).err());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Threaded type of the editing data, its story all in its first frame as the editing data gives
 /// it, outlined: each frame's outlines show the text that flows into it.
 #[test]

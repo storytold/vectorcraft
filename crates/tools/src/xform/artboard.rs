@@ -41,7 +41,7 @@ use vectorcraft_doc::{ArtboardSide, NodeId, OrientedBox};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
-use crate::guides::{DrawSnap, Leave, PointSnap, Targets};
+use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, Targets};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -96,9 +96,9 @@ pub struct ArtboardTool {
     matched_art: Option<NodeId>,
     preview: Option<Rect>,
     /// Smart Guide targets, gathered when a move or resize starts.
-    targets: Option<Targets>,
+    targets: Option<ShownTargets>,
     /// The targets for an Alt-drag copy: the original artboard and its art stay where they are.
-    copy_targets: Option<Targets>,
+    copy_targets: Option<ShownTargets>,
     /// Smart Guides shown while dragging.
     guides: Vec<Overlay>,
     /// Smart Guides for the corners of a new artboard.
@@ -240,10 +240,10 @@ impl ArtboardTool {
                     }
                 }
             }
-            Targets::for_artboard(cx.doc, index, &art).styled(cx)
+            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx))
         });
         // Nothing to skip: no artboard has this index.
-        self.copy_targets = cx.smart_guides.then(|| Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx));
+        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or
@@ -258,6 +258,7 @@ impl ArtboardTool {
             return cx.snap_grid_point(p);
         }
         let Some(t) = &self.targets else { return p };
+        let t = t.of(cx);
         let offsets: &[Vec2] = if bleed == Vec2::ZERO { &[] } else { &[bleed] };
         let (q, ov) = t.snap_point_with(p, offsets, cx.snap_tol());
         self.guides = ov;
@@ -277,6 +278,7 @@ impl ArtboardTool {
             return cx.snap_grid_point(tl + d) - tl;
         }
         let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
+        let t = t.of(cx);
         let moved = rect + d;
         let (adj, ov) = if cx.doc.setup.has_bleed() {
             t.snap_rects(&[moved, cx.doc.setup.bleed_rect(moved)], cx.snap_tol())
@@ -309,6 +311,7 @@ impl ArtboardTool {
             return d + u * cx.grid_adjustment_along(pull, u);
         }
         let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
+        let t = t.of(cx);
         let moved = rect + d;
         let (adj, ov) = if cx.doc.setup.has_bleed() {
             t.snap_rects_along(&[moved, cx.doc.setup.bleed_rect(moved)], u, cx.snap_tol())
@@ -618,6 +621,7 @@ impl Tool for ArtboardTool {
                         self.guides = guides;
                         scale
                     } else if let Some(t) = &self.targets {
+                        let t = t.of(cx);
                         let tol = cx.snap_tol();
                         let (snapped, guides) = t.snap_scale(&bounds, handle, scale, proportional, m.alt, tol);
                         let (snapped, guides) = if guides.is_empty() && snapped == scale && cx.doc.setup.has_bleed() {

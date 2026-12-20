@@ -156,6 +156,7 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
     "document.exportFontSpecimen",
+    "document.exportFontFeatures",
     "document.exportFontCollection",
     "script.run",
     "command.batch",
@@ -203,7 +204,7 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 
-const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen"];
+const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures"];
 
 /// Whether this query writes a file and journals the successful write. With no path, a font
 /// export reads the preview on show and returns the bytes.
