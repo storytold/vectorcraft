@@ -569,7 +569,9 @@ fn refreshing_fonts_resamples_a_repeater_stored_only_in_brush_art() {
     s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Font Tile"})).unwrap();
     s.execute("paint.setStroke", &json!({"ids":[boundary],"none":true})).unwrap();
     let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":12,"height":12})).unwrap());
-    let repeater = id_of(&s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap());
+    let repeater = id_of(
+        &s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap(),
+    );
     s.execute("brush.new", &json!({"type":"scatter","name":"Font Sampler","ids":[repeater]})).unwrap();
     s.execute("edit.clear", &json!({"ids":[repeater]})).unwrap();
     assert!(s.doc().unwrap().doc.node(NodeId(repeater)).is_none());

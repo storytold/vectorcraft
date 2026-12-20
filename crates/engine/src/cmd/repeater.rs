@@ -668,12 +668,11 @@ fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
         BrushKind::Scatter(scatter) => vec![("art", &scatter.art)],
         BrushKind::Art(art) => vec![("art", &art.art)],
         BrushKind::Pattern(pattern) => std::iter::once(("side", &pattern.side))
-            .chain([
-                ("outer_corner", &pattern.outer_corner),
-                ("inner_corner", &pattern.inner_corner),
-                ("start", &pattern.start),
-                ("end", &pattern.end),
-            ].into_iter().filter_map(|(key, art)| art.as_ref().map(|art| (key, art))))
+            .chain(
+                [("outer_corner", &pattern.outer_corner), ("inner_corner", &pattern.inner_corner), ("start", &pattern.start), ("end", &pattern.end)]
+                    .into_iter()
+                    .filter_map(|(key, art)| art.as_ref().map(|art| (key, art))),
+            )
             .collect(),
         BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => Vec::new(),
     }
@@ -713,13 +712,15 @@ fn refresh_brush_backdrops(
                 continue;
             }
             let root = Arc::new(node.clone());
-            let old = previous.iter().find(|(old_key, _)| *old_key == key).map(|(_, old)| {
-                if *old == node { root.clone() } else { Arc::new(Node::clone(old)) }
-            });
+            let old = previous.iter().find(|(old_key, _)| *old_key == key).map(
+                |(_, old)| {
+                    if *old == node { root.clone() } else { Arc::new(Node::clone(old)) }
+                },
+            );
             if let Some(art) = refreshed_backdrop(sampler, &root, old.as_ref(), changes, placed, wrap)? {
                 let art = refresh_stored_wrap(art, wrap)?;
-                updated.get_or_insert_with(|| entries[slot].clone())[key] = serde_json::to_value(art)
-                    .map_err(|e| crate::EngineError::Other(format!("could not save refreshed Repeater brush art: {e}")))?;
+                updated.get_or_insert_with(|| entries[slot].clone())[key] =
+                    serde_json::to_value(art).map_err(|e| crate::EngineError::Other(format!("could not save refreshed Repeater brush art: {e}")))?;
             }
         }
         if let Some(entry) = updated {
