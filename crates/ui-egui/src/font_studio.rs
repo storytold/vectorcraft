@@ -20,10 +20,10 @@ use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
 use vectorcraft_engine::font_export::{
-    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS, Metric, MetricLink,
-    MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
-    export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv, validate_character_set,
-    validate_png_sample, validate_web_sample, web_package,
+    ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
+    MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults,
+    collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping, spacing_csv,
+    validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
@@ -347,11 +347,13 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_d
         let target = studio.metric_link_target.unwrap_or(Metric::Advance);
         let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
         let entries = [Metric::Advance, Metric::Left, Metric::Right].map(|metric| Entry::new(metric, tr(metric_label(metric))));
-        studio.metric_link_target = Some(Select::new(tr("Target metric"), Bind::given(target), &entries).show(ui).events.committed().copied().unwrap_or(target));
+        studio.metric_link_target =
+            Some(Select::new(tr("Target metric"), Bind::given(target), &entries).show(ui).events.committed().copied().unwrap_or(target));
         let label = tr("Source character");
         ui.label(label);
         TextField::new(label, Bind::bound(&mut studio.metric_link_source)).limit(None).escape_keeps().show(ui);
-        studio.metric_link_source_kind = Some(Select::new(tr("Source metric"), Bind::given(source), &entries).show(ui).events.committed().copied().unwrap_or(source));
+        studio.metric_link_source_kind =
+            Some(Select::new(tr("Source metric"), Bind::given(source), &entries).show(ui).events.committed().copied().unwrap_or(source));
         ui.horizontal_wrapped(|ui| {
             let scale = ui.label(tr("Scale"));
             ui.add(egui::DragValue::new(studio.metric_link_scale.get_or_insert(1.0)).speed(0.05).range(-100.0..=100.0)).labelled_by(scale.id);
@@ -376,7 +378,14 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_d
                 if let Some(link) = link {
                     ui.push_id((ch, metric as u8), |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("{ch} {} = {} {} × {} + {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)), link.scale, link.offset));
+                            ui.label(format!(
+                                "{ch} {} = {} {} × {} + {}",
+                                tr(metric_label(metric)),
+                                link.glyph,
+                                tr(metric_label(link.metric)),
+                                link.scale,
+                                link.offset
+                            ));
                             if ui.button(tr("Remove link")).clicked() {
                                 remove = Some((ch, metric));
                             }
@@ -447,7 +456,8 @@ impl Studio {
         // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
         for &ch in features.glyph_metric_links.keys() {
             if !features.glyph_metrics.contains_key(&ch) {
-                let glyphs = collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &features, ch)?;
+                let glyphs =
+                    collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &features, ch)?;
                 let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
                 if outline.is_empty() {
                     return Err("Draw the glyph before linking its metrics.".into());
@@ -3289,7 +3299,10 @@ mod tests {
     fn linked_metrics_update_explicitly_and_survive_saved_settings() -> Result<(), String> {
         let doc = linked_metrics_document()?;
         let mut studio = Studio {
-            family: "Linked Proof".into(), metric_character: "B".into(), metric_link_source: "A".into(), metric_link_offset: 20,
+            family: "Linked Proof".into(),
+            metric_character: "B".into(),
+            metric_link_source: "A".into(),
+            metric_link_offset: 20,
             ..Default::default()
         };
         studio.set_metric_link(&doc)?;

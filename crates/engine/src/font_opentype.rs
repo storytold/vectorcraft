@@ -1715,7 +1715,9 @@ impl Features {
             let advance = u16::try_from(spacing.advance).ok().filter(|value| *value <= 16000);
             let left_bearing = i16::try_from(spacing.left).ok().filter(|value| (-16000..=16000).contains(value));
             match (advance, left_bearing) {
-                (Some(advance), Some(left_bearing)) => { metrics.insert(ch, GlyphMetrics { advance, left_bearing }); }
+                (Some(advance), Some(left_bearing)) => {
+                    metrics.insert(ch, GlyphMetrics { advance, left_bearing });
+                }
                 _ => return Err(format!("Keep linked metrics within 16,000 font units.\n{ch}")),
             }
         }
