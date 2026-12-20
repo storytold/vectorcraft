@@ -903,10 +903,13 @@ impl Document {
         let on_path = n.extras().objects_on_path.is_some();
         let mut renamed = std::collections::HashMap::new();
         if let Some(ch) = n.children_mut() {
-            let old: Vec<Arc<Node>> = std::mem::take(ch);
+            let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
+            }
+            if let NodeKind::Blend { children, spec } = &mut n.kind {
+                spec.remap_matches(&old, children);
             }
         }
         // An Objects on Path group names its path and its objects by id: the copy names the copies.

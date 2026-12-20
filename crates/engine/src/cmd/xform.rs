@@ -732,7 +732,7 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     let result = super::run_checked(s, spec, &q)?;
     if clear_stroke {
-        s.paint.stroke = Paint::None;
+        s.paint.choose(false, Paint::None);
     }
     Ok(result)
 }

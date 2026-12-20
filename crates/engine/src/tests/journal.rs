@@ -984,6 +984,58 @@ fn a_failed_batch_advances_rollbacks_only_when_its_steps_changed_the_document() 
     assert!(s.doc().unwrap().rollbacks > rollbacks, "the closed document");
 }
 
+/// A batch whose step cancels an undo group and whose next step fails or panics gives back the group with its journal
+/// entries: the ones the cancel drops, and the batch shared with another document that it rewrites. A recording is held
+/// from the entry it started at. The group can then end either way, and the journal replays to the same documents.
+#[test]
+fn a_failed_batch_gives_back_the_journal_entries_of_the_undo_group_its_step_canceled() {
+    for panics in [false, true] {
+        for cancel in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+            s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+            let shared = json!([rect_step(40), {"command": "document.activate", "params": {"index": 0}}, rect_step(70)]);
+            s.execute("command.batch", &json!({ "commands": shared })).unwrap();
+            s.execute("document.activate", &json!({"index": 1})).unwrap();
+            let held = s.journal.len() - 1;
+            s.journal.hold(Some(held));
+            let (before, journal, rewrites) = (documents(&s), s.journal.clone(), s.journal.rewrites());
+
+            let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+            if panics {
+                panic_in_batch(&mut s, &json!({"commands": [end, {"command": "view.capsLock", "params": {"on": true}}]}));
+            } else {
+                assert!(s.execute("command.batch", &json!({"commands": [end, {"command": "no.such.command"}]})).is_err());
+            }
+            assert_eq!(documents(&s), before, "panics: {panics}");
+            assert_eq!(s.journal, journal, "panics: {panics}");
+            assert_eq!(s.journal.held(), Some(held), "panics: {panics}");
+            assert!(s.journal.rewrites() > rewrites, "a reader of the journal sees that it changed");
+            assert_eq!(documents(&replayed(&s)), before, "panics: {panics}");
+
+            s.execute("edit.undoGroup.end", &json!({ "cancel": cancel })).unwrap();
+            assert_eq!(documents(&s) == before, !cancel);
+            assert_eq!(documents(&replayed(&s)), documents(&s), "panics: {panics}, cancel: {cancel}");
+        }
+    }
+}
+
+/// An undo group that a failed batch began and canceled itself stays gone, and the journal is as it was.
+#[test]
+fn a_failed_batch_leaves_no_undo_group_that_its_own_steps_began_and_canceled() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let (before, journal) = (documents(&s), s.journal.clone());
+    let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+    let steps = json!([{"command": "edit.undoGroup.begin"}, rect_step(10), end, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert_eq!(documents(&s), before);
+    assert_eq!(s.journal, journal);
+    assert!(s.doc().unwrap().undo_group.is_none() && s.explicit_undo_group.is_none());
+}
+
 /// Canceling undo groups open in two documents undoes the edits of both and drops the entries of
 /// both from the journal, whichever document comes first in the list.
 #[test]

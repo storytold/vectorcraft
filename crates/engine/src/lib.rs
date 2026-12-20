@@ -397,9 +397,9 @@ pub struct Session {
     /// its first edit). Each document opened or created meanwhile opens an undo group of its own
     /// ([`Session::add_document`]). `None` otherwise.
     pub(crate) explicit_undo_group: Option<Option<String>>,
-    /// While `command.batch` runs: the documents its steps closed or replaced (Revert), which an
-    /// error brings back; `None` otherwise.
-    pub(crate) batch_stash: Option<Vec<DocState>>,
+    /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
+    /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
+    pub(crate) batch_stash: Option<interaction::BatchStash>,
     /// Selection commands to replay before a batch step switches documents. Present only
     /// while running that step. The optional document UID identifies the departing undo group.
     pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
@@ -580,6 +580,14 @@ pub struct Session {
     /// applied before any other action of the tool, before a preview of another command, and when the
     /// samples end.
     pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
+    /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
+    /// an interaction opened since ([`Session::tool_drag_ended`]).
+    pub(crate) tool_drag: Option<u64>,
+    /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
+    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
+    /// press ends.
+    pub(crate) ended_gesture: bool,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,

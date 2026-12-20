@@ -49,7 +49,7 @@ use vectorcraft_engine::GradientEditPaints;
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
-use crate::panels::color::model_values;
+use crate::panels::color::{indicator_color, model_values};
 use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
@@ -432,7 +432,7 @@ struct Feed {
     selected_swatch: Option<usize>,
     /// Picking the displayed swatch changes at least one edited paint.
     displayed_swatch_changes_paints: bool,
-    /// `swatches` as the palette draws them, in the same order.
+    /// `swatches` as the palette draws them, in the same order: each color as [`indicator_color`] gives it.
     tiles: Vec<(Label, Srgba)>,
     shown: ColorPanelShown,
 }
@@ -813,7 +813,7 @@ fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) ->
         current: Srgba::from(c32(&target.color())),
         opacity: f64::from(target.opacity()) * 100.0,
         amount: f64::from(target.amount()) * 100.0,
-        tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(c)))).collect(),
+        tiles: swatches.iter().map(|(name, c)| (Label::from(name.clone()), Srgba::from(c32(&indicator_color(app, *c))))).collect(),
         swatches,
         swatch_kinds,
         selected_swatch,
@@ -1371,6 +1371,28 @@ mod tests {
         set(&panel.app(), "tab", json!("swatches")).unwrap();
         panel.frame();
         panel
+    }
+
+    /// In a CMYK document the Swatches view shows an out-of-gamut swatch as its nearest CMYK reproduction; picking it
+    /// gives the stop the swatch's own color.
+    #[test]
+    fn a_cmyk_documents_swatches_view_shows_printable_colors() {
+        use crate::tests::panel_harness::assert_shown_printable;
+
+        let blue = Color::rgb8(0, 0, 255);
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        {
+            let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+            doc.swatches.clear();
+            doc.swatch_groups.clear();
+        }
+        app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+        let mut panel = swatches_view(app);
+        assert_shown_printable(&mut panel, blue, 1);
+        panel.click("Vivid Blue");
+        let Paint::Gradient(g) = active_paint(&panel.app()) else { panic!("a gradient fill") };
+        assert_eq!(g.gradient.stops[1].color, blue, "the pick gives the stop the stored color");
     }
 
     /// Popup options can compact the Color view without moving an open Swatches view or changing its width.

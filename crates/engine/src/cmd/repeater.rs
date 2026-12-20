@@ -640,7 +640,8 @@ fn refresh_stored_backdrops(
             tiles.push((i, art));
         }
     }
-    if roots.is_empty() && tiles.is_empty() {
+    let brushes = refresh_brush_backdrops(&mut sampler, before, doc, changes, placed, wrap)?;
+    if roots.is_empty() && tiles.is_empty() && brushes.is_empty() {
         return Ok(false);
     }
     laid_out.get_or_insert_with(|| doc.clone());
@@ -654,7 +655,79 @@ fn refresh_stored_backdrops(
     apply_backdrop_updates(definitions, roots);
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
     apply_backdrop_updates(patterns.map(|tile| &mut tile.art), tiles);
+    if let Some(library) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
+        apply_backdrop_updates(library.iter_mut(), brushes);
+    }
     Ok(true)
+}
+
+/// A stored brush's artwork and the fields in its original library entry that carry it.
+fn brush_roots(brush: &vectorcraft_brush::Brush) -> Vec<(&'static str, &Node)> {
+    use vectorcraft_brush::BrushKind;
+    match &brush.kind {
+        BrushKind::Scatter(scatter) => vec![("art", &scatter.art)],
+        BrushKind::Art(art) => vec![("art", &art.art)],
+        BrushKind::Pattern(pattern) => std::iter::once(("side", &pattern.side))
+            .chain(
+                [("outer_corner", &pattern.outer_corner), ("inner_corner", &pattern.inner_corner), ("start", &pattern.start), ("end", &pattern.end)]
+                    .into_iter()
+                    .filter_map(|(key, art)| art.as_ref().map(|art| (key, art))),
+            )
+            .collect(),
+        BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => Vec::new(),
+    }
+}
+
+/// Refresh library artwork that is not already mounted for an edit or a linked file. Write only
+/// changed art fields back to their original slots, preserving duplicate names, other brush
+/// settings, unknown fields and any entries that cannot be parsed.
+fn refresh_brush_backdrops(
+    sampler: &mut BackdropSampler<'_>,
+    before: &Document,
+    doc: &Document,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Vec<(usize, Value)>> {
+    let Some(library) = doc.unknown.get(vectorcraft_brush::DOC_KEY) else { return Ok(Vec::new()) };
+    let Some(entries) = library.as_array() else { return Ok(Vec::new()) };
+    let old_library = before.unknown.get(vectorcraft_brush::DOC_KEY);
+    if !changes.any() && old_library == Some(library) {
+        return Ok(Vec::new());
+    }
+    let (brushes, slots) = vectorcraft_brush::parse_library_with_slots(library);
+    let old = old_library.map(vectorcraft_brush::parse_library).unwrap_or_default();
+    let old_by_name: HashMap<_, _> = old.iter().map(|brush| (brush.name.as_str(), brush)).collect();
+    let mut updates = Vec::new();
+    for (index, (brush, slot)) in brushes.iter().zip(slots).enumerate() {
+        if doc.mounted_art.iter().any(|(_, owner)| {
+            owner["kind"] == "brush" && (owner["name"].as_str() == Some(brush.name.as_str()) || owner["index"].as_u64() == Some(index as u64))
+        }) {
+            continue;
+        }
+        let previous = old_by_name.get(brush.name.as_str()).map(|brush| brush_roots(brush)).unwrap_or_default();
+        let mut updated = None;
+        for (key, node) in brush_roots(brush) {
+            if node.children().is_none() && node.extras().mask.is_none() {
+                continue;
+            }
+            let root = Arc::new(node.clone());
+            let old = previous.iter().find(|(old_key, _)| *old_key == key).map(
+                |(_, old)| {
+                    if *old == node { root.clone() } else { Arc::new(Node::clone(old)) }
+                },
+            );
+            if let Some(art) = refreshed_backdrop(sampler, &root, old.as_ref(), changes, placed, wrap)? {
+                let art = refresh_stored_wrap(art, wrap)?;
+                updated.get_or_insert_with(|| entries[slot].clone())[key] =
+                    serde_json::to_value(art).map_err(|e| crate::EngineError::Other(format!("could not save refreshed Repeater brush art: {e}")))?;
+            }
+        }
+        if let Some(entry) = updated {
+            updates.push((slot, entry));
+        }
+    }
+    Ok(updates)
 }
 
 fn apply_backdrop_updates<'a, T: 'a>(roots: impl Iterator<Item = &'a mut T>, updates: Vec<(usize, T)>) {
