@@ -1071,7 +1071,7 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
 #[cfg(test)]
 mod tests {
     use craft::theme::RgbModel;
-    use craft::ui::dialog::dialog_id;
+    use craft::ui::dialog::{HeldOk, dialog_id};
     use craft::ui::testing::Fixture;
     use vectorcraft_engine::Session;
 
@@ -1197,6 +1197,10 @@ mod tests {
         let id = dialog_id(KIND);
         app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
         crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.dialogs().unwrap().with(|host| host.held_state(id)), Some(HeldOk::Accepted));
+        crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |_, ui| {
+            crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui))
+        });
         assert!(with_dialog(&app, id, |_| ()).is_none(), "the previous temporary color was not a committed palette change");
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(draft));
     }
@@ -1288,6 +1292,15 @@ mod tests {
             let Paint::Gradient(actual) = actual else { panic!("gradient swatch") };
             assert_eq!(actual.gradient.stops[0].opacity, 0.4);
             assert_eq!(actual.gradient.stops[0].swatch.as_deref(), Some(if unrelated { "Ink" } else { "Ink renamed" }));
+            let held = host.with(|host| host.held_state(id));
+            if unrelated {
+                assert_eq!(held, Some(HeldOk::Accepted));
+            } else {
+                assert!(matches!(held, Some(HeldOk::Refused(_))));
+            }
+            crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |_, ui| {
+                crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui))
+            });
             assert_eq!(with_dialog(&app, id, |_| ()).is_none(), unrelated, "only the stale linked draft is refused");
             if !unrelated {
                 host.with(|host| host.cancel_by_id(&ctx, id));
@@ -1442,11 +1455,16 @@ mod tests {
         let first = fixture.by_label("Color stop 1 of 2").expect("the ramp stop is keyboard accessible");
         fixture.click(&first).key(egui::Key::Insert, egui::Modifiers::NONE).idle(2);
         let first = fixture.by_label("Color stop 1 of 3").expect("the ramp adds the new stop");
-        fixture.click(&first).idle(2);
+        fixture.click(&first).settle();
         let swatches = fixture.by_label("Color swatch").expect("the stop's swatch choices are accessible");
-        fixture.click(&swatches).idle(2);
-        let ink = fixture.by_label("Ink").expect("the spot swatch is offered");
-        fixture.click(&ink).idle(2);
+        let swatches = fixture.visible(&swatches).expect("the swatch selector is visible inside the dialog");
+        fixture.click(&swatches).settle();
+        let tree = fixture.tree();
+        let names: Vec<_> = tree.keys().into_iter().filter_map(|key| tree.name_of(key)).collect();
+        assert_eq!(tree.expanded_of(swatches.node), Some(true), "the selector opens: {names:?}");
+        let ink = fixture.by_label("Ink").unwrap_or_else(|| panic!("the spot swatch is offered: {names:?}"));
+        let ink = fixture.visible(&ink).expect("the spot option is visible");
+        fixture.click(&ink).settle();
         let id = dialog_id(KIND);
         let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().expect("the keyboard edits the local draft");
         assert_eq!(draft.gradient.stops.len(), 3);
