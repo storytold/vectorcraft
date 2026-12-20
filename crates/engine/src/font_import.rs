@@ -267,6 +267,35 @@ mod tests {
     use crate::font_export::{Letters, collect, export};
 
     #[test]
+    fn imports_the_selected_collection_face_with_its_own_metrics_and_outlines() -> Result<(), String> {
+        for format in ["ttf", "otf"] {
+            let first = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "First Face", "", format)?;
+            let second = export(&Letters::from([('A', (Rect::new(50., -100., 520., 700.).to_path(0.1), 650))]), "Second Face", "", format)?;
+            let packed = craft_font_store::encode_font_collection(&[&first, &second], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+            let name = if format == "ttf" { "Family.ttc" } else { "Family.otc" };
+            let data = vectorcraft_format::base64_encode(&packed);
+            let mut session = crate::Session::new();
+            let before = session.documents().len();
+            for index in [json!(null), json!(-1), json!(2), json!(1.5)] {
+                let params = json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":index});
+                assert!(session.execute(CMD, &params).is_err());
+                assert_eq!(session.documents().len(), before);
+            }
+            assert!(session.execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A"})).is_err());
+            assert_eq!(session.documents().len(), before);
+            for (index, source) in [first, second].iter().enumerate() {
+                let expected = import(source, "A")?;
+                session.execute(CMD, &json!({"name":name,"dataBase64":data,"characters":"A","faceIndex":index})).map_err(|e| e.to_string())?;
+                let actual = &session.doc().map_err(|error| error.to_string())?.doc;
+                assert_eq!(actual.unknown[KEY], expected.unknown[KEY], "{format} face {index}");
+                let path = |doc: &Document| collect(doc, "", 800).map(|letters| letters[&'A'].0.to_svg());
+                assert_eq!(path(actual)?, path(&expected)?, "{format} face {index}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn woff_outlines_and_metrics_are_editable() -> Result<(), String> {
         let glyph = Rect::new(30., -100., 320., 600.).to_path(0.1);
         let letters = Letters::from([('A', (glyph, 530))]);
