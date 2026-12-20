@@ -21829,7 +21829,7 @@ what `object.blend.options` set with no blend selected (`object.blend.info` read
 else Smooth Color and Align to Page. Smooth Color counts the steps between each pair of keys on its own, from the
 keys' colors and visible bounds rather than along the spine. The counts below are VectorCraft's own values. The
 colors compared are each key's solid fill and stroke, the fills and strokes of two text objects' runs at the same fraction of their characters, and
-those of two groups' members paired in order. For a single point paired with a path or compound path that is not one, they are the
+those of the members a group pairs with another group's members or with a shape (see below). For a single point paired with a path or compound path that is not one, they are the
 point's own fills and strokes and the ones they replace, so a gradient the point only takes from the other key is not
 compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
@@ -21998,8 +21998,24 @@ both keys are paths or compound paths and either one is a single point (a one-cl
 steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
 rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
 painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
-and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths unless one key is a single point (a step of
+and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order. These pairing
+rules are VectorCraft's own. The members that only the larger group has pair with the smaller group's members in
+turn, starting from its first; one whose turn falls on a group or a live object such as a blend,
+an envelope or a repeat, or that meets an empty group, grows out of the other group's center. Only paths, compound paths, text,
+images, symbol instances, placed documents and meshes can be shared, and only paths and compound paths can be shared with an
+opacity mask. A nonclipping group blended to a path, compound path or live shape pairs every
+member with that shape, so each step is a group, and the shape's fills and strokes
+stay on the members. The original shapes of a Shaper group and the hidden source image of an Image Trace object take no part,
+and a group with no other members gives scaled copies of the nearer key against a shape. Steps draw what they make from hidden
+members, as they do from hidden keys. Paired paths and compound
+paths morph; a pair whose kinds cannot interpolate, such as type and a path, gives scaled copies of the nearer member.
+Each pair of keys, and each
+pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
+4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
+nearer key. The count includes the anchors an open contour gains to run out and back against a closed one. The same happens
+when giving the paired contours equal anchor counts would take more than about 50 million segment comparisons besides those of the
+costliest pair. A clipping group pairs only with a clipping group of as many members; against any other key its steps are
+scaled copies of the nearer key. Compound paths stay compound paths unless one key is a single point (a step of
 one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
