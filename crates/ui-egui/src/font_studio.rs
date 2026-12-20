@@ -2675,6 +2675,37 @@ mod tests {
     }
 
     #[test]
+    fn glyph_coverage_can_filter_artboards_with_custom_metrics() {
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        let mut other = doc.artboards[0].clone();
+        other.name = "B".into();
+        other.id = doc.next_artboard_id();
+        other.rect = Rect::new(300., 0., 575., 275.);
+        doc.artboards.push(other);
+        let mut studio = Studio::default();
+        studio.features.glyph_metrics.insert('B', GlyphMetrics { advance: 500, left_bearing: 20 });
+        let mut harness = Harness::builder().with_size(egui::vec2(640., 1000.)).build_ui(|ui| {
+            coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
+        });
+        harness.get_by_label("Glyph coverage").click();
+        harness.run();
+        harness.get_by_label("A  U+0041 Go to glyph artboard");
+        harness.get_by_label("B  U+0042 Go to glyph artboard");
+        harness.get_by_label("Filter glyph artboards").click();
+        harness.run();
+        harness.get_by_label("Custom metrics").click();
+        harness.run();
+        assert!(harness.query_by_label("A  U+0041 Go to glyph artboard").is_none());
+        harness.get_by_label("B  U+0042 Go to glyph artboard");
+    }
+
+    #[test]
     fn character_set_picker_checks_built_in_and_custom_sets() {
         let mut studio = Studio { coverage: "xyz".into(), missing_page: 3, ..Default::default() };
         pick_character_set(&mut studio, 6);
