@@ -430,8 +430,8 @@ fn laid_out(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block, justify
 /// read as one point type object: further apart, they are labels one below another.
 const MAX_POINT_LEADING: f64 = 2.0;
 
-/// The most style runs lines that weren't wrapped are joined into: the PDF export goes through an
-/// object's glyphs once per run.
+/// The most style runs a point type object made by joining lines may hold: the PDF export goes
+/// through an object's glyphs once per run.
 const MAX_POINT_RUNS: usize = 512;
 
 /// Does a line of `laid` reach down into the next ones, with its run and object strokes (miter
@@ -513,9 +513,9 @@ fn point_type(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block) -> Op
 }
 
 /// The type object the first lines of `nodes` (block `b`) make together, and how many they are:
-/// area type when they were wrapped in a frame, else point type. Wrapped lines sharing their left
-/// edge that a frame doesn't break alike stay lines; a shared center or right edge tells that they
-/// are one object still.
+/// area type when they were wrapped in a frame, else point type with at most `MAX_POINT_RUNS` runs.
+/// Wrapped lines sharing their left edge that a frame doesn't break alike stay lines; a shared
+/// center or right edge tells that they may be one object still.
 fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) -> Option<(usize, TextObject)> {
     let count = b.ys.len();
     let texts: Vec<(&TextObject, &LineFacts)> = nodes.get(..count)?.iter().map(|n| line(n, lines)).collect::<Option<_>>()?;
@@ -529,9 +529,13 @@ fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) 
         return None;
     }
     let count = if b.next_takes_last { count - 1 } else { count };
+    let texts = texts.get(..count)?;
+    if texts.iter().map(|(t, _)| t.runs.len()).sum::<usize>() > MAX_POINT_RUNS {
+        return None;
+    }
     b.ys.truncate(count);
     b.spans.truncate(count);
-    Some((count, point_type(head, texts.get(..count)?, b)?))
+    Some((count, point_type(head, texts, b)?))
 }
 
 /// Lines of type in a row among `nodes` that were one type object in the file's editor become one
