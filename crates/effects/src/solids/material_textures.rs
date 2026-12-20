@@ -350,7 +350,9 @@ mod tests {
                 let resized = load(Some(&doc), &surface, role).unwrap().unwrap();
                 assert_eq!((resized.width(), resized.height()), (1024, 1));
                 let value = resized.get(512, 0, false);
-                assert!(value[..3].iter().all(|v| (*v - 0.5).abs() < 0.01), "{role:?}, linear={linear}: {value:?}");
+                for &sample in &value[..3] {
+                    assert!((sample - 0.5).abs() < 0.01, "{role:?}, linear={linear}: {value:?}");
+                }
                 assert!((value[3] - 128.0 / 255.0).abs() < 0.005, "alpha is linear: {value:?}");
             }
         }
@@ -373,7 +375,9 @@ mod tests {
                 let image = load(Some(&doc), &surface, role).unwrap().unwrap();
                 let pixel = image.get(512, 0, false);
                 let expected = if role == Role::BaseColor && alpha != MaterialAlpha::Opaque { [0.0, 0.0, 1.0, 0.5] } else { [0.5, 0.0, 0.5, 0.5] };
-                assert!(pixel.iter().zip(expected).all(|(p, e)| (*p - e).abs() < 0.01), "{role:?}, {alpha:?}: {pixel:?}");
+                for (actual, expected) in pixel.into_iter().zip(expected) {
+                    assert!((actual - expected).abs() < 0.01, "{role:?}, {alpha:?}: {pixel:?}");
+                }
             }
         }
     }
@@ -397,7 +401,9 @@ mod tests {
             assert_eq!((info.width, info.height), (4, 1));
             let pixel = textures.pixels[info.offset as usize + 1];
             let expected = if alpha == MaterialAlpha::Opaque { [0.75, 0.0, 0.25] } else { [0.0, 0.0, 1.0] };
-            assert!(pixel[..3].iter().zip(expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{alpha:?}: {pixel:?}");
+            for (actual, expected) in pixel[..3].iter().zip(expected) {
+                assert!((*actual - expected).abs() < 0.00001, "{alpha:?}: {pixel:?}");
+            }
             assert!((pixel[3] - 0.25 * 128.0 / 255.0).abs() < 0.00001, "{pixel:?}");
         }
     }
@@ -444,7 +450,9 @@ mod tests {
             let resized = surface.filtered_map(&image::DynamicImage::ImageRgba32F(source), Role::BaseColor, false, [rw, rh]).unwrap();
             let value = resized.get_pixel(rw / 2, rh / 2).0;
             let expected = [0.5, srgb_to_linear(0.5) / 2.0, 0.5, 0.5];
-            assert!(value.iter().zip(expected).all(|(actual, expected)| (*actual - expected).abs() < 0.00001), "{value:?}");
+            for (sample, expected) in value.into_iter().zip(expected) {
+                assert!((sample - expected).abs() < 0.00001, "{value:?}");
+            }
         }
     }
 
@@ -476,7 +484,9 @@ mod tests {
             let [gx, gy] = wrap.map(|mode| if mode == MaterialWrap::Repeat { 63.0 / 255.0 } else { 31.5 / 255.0 });
             let length = (gx * gx + gy * gy + 1.0_f32).sqrt();
             let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0];
-            assert!(actual.iter().zip(expected).all(|(a, b)| (*a - b).abs() < 0.00001), "{wrap:?}: {actual:?}, {expected:?}");
+            for (sample, wanted) in actual.into_iter().zip(expected) {
+                assert!((sample - wanted).abs() < 0.00001, "{wrap:?}: {actual:?}, {expected:?}");
+            }
         }
     }
 

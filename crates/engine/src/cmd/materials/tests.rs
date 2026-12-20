@@ -154,7 +154,11 @@ fn gltf_combines_crossed_map_aspects_in_base_and_metallic_roughness() {
     ] {
         let pixels = image::load_from_memory(scene.images[texture.image].data.as_ref().unwrap()).unwrap().to_rgba8();
         assert_eq!(pixels.dimensions(), (128, 128));
-        assert!(pixels.pixels().all(|p| p.0 == expected), "{:?}", pixels.get_pixel(64, 64).0);
+        for y in 0..128 {
+            for x in 0..128 {
+                assert_eq!(pixels.get_pixel(x, y).0, expected, "pixel ({x}, {y})");
+            }
+        }
     }
 }
 

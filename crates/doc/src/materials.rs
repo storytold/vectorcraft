@@ -106,7 +106,7 @@ fn filter_transpose([sw, sh]: [u32; 2], [w, h]: [u32; 2]) -> Option<bool> {
     // Material decode permits at most 256 MiB as RGBA8 and export at most 4096 squared samples.
     // Their geometric mean bounds the cheaper intermediate to 32 Mi RGBA32F samples.
     let pixels = |a, b| u64::from(a) * u64::from(b);
-    if pixels(sw, sh) > (256_u64 << 20) / 4 || pixels(w, h) > 4096 * 4096 {
+    if pixels(sw, sh) > (256_u64 << 20) / 4 || w > 4096 || h > 4096 {
         return None;
     }
     let direct = pixels(sw, h);
@@ -156,6 +156,88 @@ where
     }
 }
 
+/// One destination sample of the triangle filter. Its support expands with a
+/// reduction; only a Repeat edge keeps the samples outside the original extent.
+struct TriangleAxis {
+    first: i64,
+    end: i64,
+    center: f64,
+    scale: f64,
+    total: f64,
+    source: i64,
+    repeat_edge: bool,
+}
+
+impl TriangleAxis {
+    fn new(source: u32, dest: u32, index: u32, repeat: bool) -> Self {
+        let ratio = f64::from(source) / f64::from(dest);
+        let scale = ratio.max(1.0);
+        let input = (f64::from(index) + 0.5) * ratio;
+        let center = input - 0.5;
+        let source = i64::from(source);
+        let first = (input - scale).floor() as i64;
+        let end = (input + scale).ceil() as i64;
+        let repeat_edge = repeat && source > 1 && source != i64::from(dest) && (first < 0 || end > source);
+        let first = if repeat_edge { first } else { first.clamp(0, source - 1) };
+        let end = if repeat_edge { end } else { end.clamp(first + 1, source) };
+        let mut axis = Self { first, end, center, scale, total: 0.0, source, repeat_edge };
+        axis.total = (first..end).map(|i| axis.weight(i)).sum();
+        axis
+    }
+
+    fn weight(&self, index: i64) -> f64 {
+        (1.0 - ((index as f64 - self.center) / self.scale).abs()).max(0.0)
+    }
+
+    fn samples(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+        (self.first..self.end).filter_map(|i| {
+            let weight = self.weight(i);
+            (weight > 0.0).then(|| {
+                let sample = if i < 0 || i >= self.source { i.rem_euclid(self.source) } else { i };
+                (sample as u32, (weight / self.total) as f32)
+            })
+        })
+    }
+}
+
+/// Re-evaluate only the destination boundary pixels whose filter support crosses a
+/// repeating edge. The ordinary triangle filter remains responsible for every interior
+/// pixel; the periodic samples reuse its typed source view, with no padded source plane.
+fn correct_repeat_edges<I: GenericImageView<Pixel = image::Rgba<f32>>>(image: &I, pixels: &mut image::Rgba32FImage, repeat: [bool; 2]) {
+    let (sw, sh) = image.dimensions();
+    let (w, h) = pixels.dimensions();
+    if !(repeat[0] && sw > 1 && sw != w || repeat[1] && sh > 1 && sh != h) {
+        return;
+    }
+    let xs: Vec<_> = (0..w).map(|x| TriangleAxis::new(sw, w, x, repeat[0])).collect();
+    let edge_columns: Vec<_> = xs.iter().enumerate().filter_map(|(x, axis)| axis.repeat_edge.then_some(x)).collect();
+    for y in 0..h {
+        let ys = TriangleAxis::new(sh, h, y, repeat[1]);
+        let mut correct = |x: usize| {
+            let mut pixel = [0.0; 4];
+            // Use the same vertical-then-horizontal order as the ordinary filter.
+            for (sx, wx) in xs[x].samples() {
+                let mut vertical = [0.0; 4];
+                for (sy, wy) in ys.samples() {
+                    let sample = image.get_pixel(sx, sy).0;
+                    for (sum, value) in vertical.iter_mut().zip(sample) {
+                        *sum += value * wy;
+                    }
+                }
+                for (sum, value) in pixel.iter_mut().zip(vertical) {
+                    *sum += value * wx;
+                }
+            }
+            pixels.put_pixel(x as u32, y, image::Rgba(pixel.map(finite_unit)));
+        };
+        if ys.repeat_edge {
+            (0..xs.len()).for_each(&mut correct);
+        } else {
+            edge_columns.iter().copied().for_each(&mut correct);
+        }
+    }
+}
+
 /// Filtered material samples in the requested orientation. The backing plane may be
 /// transposed to bound the separable filter's intermediate without copying the result.
 pub struct MaterialMapPixels {
@@ -177,12 +259,15 @@ impl MaterialMapPixels {
     }
 }
 
-fn resized_map<I: GenericImageView>(image: &I, w: u32, h: u32, srgb: bool, premultiply: bool, transpose: bool) -> MaterialMapPixels
+fn resized_map<I: GenericImageView>(image: &I, w: u32, h: u32, srgb: bool, premultiply: bool, transpose: bool, repeat: [bool; 2]) -> MaterialMapPixels
 where
     <I::Pixel as Pixel>::Subpixel: Into<f32>,
 {
     let (rw, rh) = if transpose { (h, w) } else { (w, h) };
-    let mut pixels = image::imageops::resize(&MapSamplesView { image, srgb, premultiply, transpose }, rw, rh, image::imageops::FilterType::Triangle);
+    let view = MapSamplesView { image, srgb, premultiply, transpose };
+    let mut pixels = image::imageops::resize(&view, rw, rh, image::imageops::FilterType::Triangle);
+    let repeat = if transpose { [repeat[1], repeat[0]] } else { repeat };
+    correct_repeat_edges(&view, &mut pixels, repeat);
     if premultiply {
         for pixel in pixels.pixels_mut() {
             let alpha = pixel.0[3];
@@ -194,22 +279,22 @@ where
     MaterialMapPixels { pixels, transpose }
 }
 
-fn sampled_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool, premultiply: bool, transpose: bool) -> MaterialMapPixels {
+fn sampled_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool, premultiply: bool, transpose: bool, repeat: [bool; 2]) -> MaterialMapPixels {
     use image::DynamicImage as D;
     // DynamicImage's GenericImageView exposes 8-bit channels. Keep the original source
     // precision by passing its typed buffer to the filter.
     match image {
-        D::ImageLuma8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageLumaA8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageRgb8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageRgba8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageLuma16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageLumaA16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageRgb16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageRgba16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageRgb32F(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        D::ImageRgba32F(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
-        _ => resized_map(image, w, h, srgb, premultiply, transpose),
+        D::ImageLuma8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageLumaA8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageRgb8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageRgba8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageLuma16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageLumaA16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageRgb16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageRgba16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageRgb32F(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        D::ImageRgba32F(buf) => resized_map(buf, w, h, srgb, premultiply, transpose, repeat),
+        _ => resized_map(image, w, h, srgb, premultiply, transpose, repeat),
     }
 }
 
@@ -228,7 +313,8 @@ impl SurfaceMaterial {
         let transpose = filter_transpose([image.width(), image.height()], [w, h])?;
         let color = matches!(role, MaterialMapRole::BaseColor | MaterialMapRole::Emissive);
         let premultiply = role == MaterialMapRole::BaseColor && self.alpha != MaterialAlpha::Opaque && image.dimensions() != (w, h);
-        Some(sampled_map(image, w, h, color && !linear, premultiply, transpose))
+        let repeat = self.wrap.map(|wrap| wrap == MaterialWrap::Repeat);
+        Some(sampled_map(image, w, h, color && !linear, premultiply, transpose, repeat))
     }
 
     /// Samples the nonempty height map's 3×3 neighborhood for tangent-space normals, using
@@ -367,12 +453,64 @@ mod filter_tests {
     use super::*;
 
     #[test]
+    fn downscaled_map_edges_follow_each_repeat_axis() {
+        let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(4, 4, |x, y| {
+            image::Rgba([if x == 3 { 255 } else { 0 }, if y == 3 { 255 } else { 0 }, 0, 255])
+        }));
+        for u in [MaterialWrap::Repeat, MaterialWrap::Clamp, MaterialWrap::Mirror] {
+            for v in [MaterialWrap::Repeat, MaterialWrap::Clamp, MaterialWrap::Mirror] {
+                let surface = SurfaceMaterial { wrap: [u, v], ..Default::default() };
+                let filtered = surface.filtered_map(&source, MaterialMapRole::Normal, true, [2, 2]).unwrap();
+                let first = filtered.get_pixel(0, 0).0;
+                let last = filtered.get_pixel(1, 1).0;
+                let first_expected = [u, v].map(|wrap| if wrap == MaterialWrap::Repeat { 0.125 } else { 0.0 });
+                let last_expected = [u, v].map(|wrap| if wrap == MaterialWrap::Repeat { 0.375 } else { 3.0 / 7.0 });
+                for (actual, expected) in first[..2].iter().zip(first_expected) {
+                    assert!((*actual - expected).abs() < 0.00001, "{u:?}, {v:?}: {first:?}");
+                }
+                for (actual, expected) in last[..2].iter().zip(last_expected) {
+                    assert!((*actual - expected).abs() < 0.00001, "{u:?}, {v:?}: {last:?}");
+                }
+            }
+        }
+
+        // Non-integral reduction with the filter's temporary axes exchanged in the wide case.
+        for [w, h] in [[5, 1], [1, 5]] {
+            let axis = usize::from(w == 1);
+            let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([if [x, y][axis] == 4 { 255 } else { 0 }, 0, 0, 255])
+            }));
+            let mut wrap = [MaterialWrap::Clamp; 2];
+            wrap[axis] = MaterialWrap::Repeat;
+            let surface = SurfaceMaterial { wrap, ..Default::default() };
+            let target = if axis == 0 { [2, 1] } else { [1, 2] };
+            let filtered = surface.filtered_map(&source, MaterialMapRole::Roughness, true, target).unwrap();
+            assert!((filtered.get_pixel(0, 0).0[0] - 0.12).abs() < 0.00001, "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn upsampled_repeat_edge_keeps_pixel_center_phase() {
+        let source =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(if x == 0 { [0, 0, 0, 255] } else { [255; 4] })));
+        for wrap in [MaterialWrap::Repeat, MaterialWrap::Clamp] {
+            let surface = SurfaceMaterial { wrap: [wrap, MaterialWrap::Clamp], ..Default::default() };
+            let filtered = surface.filtered_map(&source, MaterialMapRole::Roughness, true, [4, 1]).unwrap();
+            let expected = if wrap == MaterialWrap::Repeat { [0.25, 0.25, 0.75, 0.75] } else { [0.0, 0.25, 0.75, 1.0] };
+            for (x, expected) in expected.into_iter().enumerate() {
+                assert!((filtered.get_pixel(x as u32, 0).0[0] - expected).abs() < 0.00001, "{wrap:?}");
+            }
+        }
+    }
+
+    #[test]
     fn filter_axis_order_bounds_crossed_aspect_intermediates() {
         assert_eq!(filter_transpose([16384, 1], [4096, 4096]), Some(true));
         assert_eq!(filter_transpose([1, 16384], [4096, 4096]), Some(false));
         assert_eq!(filter_transpose([8192, 8192], [4096, 4096]), Some(false));
         assert_eq!(filter_transpose([8193, 8192], [4096, 4096]), None);
         assert_eq!(filter_transpose([4, 4], [0, 1]), None);
+        assert_eq!(filter_transpose([4, 4], [4097, 1]), None);
         let surface = SurfaceMaterial::default();
         for [w, h] in [[128, 1], [1, 128]] {
             let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([64, 128, 192, 255])));
@@ -381,7 +519,10 @@ mod filter_tests {
             let expected = [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0, 1.0];
             for y in 0..32 {
                 for x in 0..32 {
-                    assert!(filtered.get_pixel(x, y).0.iter().zip(expected).all(|(v, e)| (*v - e).abs() < 0.00001));
+                    let pixel = filtered.get_pixel(x, y).0;
+                    for (actual, expected) in pixel.into_iter().zip(expected) {
+                        assert!((actual - expected).abs() < 0.00001);
+                    }
                 }
             }
         }
