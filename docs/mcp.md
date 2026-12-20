@@ -22914,8 +22914,9 @@ The ranges are VectorCraft's own:
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
 `isStar: false` without `spokeRatio` makes a star a polygon that keeps the star's ratio, and `isStar: true` without
 `spokeRatio` gives it that ratio back (0.5 for a polygon that was never a star, or whose stored ratio is outside 0 to 1).
-`spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with `isStar: false`; a ratio kept
-from before is then dropped. `reset: true` leaves the sides, points and a star's ratio as they are.
+On a polygon or star, `spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with
+`isStar: false`; a ratio kept from before is then dropped. Other shapes ignore both parameters. `reset: true` leaves
+the sides, points and a star's ratio as they are.
 
 ## Cutting Tools add-on
 
