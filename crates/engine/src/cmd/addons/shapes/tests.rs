@@ -539,6 +539,78 @@ fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_file()
     }
 }
 
+/// A sheared rectangle cut to an arc in an older file is drawn again at the radii it has too, once.
+/// It has no live shape, only its stored settings.
+#[test]
+fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_slice() {
+    let c = "addon.shapes.configure";
+    for (mode, arc) in [("pie", shapes::EllipseMode::Slice), ("chord", shapes::EllipseMode::Chord), ("arc", shapes::EllipseMode::Arc)] {
+        for (relative, stored, length) in [(false, 10.0, 10.0 * 2f64.sqrt()), (true, 0.5, f64::NAN)] {
+            let what = format!("{mode} relative {relative}");
+            let mut s = new_session();
+            let cut = json!({"arcMode": mode, "startAngle": 20.0, "endAngle": 250.0});
+            let sliced = |s: &mut Session| {
+                let id = rect_storing(s, SHEARED, [stored; 4], relative);
+                let mut p = cut.clone();
+                p["ids"] = json!([id.0]);
+                s.execute(c, &p).unwrap();
+                id
+            };
+            let (id, today) = (sliced(&mut s), sliced(&mut s));
+            assert!(s.doc().unwrap().doc.node(id).unwrap().live_shape().is_none(), "{what}");
+            // Half of a 60 pt side leaves 30 pt to a corner, and 0.5 of that is 15 pt.
+            let r = if relative { 15.0 } else { stored };
+            let rounded = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, 100.0, 60.0), [r; 4], Default::default());
+            let older = shapes::apply_shape_arc(rounded, Point::new(50.0, 30.0), 20.0, 250.0, arc).transformed(SHEARED);
+            {
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+                assert_ne!(*path, older, "{what}");
+                *path = older;
+            }
+            let lengths = shape_of(&s, id).corner_lengths().unwrap();
+            assert!(relative || lengths.iter().all(|l| (l - length).abs() < 1e-9), "{what}: {lengths:?}");
+            for (target, updated) in [(id, 1), (id, 0), (today, 0)] {
+                assert_eq!(s.execute(c, &json!({"ids": [target.0], "radii": lengths})).unwrap()["updated"], updated, "{what}");
+            }
+            assert_same_path(&path_of(&s, id), &path_of(&s, today), &what);
+        }
+    }
+}
+
+/// `corners` picks the corners `radius` sets on each rectangle, whose others keep their radius, also
+/// where they are stored as fractions or the rectangle is sheared.
+#[test]
+fn configure_sets_the_radius_of_the_corners_it_lists() {
+    let c = "addon.shapes.configure";
+    let mut s = new_session();
+    let ids = [
+        rect_storing(&mut s, Affine::IDENTITY, [2.0, 4.0, 6.0, 8.0], false),
+        rect_storing(&mut s, Affine::IDENTITY, [0.1, 0.2, 0.3, 0.4], true),
+        rect_storing(&mut s, SHEARED, [1.0, 2.0, 3.0, 4.0], false),
+    ];
+    let before = ids.map(|id| shape_of(&s, id).corner_lengths().unwrap());
+    let all = json!(ids.map(|id| id.0));
+    // An empty list picks none.
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute(c, &json!({"ids": all, "radius": 9.0, "corners": []})).unwrap()["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(s.execute(c, &json!({"ids": all, "radius": 9.0, "corners": [1, 3, 1]})).unwrap()["updated"], 3);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    for (id, [tl, _, br, _]) in ids.into_iter().zip(before) {
+        let now = shape_of(&s, id).corner_lengths().unwrap();
+        assert!(now.iter().zip([tl, 9.0, br, 9.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{now:?}");
+    }
+
+    for corners in [json!([4]), json!([-1]), json!([0.5]), json!(["0"]), json!(0)] {
+        let what = format!("`corners` must list corners from 0 to 3 (tl, tr, br, bl), not {corners}");
+        refused(&mut s, c, json!({"ids": all, "radius": 5.0, "corners": corners}), &what);
+    }
+    for p in [json!({"ids": all, "corners": [0]}), json!({"ids": all, "corners": [0], "radius": 5.0, "radii": [1.0, 2.0, 3.0, 4.0]})] {
+        refused(&mut s, c, p, "`corners` goes with `radius`, not with `radii`");
+    }
+}
+
 /// Giving a rectangle the lengths it already has records no undo step, also where the stored radii
 /// come back from a length with a rounding difference and where one corner is rounder than half
 /// the shorter side.

@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points and a star's ratio)} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii), radii?: [tl,tr,br,bl] (each as radius),startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points and a star's ratio)} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -161,6 +161,20 @@ fn radii_param(p: &Value, cmd: &str) -> Result<Option<[f64; 4]>> {
             four.map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be four numbers not below 0: [tl, tr, br, bl]")))
         }
     }
+}
+
+/// Which of a rectangle's corners ([tl, tr, br, bl]) `p` lists as `corners`, or `None` when `p`
+/// leaves it out. Anything but a list of whole numbers from 0 to 3 is an error.
+fn corners_param(p: &Value, cmd: &str) -> Result<Option<[bool; 4]>> {
+    let Some(v) = crate::cmd::given(p, "corners") else { return Ok(None) };
+    let picked = v.as_array().and_then(|list| {
+        let mut picked = [false; 4];
+        for k in list {
+            *picked.get_mut(usize::try_from(k.as_u64()?).ok()?)? = true;
+        }
+        Some(picked)
+    });
+    picked.map(Some).ok_or_else(|| bad(cmd, format!("`corners` must list corners from 0 to 3 (tl, tr, br, bl), not {v}")))
 }
 
 /// The mode `p` gives as `arcMode`, or `None` when `p` leaves it out. Any other
@@ -389,8 +403,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut cs = before.clone();
                 let stored = CustomShape::read(n).is_some();
                 // Radii draw a rectangle from an older file again, also at the radii it has.
-                let recut =
-                    rect_radii(p).is_some() && n.path_data().zip(n.live_shape()).is_some_and(|(path, l)| super::super::object::needs_recut(path, l));
+                let recut = rect_radii(p).is_some() && n.path_data().is_some_and(|path| has_older_corners(path, n.live_shape(), &before));
                 let changed = apply_shape_params(&mut cs, p, reset) && (cs != before || !stored || recut);
                 changed.then(|| {
                     let relaid = relaid(n, &before, &cs);
@@ -416,6 +429,17 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(count)
     })?;
     Ok(json!({ "updated": updated }))
+}
+
+/// Whether `path` draws the rectangle `shape` with the corners of an older file, which setting its
+/// radii cuts again. A rectangle cut to an arc has no live shape, so its path is compared with the
+/// one an older version drew; any other path, such as a moved one, stays as it is.
+fn has_older_corners(path: &craft_geom::PathData, live: Option<&LiveShape>, shape: &CustomShape) -> bool {
+    use super::super::object::{drawn_differently, needs_recut};
+    match live {
+        Some(live) => needs_recut(path, live),
+        None => shape.elliptical_path().is_some_and(|older| !drawn_differently(path, &older) && drawn_differently(path, &shape.to_path())),
+    }
 }
 
 /// Whether an edit changes the anchor layout. Equal outlines keep it. Otherwise, only stored
@@ -507,7 +531,10 @@ fn polygon_corner_sources(shape: &CustomShape) -> Vec<Vec<usize>> {
 /// Error unless every bounded value `p` gives is in its range, before any shape changes.
 fn check_configure(p: &Value, c: &str) -> Result<()> {
     size_or(p, "radius", 0.0, c)?;
-    radii_param(p, c)?;
+    let radii = radii_param(p, c)?;
+    if corners_param(p, c)?.is_some() && (radii.is_some() || num_param(p, "radius").is_none()) {
+        return Err(bad(c, "`corners` goes with `radius`, not with `radii`"));
+    }
     arc_mode(p, c)?;
     count(p, "sides", 6, c)?;
     ranged(p, "spokeRatio", 0.5, &SPOKE_RATIO, c)?;
@@ -545,11 +572,17 @@ fn apply_arc_params(p: &Value, pie: &mut (f64, f64), arc_mode: &mut shapes::Elli
     changed
 }
 
-/// The corner radii `p` gives for a rectangle, as document lengths: `radii`, or `radius` for all four.
-fn rect_radii(p: &Value) -> Option<[f64; 4]> {
-    // `check_configure` has refused radii that are not four numbers of 0 or more.
-    let radii = radii_param(p, "addon.shapes.configure").ok().flatten();
-    radii.or_else(|| num_param(p, "radius").map(|r| [r; 4]))
+/// The corner radii `p` gives for a rectangle, as document lengths: `radii`, or `radius` for all
+/// four or for its `corners`. A corner that is `None` keeps its radius.
+fn rect_radii(p: &Value) -> Option<[Option<f64>; 4]> {
+    // `check_configure` has refused radii that are not four numbers of 0 or more, and other corners.
+    let c = "addon.shapes.configure";
+    if let Some(radii) = radii_param(p, c).ok().flatten() {
+        return Some(radii.map(Some));
+    }
+    let radius = num_param(p, "radius")?;
+    let picked = corners_param(p, c).ok().flatten().unwrap_or([true; 4]);
+    picked.contains(&true).then(|| picked.map(|corner| corner.then_some(radius)))
 }
 
 fn apply_poly_params(
@@ -613,8 +646,8 @@ fn apply_shape_params(cs: &mut CustomShape, p: &Value, reset: bool) -> bool {
                 changed = true;
             }
             changed |= apply_arc_params(p, pie, arc_mode);
-            if let Some(lengths) = rect_radii(p) {
-                cs.set_corner_lengths(lengths);
+            if let Some((given, now)) = rect_radii(p).zip(cs.corner_lengths()) {
+                cs.set_corner_lengths(std::array::from_fn(|i| given[i].unwrap_or(now[i])));
                 changed = true;
             }
             changed

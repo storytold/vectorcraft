@@ -139,6 +139,14 @@ pub enum CustomShape {
     },
 }
 
+/// A `w` by `h` rectangle at the origin with the stored `radii` cut into its corners.
+fn rounded_in_own_space(w: f64, h: f64, radii: &[f64; 4], kinds: [CornerKind; 4], relative: bool) -> PathData {
+    let rect = Rect::new(0.0, 0.0, w, h);
+    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&shapes::rectangle(rect), radii, relative);
+    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
+    shapes::rectangle_with_corners(rect, r, kinds)
+}
+
 impl CustomShape {
     /// Regenerate the path for this customizable shape in the document. Rectangle corners follow
     /// the live rectangle's rounding, with arc cuts made in the rectangle's own space.
@@ -154,10 +162,7 @@ impl CustomShape {
                 let rect_path = if live.sheared_rectangle_outline().is_some() {
                     live.to_path().transformed(xf.inverse())
                 } else {
-                    let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
-                    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
-                    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
-                    shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds)
+                    rounded_in_own_space(*w, *h, radii, *kinds, *radii_relative)
                 };
                 let cut = shapes::apply_shape_arc(rect_path, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode);
                 cut.transformed(*xf)
@@ -191,6 +196,18 @@ impl CustomShape {
                 shapes::box3d(Rect::new(0.0, 0.0, *w, *h), *angle_x, *angle_y, *angle_z, *parallel_x, *parallel_y, *parallel_z).transformed(*xf)
             }
         }
+    }
+
+    /// The path an older version drew for a sheared rectangle cut to an arc: its corners were
+    /// rounded before the shear, so they came out elliptical. `None` for any other shape.
+    pub fn elliptical_path(&self) -> Option<PathData> {
+        let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, pie, arc_mode } = self else { return None };
+        let live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+        if *arc_mode == EllipseMode::Whole || live.sheared_rectangle_outline().is_none() {
+            return None;
+        }
+        let rounded = rounded_in_own_space(*w, *h, radii, *kinds, *radii_relative);
+        Some(shapes::apply_shape_arc(rounded, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode).transformed(*xf))
     }
 
     /// The largest radius each corner of a rectangle takes whatever the others' radii are

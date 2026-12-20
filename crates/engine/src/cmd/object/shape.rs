@@ -158,10 +158,13 @@ pub(in crate::cmd) fn needs_recut(path: &PathData, live: &LiveShape) -> bool {
     if live.sheared_rectangle_outline().is_none() || !LiveCorners::new(path, Some(live)).is_some_and(|c| c.is_cut()) {
         return false;
     }
-    let regenerated = live.to_path();
-    // A move can introduce rounding differences in the stored outline.
-    path.subpaths.len() != regenerated.subpaths.len()
-        || path.subpaths.iter().zip(&regenerated.subpaths).any(|(a, b)| {
+    drawn_differently(path, &live.to_path())
+}
+
+/// Whether two outlines differ by more than the rounding differences a move can introduce.
+pub(in crate::cmd) fn drawn_differently(path: &PathData, other: &PathData) -> bool {
+    path.subpaths.len() != other.subpaths.len()
+        || path.subpaths.iter().zip(&other.subpaths).any(|(a, b)| {
             a.closed != b.closed
                 || a.anchors.len() != b.anchors.len()
                 || a.anchors
