@@ -1692,12 +1692,6 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_new_typing_in_thr
     assert_eq!(para_values(&p.app(), id, before), [0.0, 1.0], "the new paragraph takes 1, not 3+1");
 }
 
-/// Takes the typing in progress back out of the document, as before its edit is applied.
-fn unapply_typing(app: &mut VectorcraftApp) {
-    let st = app.session.doc_mut().unwrap();
-    st.doc = st.interaction.as_ref().unwrap().doc.clone();
-}
-
 /// In a frame of threaded text, applying the typing can reflow it to other frames, so while the
 /// typing isn't in the document the Type tool's offsets are part of the paragraph target: moving
 /// the caret within a paragraph of the typing changes the target.
@@ -1716,7 +1710,7 @@ fn a_paragraph_target_follows_the_caret_during_unapplied_typing_in_threaded_text
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
     app.session.tool_text("\nB\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
-    unapply_typing(&mut app);
+    crate::tests::synthetic::unapply_typing(&mut app);
     app.session.set_tool_option("select", &json!({"start": 5, "end": 5}));
     let target = super::super::character::paragraph_target(&app);
     app.session.set_tool_option("select", &json!({"start": 6, "end": 6}));
@@ -1738,7 +1732,7 @@ fn a_paragraph_target_follows_the_caret_when_the_typing_preview_cannot_be_read()
     app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
     app.session.tool_text("\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
-    unapply_typing(&mut app);
+    crate::tests::synthetic::unapply_typing(&mut app);
     let unreadable = json!({"id": id, "start": 0, "end": 99, "runs": []});
     app.session.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("text.editRange".into(), unreadable));
     app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
@@ -2299,7 +2293,7 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_changed_in_the_previ
     assert_eq!(frame(&p.app(), b).para_at(0).space_before, 1.0, "the changed paragraph takes 1, not 3+1");
 }
 
-/// Replacing unapplied typing with a newline in threaded text drops a paragraph field's unfinished
+/// Replacing the typing in progress with a newline in threaded text drops a paragraph field's unfinished
 /// value when the caret enters another paragraph at the same byte offset.
 #[test]
 fn an_unfinished_paragraph_value_does_not_follow_a_newline_at_the_same_offset_in_threaded_text() {
@@ -2317,7 +2311,7 @@ fn an_unfinished_paragraph_value_does_not_follow_a_newline_at_the_same_offset_in
     app.session.tool_text("x", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
     let before = |s: &ParaStyle| s.space_before;
-    assert_eq!(para_values(&app, id, before), [0.0], "the typing is not applied yet");
+    assert_eq!(para_values(&app, id, before), [0.0]);
     app.session.set_tool_option("select", &json!({"start": 3, "end": 3}));
     let mut p = Panel::new(app, show);
     type_unfinished(&mut p, "Add space before paragraph");
@@ -2328,8 +2322,8 @@ fn an_unfinished_paragraph_value_does_not_follow_a_newline_at_the_same_offset_in
     assert_eq!(para_values(&p.app(), id, before), [0.0, 1.0], "the second paragraph takes 1, not 3+1");
 }
 
-/// A value typed for a paragraph of unapplied typing stays when the typing is applied: the caret is
-/// in the same paragraph before and after.
+/// A value typed for a paragraph of typing not in the document yet stays when the typing is applied:
+/// the caret is in the same paragraph before and after.
 #[test]
 fn an_unfinished_paragraph_value_survives_its_typing_being_applied() {
     use crate::tests::panel_harness::Panel;
@@ -2343,6 +2337,7 @@ fn an_unfinished_paragraph_value_survives_its_typing_being_applied() {
     app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
     app.session.tool_text("\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
+    crate::tests::synthetic::unapply_typing(&mut app);
     app.session.set_tool_option("select", &json!({"start": 4, "end": 4}));
     let mut p = Panel::new(app, show);
     type_unfinished(&mut p, "Add space before paragraph");

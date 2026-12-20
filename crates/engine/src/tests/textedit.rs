@@ -3440,6 +3440,10 @@ fn typing_changes_the_text_with_real_time_drawing_off() {
     shows(&mut s, "A");
     s.tool_preedit("か", None, v).unwrap();
     assert_eq!(obj(&s, id).plain_text(), "Aか", "marked text shows as it is composed");
+    s.tool_preedit("", None, v).unwrap();
+    shows(&mut s, "A");
+    s.tool_preedit("かな", None, v).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Aかな");
     s.tool_text("か", v).unwrap();
     shows(&mut s, "Aか");
     key(&mut s, ToolKey::Escape, Mods::default());
@@ -4489,6 +4493,7 @@ fn same_text_paste_keeps_paragraphs_and_ruby() {
         s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 1}));
         s.set_tool_option("copy", &json!(f));
         s.tool_text("a", v).unwrap();
+        assert_eq!(obj(&s, id).ruby, std::slice::from_ref(&ruby), "real time {realtime}: the paste shows at once");
         s.set_tool_option("copy", &json!([]));
         s.tool_text("!", v).unwrap();
         s.keep_typing().unwrap();
@@ -4515,8 +4520,9 @@ fn ordinary_same_text_edit_updates_paragraphs() {
         s.select_tool("type", view).unwrap();
         s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 2}));
         s.tool_text("\n", view).unwrap();
-        s.keep_typing().unwrap();
         let after = obj(&s, id);
+        s.keep_typing().unwrap();
+        assert_eq!(obj(&s, id), after, "real time {realtime}: the edit shows before the typing ends");
         assert_eq!(after.plain_text(), before.plain_text());
         assert_eq!(after.para_at(0), after.para_at(1));
         s.execute("edit.undo", &json!({})).unwrap();
@@ -4534,10 +4540,8 @@ fn typing_that_cannot_be_applied_is_canceled_when_settled() {
     s.select_tool("type", view).unwrap();
     s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": before.plain_text().len()}));
     s.tool_text("Pending", view).unwrap();
-    let st = s.active_mut().unwrap();
-    let it = st.interaction.as_mut().unwrap();
-    st.doc = it.doc.clone();
-    it.preview.as_mut().unwrap().1["ruby"] = json!("invalid");
+    super::unapply_typing(&mut s);
+    s.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
     s.keep_typing().unwrap();
     assert_eq!(obj(&s, id), before);
     assert!(!s.in_interaction());

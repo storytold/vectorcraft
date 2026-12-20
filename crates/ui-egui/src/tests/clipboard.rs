@@ -1099,10 +1099,8 @@ fn refused_typing_commit_does_not_copy_or_cut_stale_text() {
     app.session.set_tool_option("selectAll", &json!(true));
     let pending = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone();
     // Typing that isn't in the document and cannot be applied must leave both text and clipboard intact.
-    let st = app.session.active_mut().unwrap();
-    let it = st.interaction.as_mut().unwrap();
-    st.doc = it.doc.clone();
-    it.preview.as_mut().unwrap().1["ruby"] = json!("invalid");
+    super::synthetic::unapply_typing(&mut app);
+    app.session.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
     let failed_preview = app.session.active().unwrap().interaction.as_ref().unwrap().preview.clone();
     for cut in [false, true] {
         assert!(!crate::panels::character::text_copy(&mut app, cut));

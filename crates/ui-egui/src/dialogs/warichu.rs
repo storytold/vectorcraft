@@ -979,8 +979,9 @@ mod tests {
         assert_eq!(settings(&app, id).iter().map(|r| r.1).collect::<Vec<_>>(), [2]);
     }
 
-    /// Typing while the dialog is open is kept on OK, and OK is refused instead of setting the range's
-    /// offsets on the characters the typing moved there.
+    /// Typing while the dialog is open whose edit is not in the document yet is kept as its own step on
+    /// OK, and OK is then refused instead of setting the range's offsets on the characters the typing
+    /// moved there.
     #[test]
     fn warichu_ok_refuses_a_range_changed_by_typing() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
@@ -996,8 +997,8 @@ mod tests {
         app.session.set_tool_option("select", &json!({"start": 0, "end": 0}));
         app.session.tool_text("Say ", view).unwrap();
         app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
-        let st = app.session.active().unwrap();
-        assert_eq!(st.doc.story_text(NodeId(id)), "Say Hello");
+        crate::tests::synthetic::unapply_typing(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.story_text(NodeId(id)), "Hello");
         crate::panels::character::check_format_target(&app, &FormatTarget::Range(NodeId(id), 1, 3)).unwrap();
 
         let dialog = craft::ui::dialog::dialog_id(KIND);
