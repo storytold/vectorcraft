@@ -58,7 +58,10 @@ fn pick(p: &Value) -> Result<Pick> {
             Ok(Pick::At(Point::new(x, y), tolerance))
         }
         (None, Some(rect), None) => {
-            let [x, y, w, h] = finite_numbers(rect).filter(|v| within(v)).ok_or_else(|| bad(C, "`rect` must be [x, y, width, height]"))?;
+            // A rectangle across the whole canvas is twice as wide as the farthest coordinate.
+            let [x, y, w, h] = finite_numbers(rect)
+                .filter(|[x, y, w, h]| within(&[*x, *y, w / 2.0, h / 2.0]))
+                .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height]"))?;
             Ok(Pick::Rect(Rect::new(x, y, x + w, y + h).abs()))
         }
         (None, None, Some(points)) => {

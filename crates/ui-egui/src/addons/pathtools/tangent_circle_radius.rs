@@ -441,6 +441,32 @@ mod tests {
     }
 
     #[test]
+    fn a_canvas_made_standard_while_the_dialog_is_open_refuses_the_clicked_circle_past_its_limit() {
+        let mut app = app_with_lines(&[]);
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        // The lines of the test above, on an infinite canvas: the click itself finds the circle that reaches past the
+        // standard canvas's edge.
+        let x = vectorcraft_doc::MAX_COORD - 100.0;
+        for (a, b) in [([x + 10.0, 100.0], [x + 95.0, 100.0]), ([x, 120.0], [x, 400.0])] {
+            app.run("path.create", json!({"anchors": [{"x": a[0], "y": a[1]}, {"x": b[0], "y": b[1]}]})).unwrap();
+        }
+        app.session.select_tool(tool::ID, ViewInfo::default()).unwrap();
+        app.run("tool.setOption", json!({"tool": tool::ID, "key": "radius", "value": 60})).unwrap();
+        click(&mut app, x + 40.0, 100.0, false);
+        click(&mut app, x, 140.0, true);
+        assert!(is_open(&app), "{}", app.ui.status);
+        let id = dialog_id(&app);
+        assert_eq!(read(&app, id, |f| f.number("radius")), Some(60.0));
+        set(&app, id, "preview", json!(false));
+        frame(&mut app);
+        assert_eq!(note(&app), None);
+        app.run("document.setup", json!({"canvas": "standard"})).unwrap();
+        frame(&mut app);
+        assert_eq!(note(&app).as_deref(), Some(tool::NO_CIRCLE));
+        press_ok_while_off(&mut app);
+    }
+
+    #[test]
     fn a_failed_ok_keeps_the_preview_for_cancel() {
         let mut app = app_with_lines(&[100, 140]);
         let (paths, steps) = (count(&app), undo_steps(&app));

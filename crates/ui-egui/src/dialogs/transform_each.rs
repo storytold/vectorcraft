@@ -34,6 +34,8 @@ use craft::ui::value_drag::{AngleDial, Slider};
 use egui::{Response, Ui};
 use serde_json::{Value, json};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
@@ -58,9 +60,27 @@ pub(crate) struct Open {
     document: (u64, u64),
     /// The tool reset count when the current preview record was created.
     preview_tool_resets: u64,
+    /// The farthest the Move fields go, which the dialog's rows read.
+    move_limit: MoveLimit,
     /// Whether the OK the dialog holds was filed by the Copy button. Copy is kept here and not in the
     /// fields: a change to the fields ends the refusal shown under the rows.
     copying: bool,
+}
+
+/// The farthest the Move fields go (points, as bits), shared by the dialog's rows and [`Open`]: the
+/// document's canvas can change while the dialog is open.
+#[derive(Clone, Default)]
+struct MoveLimit(Arc<AtomicU64>);
+
+impl MoveLimit {
+    fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Takes the limit of the canvas `doc` has now.
+    fn follow(&self, doc: &vectorcraft_doc::Document) {
+        self.0.store(vectorcraft_engine::cmd::transform_each_move_limit(doc.coord_limit()).to_bits(), Ordering::Relaxed);
+    }
 }
 
 impl Open {
@@ -469,9 +489,9 @@ fn labelled_reference_point(ui: &mut Ui, fields: &mut DialogFields) -> Response 
 }
 
 /// The dialog's rows: Scale, Move and Rotate in one row, then the options.
-fn dialog_params(lengths: LengthUnits, move_limit: f64) -> Vec<Param> {
+fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
     vec![
-        Param::custom("scaleH", tl!("Transform"), move |ui, f, _| rows(ui, f, lengths, ScaleLink::Toggle, move_limit))
+        Param::custom("scaleH", tl!("Transform"), move |ui, f, _| rows(ui, f, lengths, ScaleLink::Toggle, move_limit.get()))
             .companions(["scaleV", "absH", "absV", "relative", LINK, "moveH", "moveV", "rotate"])
             .on_set(set_from_outside)
             .full_width(),
@@ -498,7 +518,7 @@ fn dialog_params(lengths: LengthUnits, move_limit: f64) -> Vec<Param> {
 }
 
 /// The dialog over `fields`, after the link and mode rules.
-fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits, move_limit: f64) -> ParamDialog<'_> {
+fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits, move_limit: MoveLimit) -> ParamDialog<'_> {
     apply_links(fields, shared);
     ParamDialog::new(KEY, tl!("Transform Each"), dialog_params(lengths, move_limit))
         .values(Bind::bound(fields))
@@ -511,7 +531,8 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(active) = app.session.active() else { return };
     let document = (active.uid, active.reverts);
-    let move_limit = vectorcraft_engine::cmd::transform_each_move_limit(active.doc.canvas.coord_limit());
+    let move_limit = MoveLimit::default();
+    move_limit.follow(&active.doc);
     let shared = shared_size(app, app.session.general_unit());
     let lengths = crate::canvas::general_lengths(app); // PLAN: assumed path of cv.B5b
     let mut f = opening_fields(app, &ctx);
@@ -522,14 +543,18 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
     }
     apply_links(&mut f, shared);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| match canvas {
-        Some(canvas) => form(fields, shared, lengths, move_limit).canvas(canvas),
-        None => form(fields, shared, lengths, move_limit),
+    let shown_limit = move_limit.clone();
+    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| {
+        let dialog = form(fields, shared, lengths, shown_limit.clone());
+        match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
     });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     if let Some(id) = open_held_with(app, dialog, move |app, result| ok(app, &ctx, result), options) {
         app.object_dialogs.each =
-            Some(Open { id, preview: LivePreview::default(), document, preview_tool_resets: app.session.tool_resets(), copying: false });
+            Some(Open { id, preview: LivePreview::default(), document, preview_tool_resets: app.session.tool_resets(), move_limit, copying: false });
     }
 }
 
@@ -597,6 +622,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         return;
     };
     if in_source && let Some(mut open) = app.object_dialogs.each.take() {
+        if let Some(active) = app.session.active() {
+            open.move_limit.follow(&active.doc);
+        }
         let tool_resets = app.session.tool_resets();
         if open.preview_tool_resets == tool_resets || !app.session.in_interaction() {
             if open.preview_tool_resets != tool_resets {
@@ -761,12 +789,15 @@ mod tests {
     fn move_field_uses_the_document_canvas_limit() {
         use egui::{Event, Key, Modifiers, accesskit::Role};
 
-        let entered_move = |canvas: &str| {
+        // The document's canvas when the dialog opens, and the one it has when the field is typed in.
+        let entered_move = |canvas: &str, then: &str| {
             let (mut app, _) = square_app();
             app.session.execute("document.setup", &json!({"canvas": canvas})).unwrap();
             let mut h = start(app);
             open(h.state_mut());
             set(&mut h, "preview", json!(false));
+            h.run_steps(2);
+            h.state_mut().session.execute("document.setup", &json!({"canvas": then})).unwrap();
             h.run_steps(2);
             h.get_by_role_and_label(Role::SpinButton, "Move Horizontal:").click();
             h.run_steps(2);
@@ -779,8 +810,10 @@ mod tests {
 
             number(&h, "moveH")
         };
-        assert_eq!(entered_move("standard"), 1.0e7);
-        assert_eq!(entered_move("infinite"), 1.8e9);
+        assert_eq!(entered_move("standard", "standard"), 1.0e7);
+        assert_eq!(entered_move("infinite", "infinite"), 1.8e9);
+        assert_eq!(entered_move("standard", "infinite"), 1.8e9, "the limit follows the canvas");
+        assert_eq!(entered_move("infinite", "standard"), 1.0e7, "the limit follows the canvas");
     }
 
     fn confirm(h: &mut Harness) {

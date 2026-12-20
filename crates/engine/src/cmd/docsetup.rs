@@ -9,6 +9,7 @@ use vectorcraft_doc::{Background, CanvasKind, CharPosition, CharStyle, DocSetup,
 use super::flatten::{FlattenOptions, FlattenerPreset};
 
 use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc};
+use crate::session::EditValidation;
 
 const C: &str = "document.setup";
 
@@ -105,7 +106,8 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
         None => st.doc.canvas,
         Some(v) => super::newdoc::canvas_param(v, C)?,
     };
-    if canvas != st.doc.canvas && !canvas.is_infinite() {
+    let to_standard = canvas != st.doc.canvas && !canvas.is_infinite();
+    if to_standard {
         to_standard_check(&st.doc)?;
     }
     // The language goes first: it picks its quotes, which `quotes` may then override.
@@ -131,17 +133,25 @@ fn setup(s: &mut Session, p: &Value) -> Result<Value> {
     if new == st.doc.setup && units == st.doc.units && canvas == st.doc.canvas {
         return Ok(reply(&st.doc));
     }
-    s.edit("Document Setup", |d, _| {
-        let scripts_changed =
-            (new.superscript, new.subscript, new.small_caps_size) != (d.setup.superscript, d.setup.subscript, d.setup.small_caps_size);
-        d.setup = new;
-        d.units = units;
-        d.canvas = canvas;
-        if scripts_changed {
-            restamp_scripts(d);
-        }
-        Ok(())
-    })?;
+    s.edit_validated(
+        "Document Setup",
+        |d, _| {
+            let scripts_changed =
+                (new.superscript, new.subscript, new.small_caps_size) != (d.setup.superscript, d.setup.subscript, d.setup.small_caps_size);
+            d.setup = new;
+            d.units = units;
+            d.canvas = canvas;
+            if scripts_changed {
+                restamp_scripts(d);
+            }
+            Ok(())
+        },
+        // New superscript, subscript or small caps sizes can carry type past the standard limit.
+        |stage| match stage {
+            EditValidation::BeforeCommit { doc, .. } if to_standard => to_standard_check(doc),
+            _ => Ok(()),
+        },
+    )?;
     Ok(reply(&s.doc()?.doc))
 }
 

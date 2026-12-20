@@ -1034,8 +1034,11 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
     let clip = Clipboard::copy(st, &roots, false);
     let bounds = clip.bounds().ok_or_else(|| bad(cmd, "the selection draws nothing"))?;
     let mut doc = clip.to_document();
-    let board = bounds.inflate(1.0, 1.0);
-    if !CanvasKind::Infinite.contains_rect(board) {
+    // The artboard stops at the edge of the canvas the art needs: a stroke, an effect or the margin
+    // may reach past it.
+    let limit = doc.canvas.coord_limit();
+    let board = bounds.inflate(1.0, 1.0).intersect(craft_geom::Rect::new(-limit, -limit, limit, limit));
+    if board.is_zero_area() {
         return Err(bad(cmd, "the graphic's artboard lies beyond the canvas"));
     }
     // One artboard round the art: what the thumbnail shows.
@@ -1043,9 +1046,6 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
     match doc.artboards.first_mut() {
         Some(a) => a.rect = board,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
-    }
-    if !CanvasKind::Standard.contains_rect(board) {
-        doc.canvas = CanvasKind::Infinite;
     }
     let name = match roots.as_slice() {
         [one] => st.doc.node(*one).map(|n| n.display_name()).unwrap_or_default(),

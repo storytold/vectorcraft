@@ -62,6 +62,50 @@ fn a_save_after_a_canvas_change_writes_the_version_the_canvas_needs() {
     assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 5);
 }
 
+/// A remembered option that is null stands for an option left out: `file.formatOptions` reports the
+/// version the canvas needs and the other options' defaults, as the next save writes them.
+#[test]
+fn a_remembered_null_option_counts_as_left_out() {
+    let dir = crate::tests_links::Folder::new("canvas-null-version");
+    let path = dir.file("art.vectorcraft");
+    let mut s = new_doc("infinite");
+    let fresh = s.execute("file.formatOptions", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "options": {"version": null, "precision": null}})).unwrap();
+    let options = s.execute("file.formatOptions", &json!({})).unwrap();
+    assert_eq!(options["options"]["version"]["value"], json!(6));
+    assert_eq!(options["options"]["precision"], fresh["options"]["precision"]);
+    s.execute("document.save", &json!({})).unwrap();
+    assert_eq!(vectorcraft_format::load_file(&std::fs::read(&path).unwrap()).unwrap().info.version, 6);
+}
+
+/// The check for a standard canvas sees the document as the change leaves it: type that only the new
+/// superscript size in the same call takes past the limit refuses the change.
+#[test]
+fn a_canvas_change_counts_type_the_same_call_makes_wider() {
+    let mut s = new_doc("infinite");
+    s.execute("document.setup", &json!({"superscript": {"size": 10, "position": 30}})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "xMMMM", "size": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 5, "position": "superscript"})).unwrap();
+    let right = |s: &Session| s.doc().unwrap().doc.bounds_of(&[NodeId(id)], false).unwrap().x1;
+    let dx = MAX_COORD - 5.0 - right(&s);
+    s.execute("object.move", &json!({"ids": [id], "dx": dx, "dy": 0})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(right(&s) < MAX_COORD);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undo_labels(&s).len());
+
+    let wider = json!({"canvas": "standard", "superscript": {"size": 100, "position": 30}});
+    let e = s.execute("document.setup", &wider).unwrap_err().to_string();
+    assert!(e.contains("objects: 1"), "{e}");
+    assert!(*s.doc().unwrap().doc == *before, "the document is as it was");
+    assert_eq!(undo_labels(&s).len(), steps, "nothing recorded");
+    // Each half on its own goes through.
+    s.execute("document.setup", &json!({"superscript": {"size": 100, "position": 30}})).unwrap();
+    assert!(right(&s) > MAX_COORD, "{}", right(&s));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    assert_eq!(canvas(&s), CanvasKind::Standard);
+}
+
 #[test]
 fn file_new_takes_the_canvas_and_refuses_other_values() {
     assert_eq!(canvas(&new_doc("infinite")), CanvasKind::Infinite);

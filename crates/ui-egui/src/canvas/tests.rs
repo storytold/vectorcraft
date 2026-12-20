@@ -5219,6 +5219,24 @@ fn canvas_keeps_print_size_zoom_within_the_window_range() {
     assert!((app.view().unwrap().zoom - zoom).abs() < 1e-9, "the frame keeps the zoom set for a low-density display");
 }
 
+/// A document's saved view counts as shown on the canvas it was saved for: a canvas made standard
+/// before the first frame still brings the zoom into the window's range.
+#[test]
+fn a_saved_infinite_view_is_clamped_when_the_canvas_turns_standard_before_its_first_frame() {
+    for zoom in [5000.0, 12.0] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 200, "height": 100, "canvas": "infinite"})).unwrap();
+        let saved = vectorcraft_engine::doc::SavedView { name: "View".into(), center: craft_geom::Point::new(50.0, 50.0), zoom, rotation: 0.0 };
+        app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+        *app.view_mut().unwrap() = crate::state::View::saved(&saved, vectorcraft_doc::CanvasKind::Infinite).unwrap();
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let shown = app.view().unwrap().zoom;
+        let max = vectorcraft_doc::CanvasKind::Standard.zoom_range().1;
+        assert!((shown - zoom.min(max)).abs() < 1e-9, "saved at {zoom}, shown at {shown}");
+    }
+}
+
 #[test]
 fn an_empty_infinite_canvas_pans_farther_than_a_standard_canvas() {
     let pan_distance = |canvas| {

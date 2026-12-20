@@ -90,7 +90,8 @@ pub struct View {
     /// document opens in Preview.
     #[serde(default)]
     pub outline: bool,
-    /// The document's canvas kind when this view was last drawn.
+    /// The document's canvas kind when this view was last drawn, or, for a saved view not drawn yet,
+    /// the kind its zoom was clamped for ([`Self::saved`]).
     #[serde(skip)]
     pub(crate) shown_canvas: Option<CanvasKind>,
     /// The density of the display the view was last shown on ([`crate::Services::screen_ppi`]),
@@ -175,6 +176,7 @@ impl View {
             center: v.center,
             fitted: true,
             rotation: if v.rotation.is_finite() { v.rotation } else { 0.0 },
+            shown_canvas: Some(canvas),
             ..Self::default()
         })
     }
