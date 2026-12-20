@@ -52,6 +52,16 @@ pub(crate) struct Menus {
     keymap: Option<Arc<Keymap>>,
     /// What the rows read from the Type tool's text as the last rebuild found it ([`TextFacts`]).
     text_facts: Option<TextFacts>,
+    /// Whether the coming frame's input can leave older states in place ([`note_input`]), until [`refresh_for_frame`]
+    /// reads it.
+    input_can_wait: bool,
+    /// How many frames in a row, up to now, [`refresh_for_frame`] left the states older than the app.
+    held_back: u8,
+    /// Whether the frame [`refresh_for_frame`] last ran for draws states older than the app. A [`refresh`] after that
+    /// frame, which the system menu bar makes, leaves it: what the frame drew stays as it is.
+    draws_older: bool,
+    /// Whether this frame or the one before it draws states older than the app ([`Menus::behind`]).
+    behind: bool,
     /// How many times [`refresh`] read the rows' states again, with the tree kept or built.
     #[cfg(test)]
     pub(crate) rebuilds: u64,
@@ -82,6 +92,12 @@ impl Menus {
     /// index is built for.
     pub(crate) fn catalog_generation(&self) -> u64 {
         self.catalog.as_ref().map_or(0, AppCatalog::generation)
+    }
+
+    /// Whether this frame's states, or the ones the last frame drew, are from before a change to the app: a control
+    /// request waits until a frame has drawn the new ones.
+    pub(crate) fn behind(&self) -> bool {
+        self.behind
     }
 }
 
@@ -151,6 +167,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
+    // A drawing tool's value box opened or closed by a click or Escape, which Select All, Copy, Cut and Paste act on.
+    crate::canvas::value_box::menu_key(app).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open, app.ui.home.is_some()).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
@@ -159,6 +177,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // What the in-window labels read.
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
+    prefs.repeat_options_on_make.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
@@ -169,16 +188,79 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     h.finish()
 }
 
-/// Brings the menus up to date once per frame, before the frame's input: the rows' states are read again
+/// How many frames in a row can keep states older than the app: a pointer that never rests has the new ones in the
+/// next frame.
+const MOST_HELD_BACK: u8 = 2;
+
+/// Notes whether the states can wait through the coming frame, whose input is `raw`: it only moves the pointer, turns
+/// the wheel or ends the primary button's gesture on the canvas. A key, text or a request from an assistive technology
+/// can run a command, and a press or any other release can open a menu or click a button, so each of those needs the
+/// states as they are now. So does a frame with no input, which has the time to read them, and one while another window
+/// has the keyboard: that window's keys are not in `raw`.
+pub(crate) fn note_input(app: &mut VectorcraftApp, raw: &egui::RawInput) {
+    let on_canvas = app.canvas.grab.is_some();
+    app.menus.input_can_wait = raw.focused
+        && !raw.events.is_empty()
+        && raw.events.iter().all(|event| match event {
+            egui::Event::PointerMoved(_)
+            | egui::Event::MouseMoved(_)
+            | egui::Event::PointerGone
+            | egui::Event::MouseWheel { .. }
+            | egui::Event::Zoom(_)
+            | egui::Event::Rotate(_)
+            | egui::Event::Touch { .. }
+            | egui::Event::ModifiersChanged(_) => true,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => on_canvas,
+            _ => false,
+        });
+}
+
+/// Whether nothing open or under way reads the states in the coming frame apart from its input: no menu or palette is
+/// open, no key is held (a hold shortcut runs on time, with no event), and automation has no input, request or capture
+/// waiting.
+fn nothing_reads_states(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+    !app.ui.palette_open
+        && ctx.input(|i| i.keys_down.is_empty())
+        && craft::ui::runtime::overlay::open_popups(ctx).is_empty()
+        && WindowHost::of(ctx).injected_idle()
+        && !app.control_waits()
+}
+
+/// [`refresh`] for the coming frame. A change to the app marks the states stale, and the first frame with no input
+/// reads them again, so a click's own frames don't. They are read at once when the frame's input ([`note_input`]) or
+/// what is open ([`nothing_reads_states`]) needs them, and after [`MOST_HELD_BACK`] frames in any case.
+pub(crate) fn refresh_for_frame(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let can_wait = std::mem::take(&mut app.menus.input_can_wait);
+    refresh_or_hold_back(app, ctx, can_wait && app.menus.held_back < MOST_HELD_BACK);
+    let draws_older = app.menus.held_back > 0;
+    let drew_older = std::mem::replace(&mut app.menus.draws_older, draws_older);
+    app.menus.behind = drew_older || draws_older;
+}
+
+/// Brings the menus up to date with the app now: the rows' states are read again
 /// when what they depend on ([`rows_key`]) or the shell's target changed ([`rebuild`]). When the tree was
 /// kept and the window's keymap changed (the framework builds the first one after the first frame's menus),
-/// the rows that read their shortcuts from it get them again ([`refresh_shortcuts`]).
+/// the rows that read their shortcuts from it get them again ([`refresh_shortcuts`]). Each frame calls it through
+/// [`refresh_for_frame`], before the frame's input.
 pub(crate) fn refresh(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    refresh_or_hold_back(app, ctx, false);
+}
+
+/// [`refresh`], or with `can_wait` and nothing that reads the states ([`nothing_reads_states`]), leaves states older
+/// than the app as they are for one more frame and asks for the next.
+fn refresh_or_hold_back(app: &mut VectorcraftApp, ctx: &egui::Context, can_wait: bool) {
     let target = Target::of_shell(&WindowHost::of(ctx).shell());
     let press = last_press(app, ctx);
     let key = rows_key(app, press);
+    if can_wait && app.menus.key != Some(key) && app.menus.target == Some(target) && nothing_reads_states(app, ctx) {
+        app.menus.held_back += 1;
+        // The frame that reads them comes even if the input ends here.
+        ctx.request_repaint();
+        return;
+    }
     let keymap = window_keymap(app);
     let mut tree_built = false;
+    app.menus.held_back = 0;
     if app.menus.key != Some(key) || app.menus.target != Some(target) {
         tree_built = rebuild(app, target);
         #[cfg(test)]
@@ -1263,6 +1345,14 @@ mod tests {
         let ctx = crate::testing::ui_context();
         refresh(&mut app, &ctx);
         (app, ctx)
+    }
+
+    #[test]
+    fn repeat_options_on_make_changes_the_menu_rows_key() {
+        let (mut app, _) = app_with_document();
+        let before = rows_key(&app, None);
+        app.session.execute("prefs.set", &json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        assert_ne!(rows_key(&app, None), before);
     }
 
     /// An app with a document and its window's keymap. The fonts and plug-ins the tree lists are the whole process's, so

@@ -2147,6 +2147,207 @@ fn a_canvas_click_that_changes_nothing_keeps_the_menus() {
     assert_eq!(rebuilt, [0; 6], "rebuilds in each frame: press, release, a key press and release, 2 idle");
 }
 
+/// The whole app with the Selection tool, nothing selected and the pointer resting over the middle of a 60 × 30
+/// rectangle at (100, 100), run frame by frame as the hosts run it: the commands a frame fired run as the next one
+/// begins, when the app knows the next one's input. The fonts and plug-ins the menus list are the whole process's, so
+/// each test that uses it runs in a process of its own.
+struct Unselected {
+    app: VectorcraftApp,
+    ctx: egui::Context,
+    /// The rectangle's middle on the screen.
+    at: Pos2,
+}
+
+impl Unselected {
+    fn new() -> Self {
+        // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+        vectorcraft_text::FontDb::global().family_list();
+        let (mut app, ctx, xf) = rectangle_tool();
+        app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 30})).unwrap();
+        app.select_tool("selection");
+        app.session.execute("select.none", &json!({})).unwrap();
+        let mut unselected = Self { app, ctx, at: xf.to_screen(Point::new(130.0, 115.0)) };
+        unselected.frame(vec![egui::Event::PointerMoved(unselected.at)]);
+        for _ in 0..6 {
+            unselected.frame(vec![]);
+        }
+        assert!(!unselected.group_on(), "nothing is selected");
+        unselected
+    }
+
+    /// Runs a frame with `events` and returns how many times it built the menus' states again.
+    fn frame(&mut self, events: Vec<egui::Event>) -> u64 {
+        self.host_frame(egui::RawInput { events, ..Default::default() })
+    }
+
+    /// [`Unselected::frame`] with all of the frame's input.
+    fn host_frame(&mut self, mut raw: egui::RawInput) -> u64 {
+        let Self { app, ctx, .. } = self;
+        let before = app.menus.rebuilds;
+        raw.screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0)));
+        app.raw_input(ctx, &mut raw);
+        craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        app.menus.rebuilds - before
+    }
+
+    fn button(&self, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: self.at, button, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// The press and the release of a click on the rectangle, each in a frame of its own: how many times each built the
+    /// menus' states again.
+    fn click(&mut self) -> [u64; 2] {
+        [true, false].map(|pressed| self.frame(vec![self.button(egui::PointerButton::Primary, pressed)]))
+    }
+
+    /// A move of the pointer by `by` points.
+    fn moved(&self, by: f32) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(self.at + vec2(by, 0.0))]
+    }
+
+    fn selected(&self) -> usize {
+        self.app.session.active().map_or(0, |d| d.selection.objects.len())
+    }
+
+    /// Whether the menus' states have Object › Group on.
+    fn group_on(&self) -> bool {
+        self.app.menus.states.get(&craft::keymap::CommandRef::new("object.group")).is_some_and(|state| state.is_enabled())
+    }
+}
+
+/// A click on the canvas that selects an object builds the menus' states again in the first frame with no input after
+/// it: the frames of its press and its release keep them.
+#[test]
+fn a_click_that_selects_rebuilds_the_menus_in_the_first_frame_without_input() {
+    if !crate::testing::in_own_process("canvas::tests::a_click_that_selects_rebuilds_the_menus_in_the_first_frame_without_input") {
+        return;
+    }
+    let mut w = Unselected::new();
+    assert_eq!(w.click(), [0, 0], "rebuilds in the frames of the press and the release");
+    assert_eq!(w.selected(), 1, "the click selects the rectangle");
+    assert!(!w.group_on(), "the states are from before the click");
+    assert_eq!(w.frame(vec![]), 1, "the frame with no input after the click rebuilds them once");
+    assert!(w.group_on(), "the states follow the selection");
+    assert_eq!(w.frame(vec![]), 0, "the next one keeps them");
+}
+
+/// A shortcut pressed in the frame right after a click that selects runs on the new selection: that frame builds the
+/// menus' states again before it reads the key.
+#[test]
+fn a_shortcut_right_after_a_click_sees_the_new_selection() {
+    if !crate::testing::in_own_process("canvas::tests::a_shortcut_right_after_a_click_sees_the_new_selection") {
+        return;
+    }
+    let mut w = Unselected::new();
+    assert_eq!(w.click(), [0, 0], "rebuilds in the frames of the press and the release");
+    let modifiers = craft::keymap::Mods::CMD.to_egui(crate::keymap::platform());
+    let key = egui::Event::Key { key: egui::Key::G, physical_key: Some(egui::Key::G), pressed: true, repeat: false, modifiers };
+    assert_eq!(w.frame(vec![key]), 1, "the frame of the key press rebuilds them");
+    w.frame(vec![]);
+    let st = w.app.session.active().unwrap();
+    let kind = st.selection.objects.first().and_then(|&id| st.doc.node(id)).map(|n| &n.kind);
+    assert!(matches!(kind, Some(NodeKind::Group { .. })), "the shortcut grouped the rectangle the click selected");
+}
+
+/// A pointer that keeps moving after a click that selects holds the menus' states back for two frames, the release's
+/// and the first move's. The next frame builds them again, whatever its input.
+#[test]
+fn a_moving_pointer_holds_the_menus_back_for_two_frames() {
+    if !crate::testing::in_own_process("canvas::tests::a_moving_pointer_holds_the_menus_back_for_two_frames") {
+        return;
+    }
+    let mut w = Unselected::new();
+    assert_eq!(w.click(), [0, 0], "rebuilds in the frames of the press and the release");
+    let moves = [1.0, 2.0, 3.0, 4.0].map(|by| w.frame(w.moved(by)));
+    assert_eq!(moves, [0, 1, 0, 0], "rebuilds in the frames of the moves");
+    assert!(w.group_on(), "the states follow the selection");
+}
+
+/// A press and a secondary button's release read the menus' states in their own frame: either can open a menu or run a
+/// button's command.
+#[test]
+fn a_press_and_a_secondary_release_rebuild_the_menus_at_once() {
+    if !crate::testing::in_own_process("canvas::tests::a_press_and_a_secondary_release_rebuild_the_menus_at_once") {
+        return;
+    }
+    use egui::PointerButton::{Primary, Secondary};
+    let mut w = Unselected::new();
+    w.click();
+    assert_eq!(w.frame(vec![w.button(Primary, true)]), 1, "the next press rebuilds them");
+    assert!(w.group_on(), "the press finds the states of the selection");
+
+    let mut w = Unselected::new();
+    w.frame(vec![w.button(Secondary, true)]);
+    w.app.session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(w.frame(vec![w.button(Secondary, false)]), 1, "the secondary release rebuilds them");
+    assert!(w.group_on());
+    assert!(w.app.ui.context_menu_at.is_some(), "the canvas's context menu is open");
+    w.app.session.execute("select.none", &json!({})).unwrap();
+    assert_eq!(w.frame(w.moved(1.0)), 1, "the frames of an open menu rebuild them, its moves included");
+}
+
+/// A frame that only moves the pointer rebuilds the menus' states at once while a key is held, which a hold shortcut
+/// runs from on time alone, while another window has the keyboard and while the command palette is open.
+#[test]
+fn a_held_key_and_an_open_palette_rebuild_the_menus_at_once() {
+    if !crate::testing::in_own_process("canvas::tests::a_held_key_and_an_open_palette_rebuild_the_menus_at_once") {
+        return;
+    }
+    let key = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let mut w = Unselected::new();
+    w.frame(vec![key(true)]);
+    w.app.session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(w.frame(w.moved(1.0)), 1, "a move while F20 is held");
+    w.frame(vec![key(false)]);
+    w.app.session.execute("select.none", &json!({})).unwrap();
+    assert_eq!(w.frame(w.moved(2.0)), 0, "a move with no key held waits");
+
+    // Another window of the app has the keyboard, and its keys are not in the main window's input.
+    let mut w = Unselected::new();
+    w.app.session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(w.host_frame(egui::RawInput { events: w.moved(1.0), focused: false, ..Default::default() }), 1, "a move without the keyboard");
+
+    let mut w = Unselected::new();
+    w.app.ui.palette_open = true;
+    assert_eq!(w.frame(w.moved(1.0)), 1, "a move as the palette opens");
+}
+
+/// A control request that comes while the menus' states are held back waits until a frame has drawn the new ones.
+#[test]
+fn a_control_request_waits_for_the_menus_states() {
+    if !crate::testing::in_own_process("canvas::tests::a_control_request_waits_for_the_menus_states") {
+        return;
+    }
+    let mut w = Unselected::new();
+    let (requests, rx) = std::sync::mpsc::channel();
+    w.app.channel = Some(craft::automation::ControlChannel::new(rx));
+    w.click();
+    let (request, reply) = craft::automation::ControlRequest::new("ui.menu.list", json!({}));
+    requests.send(request).unwrap();
+    assert_eq!(w.frame(w.moved(1.0)), 0, "the first move holds the states back");
+    assert!(reply.try_recv().is_err(), "the request waits");
+    assert_eq!(w.frame(w.moved(2.0)), 1, "the next frame rebuilds them");
+    assert!(reply.try_recv().is_err(), "no frame with the new states has been drawn");
+    w.frame(w.moved(3.0));
+    assert_eq!(reply.try_recv().expect("the request is answered")["ok"], true);
+
+    // The system menu bar reads the states after a frame drew the older ones.
+    w.app.session.execute("select.none", &json!({})).unwrap();
+    assert_eq!(w.frame(w.moved(4.0)), 0, "the move holds the states back");
+    crate::menus::model::refresh(&mut w.app, &w.ctx);
+    let (request, reply) = craft::automation::ControlRequest::new("ui.menu.list", json!({}));
+    requests.send(request).unwrap();
+    w.frame(w.moved(5.0));
+    assert!(reply.try_recv().is_err(), "the last frame drew the older states");
+    w.frame(w.moved(6.0));
+    assert_eq!(reply.try_recv().expect("the request is answered")["ok"], true);
+}
+
 /// #6369: only the selection box remains over the temporary halftone, and the original
 /// selection's outlines come back when Preview is turned off or the dialog is cancelled.
 #[test]

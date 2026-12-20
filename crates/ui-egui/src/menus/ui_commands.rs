@@ -446,6 +446,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} the Align panel's Horizontal Distribute Space button: object.distributeSpacing {axis: \"horizontal\"} with to: \"key\" while there is a key, else the Align To choice, and spacing: the Distribute Spacing value while there is a key; with the Artboard tool chosen, the artboard command of the same name (artboard.distribute, artboard.distributeSpacing) with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) and spacing: the Distribute Spacing value while Align to Artboard is chosen, else \"selection\"",
     ),
     (
+        "align.pushTogetherVertical",
+        "Vertical Push Together",
+        "",
+        "{} the Align panel's Vertical Push Together button, shown while prefs alignPushTogether is on: object.pushTogether {axis: \"vertical\"} with spacing: the Distribute Spacing value; an error with the Artboard tool chosen",
+    ),
+    (
+        "align.pushTogetherHorizontal",
+        "Horizontal Push Together",
+        "",
+        "{} the Align panel's Horizontal Push Together button, shown while prefs alignPushTogether is on: object.pushTogether {axis: \"horizontal\"} with spacing: the Distribute Spacing value; an error with the Artboard tool chosen",
+    ),
+    (
         "align.toSelection",
         "Align to Selection",
         "",
@@ -2159,13 +2171,19 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.print",
         "Print…",
         "Cmd+P",
-        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, PDF File, with which Print saves the job as a PDF, or PostScript File, with which it saves a PostScript file at the Graphics language level and data format), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File and PostScript File are available at once; `ppd.path` (a .ppd file; Browse picks one) makes General › Media list the PPD's page sizes (`ppd.pageSize`); Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, dataFormat?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; PostScript output is saved to a file, and .ps paths default to PostScript when no format is given; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
+        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, PDF File, with which Print saves the job as a PDF, or PostScript File, with which it saves a PostScript file at the Graphics language level and data format), `printerOptions` (the chosen printer's driver options, keyword → choice; print.printerOptions lists them), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File and PostScript File are available at once; `ppd.path` (a .ppd file; Browse picks one) makes General › Media list the PPD's page sizes (`ppd.pageSize`); Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, dataFormat?, flattenerPreset?, maxPages? (as engine file.print), printerOptions?: {InputSlot: \"Tray2\", …} (the printer driver's options, over the settings' printerOptions; print.printerOptions lists them)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy), with the driver options the printer offers (a choice it doesn't have is refused, naming its choices; an option it doesn't offer is left out and listed in ignoredPrinterOptions) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), printerOptions? (the options sent), ignoredPrinterOptions?, warnings}, or {background: true, printed: false, …} for a job sent in the background, whose options are checked after the reply and whose result or error the status line shows; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; PostScript output is saved to a file, and .ps paths default to PostScript when no format is given; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
     ),
     (
         "print.printers",
         "Printers",
         "",
         "{} → {printers: [{name, default}] (the system's printers), service (printing is available; else Print saves a PDF), setup (print.printerSetup can open the printer settings)}",
+    ),
+    (
+        "print.printerOptions",
+        "Printer Options",
+        "",
+        "{printer? (print.printers name; default: the system's default printer)} → {printer, options: [{key (InputSlot), label (Paper tray), group, choices: [{choice (Tray2), label (Tray 2)}], default (the printer's current choice)}]}: the printer driver's own job options (macOS and Linux: the printer's PPD and its saved defaults; none on Windows and the web), which the print settings' printerOptions choose",
     ),
     (
         "print.printerSetup",

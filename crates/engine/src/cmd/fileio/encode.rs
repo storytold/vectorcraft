@@ -953,7 +953,33 @@ pub(super) fn page_rect(f: &Format, p: &Value) -> Result<Option<Rect>> {
     Ok(Some(Rect::new(x, y, x1, y1)))
 }
 
-/// A copy of `doc` with one artboard, `rect` (exports of the art's or the selection's bounds).
+/// The artboards a raster export writes of a document with `count` of them: with `use_artboards` on,
+/// the ones `pick` names (default all), one file each; else the one it names (default the first).
+fn raster_boards(pick: &ArtboardPick, use_artboards: Option<bool>, count: usize) -> std::result::Result<Vec<usize>, String> {
+    match use_artboards {
+        Some(true) => Ok(pick.resolve(count)?.unwrap_or_else(|| (0..count).collect())),
+        _ => Ok(vec![pick.one(count)?]),
+    }
+}
+
+/// The areas of the page that an export of `doc` in the raster format `f` with the params `p` draws:
+/// its `rect`, else its artboards. `None` when it draws the bounds of all visible art
+/// (`useArtboards: false`) and when the params do not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn raster_regions(doc: &Document, f: &Format, p: &Value) -> Option<Vec<Rect>> {
+    let use_artboards = use_artboards(C, p).ok()?;
+    if use_artboards == Some(false) {
+        return None;
+    }
+    if let Some(rect) = page_rect(f, p).ok()? {
+        return Some(vec![rect]);
+    }
+    let pick: ArtboardPick = options(f, p).ok()?;
+    let chosen = raster_boards(&pick, use_artboards, doc.artboards.len()).ok()?;
+    chosen.into_iter().map(|b| doc.artboards.get(b).map(|board| board.rect)).collect()
+}
+
+/// A copy of `doc` with one artboard, `rect`(exports of the art's or the selection's bounds).
 pub(super) fn single_artboard(doc: &Document, rect: Rect, name: &str) -> Document {
     with_single_artboard(doc.clone(), rect, name)
 }
@@ -1301,10 +1327,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             check_options(format, &settings)?;
             // Use Artboards: one file per chosen artboard (default all); else the one chosen.
-            let chosen = match use_artboards {
-                Some(true) => boards(o.boards.resolve(n))?.unwrap_or_else(|| (0..n).collect()),
-                _ => vec![boards(o.boards.one(n))?],
-            };
+            let chosen = boards(raster_boards(&o.boards, use_artboards, n))?;
             // JPEG Options → Image Map.
             let map = match (format, o.image_map.as_deref()) {
                 (RasterFormat::Jpeg, Some(m)) => MapKind::from_id(m).ok_or_else(|| bad(C, format!("imageMap `{m}`: none, client or server")))?,
