@@ -54,7 +54,7 @@ pub(crate) fn collect(
             _ => None,
         });
         let fill = fills.next().ok_or_else(error)?;
-        if fills.next().is_some() {
+        if fills.next().is_some() || fill.blend != BlendMode::Normal {
             return Err(error());
         }
         let Paint::Gradient(paint) = &fill.paint else { return Err(error()) };
@@ -134,7 +134,7 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
         GradientSpread::Reflect => Extend::Reflect,
     };
     let repeats = if extend == Extend::Pad { 1 } else { source.repeat_count() };
-    let stops = source.stops.iter().zip(colors(paint)).map(|(stop, rgb)| {
+    let mut stops: Vec<_> = source.stops.iter().zip(colors(paint)).map(|(stop, rgb)| {
         let offset = stop.offset / repeats as f32;
         ColorStop {
             offset: (offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
@@ -142,6 +142,18 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
             alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
         }
     }).collect();
+    if extend != Extend::Pad {
+        // VectorCraft repeats the full [0, 1] ramp, including its padded
+        // ends. COLR repeats only the interval between the outermost stops.
+        stops.sort_by_key(|stop| stop.offset);
+        if let Some(first) = stops.first().copied().filter(|stop| stop.offset > 0) {
+            stops.insert(0, ColorStop { offset: 0, ..first });
+        }
+        let end = (16384. / repeats as f32).round() as i16;
+        if let Some(last) = stops.last().copied().filter(|stop| stop.offset < end) {
+            stops.push(ColorStop { offset: end, ..last });
+        }
+    }
     let gradient = Gradient { extend, stops };
     let (fill, transform) = match source.kind {
         GradientKind::Linear => {
@@ -250,7 +262,8 @@ pub(crate) fn render_proof(
     }
     let options = vectorcraft_render::RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
     let rendered = vectorcraft_render::Renderer::new().render(&doc, 840, 180, Affine::IDENTITY, &options);
-    tiny_skia::Pixmap::from_vec(rendered.pixels, tiny_skia::IntSize::from_wh(840, 180).unwrap()).ok_or_else(|| "Cannot allocate the preview.".into())
+    let size = tiny_skia::IntSize::from_wh(840, 180).ok_or("Cannot allocate the preview.")?;
+    tiny_skia::Pixmap::from_vec(rendered.pixels, size).ok_or_else(|| "Cannot allocate the preview.".into())
 }
 
 #[cfg(test)]
@@ -262,6 +275,28 @@ mod tests {
         session.execute(command, &params).map_err(|error| error.to_string())
     }
 
+    #[test]
+    fn repeating_gradient_keeps_padding_at_each_period_boundary() -> Result<(), String> {
+        use vectorcraft_color::{Gradient, GradientStop};
+        let mut gradient = Gradient::new(GradientKind::Linear, vec![
+            GradientStop::new(0.2, Color::rgb8(255, 0, 0)),
+            GradientStop::new(0.8, Color::rgb8(0, 0, 255)),
+        ]);
+        gradient.repeats = 2;
+        let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
+        for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+            gradient.spread = spread;
+            let mut paint = GradientPaint::new(gradient.clone());
+            paint.pin(Rect::new(0., 0., 1000., 1000.));
+            let result = layer(&paint, 1, &indices)?;
+            let craft_font_color::Fill::Linear { gradient, .. } = result.fill else { return Err("Expected linear gradient".into()) };
+            assert_eq!(
+                gradient.stops.iter().map(|stop| (stop.offset, stop.palette_index)).collect::<Vec<_>>(),
+                [(0, 0), (1638, 0), (6554, 1), (8192, 1)]
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn authored_gradient_layers_export_and_preview_their_colors() -> Result<(), String> {
         let mut session = crate::Session::new();
