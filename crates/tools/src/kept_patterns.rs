@@ -1,0 +1,299 @@
+//! New art's paints while the document in front lacks a pattern they use.
+//!
+//! [`PaintDefaults`] belong to no document, so Undo of the step that added a pattern, or a switch to
+//! another document, can leave them painted with a pattern the document in front does not have.
+//! [`PaintDefaults::settle_patterns`] then gives the fill or stroke the paint it had before, and
+//! keeps the pattern for when Redo or a switch back brings it to the front again.
+
+use vectorcraft_doc::{Appearance, AppearanceItem};
+
+use super::{Document, Paint, PaintDefaults};
+
+/// The most paints [`Slot::seen`] and patterns [`Slot::absent`] hold.
+const MOST_KEPT: usize = 32;
+
+/// The patterns taken out of [`PaintDefaults`] and what they were painted with before. It travels with
+/// the paints, so whatever puts earlier paints back puts this back too, and it does not count when
+/// two [`PaintDefaults`] are compared.
+#[derive(Clone, Debug, Default)]
+pub struct KeptPatterns {
+    fill: Slot<Paint>,
+    stroke: Slot<Paint>,
+    template: Slot<Option<Appearance>>,
+}
+
+impl PartialEq for KeptPatterns {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl KeptPatterns {
+    /// The fill (`fill`) or stroke was chosen anew: no kept pattern replaces it. What is kept for the
+    /// template stays, as a chosen fill or stroke never repaints the template's rows.
+    fn chosen(&mut self, fill: bool) {
+        if fill { self.fill.chosen() } else { self.stroke.chosen() }
+    }
+
+    /// The fill, the stroke and the template were chosen anew ([`KeptPatterns::chosen`]).
+    pub fn all_chosen(&mut self) {
+        self.look_chosen(true, true);
+    }
+
+    /// The template and the indicated proxies were chosen anew.
+    pub fn look_chosen(&mut self, fill: bool, stroke: bool) {
+        if fill {
+            self.chosen(true);
+        }
+        if stroke {
+            self.chosen(false);
+        }
+        self.template.chosen();
+    }
+
+    /// Take what `from` keeps for each paint taken from its [`PaintDefaults`], or chosen anew
+    /// since `left`.
+    pub fn take(&mut self, from: &Self, left: &Self, fill: bool, stroke: bool, template: bool) {
+        if fill || from.fill.choices != left.fill.choices {
+            self.fill.clone_from(&from.fill);
+        }
+        if stroke || from.stroke.choices != left.stroke.choices {
+            self.stroke.clone_from(&from.stroke);
+        }
+        if template || from.template.choices != left.template.choices {
+            self.template.clone_from(&from.template);
+        }
+    }
+
+    /// About how many bytes it keeps on the heap.
+    pub fn heap_bytes(&self) -> usize {
+        let template = |a: &Option<Appearance>| a.as_ref().map_or(0, vectorcraft_doc::appearance_heap_bytes);
+        self.fill.heap_bytes(vectorcraft_doc::paint_heap_bytes)
+            + self.stroke.heap_bytes(vectorcraft_doc::paint_heap_bytes)
+            + self.template.heap_bytes(template)
+    }
+}
+
+/// One of new art's fill, stroke and template.
+#[derive(Clone, Debug)]
+struct Slot<T> {
+    /// For fill and stroke, what the slot held since its last value without a pattern, the current value last.
+    /// Empty for the template.
+    seen: Vec<T>,
+    /// The values taken out because the document in front lacked their patterns, the newest last.
+    absent: Vec<Absent<T>>,
+    /// The document (its session id) that was in front when the slot last settled.
+    front: Option<u64>,
+    /// Counts explicit choices, including those that leave the paint unchanged.
+    choices: u64,
+}
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self { seen: vec![], absent: vec![], front: None, choices: 0 }
+    }
+}
+
+/// A value taken out of a [`Slot`].
+#[derive(Clone, Debug)]
+struct Absent<T> {
+    value: T,
+    /// What the slot holds in its place. Once its paints change, `value` is forgotten.
+    stand_in: T,
+    /// The earlier values the slot held when `value` was taken out, empty for the template.
+    seen: Vec<T>,
+    /// The document that had the patterns of `value`.
+    home: u64,
+    /// `value` was taken out when another document came to the front, rather than by an edit of `home`.
+    away: bool,
+}
+
+/// A value of a [`Slot`], which can use patterns.
+trait Patterned: Clone + PartialEq {
+    /// Whether the stand-in needs earlier values.
+    const KEEPS_SEEN: bool;
+
+    /// Does it satisfy `test` for the name of any pattern it uses?
+    fn any_pattern(&self, test: &dyn Fn(&str) -> bool) -> bool;
+
+    /// Restore the kept paints while preserving other edits, or return None if repainted.
+    fn restored(&self, now: &Self, stand_in: &Self) -> Option<Self>;
+
+    /// Does it use a pattern that `d` does not have?
+    fn lacks(&self, d: &Document) -> bool {
+        self.any_pattern(&|name| d.pattern(name).is_none())
+    }
+}
+
+impl Patterned for Paint {
+    const KEEPS_SEEN: bool = true;
+
+    fn any_pattern(&self, test: &dyn Fn(&str) -> bool) -> bool {
+        matches!(self, Paint::Pattern { pattern, .. } if test(pattern))
+    }
+
+    fn restored(&self, now: &Self, stand_in: &Self) -> Option<Self> {
+        (now == stand_in).then(|| self.clone())
+    }
+}
+
+impl Patterned for Option<Appearance> {
+    const KEEPS_SEEN: bool = false;
+
+    fn any_pattern(&self, test: &dyn Fn(&str) -> bool) -> bool {
+        self.iter().flat_map(|a| &a.items).any(|it| it.paint().any_pattern(test))
+    }
+
+    fn restored(&self, now: &Self, stand_in: &Self) -> Option<Self> {
+        let (kept, stand_in) = (self.as_ref()?, stand_in.as_ref()?);
+        let mut now = now.clone()?;
+        let mut rows = stand_in.items.iter().zip(&kept.items).peekable();
+        for row in &mut now.items {
+            if let Some((before, kept)) = rows.peek()
+                && row.is_fill() == before.is_fill()
+                && row.paint() == before.paint()
+            {
+                *row.paint_mut() = kept.paint().clone();
+                rows.next();
+            } else if !row.paint().is_none() {
+                return None;
+            }
+        }
+        rows.next().is_none().then_some(Some(now))
+    }
+}
+
+impl<T> Slot<T> {
+    fn chosen(&mut self) {
+        self.absent.clear();
+        self.choices = self.choices.wrapping_add(1);
+    }
+
+    fn heap_bytes(&self, value: impl Fn(&T) -> usize) -> usize {
+        self.seen.capacity() * size_of::<T>()
+            + self.absent.capacity() * size_of::<Absent<T>>()
+            + self.absent.iter().map(|a| a.seen.capacity() * size_of::<T>()).sum::<usize>()
+            + self.seen.iter().chain(self.absent.iter().flat_map(|a| [&a.value, &a.stand_in].into_iter().chain(&a.seen))).map(value).sum::<usize>()
+    }
+}
+
+impl<T: Patterned> Slot<T> {
+    /// Settle `now` for `d`, document `front`: put back a value kept for it, or put `stand_in` (given
+    /// the earlier values and `now`) in place of one whose patterns `d` lacks. `redone`: Redo just
+    /// brought `d` back.
+    fn settle(&mut self, now: &mut T, d: &Document, front: u64, redone: bool, stand_in: impl FnOnce(&[T], &T) -> T) {
+        let switched = self.front != Some(front);
+        let mut home = self.front.unwrap_or(front);
+        if switched && let Some(i) = self.absent.iter().rposition(|a| a.home == front && a.away && !a.value.lacks(d)) {
+            // Put back the stand-ins taken out since leaving this document.
+            while self.absent.len() > i + 1 {
+                let Some(kept) = self.absent.pop() else { break };
+                let Some(restored) = kept.value.restored(now, &kept.stand_in) else {
+                    self.absent.clear();
+                    break;
+                };
+                *now = restored;
+                self.seen = kept.seen;
+            }
+        }
+        while let Some(last) = self.absent.last_mut() {
+            let at_home = front == last.home;
+            let Some(restored) = last.value.restored(now, &last.stand_in) else {
+                self.absent.clear();
+                break;
+            };
+            if last.value.lacks(d) {
+                if switched && last.away && !at_home {
+                    // Choose the stand-in again for the document now in front, keeping the pattern's home.
+                    if let Some(kept) = self.absent.pop() {
+                        *now = restored;
+                        self.seen = kept.seen;
+                        home = kept.home;
+                    }
+                    break;
+                }
+                // Only Redo brings back what an edit of its own document took away.
+                last.away &= !at_home;
+                break;
+            } else if (at_home && redone) || (switched && last.away) {
+                if let Some(kept) = self.absent.pop() {
+                    *now = restored;
+                    self.seen = kept.seen;
+                }
+            } else if at_home {
+                // Another edit added a pattern of that name, which new art was not painted with.
+                self.absent.pop();
+            } else {
+                break;
+            }
+        }
+        if now.lacks(d) {
+            let stand_in = stand_in(&self.seen, now);
+            let value = std::mem::replace(now, stand_in.clone());
+            if self.absent.len() == MOST_KEPT {
+                self.absent.remove(0);
+            }
+            self.absent.push(Absent { value, stand_in, seen: self.seen.clone(), home, away: front != home });
+            if let Some(i) = self.seen.iter().position(|p| p == now) {
+                self.seen.truncate(i + 1);
+            }
+        }
+        self.see(now);
+        self.front = Some(front);
+    }
+
+    /// Note that the fill or stroke slot holds `now`. A value it held before moves to the end.
+    fn see(&mut self, now: &T) {
+        if !T::KEEPS_SEEN || self.seen.last() == Some(now) {
+            return;
+        }
+        if !now.any_pattern(&|_| true) {
+            self.seen.clear();
+        } else if let Some(i) = self.seen.iter().position(|p| p == now) {
+            self.seen.remove(i);
+        } else if self.seen.len() == MOST_KEPT {
+            // The first is the paint without a pattern.
+            self.seen.remove(1);
+        }
+        self.seen.push(now.clone());
+    }
+}
+
+impl PaintDefaults {
+    /// Choose the fill or stroke for new art, including when taking it from a selected object,
+    /// even if it already has this paint.
+    pub fn choose(&mut self, fill: bool, paint: Paint) {
+        self.patterns.chosen(fill);
+        if fill {
+            self.fill = paint;
+        } else {
+            self.stroke = paint;
+        }
+    }
+
+    /// Leave no paint of a pattern that `d`, the document in front (session id `front`), lacks: the
+    /// fill and stroke take the last paint before it that `d` can draw (no paint when there was
+    /// none), and so do the top fill and stroke of the template, whose other rows of the pattern take
+    /// no paint. The pattern comes back with a switch to a document that has it and, `redone`, with
+    /// the Redo of the step that added it, unless the paint changed or was chosen again meanwhile
+    /// (including a paint taken from a selected object).
+    /// The fill and stroke look back over at most the last 32 paints, falling back to the paint
+    /// without a pattern beyond them.
+    pub fn settle_patterns(&mut self, d: &Document, front: u64, redone: bool) {
+        let before = |seen: &[Paint], _: &Paint| seen.iter().rev().find(|p| !p.lacks(d)).cloned().unwrap_or(Paint::None);
+        self.patterns.fill.settle(&mut self.fill, d, front, redone, before);
+        self.patterns.stroke.settle(&mut self.stroke, d, front, redone, before);
+        let (fill, stroke) = (&self.fill, &self.stroke);
+        self.patterns.template.settle(&mut self.appearance, d, front, redone, |_, now| {
+            let mut a = now.clone()?;
+            if let Some(f) = a.fill_mut().filter(|f| f.paint.lacks(d)) {
+                f.paint = fill.clone();
+            }
+            if let Some(s) = a.stroke_mut().filter(|s| s.paint.lacks(d)) {
+                s.paint = stroke.clone();
+            }
+            a.items.iter_mut().map(AppearanceItem::paint_mut).filter(|p| p.lacks(d)).for_each(|p| *p = Paint::None);
+            Some(a)
+        });
+    }
+}

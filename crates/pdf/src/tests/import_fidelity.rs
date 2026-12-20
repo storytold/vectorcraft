@@ -1543,6 +1543,113 @@ fn a_stroke_under_a_stretched_transform_stays_a_stroke() {
     assert!((b.x0 - 20.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6, "{b:?}");
 }
 
+/// A nonuniform stroke can reach the page although its path is entirely outside it and the
+/// usual editable average-width stroke would lose that visible strip.
+#[test]
+fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
+    let d = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    let stroke = objs.iter().find(|n| n.appearance.fill().is_some() && n.appearance.stroke().is_none()).expect("visible stroke artwork");
+    let path = stroke.path_data().expect("a painted path").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(3.0, 50.0)));
+
+    // The usual representation remains an editable stroke when its original outline misses the page.
+    let far = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -10 20 m -10 80 l S Q", "", &[]));
+    let far = objects(&far);
+    assert_eq!(far.len(), 1);
+    assert!(far[0].appearance.fill().is_none() && far[0].appearance.stroke().is_some());
+}
+/// A stroke touching any page edge remains editable, including the right and bottom edges.
+#[test]
+fn a_stretched_stroke_touching_each_page_edge_stays_editable() {
+    for segment in ["0 20 m 0 50 l", "50 20 m 50 50 l", "10 0 m 30 0 l", "10 100 m 30 100 l"] {
+        let d = open(&one_page(&format!("0 G 8 w q 2 0 0 1 0 0 cm {segment} S Q"), "", &[]));
+        let objs = objects(&d);
+        assert_eq!(objs.len(), 1, "{segment}");
+        assert!(objs[0].appearance.stroke().is_some() && objs[0].appearance.fill().is_none(), "{segment}");
+    }
+}
+/// The two legs miss the page even though their shared bounds overlap it.
+#[test]
+fn an_off_page_corner_keeps_its_stretched_stroke() {
+    let d = open(&one_page("0 G 10 w q 4 0 0 1 0 0 cm -3.75 50 m -3.75 -10 l 12.5 -10 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(2.0, 75.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(8.0, 75.0)));
+}
+/// A bounded dashed outline retains both visible dashes and gaps in the strip.
+#[test]
+fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
+    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 78.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 74.0)));
+}
+/// The PDF interpreter normalizes a literal zero-length dash to a tiny positive one. Its round
+/// cap still paints a dot, which must survive outline expansion alongside the longer dashes.
+#[test]
+fn mixed_dot_and_dash_outlines_keep_the_visible_dots_and_gaps() {
+    let d = open(&one_page("0 G 8 w 1 J [0 8 4 8] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 80.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 75.0)));
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 70.0)));
+}
+/// Keep a dense dash editable when expanding it would exceed the existing dash budget.
+#[test]
+fn an_off_page_stroke_beyond_the_dash_budget_stays_editable() {
+    let d = open(&one_page("0 G 8 w [2 2] 0 d q 2 0 0 1 0 0 cm -2 0 m -2 400000 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_none());
+    let stroke = art.appearance.stroke().expect("editable stroke");
+    assert!(stroke.dash.as_ref().is_some_and(|dash| dash.is_dashed()));
+}
+/// A stretched text glyph uses the PDF text matrix to place its outline and the CTM to stretch
+/// its character stroke. Keep the strip of the original stroke that reaches the page.
+#[test]
+fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
+    let mut d = Document::new(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { size: 12.0, stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "I", style);
+    // Use the same measured text geometry as a document opened in the app. Place the ink's right
+    // edge 17 pt off the page: the 20 pt horizontal stroke half-width reaches it, and an average
+    // width of sqrt(10 * 6) * 4 / 2 does not.
+    let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &text);
+    let ink = ink.expect("the I glyph has ink");
+    text.cached_bounds = Some(layout.bounds);
+    text.cached_ink = Some((layout.bounds, Some(ink)));
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * ink.x1 - 17.0, 50.0 - 6.0 * ink.center().y]);
+    add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf }));
+    let imported = roundtrip(&d);
+    assert!(
+        objects(&imported).iter().any(|n| {
+            n.appearance.fill().is_some()
+                && n.appearance.stroke().is_none()
+                && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+                && n.path_data().is_some_and(|path| {
+                    craft_geom::hit::fill_contains(&path.to_bezpath(), craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0))
+                })
+        }),
+        "the visible character stroke is retained as painted art"
+    );
+}
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {
     // A page-sized clip, then a backdrop far larger than the page and a square on it: the square

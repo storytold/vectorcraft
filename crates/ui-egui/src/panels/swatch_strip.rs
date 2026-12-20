@@ -18,6 +18,7 @@ use egui::{Event, PointerButton, Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
+use super::color::indicator_color;
 use super::srgba;
 use crate::VectorcraftApp;
 
@@ -32,14 +33,18 @@ struct Chip {
 }
 
 /// The None chip, then each color swatch of the active document in the Swatches panel's order (the swatches outside
-/// any color group, then each group's), shown in the color its art shows. Gradient and pattern swatches are left out.
+/// any color group, then each group's), shown in the color its art shows: in a CMYK document, an out-of-gamut color as
+/// its nearest CMYK reproduction. Gradient and pattern swatches are left out.
 fn chips(app: &VectorcraftApp) -> Vec<Chip> {
     let Some(st) = app.session.active() else { return Vec::new() };
     let d = &st.doc;
     let index = super::swatches::index_of(app);
     let none = Chip { name: tl!("None").to_owned(), color: None, params: json!({"none": true}) };
     let swatches = d.swatches_iter().filter_map(|s| match super::swatches::shown(d, &index, s).0 {
-        Paint::Solid { color, .. } => Some(Chip { name: s.name.clone(), color: Some(srgba(&color)), params: json!({"swatch": s.name}) }),
+        Paint::Solid { color, .. } => {
+            let color = srgba(&indicator_color(app, color));
+            Some(Chip { name: s.name.clone(), color: Some(color), params: json!({"swatch": s.name}) })
+        }
         _ => None,
     });
     std::iter::once(none).chain(swatches).collect()
@@ -476,6 +481,27 @@ mod tests {
             Node::Split { first, second, .. } => above(first, upper, lower) || above(second, upper, lower),
             _ => false,
         }
+    }
+
+    /// In a CMYK document a chip shows an out-of-gamut swatch as its nearest CMYK reproduction; a click sets the
+    /// swatch's own color. An RGB document's chip shows the swatch's color.
+    #[test]
+    fn a_cmyk_documents_chips_show_printable_colors() {
+        use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+        use vectorcraft_color::Color;
+
+        let blue = Color::rgb8(0, 0, 255);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert_shown_printable(&mut panel, blue, 1);
+        panel.click("Vivid Blue");
+        assert_eq!(paints(&panel).0.color(), Some(blue), "the click sets the stored color");
+
+        panel.app().run("file.documentColorMode", json!({"mode": "rgb", "convert": false})).unwrap();
+        panel.frame();
+        assert_eq!(previews_of(&mut panel, blue), 1, "an RGB document shows the blue itself");
     }
 
     #[test]

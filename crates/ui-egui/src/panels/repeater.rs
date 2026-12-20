@@ -28,8 +28,8 @@ use crate::canvas::rulers::general_lengths;
 
 pub const ID: &str = "repeater";
 
-/// The flip buttons: (options key, label, icon).
-const FLIPS: [(&str, &str, &str); 4] = [
+/// The Grid layout's flips: (options key, label, icon).
+pub(crate) const FLIPS: [(&str, &str, &str); 4] = [
     ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", "flip-horizontal-2"),
     ("flipRowsVertical", "Flip Alternate Rows Vertically", "flip-vertical-2"),
     ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", "flip-horizontal-2"),

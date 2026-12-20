@@ -152,6 +152,8 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = str_param(p, "mode");
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["spot", "global"], C)?;
+    // Checked here too: `colors` is used without reading `swatch`.
+    super::paint::swatch_name(p, C)?;
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let nested = given("paint");
     if nested.is_some() {
@@ -191,10 +193,10 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             };
             // `tint` alone: that tint of the global colour the current fill links to.
             match (super::paint::tint_param(source, C)?, &paint) {
-                (Some(t), Paint::Solid { swatch: Some(l), .. }) if source.get("swatch").is_none() => {
+                (Some(t), Paint::Solid { swatch: Some(l), .. }) if !super::paint::names_swatch(source) => {
                     vec![s.doc()?.doc.tint_paint(l, t).ok_or_else(|| bad(C, format!("`{l}` isn't a global or spot colour")))?]
                 }
-                (Some(_), _) if source.get("swatch").is_none() => return Err(bad(C, "`tint` needs a global or spot colour")),
+                (Some(_), _) if !super::paint::names_swatch(source) => return Err(bad(C, "`tint` needs a global or spot colour")),
                 _ => vec![paint],
             }
         }
@@ -260,6 +262,7 @@ fn swatch_entry(s: &Session, v: &Value, cmd: &str) -> Result<Option<Paint>> {
 fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Option<Paint>> {
     // Checked here too: a `pattern` is used without reading them.
     check_switches(source, &["none"], cmd)?;
+    super::paint::swatch_name(source, cmd)?;
     super::paint::tint_param(source, cmd)?;
     if let Some(v) = source.get("pattern").filter(|v| !v.is_null()) {
         let name = v.as_str().ok_or_else(|| bad(cmd, "`pattern` must be a string"))?;
@@ -1007,7 +1010,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     super::paint::check_keep_model(p, C)?;
     if let Some(v) = p.get("paint") {
         super::paint::check_keep_model(v, C)?;
-        if super::paint::tint_param(v, C)?.is_some() && v.get("swatch").is_none() {
+        if super::paint::tint_param(v, C)?.is_some() && !super::paint::names_swatch(v) {
             return Err(bad(C, "`tint` needs a global or spot colour"));
         }
     }

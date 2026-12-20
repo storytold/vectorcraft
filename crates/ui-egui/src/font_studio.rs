@@ -19,6 +19,7 @@ use craft::ui::runtime::focus::{self, FocusTarget, Initial};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_collection, face_detail};
+use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage, collect_for_metric_defaults, collect_with_metrics,
@@ -96,6 +97,8 @@ pub(crate) struct Studio {
     coverage: String,
     #[serde(skip)]
     coverage_filter: String,
+    #[serde(skip)]
+    glyph_filter: GlyphFilter,
     #[serde(skip)]
     assign_characters: String,
     #[serde(skip)]
@@ -921,12 +924,7 @@ fn coverage_ui(
                 });
             });
         }
-        let label = ui.label(tr("Find a glyph by character or code point"));
-        if ui.text_edit_singleline(&mut studio.coverage_filter).labelled_by(label.id).changed() {
-            studio.coverage_page = 0;
-        }
-        let filter = studio.coverage_filter.trim();
-        let matching: Vec<_> = glyphs.iter().copied().filter(|&(ch, _)| matches_glyph(ch, filter)).collect();
+        let matching = filtered_glyphs_ui(ui, studio, &glyphs, ui_language);
         ui.push_id("font-glyphs", |ui| {
             let page = glyph_page(ui, matching.len(), &mut studio.coverage_page, ui_language);
             ui.horizontal_wrapped(|ui| {
@@ -940,6 +938,53 @@ fn coverage_ui(
         show_set_coverage(ui, &glyphs, &studio.character_sets, ui_language);
     });
     (jump, add)
+}
+
+fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, usize)], ui_language: crate::i18n::Lang) -> Vec<(char, usize)> {
+    let tr = |message: &'static str| crate::i18n::tr(ui_language, message);
+    let label = ui.label(tr("Find a glyph by character or code point"));
+    if ui.text_edit_singleline(&mut studio.coverage_filter).labelled_by(label.id).changed() {
+        studio.coverage_page = 0;
+    }
+    let entries = [
+        (GlyphFilter::All, "All glyph artboards"),
+        (GlyphFilter::EmptyOutline, "Empty outlines"),
+        (GlyphFilter::AuditFindings, "Outline audit findings"),
+        (GlyphFilter::ComponentSources, "Component sources"),
+        (GlyphFilter::ComposedGlyphs, "Composed glyphs"),
+        (GlyphFilter::CustomMetrics, "Custom metrics"),
+        (GlyphFilter::AttachedMarks, "Attached marks"),
+        (GlyphFilter::WeightMasters, "Weight master families"),
+        (GlyphFilter::WeightMasterFindings, "Weight master families with findings"),
+        (GlyphFilter::WeightMastersClear, "Weight master families without findings"),
+    ]
+    .map(|(filter, label)| Entry::new(filter, tr(label)));
+    if let Some(&picked) = Select::new(tr("Filter glyph artboards"), Bind::given(studio.glyph_filter), &entries).show(ui).events.committed()
+        && picked != studio.glyph_filter
+    {
+        studio.glyph_filter = picked;
+        studio.coverage_page = 0;
+    }
+    let audit = studio.audit.as_ref().map(|(_, audit)| audit);
+    let characters = match studio.glyph_filter.characters(glyphs, &studio.features, audit) {
+        Ok(characters) => characters,
+        Err(error) => {
+            let (message, detail) = error.split_once('\n').unwrap_or((&error, ""));
+            let message = format!("{} {detail}", crate::i18n::tr(ui_language, message));
+            Notice::new(Tone::Neutral, message.trim().to_owned()).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            return Vec::new();
+        }
+    };
+    let filter = studio.coverage_filter.trim();
+    let matching: Vec<_> = glyphs
+        .iter()
+        .copied()
+        .filter(|&(ch, _)| matches_glyph(ch, filter) && characters.as_ref().is_none_or(|characters| characters.contains(&ch)))
+        .collect();
+    if matching.is_empty() {
+        Notice::new(Tone::Neutral, tr("No matching glyph artboards.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+    }
+    matching
 }
 
 /// The characters of entry `index` of the character set picker: 0 is the typed characters, then the
@@ -1599,6 +1644,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     action = Some("kern-group");
                 }
             });
+            if changed {
+                s.audit = None;
+            }
             (jump, add) = coverage_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("OpenType features"), |ui| {
                 ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
@@ -2672,6 +2720,67 @@ mod tests {
                 assert_eq!(button.accesskit_node().is_disabled(), is_disabled);
             }
         }
+    }
+
+    #[test]
+    fn glyph_coverage_can_filter_artboards_with_custom_metrics() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("artboard.rename", serde_json::json!({"index": 1, "name": "B"}))?;
+        for x in [40, 340] {
+            app.run("shape.rectangle", serde_json::json!({"x": x, "y": 40, "width": 100, "height": 150}))?;
+        }
+        app.run(
+            "document.setFontSettings",
+            serde_json::json!({"family": "Glyph Filters", "features": {"glyphMetrics": {"B": {"advance": 500, "leftBearing": 20}}}}),
+        )?;
+        app.run("type.createFont", serde_json::json!({}))?;
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Glyph coverage");
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.shows("A  U+0041 Go to glyph artboard"));
+        assert!(panel.shows("B  U+0042 Go to glyph artboard"));
+        panel.click("Filter glyph artboards");
+        panel.frame();
+        panel.click("Custom metrics");
+        panel.frame();
+        assert!(!panel.shows("A  U+0041 Go to glyph artboard"));
+        assert!(panel.shows("B  U+0042 Go to glyph artboard"));
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_coverage_combines_audit_filter_and_search_without_stale_findings() -> Result<(), String> {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let mut doc = Document::new(275., 275.);
+        doc.artboards[0].name = "A".into();
+        let studio = Studio { glyph_filter: GlyphFilter::EmptyOutline, ..Default::default() };
+        let report = vectorcraft_engine::font_export::outline_audit(&doc, "", 800, false, 50, &studio.features)?;
+        let matched = std::cell::Cell::new(0);
+        let mut harness = Harness::builder().with_size(egui::vec2(640., 1000.)).build_ui_state(
+            |ui, studio: &mut Studio| {
+                matched.set(filtered_glyphs_ui(ui, studio, &[('A', 0)], crate::i18n::Lang::EN).len());
+            },
+            studio,
+        );
+        harness.get_by_label("Run Check Outlines to use this filter.");
+        assert_eq!(matched.get(), 0);
+        harness.state_mut().audit = Some((0, report));
+        harness.run();
+        assert!(harness.query_by_label("Run Check Outlines to use this filter.").is_none());
+        assert_eq!(matched.get(), 1);
+        harness.state_mut().coverage_filter = "U+0042".into();
+        harness.run();
+        harness.get_by_label("No matching glyph artboards.");
+        assert_eq!(matched.get(), 0);
+        harness.state_mut().audit = None;
+        harness.run();
+        harness.get_by_label("Run Check Outlines to use this filter.");
+        Ok(())
     }
 
     #[test]
