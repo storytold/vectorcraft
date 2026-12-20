@@ -3635,31 +3635,20 @@ fn contour_members(n: &Node) -> Vec<NodeId> {
 }
 
 impl Lerp {
-    /// How much this prepared pair holds, counted in anchors, mesh points, the data of paints
-    /// ([`paint_weight`]), width points and samples of pen recordings, with 64 for the rest of each
-    /// pair of objects in it.
+    /// How much this prepared pair holds: the [`weight`] of its keys, or of a group's members and
+    /// its own rows, and the anchors and width samples matched between them, with 64 for the rest
+    /// of each pair of objects in it.
     fn held_points(&self) -> usize {
-        let own = |n: &Node| {
-            let mesh = if let NodeKind::Mesh(m) = &n.kind { m.points.len() } else { 0 };
-            let paints = |p: &Paint, source: Option<&Paint>| paint_weight(p) + source.map_or(0, paint_weight);
-            let rows = n.appearance.items.iter().map(|it| match it {
-                AppearanceItem::Fill(f) => paints(&f.paint, f.plate_source.as_deref()),
-                AppearanceItem::Stroke(s) => {
-                    let width = s.profile.as_ref().map_or(0, |p| p.points.len());
-                    let pen = [&s.pressure, &s.tilt, &s.wheel].into_iter().flatten().map(|p| p.points.len()).sum::<usize>();
-                    let turns = [&s.bearing, &s.rotation].into_iter().flatten().map(|p| p.points.len()).sum::<usize>();
-                    paints(&s.paint, s.plate_source.as_deref()) + width + pen + turns
-                }
-            });
-            mesh + rows.sum::<usize>() + n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum())
-        };
-        let shape = match &self.shape {
-            Shape::Group { children, .. } => children.iter().map(Self::held_points).sum(),
-            Shape::Path { pair, .. } => pair.a.iter().chain(&pair.b).map(|sp| sp.anchors.len()).sum::<usize>(),
-            _ => 0,
+        let (keys, shape) = match &self.shape {
+            Shape::Group { children, .. } => {
+                let own = |n: &Node| appearance_weight(&n.appearance).saturating_add(extras_weight(n.extras()));
+                ([&self.a, &self.b].map(own), children.iter().map(Self::held_points).fold(0, usize::saturating_add))
+            }
+            Shape::Path { pair, .. } => ([&self.a, &self.b].map(weight), pair.a.iter().chain(&pair.b).map(|sp| sp.anchors.len()).sum()),
+            _ => ([&self.a, &self.b].map(weight), 0),
         };
         let samples = self.profiles.iter().flatten().map(|p| p.samples.len()).sum::<usize>();
-        64 + own(&self.a) + own(&self.b) + shape + samples
+        keys.into_iter().chain([shape, samples]).fold(64, usize::saturating_add)
     }
 
     /// Objects a generated step carries from the nearer key, including descendant masks.
@@ -5400,8 +5389,8 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
 /// [`appearance_profile_weight`], where `folds` says whether an open front key's profile is still
 /// to run out and back against a closed back key. It already does in a pair prepared for its steps.
 fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure), folds: bool) -> usize {
-    // Short and thinned profiles count at most the free tuples, so on their own they cost nothing.
-    let stroke_tuples = |x: &StrokeLayer, y: &StrokeLayer| {
+    // Short and thinned profiles count at most the free tuples, so `alone` they cost nothing.
+    let stroke_tuples = |x: &StrokeLayer, y: &StrokeLayer, alone: bool| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
         let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
         // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
@@ -5414,11 +5403,8 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
         }
         let sum = nx.saturating_add(ny);
         let sampled = sum.saturating_add(2).saturating_mul(8);
-        if sum == 0 {
+        if sum == 0 || (alone && profiles_cost_nothing(sum)) {
             return 0;
-        }
-        if profiles_cost_nothing(sum) {
-            return sampled;
         }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
@@ -5437,7 +5423,7 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
             .iter()
             .zip(&b.items)
             .map(|(x, y)| match (x, y) {
-                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => profile_tuple_weight(stroke_tuples(x, y)),
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => profile_tuple_weight(stroke_tuples(x, y, true)),
                 _ => 0,
             })
             .sum()
@@ -5445,11 +5431,12 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
         // Beside the top stroke, a step keeps the nearer key's lower ones.
         let back = lower_profiles(a, profile_points);
         let front = lower_profiles(b, |s| if folds { profile_points(s).saturating_mul(2) } else { profile_points(s) });
+        let lower = back.max(front);
         // A front key's stroke against a back key with no stroke row is not interpolated: it is
         // copied whole (out and back when an open key blends with a closed one) or switched in
         // halfway.
         let top = match (a.stroke(), b.stroke()) {
-            (Some(x), Some(y)) => stroke_tuples(x, y),
+            (Some(x), Some(y)) => stroke_tuples(x, y, lower == 0),
             (None, Some(y)) => {
                 let ny = profile_points(y);
                 if folds { ny.saturating_mul(2) } else { ny }
@@ -5457,7 +5444,7 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
             (Some(x), None) => profile_points(x),
             (None, None) => 0,
         };
-        profile_tuple_weight(top.saturating_add(back.max(front)))
+        profile_tuple_weight(top.saturating_add(lower))
     }
 }
 
@@ -5704,15 +5691,19 @@ impl StepCount {
 
     /// What each step between each pair of `keys` makes ([`Self::step`]), `want[i]` of them asked for
     /// between pair `i`. `keep` gets each pair prepared to weigh its turned strokes, with its place.
-    /// A pair is not prepared when it makes no steps, as it has none asked for or the `inside` steps
-    /// its keys make fill the budget, or when its turned strokes cost nothing.
+    /// A pair is not prepared when it makes no steps, as it has none asked for or the budget, less
+    /// the `inside` steps the keys make, leaves it none, or when its turned strokes cost nothing.
     fn steps(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, want: &[usize], inside: usize, mut keep: impl FnMut(usize, Lerp)) -> Vec<usize> {
         let stored = stored_matches(keys, spec);
+        // Each step weighs at least 1, so a pair's share ([`fit_steps`]) is 0 when the room split by
+        // the steps asked for alone leaves it none.
+        let room = MAX_BLEND_STEPS.saturating_sub(inside) as u128;
+        let least = want.iter().map(|&n| n as u128).fold(0, u128::saturating_add);
         keys.windows(2)
             .enumerate()
             .map(|(i, w)| match w {
                 [a, b] => {
-                    let drawn = inside < MAX_BLEND_STEPS && want.get(i).is_some_and(|&n| n > 0);
+                    let drawn = want.get(i).is_some_and(|&n| n > 0 && n as u128 * room >= least);
                     let turned = (drawn && turning_can_cost(a, b)).then(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
                     let made = self.step(a, b, turned.as_ref().map_or(StepStrokes::Own, StepStrokes::Turned));
                     if let Some(pair) = turned {
@@ -10659,6 +10650,8 @@ mod tests {
         let far = BlendSpec { spacing: BlendSpacing::Distance(500.0), ..spec.clone() };
         assert_eq!(prepared(&|| assert_eq!(blend_expand(&dense, &far).len(), 3)), 0);
         assert_eq!(prepared(&|| drop(StepCount::default().steps(&dense, &spec, &[4, 4], MAX_BLEND_STEPS, |_, _| ()))), 0);
+        // Nor is a pair whose share of the budget is none however little each step weighs.
+        assert_eq!(prepared(&|| drop(StepCount::default().steps(&dense, &spec, &[1, MAX_BLEND_STEPS], 0, |_, _| ()))), 1);
         // A caller without room for the keys prepares none.
         let refuse = |cost| cost == 0;
         let hooks = crate::live::Hooks { reserve: Some(&refuse), ..Default::default() };
@@ -10693,7 +10686,11 @@ mod tests {
         // And the paint a stroke had before it was drawn on a separation plate.
         let mut plate = (*dense[1]).clone();
         plate.appearance.stroke_mut().unwrap().plate_source = Some(Box::new(fill));
-        for key in [pen, freeform, plate] {
+        // And the rest of what its rows copy, such as a dash pattern.
+        let mut dashed = (*dense[1]).clone();
+        let dash = crate::Dash { pattern: vec![1.0; CountedBlend::MAX_POINTS], ..Default::default() };
+        dashed.appearance.stroke_mut().unwrap().dash = Some(dash);
+        for key in [pen, freeform, plate, dashed] {
             let keys = [dense[0].clone(), Arc::new(key)];
             assert!(CountedBlend::new(&keys, &turned_spec(2)).pairs.is_empty());
         }
@@ -10725,6 +10722,14 @@ mod tests {
             let (cost, drawn) = (step_costs(&keys, &spec)[0], 1 + drawn(&keys, picks));
             assert!(cost >= drawn && cost <= drawn + 6, "{cost} for {drawn}, started at {picks:?}");
         }
+        // Short top profiles with their points at the same places are counted as they are sampled.
+        let short = [false, true].map(|fills| {
+            let mut n = (*key(0, 0.0, fills)).clone();
+            n.appearance.stroke_mut().unwrap().profile = Some(zigzag_profile(60));
+            Arc::new(n)
+        });
+        assert_eq!(step_costs(&short, &turned_spec(2))[0], 1 + drawn(&short, (Some(0), Some(1))));
+        assert_eq!(step_costs(&short, &BlendSpec { starts: vec![], ..turned_spec(2) }), vec![1 + profile_tuple_weight(1024 + 60)]);
     }
 
     /// The profile of an open key against a closed one, which already runs out and back in the
