@@ -95,7 +95,7 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
-const MAX_HOOK_DEPTH: u32 = 16;
+pub const MAX_HOOK_DEPTH: u32 = 16;
 
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]

@@ -1765,6 +1765,21 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// `n` in an envelope, with or without Distort Pattern Fills.
+fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
+    Node::new(
+        NodeId(870),
+        NodeKind::Envelope {
+            content: vec![Arc::new(n)],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills, ..Default::default() },
+            fidelity: 50.0,
+            editing: false,
+        },
+    )
+}
+
 /// A writer finds each distorted Repeater that did not fit in the allowance in the live object it
 /// draws, also as a hidden key of a blend, and none in one that was baked.
 #[test]
@@ -1784,63 +1799,79 @@ fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
         assert_eq!(holds_distorted_repeater(&d, &n, shown), live, "{what}");
         assert!(holds_distorted_repeater(&d, &n, WrittenArt { hidden: true, ..shown }), "{what}, for a writer that writes hidden objects");
     }
-    // In a symbol's art, which an envelope draws as part of its own.
+    // Symbols, tiles and masks in a Grid Repeat stay in its copies, where the writer looks through
+    // them itself. An envelope bends them into its own art.
     let symbol = |name: &str, art| vectorcraft_doc::Symbol { name: name.into(), dynamic: false, art: Arc::new(art) };
     let shows = |name: &str| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
     let mut symbols = Document::new(0.0, 0.0);
     symbols.symbols.push(symbol("Copies", distorted_repeater(900)));
     symbols.symbols.push(symbol("Outer", shows("Copies")));
-    assert!(holds_distorted_repeater(&symbols, &grid(shows("Outer")), shown), "in a symbol that a symbol shows");
-    assert!(!holds_distorted_repeater(&symbols, &grid(shows("Missing")), shown), "a symbol the document doesn't hold");
-    // In a pattern's tile and an opacity mask's art, for a writer that writes them.
+    let found = |symbols: &Document, n: &Node| holds_distorted_repeater(symbols, n, shown);
+    assert!(!found(&symbols, &grid(shows("Outer"))), "in a symbol that the copies show");
+    assert!(found(&symbols, &envelope(shows("Outer"), false)), "in a symbol that a symbol shows, in an envelope");
+    assert!(found(&symbols, &grid(envelope(grid(shows("Outer")), false))), "in a symbol in a Grid Repeat in an envelope");
+    assert!(!found(&symbols, &envelope(shows("Missing"), false)), "a symbol the document doesn't hold");
+    // An envelope bends the art of symbols 16 deep in one another, and one around it those in what
+    // it leaves.
+    for link in 0..20 {
+        symbols.symbols.push(symbol(&format!("Link {link}"), shows(&if link < 19 { format!("Link {}", link + 1) } else { "Copies".into() })));
+    }
+    assert!(found(&symbols, &envelope(shows("Link 5"), false)), "in the 16th symbol of a chain");
+    assert!(!found(&symbols, &envelope(shows("Link 4"), false)), "in the 17th symbol of a chain");
+    assert!(found(&symbols, &envelope(envelope(shows("Link 4"), false), false)), "in the 17th symbol of a chain, in two envelopes");
+    // An envelope leaves the graphics in type out.
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Type", Default::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Copies"), Default::default()));
+    let text = Node::new(NodeId(855), NodeKind::Text(Box::new(text)));
+    for n in [grid(text.clone()), envelope(text, true)] {
+        assert!(!found(&symbols, &n), "in a graphic in type");
+    }
+    // In a pattern's tile and an opacity mask's art.
     symbols.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(distorted_repeater(900))]));
     let square = || Node::path(NodeId(860), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
-    assert!(!holds_distorted_repeater(&symbols, &grid(square()), shown), "a path shows neither");
+    assert!(!found(&symbols, &envelope(square(), true)), "a path shows neither");
     let mut tiled = square();
     tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
-    assert!(holds_distorted_repeater(&symbols, &grid(tiled.clone()), shown), "in a pattern's tile");
-    let flat = WrittenArt { patterns: false, ..shown };
-    assert!(!holds_distorted_repeater(&symbols, &grid(tiled.clone()), flat), "in a pattern written as one color");
+    assert!(!found(&symbols, &grid(tiled.clone())), "in a pattern's tile that the copies show");
     // An envelope with Distort Pattern Fills makes the tiles part of its art, also in a symbol that
     // is shown outside it too.
     symbols.symbols.push(symbol("Tiled", tiled.clone()));
-    let envelope = |n: Node, distort_pattern_fills| {
-        Node::new(
-            NodeId(870),
-            NodeKind::Envelope {
-                content: vec![Arc::new(n)],
-                kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
-                frame: Box::new(Affine::IDENTITY),
-                options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills, ..Default::default() },
-                fidelity: 50.0,
-                editing: false,
-            },
-        )
-    };
     for bends in [false, true] {
         let both = Node::group(NodeId(880), vec![Arc::new(shows("Tiled")), Arc::new(envelope(shows("Tiled"), bends))]);
-        assert_eq!(holds_distorted_repeater(&symbols, &both, flat), bends, "in a pattern in an envelope, tiles bend: {bends}");
+        assert_eq!(found(&symbols, &both), bends, "in a pattern in an envelope, tiles bend: {bends}");
+    }
+    // The color that a copy samples replaces its pattern, directly and in a symbol.
+    for (art, colored) in [(tiled.clone(), false), (tiled.clone(), true), (shows("Tiled"), false), (shows("Tiled"), true)] {
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(square()));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        if colored {
+            grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        }
+        let bent = envelope(Node::new(NodeId(875), NodeKind::Repeat(spec)), true);
+        assert_eq!(found(&symbols, &bent), !colored, "in a pattern of the copies of a Repeater, colored: {colored}");
     }
     // Each envelope bends the tiles of one more pattern inside a pattern.
     symbols.patterns.push(vectorcraft_doc::PatternDef::new("Outer tile", vec![Arc::new(tiled.clone())]));
     let mut nested = square();
     nested.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Outer tile"));
     let one = envelope(nested, true);
-    assert!(!holds_distorted_repeater(&symbols, &one, flat), "in a pattern in a pattern, in one envelope");
-    assert!(holds_distorted_repeater(&symbols, &envelope(one, true), flat), "in a pattern in a pattern, in two envelopes");
+    assert!(!found(&symbols, &one), "in a pattern in a pattern, in one envelope");
+    assert!(found(&symbols, &envelope(one, true)), "in a pattern in a pattern, in two envelopes");
     // A symbol that holds an envelope around itself ends the search.
     symbols.symbols.push(symbol("Loop", envelope(shows("Loop"), true)));
-    assert!(!holds_distorted_repeater(&symbols, &shows("Loop"), flat), "in a symbol that shows itself");
+    assert!(!found(&symbols, &envelope(shows("Loop"), true)), "in a symbol that shows itself");
     let AppearanceItem::Fill(fill) = &mut tiled.appearance.items[0] else { panic!("a fill") };
     fill.visible = false;
-    assert!(!holds_distorted_repeater(&symbols, &grid(tiled), shown), "in a pattern that a hidden fill paints with");
-    for disabled in [false, true] {
+    assert!(!found(&symbols, &envelope(tiled, true)), "in a pattern that a hidden fill paints with");
+    for (disabled, linked) in [(false, true), (true, true), (false, false)] {
         let mut masked = square();
-        let mask = vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(distorted_repeater(900), true) };
+        let mask = vectorcraft_doc::OpacityMask { disabled, linked, ..vectorcraft_doc::OpacityMask::new(distorted_repeater(900), true) };
         masked.extras_mut().mask = Some(Box::new(mask));
-        assert_eq!(holds_distorted_repeater(&symbols, &grid(masked.clone()), shown), !disabled, "in an opacity mask's art, disabled: {disabled}");
+        let what = format!("disabled: {disabled}, linked: {linked}");
+        assert!(!found(&symbols, &grid(masked.clone())), "in an opacity mask of the copies, {what}");
+        assert_eq!(found(&symbols, &envelope(masked.clone(), false)), linked && !disabled, "in an opacity mask that bends, {what}");
         let unmasked = WrittenArt { masks: false, ..shown };
-        assert!(!holds_distorted_repeater(&symbols, &grid(masked), unmasked), "in a mask that is left out, disabled: {disabled}");
+        assert!(!holds_distorted_repeater(&symbols, &envelope(masked, false), unmasked), "in a mask that is left out, {what}");
     }
     // In a file that a placed file shows: both are read already, each under its own key.
     let placed = |key: &str| vectorcraft_doc::PlacedDocument {
@@ -1859,10 +1890,15 @@ fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
         let read = (symbols.clone(), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
         vectorcraft_doc::placed_document::prime(p, Default::default(), read);
     };
-    read(&inner.within(&outer), shows("Outer"));
+    read(&inner.within(&outer), Node::group(NodeId(0), vec![Arc::new(grid(distorted_repeater(900)))]));
     read(&outer, Node::new(NodeId(830), NodeKind::PlacedDocument(Box::new(inner))));
     let outer = Node::new(NodeId(840), NodeKind::PlacedDocument(Box::new(outer)));
-    assert!(holds_distorted_repeater(&Document::new(0.0, 0.0), &outer, shown), "in a placed document of a placed document");
+    assert!(found(&Document::new(0.0, 0.0), &outer), "in a placed document of a placed document");
+    let shown_in_file = placed("repeater-symbol");
+    read(&shown_in_file, shows("Outer"));
+    let shown_in_file = Node::new(NodeId(845), NodeKind::PlacedDocument(Box::new(shown_in_file)));
+    assert!(!found(&Document::new(0.0, 0.0), &shown_in_file), "in a symbol that a placed document shows");
+    assert!(found(&Document::new(0.0, 0.0), &envelope(shown_in_file, false)), "in a symbol that a placed document shows, in an envelope");
     let d = doc_with(distorted_repeater(900));
     let left = |out: Document| holds_distorted_repeater(&out, &out.layers[0], shown);
     assert!(!left(bake_document(&d).unwrap()), "the Repeater is baked");
@@ -1871,7 +1907,8 @@ fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
 }
 
 /// A distorted Repeater counts only in art that the writer draws: not in objects at 0% opacity that
-/// it leaves out, in a paint that a symbol instance replaces, or in the paint of a boundary.
+/// it leaves out, or, in an envelope that bends tiles, in a paint that a symbol instance replaces or in
+/// the paint of a boundary.
 #[test]
 fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
     let shown = WrittenArt::default();
@@ -1899,10 +1936,10 @@ fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
     for (name, fill, live) in [("Tiled", black, false), ("Plain", tile(), true)] {
         let plain = Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
         let mut own = plain.clone();
-        own.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(fill), ..Default::default() }];
-        assert_eq!(holds_distorted_repeater(&d, &own, shown), live, "in the pattern of an instance of {name}");
+        own.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(fill), ..Default::default() }];
+        assert_eq!(holds_distorted_repeater(&d, &envelope(own.clone(), true), shown), live, "in the pattern of an instance of {name}");
         let both = Node::group(NodeId(880), vec![Arc::new(plain), Arc::new(own)]);
-        assert!(holds_distorted_repeater(&d, &both, shown), "in the pattern of one of two instances of {name}");
+        assert!(holds_distorted_repeater(&d, &envelope(both, true), shown), "in the pattern of one of two instances of {name}");
     }
     // A Repeater's boundary is not painted. Only a clipped Repeater keeps the boundary's mask.
     let mut masked = square();
@@ -1912,7 +1949,7 @@ fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
             let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square())], Arc::new(boundary.clone()));
             let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
             grid.clipped = clipped;
-            Node::new(NodeId(895), NodeKind::Repeat(spec))
+            envelope(Node::new(NodeId(895), NodeKind::Repeat(spec)), true)
         };
         assert!(!holds_distorted_repeater(&d, &bounded(&tiled), shown), "in a boundary's pattern, clipped: {clipped}");
         assert_eq!(holds_distorted_repeater(&d, &bounded(&masked), shown), clipped, "in a boundary's mask, clipped: {clipped}");

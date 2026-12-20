@@ -11,6 +11,7 @@
 //! **Repeats.** A [`RepeatSpec`] holds source art and a radial / grid / mirror arrangement; the
 //! instances are the source under [`repeat_transforms`] (evaluated on demand like blends).
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1616,6 +1617,25 @@ impl RepeatSpec {
             RepeatKind::Repeater(_) => &self.source[..self.source.len().saturating_sub(1)],
             _ => &self.source,
         }
+    }
+
+    /// Whether every copy takes one color, sampled from the Repeater's backdrop, in place of each
+    /// visible paint.
+    fn samples_colors(&self) -> bool {
+        use crate::repeater::BackdropMode;
+        matches!(&self.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
+            || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
+    }
+
+    /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
+    /// that a copy samples.
+    pub fn repeated_as_painted(&self) -> Cow<'_, [Arc<Node>]> {
+        let mut art = Cow::Borrowed(self.repeated());
+        if self.samples_colors() {
+            let black = Paint::solid(Color::BLACK);
+            art.to_mut().iter_mut().for_each(|n| color_repeat_copy(Arc::make_mut(n), &black));
+        }
+        art
     }
 
     /// The source selected by a placement, or the complete source when it carries no selection.
