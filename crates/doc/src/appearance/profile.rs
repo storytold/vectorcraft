@@ -214,18 +214,6 @@ impl WidthProfile {
             (points[i].1, points[i].2) = (l, r);
         }
     }
-    /// [`Self::snap_seam`] when the seam pair already matches and is as near the loop's widths on
-    /// both sides as a file that rounds places and widths to `step` leaves it. Allow `step` plus
-    /// the loop's width change over two steps at the start. Cap the change allowance on each
-    /// side at 1% of the largest of 1, the seam width, and the loop width.
-    pub fn settle_seam(points: &mut [(f64, f64, f64)], step: f64) {
-        let (Some((l, r)), Some(ends)) = (Self::matched_seam(points), seam_of(points).filter(|(a, b)| a + 1 < *b)) else { return };
-        let [(x, y), before, after] = [0.0, 1.0 - step, step].map(|t| loop_at(points, ends, t));
-        let near = |seam: f64, width: f64, change: f64| (seam - width).abs() <= step + change.abs().min(0.01 * seam.max(width).max(1.0));
-        if near(l, x, before.0 - after.0) && near(r, y, before.1 - after.1) {
-            Self::snap_seam(points);
-        }
-    }
     /// How far inside the start of a closed path a width point at the start itself sits on a
     /// profile with a smooth seam ([`Self::off_seam`]).
     pub const SEAM_INSET: f64 = 1e-4;
@@ -288,12 +276,7 @@ impl WidthProfile {
             let mut points = vec![(0.0, 1.0, 1.0)];
             points.extend(after.chain(before));
             points.push((1.0, 1.0, 1.0));
-            // A point that lands on the new start moves just inside it, short of the next one.
-            let next = points.iter().map(|q| q.0).find(|t| *t > NEAR).unwrap_or(1.0);
-            let inset = if next / 2.0 > NEAR { Self::SEAM_INSET.min(next / 2.0) } else { next };
-            for q in points.iter_mut().skip(1).take_while(|q| q.0 <= NEAR) {
-                q.0 = inset;
-            }
+            clear_start(&mut points);
             Self::snap_seam(&mut points);
             return Self { points };
         }
@@ -536,6 +519,25 @@ fn seam_of(p: &[(f64, f64, f64)]) -> Option<(usize, usize)> {
 
 /// How close two width points' positions are to make a step ([`WidthProfile::around`]).
 const STEP: f64 = 1e-7;
+
+/// Move the points after the first one that lie within [`NEAR`] of the start just inside it, half
+/// way to the next point or [`WidthProfile::SEAM_INSET`] if that is nearer. Points keep their
+/// order. Two points of a step stay one, and points farther apart than a step stay so, which may
+/// move the points after them on a little.
+fn clear_start(points: &mut [(f64, f64, f64)]) {
+    let Some((_, rest)) = points.split_first_mut() else { return };
+    let Some(first) = rest.first().map(|q| q.0).filter(|t| *t <= NEAR) else { return };
+    let next = rest.iter().map(|q| q.0).find(|t| *t > NEAR).unwrap_or(1.0);
+    // Never as near the start as `NEAR`, where the point would share the seam pair's place.
+    let inset = WidthProfile::SEAM_INSET.min(next / 2.0).max(1.5 * NEAR);
+    let (mut from, mut to) = (first, inset);
+    for q in rest {
+        let gap = q.0 - from;
+        from = q.0;
+        to = q.0.max(to + gap.min(2.0 * STEP));
+        q.0 = to;
+    }
+}
 
 /// [`WidthProfile::at_points`] at `t` on the span of `p` from point `j` to point `j + 1`.
 fn span_at(p: &[(f64, f64, f64)], j: usize, t: f64) -> (f64, f64) {
