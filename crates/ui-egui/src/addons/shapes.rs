@@ -638,7 +638,7 @@ mod cancel_tests {
     }
 
     /// A rectangle that keeps relative radii shows and passes on its radius as a document length:
-    /// unlinking the corners leaves it as it was drawn and gives the next shape the same length.
+    /// unlinking the corners leaves it as it was drawn.
     #[test]
     fn a_relative_radius_shows_as_a_length_and_unlinking_keeps_it() {
         let mut app = application();

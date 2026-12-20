@@ -189,8 +189,9 @@ impl CustomShape {
         }
     }
 
-    /// The largest radius each corner of a rectangle takes, in the document, and the document
-    /// length of a stored absolute radius of 1 (a sheared rectangle's mean scale).
+    /// The largest radius each corner of a rectangle takes whatever the others' radii are
+    /// (`Corner::max_radius`), in the document, and the document length of a stored absolute
+    /// radius of 1 (the transform's mean scale).
     fn corner_room(&self) -> Option<([f64; 4], f64)> {
         let CustomShape::Rectangle { w, h, xf, .. } = self else { return None };
         // A unit radius folds to the scale that moves into the size.
@@ -215,10 +216,11 @@ impl CustomShape {
     }
 
     /// Set a rectangle's corner radii ([tl, tr, br, bl]) from document lengths, each brought
-    /// between 0 and the largest its corner takes: half the shorter side at a right angle. They
-    /// stay fractions of that largest radius where the rectangle stores them so. A radius that
-    /// differs from the stored one by rounding alone keeps it. An uneven scale in the transform
-    /// moves into the size, so the corners are circular. Other shapes stay as they are.
+    /// between 0 and the largest that leaves its neighbors as much room: half the shorter side at
+    /// a right angle. They stay fractions of that radius where the rectangle stores them so. A
+    /// corner given the length it has keeps its stored radius, also one drawn larger beside square
+    /// corners. A scale in the transform moves into the size, so the corners are circular. Other
+    /// shapes stay as they are.
     pub fn set_corner_lengths(&mut self, lengths: [f64; 4]) {
         if let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, .. } = self {
             let mut live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
@@ -228,18 +230,19 @@ impl CustomShape {
                 (*w, *h, *radii, *xf) = (w2, h2, radii2, xf2);
             }
         }
-        let Some((room, scale)) = self.corner_room() else { return };
+        let (Some((room, scale)), Some(now)) = (self.corner_room(), self.corner_lengths()) else { return };
         let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return };
-        for ((slot, length), room) in radii.iter_mut().zip(lengths).zip(room) {
+        for (((slot, length), now), room) in radii.iter_mut().zip(lengths).zip(now).zip(room) {
+            // A rounding difference is no change.
+            if (length - now).abs() <= 1e-12 * length.abs() {
+                continue;
+            }
             let length = length.max(0.0).min(room);
-            let stored = match *radii_relative {
+            *slot = match *radii_relative {
                 true if room > 1e-12 => length / room,
                 true => 0.0,
                 false => length / scale,
             };
-            if (stored - *slot).abs() > 1e-12 * stored.abs() {
-                *slot = stored;
-            }
         }
     }
 
@@ -959,6 +962,31 @@ mod tests {
             assert_eq!(scaled.corner_lengths(), Some([12.0; 4]), "relative {relative}");
             assert_eq!(scaled.to_path(), even.to_path(), "relative {relative}");
         }
+    }
+
+    /// A rectangle with no height has no corners to round, and other shapes have no corner lengths.
+    #[test]
+    fn corner_lengths_need_a_rectangle_with_corners() {
+        let flat = |relative: bool| CustomShape::Rectangle {
+            w: 50.0,
+            h: 0.0,
+            radii: [0.0; 4],
+            kinds: Default::default(),
+            radii_relative: relative,
+            xf: Affine::IDENTITY,
+            pie: (0.0, 360.0),
+            arc_mode: EllipseMode::Whole,
+        };
+        for relative in [false, true] {
+            let mut shape = flat(relative);
+            shape.set_corner_lengths([5.0; 4]);
+            assert_eq!(shape, flat(relative));
+        }
+        let mut polygon = read_back(None, 5);
+        let before = polygon.clone();
+        assert_eq!(polygon.corner_lengths(), None);
+        polygon.set_corner_lengths([5.0; 4]);
+        assert_eq!(polygon, before);
     }
 
     fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {

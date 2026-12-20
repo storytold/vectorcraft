@@ -477,8 +477,10 @@ fn rect_storing(s: &mut Session, xf: Affine, radii: [f64; 4], relative: bool) ->
 }
 
 fn assert_same_path(a: &PathData, b: &PathData, what: &str) {
-    assert_eq!(a.anchor_count(), b.anchor_count(), "{what}");
+    let layout = |p: &PathData| p.subpaths.iter().map(|sp| (sp.closed, sp.anchors.len())).collect::<Vec<_>>();
+    assert_eq!(layout(a), layout(b), "{what}");
     for ((_, _, a), (_, _, b)) in a.anchors().zip(b.anchors()) {
+        assert_eq!(a.kind, b.kind, "{what}");
         let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(a, b)| a.distance(b));
         assert!(off.iter().all(|d| *d < 1e-6), "{what}: {a:?} vs {b:?}");
     }
@@ -486,13 +488,16 @@ fn assert_same_path(a: &PathData, b: &PathData, what: &str) {
 
 const SHEARED: Affine = Affine::new([2.0, 0.0, 1.0, 1.0, 10.0, 20.0]);
 
-/// `configure` takes document lengths however a rectangle stores its radii: relative, sheared or
-/// both, it draws the corners `object.setLiveShape` draws for the same radius, and a repeated call
-/// changes nothing.
+/// An uneven scale, as older files keep it in a rectangle's transform.
+const SCALED: Affine = Affine::new([4.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+
+/// `configure` takes document lengths however a rectangle stores its radii: relative, sheared,
+/// unevenly scaled or several of these, it draws the corners `object.setLiveShape` draws for the
+/// same radius, and a repeated call changes nothing.
 #[test]
 fn configure_takes_document_radii_on_relative_and_sheared_rectangles() {
     let c = "addon.shapes.configure";
-    for (xf, relative) in [(Affine::translate((10.0, 20.0)), true), (SHEARED, false), (SHEARED, true)] {
+    for (xf, relative) in [(Affine::translate((10.0, 20.0)), true), (SHEARED, false), (SHEARED, true), (SCALED, false), (SCALED, true)] {
         // The second radius is larger than any corner takes.
         for radius in [7.0, 1000.0] {
             let what = format!("{xf:?} relative {relative} radius {radius}");
@@ -513,11 +518,35 @@ fn configure_takes_document_radii_on_relative_and_sheared_rectangles() {
     }
 }
 
+/// A rectangle from an older file is drawn again with circular corners at the radius it has, once.
+#[test]
+fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_file() {
+    let local = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, 100.0, 60.0), [10.0; 4], Default::default());
+    for (xf, scale) in [(SCALED, 2.0), (SHEARED, 2f64.sqrt())] {
+        let mut s = new_session();
+        let id = rect_storing(&mut s, xf, [10.0; 4], false);
+        {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+            *path = local.transformed(xf);
+        }
+        let twin = rect_with(&mut s, xf, false);
+        s.execute("object.setLiveShape", &json!({"ids": [twin.0], "radius": 10.0 * scale})).unwrap();
+        let same = json!({"ids": [id.0], "radius": 10.0 * scale});
+        assert_eq!(s.execute("addon.shapes.configure", &same).unwrap()["updated"], 1, "{xf:?}");
+        assert_same_path(&path_of(&s, id), &path_of(&s, twin), &format!("{xf:?}"));
+        assert_eq!(s.execute("addon.shapes.configure", &same).unwrap()["updated"], 0, "{xf:?}");
+    }
+}
+
 /// Giving a rectangle the lengths it already has records no undo step, also where the stored radii
-/// come back from a length with a rounding difference.
+/// come back from a length with a rounding difference and where one corner is rounder than half
+/// the shorter side.
 #[test]
 fn configuring_the_lengths_a_rectangle_has_changes_nothing() {
-    for (xf, radii, relative) in [(Affine::IDENTITY, [0.03, 0.06, 0.12, 0.24], true), (SHEARED, [3.3, 3.5, 3.9, 5.7], false)] {
+    for (xf, radii, relative) in
+        [(Affine::IDENTITY, [0.03, 0.06, 0.12, 0.24], true), (SHEARED, [3.3, 3.5, 3.9, 5.7], false), (Affine::IDENTITY, [50.0, 0.0, 0.0, 0.0], false)]
+    {
         let mut s = new_session();
         let id = rect_storing(&mut s, xf, radii, relative);
         let lengths = shape_of(&s, id).corner_lengths().unwrap();
@@ -528,21 +557,23 @@ fn configuring_the_lengths_a_rectangle_has_changes_nothing() {
     }
 }
 
-/// Each of `radii` goes to its own corner, and an arc cut keeps the document lengths.
+/// Each of `radii` goes to its own corner, over a `radius` given beside them, also as the rectangle
+/// is cut to an arc: it draws what a rectangle created with those radii draws.
 #[test]
 fn configure_sets_each_relative_corner_to_its_own_length() {
-    let c = "addon.shapes.configure";
-    let radii = json!([3.0, 6.0, 12.0, 24.0]);
-    for arc in [json!({}), json!({"arcMode": "pie", "startAngle": 0.0, "endAngle": 270.0})] {
+    for arc in [json!({}), json!({"arcMode": "pie", "startAngle": 20.0, "endAngle": 250.0})] {
         let mut s = new_session();
-        let plain = rect_with(&mut s, Affine::IDENTITY, false);
         let relative = rect_with(&mut s, Affine::IDENTITY, true);
-        for id in [plain, relative] {
-            let mut p = arc.clone();
-            p["ids"] = json!([id.0]);
-            p["radii"] = radii.clone();
-            s.execute(c, &p).unwrap();
+        let mut p = arc.clone();
+        p["radii"] = json!([3.0, 6.0, 12.0, 24.0]);
+        p["radius"] = json!(1.0);
+        let mut create = p.clone();
+        p["ids"] = json!([relative.0]);
+        s.execute("addon.shapes.configure", &p).unwrap();
+        for (k, v) in [("x", 0.0), ("y", 0.0), ("width", 100.0), ("height", 60.0)] {
+            create[k] = json!(v);
         }
+        let plain = id_of(&mut s, "addon.shapes.rectangle", create);
         assert_same_path(&path_of(&s, relative), &path_of(&s, plain), &arc.to_string());
     }
 }
