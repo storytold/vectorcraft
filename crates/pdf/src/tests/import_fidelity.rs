@@ -1549,7 +1549,7 @@ fn a_stroke_under_a_stretched_transform_stays_a_stroke() {
 fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
     let d = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
     let objs = objects(&d);
-    let stroke = objs.iter().find(|n| fill_color(n) == Some(Color::BLACK)).expect("visible stroke artwork");
+    let stroke = objs.iter().find(|n| n.appearance.fill().is_some() && n.appearance.stroke().is_none()).expect("visible stroke artwork");
     let path = stroke.path_data().expect("a painted path").to_bezpath();
     assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0)));
     assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(3.0, 50.0)));
@@ -1557,6 +1557,24 @@ fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
     // The usual representation remains an editable stroke when its original outline misses the page.
     let far = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -10 20 m -10 80 l S Q", "", &[]));
     assert!(objects(&far).iter().all(|n| n.appearance.fill().is_none()));
+}
+/// A stretched text glyph uses the PDF text matrix to place its outline and the CTM to stretch
+/// its character stroke. Keep the strip of the original stroke that reaches the page.
+#[test]
+fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
+    let mut d = Document::new(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { size: 12.0, stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "I", style))));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let bounds = d.symbol_boxes().art_bounds("Type").unwrap();
+    let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * bounds.x1 - 6.0, 50.0 - 6.0 * bounds.center().y]);
+    add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf }));
+    let imported = roundtrip(&d);
+    assert!(objects(&imported).iter().any(|n| {
+        n.appearance.fill().is_some()
+            && n.appearance.stroke().is_none()
+            && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+    }), "the visible character stroke is retained as painted art");
 }
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {

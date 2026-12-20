@@ -1,7 +1,7 @@
 use crate::import_scan::ImageScope;
 use craft_image_codecs::ChannelLayout;
 
-use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
+use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, TEXT_OUTLINES, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
     samples_png, stroke_layer, stroke_outline,
@@ -10,6 +10,28 @@ use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
     ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, mesh_shading, tag_key,
 };
+
+/// Does an ordinary PDF stroke stretch differently along its axes? Hairlines have device width.
+fn nonuniform_stroke(transform: Affine, props: &craft::pdf::interpret::StrokeProps) -> bool {
+    let [a, b, c, d, ..] = transform.as_coeffs();
+    props.line_width > 0.0 && a.hypot(c).max(b.hypot(d)) > mean_scale(transform) * (1.0 + 1e-9)
+}
+
+/// Keep the original painted outline when a nonuniform stroke is the only artwork of its path
+/// that reaches the page. The path is in the stroke's own coordinate space, before the CTM.
+fn off_page_stroke_outline(
+    page: craft_geom::Rect,
+    path: &BezPath,
+    transform: Affine,
+    props: &craft::pdf::interpret::StrokeProps,
+) -> Option<BezPath> {
+    let off_page = |b: craft_geom::Rect| b.x1 < page.x0 || b.x0 > page.x1 || b.y1 < page.y0 || b.y0 > page.y1;
+    if page.area() <= 0.0 || !off_page(transform.transform_rect_bbox(path.bounding_box())) {
+        return None;
+    }
+    let outline = stroke_outline(path, transform, props)?;
+    (!off_page(outline.bounding_box())).then_some(outline)
+}
 
 impl Builder<'_> {
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
@@ -120,20 +142,10 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.push_node(n);
             }
             PathDrawMode::Stroke(props) => {
-                // Normally keep a nonuniformly transformed stroke editable at its average
-                // width. If the path is entirely outside the page, that approximation can
-                // erase a visible strip of the original stroke. Keep the actual painted area
-                // in that case. Hairlines have a fixed device width and remain strokes.
-                let off_page = |b: craft_geom::Rect| b.x1 < self.page.x0 || b.x0 > self.page.x1 || b.y1 < self.page.y0 || b.y0 > self.page.y1;
-                let scale = mean_scale(transform);
-                let [a, b, c, d, ..] = transform.as_coeffs();
+                // Preserve a visible strip even if the average-width editable stroke would miss it.
                 if band.is_none()
-                    && props.line_width > 0.0
-                    && self.page.area() > 0.0
-                    && a.hypot(c).max(b.hypot(d)) > scale * (1.0 + 1e-9)
-                    && off_page(bp.bounding_box())
-                    && let Some(outline) = stroke_outline(path, transform, props)
-                    && !off_page(outline.bounding_box())
+                    && nonuniform_stroke(transform, props)
+                    && let Some(outline) = off_page_stroke_outline(self.page, path, transform, props)
                 {
                     self.last_fill = None;
                     let mut fill = FillLayer::new(paint);
@@ -146,7 +158,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.push_node(art);
                     return;
                 }
-                let mut st = stroke_layer(paint, opacity, props, scale);
+                let mut st = stroke_layer(paint, opacity, props, mean_scale(transform));
                 st.overprint = overprint;
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
                 // of the same outline) becomes one object: a path with a fill and a live stroke.
@@ -235,6 +247,30 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.flush_type3();
                 let scale = mean_scale(transform);
                 let overprint = self.glyph_overprint(stroke.is_some());
+                if let Some(props) = &stroke
+                    && nonuniform_stroke(transform, props)
+                {
+                    // A text matrix places the glyph in the stroke's own space; the CTM then
+                    // stretches the glyph and the stroke together, exactly as a painted path.
+                    let mut local = o.outline();
+                    local.apply_affine(glyph_transform);
+                    if let Some(outline) = off_page_stroke_outline(self.page, &local, transform, props) {
+                        self.flush_glyphs();
+                        self.flush_text();
+                        let (paint, opacity) = self.paint(paint, true, self.walked(true));
+                        let mut fill = FillLayer::new(paint);
+                        (fill.opacity, fill.overprint) = (opacity, overprint);
+                        let mut art = Node::path(
+                            self.id(),
+                            PathData::from_bezpath(&outline),
+                            Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() },
+                        );
+                        art.name = Some(TEXT_OUTLINES.into());
+                        self.push_node(art);
+                        self.warn(OUTLINED_TEXT_NOTE);
+                        return;
+                    }
+                }
                 if self.type_glyph(o, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
