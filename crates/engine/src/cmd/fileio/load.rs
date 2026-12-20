@@ -885,10 +885,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|e| (e.intact, Some(e.data)))
                 .or_else(|| fallback_to_pages.then_some((true, None)))
                 .map(|(intact, data)| (intact, move || data));
-            let imported = || match &opened {
-                Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
-                Err(e) => Err(err(e)),
+            let imported_placeholder = std::cell::Cell::new(None);
+            let imported = || {
+                let result = match &opened {
+                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
+                    Err(e) => Err(err(e)),
+                };
+                imported_placeholder.set(Some(result.as_ref().is_err_and(is_placeholder)));
+                result
             };
+            // The widths the PDF part gives the characters of its fonts, which tell installed
+            // copies of a font apart: read once, when the editing copy is.
+            let page_widths = std::cell::OnceCell::new();
+            let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
             let mut read = restore_or_import(editing, || {
                 // If native restoration failed, its companion editing copy describes the
                 // same saved artwork. Use the PDF page content for this fallback.
@@ -899,10 +908,6 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 } else {
                     (opts, recovery_opts)
                 };
-                // The widths the PDF part gives the characters of its fonts, which tell installed
-                // copies of a font apart: read once, when the editing copy is.
-                let page_widths = std::cell::OnceCell::new();
-                let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
                 // Read the layers alone when the editing copy supplies all the art. Import the
                 // PDF part if its resources name an embedded font the type needs. If the layers
                 // alone are incomplete, keep what was read for reading them with the PDF part.
@@ -1010,6 +1015,21 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }),
                 }
             })?;
+            // The type read from the editing copy names its own fonts, which can differ from those the
+            // PDF part's import noted.
+            if editing_data {
+                read.0.limit_depth_noting(&mut read.1);
+                read.1.retain(|w| !vectorcraft_text::UnavailableFonts::is_note(w));
+                read.1.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&read.0).notes());
+                // A placeholder page's fonts aren't the art's. A page that states where its art is isn't
+                // one; for other pages, reuse the import's answer or import when there is a note to give.
+                let placeholder = || {
+                    !opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::states_art)
+                        && imported_placeholder.get().unwrap_or_else(|| imported().is_err_and(|e| is_placeholder(&e)))
+                };
+                read.1.extend(vectorcraft_eps::page_widths_note(&read.0, &widths()).filter(|_| !placeholder()));
+                vectorcraft_doc::cancel::check()?;
+            }
             // The File Info of a file read from its pages or its editing copy.
             if !read.2 {
                 file_info = opened.as_ref().ok().map(|o| o.file_info());

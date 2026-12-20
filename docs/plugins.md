@@ -38,7 +38,7 @@ in `crates/engine/src/cmd/plugin.rs`).
 | `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
-| `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` goes only to a panel that asks for it) and runs the commands it returns. → `{plugin, panel, results}` |
+| `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
 | `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop) or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.inspect` | as `plugin.install`: `{"path"}` or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
@@ -374,6 +374,15 @@ own.
   were selected (not edits to them). It is sent while the panel shows, once a drag or typing ends, and at most every
   quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
   again.
+- **Document.** A panel that explicitly asks for `"panelEvents": ["document"]` is sent `{"type": "document"}`
+  when the active document's settled persistent content changes, another document becomes active, or there is
+  no longer an active document. Content follows `DocState::same_content`: ordinary artwork, resource and
+  document settings edits count, including Undo and Redo when they change content. Transient selection,
+  view and active-layer state and save timestamps do not count. The event follows the same interaction and
+  text-edit deferral as selection events, and both share the quarter-second refresh budget. A panel subscribed
+  to both can receive both events. Manual events receive the current input as usual. Automatic answers with
+  commands are refused before their state or commands are applied. No additional document input is granted.
+  Older hosts refuse installation of a manifest naming an unknown event, including this new name.
 
 The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, scrolling when they are taller than
 the panel, with the app's own controls:
@@ -958,6 +967,7 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 | `document.opened` | A file opened as a document (File › Open, Open Recent, New from Template). A new blank document is not one. | `{"type", "document"}` |
 | `document.saved` | Save or Save As wrote the document's own file. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
+| `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
 
 `document` is a number that names the open document for the rest of the session. No event carries a path, a file name
 or the document's contents.
@@ -969,7 +979,7 @@ or the document's contents.
   events, also none that were waiting for the next delivery when it was installed. A change made to a document opened
   or created since the last delivery is an event at the next one, after that document's `document.opened`.
 - The selection changes of one document between two deliveries are one `selection.changed` with the state they ended
-  with, and its layer changes are one `layer.changed`; each document's events are separate. The desktop app delivers
+  with, its content changes are one `document.changed`, and its layer changes are one `layer.changed`; each document's events are separate. Content changes waiting for delivery are dropped if their document closes. The desktop app delivers
   in each frame, after the work that finished in the background and again at the end of the frame, after the canvas,
   panels, dialogs and window keys have run, so a burst of selection changes in one frame is one `selection.changed` and an idle window does
   not hold an event back. Requests through the control channel, and through MCP in remote mode, run in the desktop app
@@ -1087,10 +1097,10 @@ or the document's contents.
   no empty part between dots. A malformed list is refused when the module is installed, and the error names the id.
 - `events` (any kind at `api` 2, and only with the `events` permission, which needs it): the
   [events](#events-api-level-2) the plug-in reacts to, any of `"selection.changed"`, `"document.opened"`,
-  `"document.saved"` and `"layer.changed"`, each at most once. The module then exports `vc_event`. An unknown or
+  `"document.saved"`, `"layer.changed"` and `"document.changed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
-  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault.
-- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection"]`
+  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts refuse the new `document.changed` name as unknown; the API level is unchanged.
+- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document"]`
   ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
@@ -1651,7 +1661,8 @@ error names the kind. An importer that lists no kinds is read as before, and the
 - An output whose `objects` is empty opens as a blank document when it has `layers` or `artboards`.
 - To place (`_context.mode` `"place"`), the objects of the visible layers are placed in one group with their type and
   images, the objects of hidden layers are left out, and `artboards` are left out. Without layers, all objects are
-  placed. Transformed art beyond ±4,000,000 pt on either axis is rejected before the edit, including template placement.
+  placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
+  canvas, ±1,000,000,000 pt on an infinite canvas) is rejected before the edit, including template placement.
 - Imported paths require `path` geometry and cannot include an `id`, at every plug-in API level.
 
 #### Opacity, blending and effects on pieces

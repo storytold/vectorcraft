@@ -25,7 +25,7 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
-    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef,
+    SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
@@ -93,6 +93,9 @@ fn paint_refs(p: &Paint, f: Visit) {
 }
 
 fn appearance_refs(a: &Appearance, f: Visit) {
+    for key in a.material_texture_keys() {
+        f(Ref::Name(Res::Image, key));
+    }
     // The graphics mapped onto the faces of its 3D effects name symbols.
     for s in vectorcraft_render::effects::appearance_graphic_symbols(a) {
         f(Ref::Name(Res::Symbol, &s));
@@ -767,6 +770,7 @@ impl Relink {
         });
     }
     fn appearance(&self, a: &mut Appearance) {
+        a.map_material_texture_keys(|key| self.name(Res::Image, key));
         if !self.filters.is_empty() {
             let items = a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
             for e in a.effects.iter_mut().chain(items) {
@@ -934,45 +938,67 @@ fn kinsoku_chars(s: &KinsokuSet) -> (&[char], &[char], &[char], &[String]) {
 }
 
 /// Is `ours` (a document definition's art) the art of `theirs` (a pasted one's) once that is
-/// relinked by `r`? Graphic style links don't count: they are relinked last.
+/// relinked by `r`, whatever ids the objects of each have ([`same_but_ids`])? Graphic style links
+/// don't count: they are relinked last.
 fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
-    let unlinked = Relink::default();
-    let relinked = |r: &Relink, n: &Node| {
-        let mut n = n.clone();
-        r.node(&mut n);
-        n
+    let relinked = |r: &Relink, art: &[Arc<Node>]| -> Vec<Arc<Node>> {
+        art.iter()
+            .map(|n| {
+                let mut n = (**n).clone();
+                r.node(&mut n);
+                Arc::new(n)
+            })
+            .collect()
     };
-    ours.len() == theirs.len() && ours.iter().zip(theirs).all(|(a, b)| relinked(&unlinked, a) == relinked(r, b))
+    ours.len() == theirs.len() && same_but_ids(&relinked(&Relink::default(), ours), &relinked(r, theirs))
 }
 
-/// `n` with the ids of its objects, those of opacity-mask art included, all 0: art drawn again
-/// compares equal to art drawn the same way, whatever ids each drawing gave it.
-fn without_ids(n: &Node) -> Node {
-    let mut n = n.clone();
-    n.resolve_blend_matches();
-    n.id = vectorcraft_doc::NodeId(0);
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        mask.art = Arc::new(without_ids(&mask.art));
+/// Is `ours` (a document symbol's art) the art a paste gives symbol art `theirs`: `redrawn`
+/// ([`Clipboard::redrawn_art`]) when the paste draws its graphs again, else `theirs` relinked by `r`
+/// ([`same_art`])?
+fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Node>) -> bool {
+    match redrawn {
+        Some(art) => comparable_unstyled(ours) == *art,
+        None => same_art(r, std::slice::from_ref(ours), std::slice::from_ref(theirs)),
     }
-    n.remap_blend_child_ids(|n| {
-        if let Some(children) = n.children_mut() {
-            for c in children.iter_mut() {
-                *c = Arc::new(without_ids(c));
-            }
-        }
-    });
-    n
+}
+
+/// [`comparable_art`] of `art` without its graphic style links, which are relinked last.
+fn comparable_unstyled(art: &Node) -> Node {
+    let mut n = art.clone();
+    Relink::default().links(&mut n);
+    comparable_art(&n)
+}
+
+/// Are `a` and `b` the same art, whatever ids the objects of each have ([`comparable_art`])? A
+/// document gives the art of its definitions new ids when it is opened with ids its other objects
+/// hold, and when art is copied into it or drawn again.
+pub(in crate::cmd) fn same_but_ids(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    let comparable = |art: &[Arc<Node>]| comparable_art(&Node::group(vectorcraft_doc::NodeId(0), art.to_vec()));
+    a == b || (a.len() == b.len() && comparable(a) == comparable(b))
+}
+
+/// Do graph designs `a` and `b` draw a column with the same art ([`same_but_ids`])?
+fn same_design(a: &GraphDesign, b: &GraphDesign) -> bool {
+    Arc::ptr_eq(&a.art, &b.art) || same_but_ids(std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
 }
 
 /// Is `ours` (a document brush) brush `theirs` (a pasted one) once the art of that is relinked by
-/// `r`? Graphic style links don't count, as in [`same_art`].
+/// `r`, whatever ids the objects of each have? Graphic style links don't count, as in
+/// [`same_art`].
 fn same_brush(r: &Relink, ours: &Brush, theirs: &Brush) -> bool {
     let relinked = |r: &Relink, b: &Brush| {
         let mut b = b.clone();
         b.art_mut().into_iter().for_each(|a| r.node(a));
         b
     };
-    relinked(&Relink::default(), ours) == relinked(r, theirs)
+    let comparable = |b: &Brush| {
+        let mut b = b.clone();
+        b.art_mut().into_iter().for_each(|a| *a = comparable_art(a));
+        b
+    };
+    let (ours, theirs) = (relinked(&Relink::default(), ours), relinked(r, theirs));
+    ours == theirs || comparable(&ours) == comparable(&theirs)
 }
 
 /// A symbol's Symbol Options, which its document keeps by symbol name: copied with the symbol and
@@ -1032,8 +1058,8 @@ impl<'c> Def<'c> {
         }
     }
 
-    /// Call `f` with each resource it refers to by name.
-    fn each_use(&self, f: &mut dyn FnMut(Res, &str)) {
+    /// Call `f` with each named resource it uses, including those its graphs draw with.
+    fn each_use(&self, resources: &Defs<'_>, f: &mut dyn FnMut(Res, &str)) {
         let mut g = |r: Ref<'_>| {
             if let Ref::Name(res, n) = r {
                 f(res, n);
@@ -1045,11 +1071,21 @@ impl<'c> Def<'c> {
             Def::Pattern(p) => p.art.iter().for_each(|a| node_refs(a, &mut g)),
             Def::Brush(b) => b.art().into_iter().for_each(|a| node_refs(a, &mut g)),
         }
+        if let Def::Symbol(s, _) = self {
+            let names: Vec<String> = crate::cmd::graph::drawn_designs(&s.art).into_iter().collect();
+            if !names.is_empty() {
+                for (res, names) in designs_used(resources, &names).names {
+                    for name in names {
+                        f(res, &name);
+                    }
+                }
+            }
+        }
     }
 
-    /// Is it the definition `d` has under `name`, once relinked by `r`? (`brushes`: the brush
-    /// library of `d`.)
-    fn same_in(&self, d: &Document, brushes: &Brushes<'_>, name: &str, r: &Relink) -> bool {
+    /// Is it the definition `d` has under `name` after relinking and redrawing its graphs?
+    fn same_in(&self, d: &Document, brushes: &Brushes<'_>, name: &str, clipboard: &Clipboard, out: &Imported) -> bool {
+        let r = &out.relink;
         match self {
             Def::Style(res, s) => {
                 let theirs = if *res == Res::CharStyle { &d.char_styles } else { &d.para_styles };
@@ -1060,7 +1096,7 @@ impl<'c> Def<'c> {
             Def::Symbol(s, options) => d.symbols.iter().any(|x| {
                 x.name == name
                     && options.is_none_or(|o| SymbolOptions::of(d, name) == *o)
-                    && same_art(r, std::slice::from_ref(&x.art), std::slice::from_ref(&s.art))
+                    && same_symbol_art(r, &x.art, &s.art, clipboard.redrawn_art(d, &s.art, false, out).as_ref())
             }),
             Def::Pattern(p) => {
                 let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
@@ -1087,8 +1123,8 @@ impl<'c> Def<'c> {
 
 /// `defs` in rounds: each round takes those that use none of the others left, in their order.
 /// → (those, the rest, which use each other in a loop or use one that does, in their order)
-fn use_order(defs: Vec<Def<'_>>) -> (Vec<Def<'_>>, Vec<Def<'_>>) {
-    let uses = uses_of(&defs);
+fn use_order<'a>(defs: Vec<Def<'a>>, resources: &Defs<'_>) -> (Vec<Def<'a>>, Vec<Def<'a>>) {
+    let uses = uses_of(&defs, resources);
     // The round of each definition; `None` for one in a loop or one that uses such a definition.
     let mut round: Vec<Option<usize>> = vec![None; defs.len()];
     // A group outside a loop holds one definition, and comes after the groups it uses.
@@ -1106,7 +1142,7 @@ fn use_order(defs: Vec<Def<'_>>) -> (Vec<Def<'_>>, Vec<Def<'_>>) {
 }
 
 /// The positions in `defs` of the definitions each one uses, itself included.
-fn uses_of(defs: &[Def<'_>]) -> Vec<Vec<usize>> {
+fn uses_of(defs: &[Def<'_>], resources: &Defs<'_>) -> Vec<Vec<usize>> {
     let mut at: BTreeMap<(Res, &str), Vec<usize>> = BTreeMap::new();
     for (i, def) in defs.iter().enumerate() {
         at.entry(def.key()).or_default().push(i);
@@ -1114,7 +1150,7 @@ fn uses_of(defs: &[Def<'_>]) -> Vec<Vec<usize>> {
     defs.iter()
         .map(|def| {
             let mut to = vec![];
-            def.each_use(&mut |res, n| to.extend(at.get(&(res, n)).into_iter().flatten()));
+            def.each_use(resources, &mut |res, n| to.extend(at.get(&(res, n)).into_iter().flatten()));
             to.sort_unstable();
             to.dedup();
             to
@@ -1126,8 +1162,8 @@ fn uses_of(defs: &[Def<'_>]) -> Vec<Vec<usize>> {
 /// into its loops and the definitions outside a loop, each group after the groups it uses:
 /// (positions in `rest`, in their order; true for a loop, definitions that use each other or one
 /// that uses itself).
-fn loop_groups(rest: &[Def<'_>]) -> Vec<(Vec<usize>, bool)> {
-    components(&uses_of(rest))
+fn loop_groups(rest: &[Def<'_>], resources: &Defs<'_>) -> Vec<(Vec<usize>, bool)> {
+    components(&uses_of(rest, resources))
 }
 
 /// The strongly connected components of the graph `uses` (each node's successors), each after
@@ -1184,13 +1220,13 @@ fn components(uses: &[Vec<usize>]) -> Vec<(Vec<usize>, bool)> {
 }
 
 /// The names in `d` that `looped` (a loop of definitions that use each other, [`loop_groups`])
-/// all have at once, each the same once relinked by `r` with those names: each one's name or a
+/// all have at once, each the same after relinking with those names: each one's name or a
 /// numbered copy of it. The names are picked one definition at a time, in order, and each
 /// definition is compared as soon as the names of those it uses are picked, so a pick that does
 /// not fit is dropped with every combination that follows from it; at most 65,536 comparisons are
 /// made. `None` when no combination fits, or none was found within that many comparisons. The brush
 /// library of `d` is read once, the first time a brush is compared.
-fn names_of_loop(d: &Document, looped: &[Def<'_>], r: &Relink) -> Option<Vec<String>> {
+fn names_of_loop(d: &Document, looped: &[Def<'_>], clipboard: &Clipboard, out: &Imported, resources: &Defs<'_>) -> Option<Vec<String>> {
     let library = OnceCell::new();
     let brushes = Brushes::Lazy(d, &library);
     let names: Vec<Vec<String>> = looped.iter().map(|def| def.names_in(d, &brushes)).collect();
@@ -1199,16 +1235,17 @@ fn names_of_loop(d: &Document, looped: &[Def<'_>], r: &Relink) -> Option<Vec<Str
     }
     // The definitions compared once the name at each position is picked.
     let mut compare_at: Vec<Vec<usize>> = vec![vec![]; looped.len()];
-    for (i, uses) in uses_of(looped).iter().enumerate() {
+    for (i, uses) in uses_of(looped, resources).iter().enumerate() {
         compare_at[uses.iter().copied().fold(i, usize::max)].push(i);
     }
-    let (mut pick, mut guess, mut budget, mut k) = (vec![0usize; looped.len()], r.clone(), 1usize << 16, 0);
+    let mut guess = Imported { relink: out.relink.clone(), merged_swatches: out.merged_swatches.clone(), ..Imported::default() };
+    let (mut pick, mut budget, mut k) = (vec![0usize; looped.len()], 1usize << 16, 0);
     loop {
         let (res, own) = looped[k].key();
-        guess.renames.entry(res).or_default().insert(own.to_string(), names[k][pick[k]].clone());
+        guess.relink.renames.entry(res).or_default().insert(own.to_string(), names[k][pick[k]].clone());
         let fits = compare_at[k].iter().all(|&i| {
             budget = budget.saturating_sub(1);
-            looped[i].same_in(d, &brushes, &names[i][pick[i]], &guess)
+            looped[i].same_in(d, &brushes, &names[i][pick[i]], clipboard, &guess)
         });
         if fits && k + 1 == looped.len() {
             return Some(names.iter().zip(&pick).map(|(l, &p)| l[p].clone()).collect());
@@ -1435,8 +1472,10 @@ impl Clipboard {
         defs.extend(self.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).map(Def::Pattern));
         defs.extend(self.brushes.iter().filter(|b| used.has(Res::Brush, &b.name)).map(Def::Brush));
         // Groups to place in order; true for a loop of definitions that use each other.
-        let (order, rest) = use_order(defs);
-        let loops = loop_groups(&rest).into_iter().map(|(at, looped)| (at.into_iter().filter_map(|i| rest.get(i).copied()).collect(), looped));
+        let resources = self.defs(&self.graph_designs);
+        let (order, rest) = use_order(defs, &resources);
+        let loops =
+            loop_groups(&rest, &resources).into_iter().map(|(at, looped)| (at.into_iter().filter_map(|i| rest.get(i).copied()).collect(), looped));
         let groups: Vec<(Vec<Def<'_>>, bool)> = std::iter::once((order, false)).chain(loops).collect();
         // Styles (their colors relinked first), symbols, patterns and brushes (compared once
         // relinked, symbols with their options too). The styles, symbols, patterns and brushes
@@ -1465,7 +1504,7 @@ impl Clipboard {
             // document's of its name, as outside a loop.
             if let Some(group) = starts.filter(|_| !same_doc) {
                 matched.clear();
-                match names_of_loop(d, group, &out.relink) {
+                match names_of_loop(d, group, self, &out, &resources) {
                     Some(names) => {
                         for (def, name) in group.iter().zip(names) {
                             let (res, own) = def.key();
@@ -1507,18 +1546,16 @@ impl Clipboard {
                             .collect(),
                         None => HashMap::new(),
                     };
-                    // A symbol whose graphs the paste draws again with the document's designs is
-                    // also the document's one that holds its art drawn that way (an earlier paste
-                    // added it).
-                    let redrawn = (!fresh && d.symbols.iter().any(|s| copy_of(&def.name, &s.name)))
-                        .then(|| self.redrawn_art(d, &def.art, &out.relink))
-                        .flatten();
+                    // A symbol whose graphs the paste draws again with the document's designs is the
+                    // document's one that holds its art drawn that way (an earlier paste added it).
+                    let redrawn = (!fresh
+                        && !(same_doc && d.symbols.iter().any(|s| s.name == def.name))
+                        && d.symbols.iter().any(|s| copy_of(&def.name, &s.name)))
+                    .then(|| self.redrawn_art(d, &def.art, same_doc, &out))
+                    .flatten();
                     let r = &out.relink;
                     let p = place(&mut d.symbols, def, same_doc, |a, b| {
-                        !fresh
-                            && options.is_none_or(|o| theirs.get(&a.name) == Some(o))
-                            && (same_art(r, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
-                                || redrawn.as_ref().is_some_and(|art| without_ids(&a.art) == *art))
+                        !fresh && options.is_none_or(|o| theirs.get(&a.name) == Some(o)) && same_symbol_art(r, &a.art, &b.art, redrawn.as_ref())
                     });
                     if let Some(name) = p.new_name(&def.name) {
                         if let Some(o) = options {
@@ -1921,25 +1958,41 @@ impl Clipboard {
         }
     }
 
-    /// Symbol art `art` relinked by `relink` with its graphs drawn again with the designs `d` holds
-    /// under a name whose design the clipboard lacks or holds with other art, as a paste that adds
-    /// the symbol draws it, its ids left out ([`without_ids`]). `None` when no graph of it draws
+    /// Does the art of the clipboard's graph design `name` use a resource that came in renamed, or a
+    /// swatch that took the document's color, of those `out` has placed? Never in its own document.
+    fn design_moved(&self, name: &str, same_doc: bool, out: &Imported) -> bool {
+        if same_doc || (out.relink.renames.is_empty() && out.merged_swatches.is_empty()) {
+            return false;
+        }
+        let uses = designs_used(&self.defs(&self.graph_designs), &[name.to_string()]);
+        out.relink.renames.iter().any(|(r, names)| names.iter().any(|(from, to)| from != to && uses.has(*r, from)))
+            || out.merged_swatches.iter().any(|w| uses.has(Res::Swatch, w))
+    }
+
+    /// Whether the document's design would draw a pasted graph differently.
+    fn design_differs(&self, ours: &GraphDesign, same_doc: bool, out: &Imported) -> bool {
+        self.graph_designs.iter().find(|g| g.name == ours.name).is_none_or(|g| !same_design(g, ours)) || self.design_moved(&ours.name, same_doc, out)
+    }
+
+    /// Symbol art `art` relinked as `out` has placed its resources, with its graphs drawn again with
+    /// the designs of `d` that draw them otherwise ([`Self::design_differs`]), as a paste that adds
+    /// the symbol draws it, to compare ([`comparable_unstyled`]). `None` when no graph of it draws
     /// with such a design.
-    fn redrawn_art(&self, d: &mut Document, art: &Arc<Node>, relink: &Relink) -> Option<Node> {
-        let theirs = |n: &str| self.graph_designs.iter().find(|g| g.name == n);
-        let differs: BTreeSet<String> = d
-            .graph_designs
-            .iter()
-            .filter(|x| theirs(&x.name).is_none_or(|g| !Arc::ptr_eq(&g.art, &x.art) && g.art != x.art))
-            .map(|x| x.name.clone())
-            .collect();
-        if differs.is_empty() || !crate::cmd::graph::holds_designs(art, &differs) {
+    fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported) -> Option<Node> {
+        let names = crate::cmd::graph::drawn_designs(art);
+        if names.is_empty() {
+            return None;
+        }
+        let differs: BTreeSet<String> =
+            d.graph_designs.iter().filter(|x| names.contains(&x.name) && self.design_differs(x, same_doc, out)).map(|x| x.name.clone()).collect();
+        if differs.is_empty() {
             return None;
         }
         let mut n = (**art).clone();
-        relink.node(&mut n);
-        crate::cmd::graph::redraw_detached(d, &mut n, &differs);
-        Some(without_ids(&n))
+        out.relink.node(&mut n);
+        // Comparing art must not consume document ids.
+        crate::cmd::graph::redraw_detached(&mut d.clone(), &mut n, &differs);
+        Some(comparable_unstyled(&n))
     }
 
     /// Graph designs: the document's design of a name stays as it is and the pasted graphs draw
@@ -1951,22 +2004,11 @@ impl Clipboard {
         // and made again), or, from another document, the same art when a resource came in renamed
         // or a swatch took the document's color, that the design's art uses. (An SVG filter effect
         // carries its definition, so a filter that draws otherwise makes the art differ.)
-        let defs = self.defs(&self.graph_designs);
-        let moved = |n: &str| {
-            if same_doc || (out.relink.renames.is_empty() && out.merged_swatches.is_empty()) {
-                return false;
-            }
-            let uses = designs_used(&defs, &[n.to_string()]);
-            out.relink.renames.iter().any(|(r, names)| names.keys().any(|from| uses.has(*r, from)))
-                || out.merged_swatches.iter().any(|w| uses.has(Res::Swatch, w))
-        };
-        let differs = |n: &str| {
-            let ours = d.graph_designs.iter().find(|x| x.name == n);
-            let theirs = self.graph_designs.iter().find(|g| g.name == n);
-            ours.is_some_and(|x| theirs.is_none_or(|g| !Arc::ptr_eq(&g.art, &x.art) && g.art != x.art) || moved(n))
-        };
         let named = used.names.get(&Res::GraphDesign).into_iter().flatten();
-        let kept: Vec<String> = named.filter(|n| differs(n)).cloned().collect();
+        let kept: Vec<String> = named
+            .filter(|n| d.graph_designs.iter().find(|x| x.name == **n).is_some_and(|x| self.design_differs(x, same_doc, out)))
+            .cloned()
+            .collect();
         out.kept_designs.extend(kept);
         for g in self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)) {
             if d.graph_designs.iter().any(|x| x.name == g.name) {
@@ -2248,7 +2290,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn without_ids_distinguishes_stale_blend_matches() {
+    fn comparable_art_distinguishes_stale_blend_matches() {
         use vectorcraft_doc::blend::{blend_expand, blend_matches};
         use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, NodeId, NodeKind};
 
@@ -2269,19 +2311,19 @@ mod tests {
         // validity while leaving the ID-normalized keys equal.
         let mut edited = keys.clone();
         Arc::make_mut(&mut edited[1]).children_mut().unwrap().swap(0, 1);
-        assert_eq!(without_ids(&keys[1]), without_ids(&edited[1]));
+        assert_eq!(comparable_art(&keys[1]), comparable_art(&edited[1]));
         assert_eq!(blend_matches(&edited, &spec), blend_matches(&edited, &plain));
         let original_steps = blend_expand(&keys, &spec);
         let edited_steps = blend_expand(&edited, &spec);
-        assert_ne!(without_ids(&original_steps[1]), without_ids(&edited_steps[1]));
+        assert_ne!(comparable_art(&original_steps[1]), comparable_art(&edited_steps[1]));
 
         let original = Node::new(NodeId(7), NodeKind::Blend { children: keys, spec: Box::new(spec.clone()) });
         let edited = Node::new(NodeId(7), NodeKind::Blend { children: edited, spec: Box::new(spec) });
-        assert_ne!(without_ids(&original), without_ids(&edited));
+        assert_ne!(comparable_art(&original), comparable_art(&edited));
     }
 
     #[test]
-    fn without_ids_normalizes_stored_blend_matches() {
+    fn comparable_art_renumbers_stored_blend_matches() {
         use vectorcraft_doc::{Appearance, BlendSpec, NodeId, NodeKind};
 
         let art = |offset: u64| {
@@ -2301,18 +2343,27 @@ mod tests {
         };
         let a = art(1);
         let b = art(10);
-        assert_eq!(without_ids(&a), without_ids(&b));
-        let normalized = without_ids(&a);
-        let NodeKind::Blend { spec, .. } = &normalized.kind else { panic!("expected a blend") };
-        let NodeKind::Blend { spec: original, .. } = &a.kind else { panic!("expected a blend") };
-        let mut expected = original.matches.clone();
-        for pair in &mut expected {
-            pair.keys = [NodeId(0); 2];
-            for id in pair.members.iter_mut().flatten().flatten() {
-                *id = NodeId(0);
-            }
-        }
-        assert_eq!(spec.matches, expected);
+        assert_ne!(a, b);
+        assert_eq!(comparable_art(&a), comparable_art(&b));
+        let numbered = comparable_art(&a);
+        let NodeKind::Blend { children, spec } = &numbered.kind else { panic!("expected a blend") };
+        assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id], "the matches name the renumbered keys");
+        assert_eq!(spec.matches, vectorcraft_doc::blend::blend_matches(children, spec));
+    }
+
+    /// Brushes whose art differs in its ids only are the same; another shape is not.
+    #[test]
+    fn brushes_are_compared_whatever_ids_their_art_has() {
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let brush = |id: u64, width: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, width, 10.0));
+            let art = Node::group(NodeId(id), vec![Arc::new(Node::path(NodeId(id + 1), path, Appearance::default_art()))]);
+            Brush { name: "Ink".into(), kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() }) }
+        };
+        let r = Relink::default();
+        assert!(same_brush(&r, &brush(3, 10.0), &brush(8, 10.0)));
+        assert!(!same_brush(&r, &brush(3, 10.0), &brush(8, 20.0)));
     }
 }
 

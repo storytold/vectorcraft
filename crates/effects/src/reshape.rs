@@ -993,7 +993,7 @@ fn try_paint_type_piece<E>(
 
 /// Does `xf` keep angles and scale every direction alike (a move, a rotation, a uniform scale or a
 /// reflection), without flattening?
-fn is_similarity(xf: Affine) -> bool {
+pub(crate) fn is_similarity(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     let (x, y) = (a.hypot(b), c.hypot(d));
     let tol = 1e-9 * x.max(y);
@@ -1386,14 +1386,42 @@ pub fn try_separate_type_clip_reserving<E>(
     separate_type_clip_with(n, Some(&reserve), visit)
 }
 
+/// Separate the clipping path of clip group or clipping layer `n`, of any kind, into the region it
+/// clips to and what it paints ([`Node::clip_paint`]), as [`separate_type_clip`] separates type.
+/// The painted pieces are ordinary art, without the mark of a clipping path, and keep their
+/// effects. `None` when `n` does not clip or is empty.
+pub(crate) fn separate_clip(n: &Node) -> Option<Node> {
+    let id = n.children()?.first()?.id;
+    separate_clip_with(n, None, |part| {
+        if part.id == id && part.is_clipping_path() {
+            Arc::make_mut(part).set_clipping_path(false);
+        }
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .ok()
+    .flatten()
+}
+
+/// [`separate_clip_with`] of a clipping path that is type; `None` for any other.
 fn separate_type_clip_with<E>(
+    n: &Node,
+    charge: Option<&dyn Fn(usize) -> Result<(), E>>,
+    visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+) -> Result<Option<Node>, E> {
+    if !n.children().and_then(|ch| ch.first()).is_some_and(|first| matches!(first.kind, NodeKind::Text(_))) {
+        return Ok(None);
+    }
+    separate_clip_with(n, charge, visit)
+}
+
+fn separate_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
     mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
     let reserve = |nodes| charge.map_or(Ok(()), |charge| charge(nodes));
     let Some((first, rest)) = n.children().and_then(|children| children.split_first()) else { return Ok(None) };
-    if !n.clips() || !matches!(first.kind, NodeKind::Text(_)) {
+    if !n.clips() {
         return Ok(None);
     }
     let paint = first.clip_paint();
@@ -1434,23 +1462,76 @@ fn separate_type_clip_with<E>(
         }
         return Ok(Some(m));
     }
-    let guides = members.split_off(Node::guide_run_start(&members));
     reserve(1)?;
+    Ok(Some(wrap_clip(n, m, members, background, stroke)))
+}
+
+/// Remove clipping type's paint while keeping its glyphs and object effects.
+pub(crate) fn clear_clipping_text_paint(n: &mut Node) {
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (vectorcraft_doc::color::Paint::None, vectorcraft_doc::color::Paint::None);
+        }
+        n.appearance.items.clear();
+        n.appearance.contents_index = None;
+    }
+}
+
+/// Separate clipping type's paint, leaving the type and its effects live. With `paints` unset, for
+/// a clip group that is, or is in, a clipping path itself, the paint is dropped, as it is not drawn.
+/// The paint of hidden type is dropped too.
+pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
+    let mut members = n.children().filter(|_| n.clips())?.to_vec();
+    let first = Arc::make_mut(members.first_mut()?);
+    if !matches!(first.kind, NodeKind::Text(_)) {
+        return None;
+    }
+    let mut paint = first.clip_paint();
+    if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+        return None;
+    }
+    clear_clipping_text_paint(first);
+    if !paints || !first.visible {
+        paint = Default::default();
+    }
+    for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {
+        part.set_clipping_path(false);
+    }
+    if let Some(fill) = paint.fill {
+        members.insert(1, Arc::new(fill));
+    }
+    let mut m = n.clone();
+    if paint.background.is_none() && paint.stroke.is_none() {
+        *m.children_mut()? = members;
+        return Some(m);
+    }
+    Some(wrap_clip(n, m, members, paint.background.map(Arc::new), paint.stroke.map(Arc::new)))
+}
+
+/// Place the clipping members inside a wrapper with their outside paint.
+fn wrap_clip(n: &Node, mut m: Node, mut members: Vec<Arc<Node>>, background: Option<Arc<Node>>, stroke: Option<Arc<Node>>) -> Node {
+    let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
-    knockout_inside(&mut m, &mut inner);
-    if !m.appearance.items.is_empty() {
-        inner.appearance.items = std::mem::take(&mut m.appearance.items);
-        inner.appearance.contents_index = m.appearance.contents_index.take();
-    }
-    if m.extras().clip_wrapper {
-        // Release Clipping Mask takes the clip group apart, as it would `n`.
-        (m.extras_mut().clip_wrapper, inner.extras_mut().clip_wrapper) = (false, true);
-    }
+    move_clip_appearance(n, &mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
-    Ok(Some(m))
+    m
+}
+
+/// Move the original clip group's appearance and release behavior to the inner clip group.
+pub(crate) fn move_clip_appearance(n: &Node, m: &mut Node, inner: &mut Node) {
+    knockout_inside(m, inner);
+    if !m.appearance.items.is_empty() {
+        inner.appearance.items = std::mem::take(&mut m.appearance.items);
+        inner.appearance.contents_index = m.appearance.contents_index.take();
+    }
+    if n.extras().clip_wrapper {
+        // The empty clip case has already cleared the mark on `m`.
+        (m.extras_mut().clip_wrapper, inner.extras_mut().clip_wrapper) = (false, true);
+    }
 }
 
 /// Knockout Group for clip group `m` turned into a group around `inner`, a clip group of its

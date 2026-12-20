@@ -365,6 +365,36 @@ fn load_and_replace_number_the_action_names_a_file_repeats() {
     assert_eq!(app.run(REPLACE_SET, json!({"data": data})).unwrap()["changed"], false, "the same file again changes nothing");
 }
 
+/// Load Actions… and Replace Actions… count the numbers they give repeated action names in the size
+/// of the set: a set that would save larger than 8 MiB with them is refused, and one that fits loads.
+#[test]
+fn load_and_replace_size_a_set_with_the_numbers_its_actions_get() {
+    let data = |names: &[&str], pad: usize| {
+        let action = |name: &&str| json!({"name": name, "steps": [{"command": "object.move", "params": {"pad": ""}}]});
+        let mut actions: Vec<Value> = names.iter().map(action).collect();
+        actions[0]["steps"][0]["params"]["pad"] = json!("x".repeat(pad));
+        json!({"format": "vcactions", "version": 1, "name": "Big", "actions": actions}).to_string()
+    };
+    let too_large = "the action set would be larger than 8 MiB";
+    let mut app = app_with_sets();
+    app.run(REPLACE_SET, json!({"data": data(&["Nudge", "Nudge"], 0)})).unwrap();
+    let room = files::MAX_SET_FILE - set_file(&app, 0).len();
+    assert_eq!(app.run(REPLACE_SET, json!({"data": data(&["Nudge", "Nudge"], room + 1)})).unwrap_err(), too_large);
+    app.run(REPLACE_SET, json!({"data": data(&["Nudge", "Nudge"], room)})).unwrap();
+    assert_eq!(set_file(&app, 0).len(), files::MAX_SET_FILE);
+
+    let mut app = app_with_sets();
+    app.run(LOAD_SET, json!({"data": data(&["Nudge"], 0)})).unwrap();
+    assert_eq!(action_names(&app, 3), ["Nudge 2"]);
+    let room = files::MAX_SET_FILE - set_file(&app, 3).len();
+    app.run(DELETE_SETS, json!({"names": ["Big"]})).unwrap();
+    let before = set_names(&app);
+    assert_eq!(app.run(LOAD_SET, json!({"data": data(&["Nudge"], room + 1)})).unwrap_err(), too_large);
+    assert_eq!(set_names(&app), before, "no set added");
+    app.run(LOAD_SET, json!({"data": data(&["Nudge"], room)})).unwrap();
+    assert_eq!(set_file(&app, 3).len(), files::MAX_SET_FILE);
+}
+
 /// `ui.actionSet.save` saves the set at `set`, else the current one, and `ui.actionSet.load` of
 /// a set no other set is named like keeps its name; one with no name takes the file's.
 #[test]
@@ -480,13 +510,15 @@ fn load_actions_reports_steps_with_unknown_commands() {
     ]);
     let tidy = json!({"name": "Tidy", "steps": [{"command": "object.move", "params": {"dx": 1, "dy": 0}}]});
     let file = json!({"format": "vcactions", "version": 6, "name": "Print", "actions": [tidy, {"name": "Export", "steps": export}]}).to_string();
-    let want = json!([
-        {"action": "Export", "actionIndex": 1, "step": 4, "stepIndex": 3, "command": "example.unknown.finish"},
-        {"action": "Export", "actionIndex": 1, "step": 5, "stepIndex": 4, "batchStep": 2, "command": "example.unknown.inner"},
-        {"action": "Export", "actionIndex": 1, "step": 6, "stepIndex": 5, "command": "example.unknown.off"},
-    ]);
+    let want = |action: &str| {
+        json!([
+            {"action": action, "actionIndex": 1, "step": 4, "stepIndex": 3, "command": "example.unknown.finish"},
+            {"action": action, "actionIndex": 1, "step": 5, "stepIndex": 4, "batchStep": 2, "command": "example.unknown.inner"},
+            {"action": action, "actionIndex": 1, "step": 6, "stepIndex": 5, "command": "example.unknown.off"},
+        ])
+    };
     let r = app.run(LOAD_SET, json!({"data": file})).unwrap();
-    assert_eq!(r, json!({"set": 3, "name": "Print", "actions": 2, "unknownCommands": want, "unknownCount": 3}));
+    assert_eq!(r, json!({"set": 3, "name": "Print", "actions": 2, "unknownCommands": want("Export"), "unknownCount": 3}));
     assert_eq!(app.ui.status, "Loaded “Print”: 3 steps have unknown commands and were kept; the first: “Export”, step 4, `example.unknown.finish`");
     let loaded = set_actions(&app, 3).remove(1);
     assert_eq!(loaded.steps.len(), 6, "every step is kept");
@@ -494,7 +526,11 @@ fn load_actions_reports_steps_with_unknown_commands() {
     assert_eq!(loaded.disabled, BTreeSet::from([5]));
     files.borrow_mut().insert("/sets/Print.vcactions".into(), file.into_bytes());
     let r = app.run(LOAD_SET, json!({"path": "/sets/Print.vcactions"})).unwrap();
-    assert_eq!((r["name"].clone(), r["unknownCommands"].clone(), r["unknownCount"].clone()), (json!("Print 2"), want, json!(3)));
+    assert_eq!((r["name"].clone(), r["unknownCommands"].clone(), r["unknownCount"].clone()), (json!("Print 2"), want("Export 2"), json!(3)));
+    assert_eq!(
+        app.ui.status, "Loaded “Print 2”: 3 steps have unknown commands and were kept; the first: “Export 2”, step 4, `example.unknown.finish`",
+        "the action under the name it got"
+    );
     let saved = set_file(&app, 4);
     assert!(saved.contains("example.unknown.finish") && saved.contains("example.unknown.inner"), "Save Actions… writes them back");
     app.ui.status.clear();
@@ -504,6 +540,10 @@ fn load_actions_reports_steps_with_unknown_commands() {
     let empty = json!({"format": "vcactions", "version": 1, "name": "Empty", "actions": []}).to_string();
     assert_eq!(app.run(LOAD_SET, json!({"data": empty})).unwrap(), json!({"set": 6, "name": "Empty", "actions": 0}));
     assert_eq!(app.ui.status, "");
+    let twice = json!([{"name": "A", "steps": []}, {"name": "A", "steps": [{"command": "example.unknown"}]}]);
+    let twice = json!({"format": "vcactions", "version": 1, "name": "Twice", "actions": twice}).to_string();
+    let r = app.run(REPLACE_SET, json!({"data": twice})).unwrap();
+    assert_eq!(r["unknownCommands"][0]["action"], "A 2", "Replace Actions… reports the name the action got too");
 }
 
 /// Load Actions… lists the first 1,000 steps with an unknown command and counts them all, and
@@ -631,6 +671,21 @@ fn a_step_with_no_label_is_left_out() {
     assert_eq!(set_actions(&app, 3)[0].steps, [ActionStep::new("object.group", json!({}))]);
     assert_eq!(r["skipped"], json!([{"action": "A", "step": "group"}, {"action": "A", "step": "Ungroup"}]));
     assert_eq!(r["leftOut"], 2);
+}
+
+/// The steps left out are listed under the names Load Actions… and Replace Actions… give their
+/// actions, also when the file repeats a name.
+#[test]
+fn left_out_steps_are_listed_under_the_names_their_actions_get() {
+    let action = |n: usize, step: &str| format!("/action-{n} {{ /name [ 5 4e75646765 ] /event-1 {{ /internalName ({step}) /parameterCount 0 }} }} ");
+    let set = format!("/version 3 /name [ 3 426967 ] {}{}", action(1, "first"), action(2, "second"));
+    let mut app = app_with_sets();
+    let r = app.run(LOAD_SET, json!({ "data": set })).unwrap();
+    assert_eq!(action_names(&app, 3), ["Nudge 2", "Nudge 3"]);
+    assert_eq!(r["skipped"], json!([{"action": "Nudge 2", "step": "first"}, {"action": "Nudge 3", "step": "second"}]));
+    let r = app.run(REPLACE_SET, json!({ "data": set })).unwrap();
+    assert_eq!(action_names(&app, 0), ["Nudge", "Nudge 2"]);
+    assert_eq!(r["skipped"], json!([{"action": "Nudge", "step": "first"}, {"action": "Nudge 2", "step": "second"}]));
 }
 
 /// A Set Selection step written from scratch, as `/event-N` text: its label (none when empty),

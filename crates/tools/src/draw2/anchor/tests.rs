@@ -1580,6 +1580,12 @@ fn scissors_cut_location_rejects_stale_or_invalid_segment_hits() {
     }
 }
 
+/// [`AnchorTool::scissors_canonical_end`] on subpath `si` of object `id`, when there is one.
+fn canonical_end(cx: &ToolContext, id: NodeId, si: usize, p: Point) -> Option<ScissorsCut> {
+    let sp = drawn::subpath(cx.doc, id, si)?;
+    AnchorTool::scissors_canonical_end(cx, (id, si), &sp, p)
+}
+
 /// Every subpath treated as an open end at an art snap stays excluded when that
 /// snap gives way. A separate nearby path can still receive the fallback cut.
 #[test]
@@ -1643,16 +1649,13 @@ fn scissors_fallback_excludes_all_canonical_open_ends() {
                 selection.set([selected]);
                 let c = cx(&d, &selection, &paint);
                 let snap = Point::new(100.0, 300.0);
-                assert!(AnchorTool::scissors_canonical_end(&c, rectangle, 0, snap).is_none());
-                assert!(AnchorTool::scissors_canonical_end(&c, empty, 0, snap).is_none());
-                assert!(AnchorTool::scissors_canonical_end(&c, NodeId(u64::MAX), 0, snap).is_none());
-                assert!(AnchorTool::scissors_canonical_end(&c, selected, usize::MAX, snap).is_none());
-                assert!(AnchorTool::scissors_canonical_end(&c, d.layers[0].id, 0, snap).is_none());
+                assert!(canonical_end(&c, rectangle, 0, snap).is_none());
+                assert!(canonical_end(&c, empty, 0, snap).is_none());
+                assert!(canonical_end(&c, NodeId(u64::MAX), 0, snap).is_none());
+                assert!(canonical_end(&c, selected, usize::MAX, snap).is_none());
+                assert!(canonical_end(&c, d.layers[0].id, 0, snap).is_none());
                 if nearby {
-                    assert!(
-                        AnchorTool::scissors_canonical_end(&c, target, 0, Point::new(100.0, 301.0)).is_none(),
-                        "an interior hit remains eligible"
-                    );
+                    assert!(canonical_end(&c, target, 0, Point::new(100.0, 301.0)).is_none(), "an interior hit remains eligible");
                 }
                 let mut tool = AnchorTool::new("scissors");
                 let raw = Point::new(if end { 98.5 } else { 101.5 }, 300.0);
@@ -1713,6 +1716,42 @@ fn scissors_nearest_segment_stays_ahead_of_a_nonexact_end() {
     let cut = scissors_cut_at(&d, id, &actions);
     assert!(cut.distance(Point::new(120.0, 301.0)) < 1e-6);
     assert!(markers.iter().any(|p| p.distance(cut) < 1e-6));
+}
+
+/// Choosing a cut on a blend key drawn turned reads the key as often with forty subpaths of each
+/// kind as with one: each read copies the whole key.
+#[test]
+fn scissors_read_a_turned_blend_key_as_often_whatever_its_subpaths() {
+    use craft_geom::{PathData, SubPath};
+    // Stored places; the blend turns the key about its center, (100, 100).
+    let (end, raw) = (Point::new(100.0, 100.0), Point::new(102.0, 100.0));
+    let reads = |count: u32| {
+        let line = |a: Point, b: Point| SubPath::polyline(&[a, b], false);
+        let mut subpaths = vec![line(Point::new(102.0, 70.0), Point::new(102.0, 130.0))];
+        for i in 0..count {
+            let y = 90.0 + 20.0 * f64::from(i) / f64::from(count);
+            // One ends at `end`, one ends just short of it, and one is out of reach.
+            subpaths.push(line(end, Point::new(70.0, y)));
+            subpaths.push(line(Point::new(end.x - 5e-7, end.y), Point::new(70.0, y)));
+            subpaths.push(line(Point::new(120.0, y), Point::new(130.0, y)));
+        }
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        let key = vectorcraft_doc::Node::path(id, PathData { subpaths }, vectorcraft_doc::Appearance::default_art());
+        let m = add_turned_blend_key(&mut d, key);
+        let (selected, paint) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: true, snap_to_pixel: false, snap_to_grid: false, ..cx(&d, &selected, &paint) };
+        // The snap is to the drawn end, which cannot be cut; the pointer is on the first subpath.
+        let snapped = drawn::anchor(&d, id, 1, 0).unwrap().p;
+        drawn::OBJECT_READS.set(0);
+        let (at, cut, fallback) = AnchorTool::scissors_target(&c, m * raw, snapped);
+        let reads = drawn::OBJECT_READS.get();
+        assert!(fallback, "{count}: the snap gives way");
+        assert_eq!(cut.map(|cut| cut.subpath()), Some((id, 0)), "{count}");
+        assert!(at.distance(m * raw) < 1e-6, "{count}: {at:?}");
+        reads
+    };
+    assert_eq!(reads(40), reads(1));
 }
 
 /// Repaints reuse cursor targets until the document changes, without changing hover feedback.

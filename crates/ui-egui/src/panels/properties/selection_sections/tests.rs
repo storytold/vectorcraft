@@ -31,10 +31,17 @@ pub(in crate::panels::properties) fn count_run(section: Section) {
 
 /// How many times each section ran in the next `frames` frames, in [`Section`]'s order.
 fn runs_in(panel: &mut Panel, frames: usize) -> [u64; 5] {
+    runs_during(|| {
+        for _ in 0..frames {
+            panel.frame();
+        }
+    })
+}
+
+/// How many times each section ran while `drive` ran, in [`Section`]'s order.
+pub(in crate::panels::properties) fn runs_during(drive: impl FnOnce()) -> [u64; 5] {
     let before = RUNS.with(std::cell::Cell::get);
-    for _ in 0..frames {
-        panel.frame();
-    }
+    drive();
     let after = RUNS.with(std::cell::Cell::get);
     std::array::from_fn(|i| after[i] - before[i])
 }

@@ -92,6 +92,27 @@ fn pdfx_1a_and_x3_flatten_transparency_and_x4_keeps_it() {
 }
 
 #[test]
+fn pdfx_1a_flattens_an_opacity_mask_in_a_symbol_instance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let mut p = json!({"standard": "pdfX1a", "compression": {"compressText": false}});
+    let v = s.execute("document.exportPdf", &p).unwrap_or_else(|e| panic!("the instance's mask is flattened for PDF/X-1a: {e}"));
+    let warnings = v["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("flattened")), "{warnings:?}");
+    p["standard"] = json!("pdfX3");
+    let (text, _) = pdf(&mut s, p);
+    assert!(!text.contains("/SMask"), "PDF/X-3 writes no soft mask");
+}
+
+#[test]
 fn choosing_a_pdfx_standard_sets_its_version_and_turns_off_what_it_forbids() {
     let mut s = session();
     let settings = |s: &mut Session, p: Value| s.execute("document.pdfSettings", &p).unwrap()["settings"].clone();
