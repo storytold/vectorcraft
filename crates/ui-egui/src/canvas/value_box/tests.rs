@@ -2022,6 +2022,36 @@ fn edits_fired_with_the_menu_open_act_on_the_value_box() {
     }
 }
 
+/// With no art selected, opening the Edit menu must keep Copy and Cut available for the value.
+#[test]
+fn the_open_menu_edit_rows_work_without_selected_art() {
+    for (command, name) in [("edit.copy", "Copy"), ("edit.cut", "Cut")] {
+        let (mut app, ctx) = with_clipboard("");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        assert!(selected(&app).is_empty());
+        let before = objects(&app);
+        click_edit_menu(&mut app, &ctx);
+        assert!(craft::ui::menu::bar::is_open(&ctx));
+        assert!(!had_keys(&ctx), "the menu, not the canvas, has the keyboard");
+        assert!(crate::menus::enabled(&app, command), "{name} can edit the shown value");
+        let out = step(&mut app, &ctx, vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let row = nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::MenuItem && node.label() == Some(name)).unwrap();
+        assert!(!row.1.is_disabled(), "{name} is enabled in the actual menu");
+        let bounds = row.1.bounds().unwrap();
+        let at = pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut outs = Vec::new();
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
+            outs.push(step(&mut app, &ctx, events));
+        }
+        assert_eq!(copied(&outs), ["3"]);
+        assert_eq!(shown(&mut app).expect("the box is still open")[0].typed, command == "edit.copy");
+        assert_eq!(objects(&app), before);
+        assert!(selected(&app).is_empty());
+    }
+}
 /// Desktop automation invoking an edit from the open menu uses the same value-box ownership rule.
 #[test]
 fn automation_edits_with_the_menu_open_act_on_the_value_box() {
