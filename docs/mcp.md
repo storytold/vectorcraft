@@ -14037,8 +14037,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
+- `widthToolStartArrow` (Selection & Anchor Display › Show a Start Arrow with the Width Tool, off by default): when on,
+  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
+  width profile, and dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle
+  is not drawn and takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a
+  width point where the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart`
+  works, either way. If the preference is turned off during a drag of the triangle, the triangle stays until the release
+  and the drag finishes.
 - `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
-  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's starting-point triangle, or pressing
+  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's start arrow, or pressing
   Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from
   the Width tool selects that path in the same undo step when it is not already covered by the selection (including via
   an ancestor group). Unchanged or canceled actions leave the selection alone. The underlying width commands
@@ -14752,18 +14759,22 @@ While they have the same widths they act as one point: a width set on either of 
 the stroke's weight, the stroke is uniform again. The Width tool shows them as one point,
 which keeps its place, and does not show them while both have the stroke's weight or the seam is smooth.
 On a stroke whose subpaths are all closed and start at smooth anchors, the first width point also adds a point at
-the stroke's weight half a turn away (`(t + 0.5) mod 1`, scaled with the new point if `adjustAdjoining` is true),
-and the seam is smooth: both seam points take the width that the curve through the other points has at the start,
-and the width and its slope run on across the start. Later edits, copies and deletions keep the seam smooth.
-A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjustAdjoining` takes the nearest point
-on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
-uniform stroke. A point next to both halves of a discontinuous point changes once.
+the stroke's weight half a turn away (`(t + 0.5) mod 1`, kept 0.0001 from the start, so `t` 0.5 adds it at 0.0001;
+scaled with the new point if `adjustAdjoining` is true), and the seam is smooth: both seam points take the width that
+the curve through the other points has at the start, and the width and its slope run on across the start. Later
+edits, copies and deletions keep the seam smooth.
+A point set or moved within 0.0001 of the start is placed 0.0001 from it, unless another point is already at that
+`t`. `adjustAdjoining` takes the nearest point on each side round the loop past the start, and deleting points until
+every one left has the stroke's weight leaves a uniform stroke. A point next to both halves of a discontinuous point
+changes once.
 A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
-the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Adding a width
-point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose ends were set
-before does not automatically smooth the seam. A profile whose ends already lie on the closed curve through its
-other points is read as smooth on any path, except that editing one whose points all have the same widths keeps the
-seam smooth only where every subpath starts at a smooth anchor.
+the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. An `index` edit that
+also moves a seam point to another `t` moves that point alone: the other keeps its place, and the two are no longer
+a seam. If they had the same widths, the other keeps its widths too, also with `adjustAdjoining`.
+Adding a width point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose
+ends were set before does not automatically smooth the seam. A profile whose ends already lie on the
+closed curve through its other points is read as smooth on any path, except that editing one whose points all have
+the same widths keeps the seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
 adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
@@ -14783,14 +14794,15 @@ profile, which runs along every subpath (the Width tool shows each subpath's poi
 stroked path or compound path, an Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
 stroke's current width in one undo step without opening Width Point Edit. On any path or compound path that has at least
-one closed subpath and a variable width profile, dragging a closed subpath's starting-point triangle (hold `Shift` to
-snap to path anchors and eighths; or call `stroke.widthProfile.setStart {id, start}`) shifts where the profile starts
-along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing its
-existing value succeeds without adding an undo step); open subpaths on the same path or compound path ignore
-`profileStart` and always run from `0`. Width-point `t` coordinates on closed subpaths are measured relative to the
-shifted profile (`(pathFraction - start) mod 1`), so after `start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places
-the width point at path fraction `0.35` (and targeting path fraction `0.1` requires `t: 0.85`). A path or compound path
-with no closed subpaths shows no start triangle and rejects `stroke.widthProfile.setStart`.
+one closed subpath and a variable width profile, `stroke.widthProfile.setStart {id, start}` shifts where the profile
+starts along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing
+its existing value succeeds without adding an undo step). With the `widthToolStartArrow` preference on, dragging a
+closed subpath's start arrow with the Width tool does the same (hold `Shift` to snap to path anchors and eighths). Open
+subpaths on the same path or compound path ignore `profileStart` and always run from `0`. Width-point `t` coordinates
+on closed subpaths are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
+`start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
+fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpaths shows no start arrow and rejects
+`stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn

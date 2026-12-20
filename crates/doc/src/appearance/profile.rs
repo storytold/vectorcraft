@@ -221,6 +221,12 @@ impl WidthProfile {
     pub fn off_seam(t: f64) -> f64 {
         if t >= 1.0 - NEAR { Self::SEAM_INSET } else { t.clamp(Self::SEAM_INSET, 1.0 - Self::SEAM_INSET) }
     }
+    /// [`Self::off_seam`] for a width point put on this profile at `t`. Where another point already
+    /// is there (within `1e-6`, the seam pair aside), that point's own place, however near the start.
+    pub fn place_off_seam(&self, t: f64) -> f64 {
+        let inner = self.seam().and_then(|(a, b)| self.points.get(a + 1..b)).unwrap_or_default();
+        inner.iter().map(|q| q.0).find(|at| (at - t).abs() <= NEAR).unwrap_or_else(|| Self::off_seam(t))
+    }
     /// Keep a matched seam pair on a closed path at the same width. A direct assignment sets both
     /// entries to the given factors. Otherwise, combine the adjoining adjustments to both entries
     /// relative to `before`, the shared factors before the edit. Leave non-finite factors for the

@@ -630,6 +630,11 @@ fn thin_profile_positions(at: &mut Vec<f64>, x: &WidthProfile, y: &WidthProfile,
     *at = (0..n).filter(|&k| alive[k]).map(|k| at[k]).collect();
 }
 
+/// The width profile a stroke without one is interpolated as.
+fn uniform_profile() -> WidthProfile {
+    WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] }
+}
+
 /// Whether two width profiles have points at the same positions and read them the same way: both
 /// with a smooth seam, or neither.
 fn same_profile_positions(x: &WidthProfile, y: &WidthProfile) -> bool {
@@ -641,6 +646,27 @@ fn same_profile_positions(x: &WidthProfile, y: &WidthProfile) -> bool {
 /// `max_points` (4096 without it), 8 at most, for others.
 fn profile_samples_per_span(max_points: Option<usize>, positions: usize, same_positions: bool) -> usize {
     if same_positions { 1 } else { (max_points.unwrap_or(4096) / positions.max(1)).clamp(1, 8) }
+}
+
+/// The places between profile position `p` and the `next` one where samples are added, for
+/// `per_span` samples from each to the next ([`profile_samples_per_span`]). None in a gap of 1e-9
+/// or less, and with a `smooth` seam none at the seam pair.
+fn added_profile_places(p: f64, next: Option<f64>, per_span: usize, smooth: bool) -> impl Iterator<Item = f64> {
+    let span = next.map(|q| q - p).filter(|d| *d > 1e-9);
+    let places = span.into_iter().flat_map(move |d| (1..per_span).map(move |j| p + d * j as f64 / per_span as f64));
+    places.filter(move |f| !smooth || off_seam_places(*f))
+}
+
+/// How many samples [`PreparedProfile::new`] makes of two profiles without a limit on the places
+/// they are read at.
+fn unlimited_profile_samples(x: &WidthProfile, y: &WidthProfile) -> usize {
+    let (at, smooth) = merged_profile_positions(x, y);
+    let per_span = profile_samples_per_span(None, at.len(), same_profile_positions(x, y));
+    let samples = |(k, &p): (usize, &f64)| {
+        let step = (steps_at(x, p) || steps_at(y, p)) && (!smooth || off_seam_places(p));
+        1 + usize::from(step) + added_profile_places(p, at.get(k + 1).copied(), per_span, smooth).count()
+    };
+    at.iter().enumerate().map(samples).sum()
 }
 
 /// Whether profile position `p` is farther from 0 and 1 than a point sharing their place is
@@ -669,7 +695,7 @@ fn merged_profile_positions(x: &WidthProfile, y: &WidthProfile) -> (Vec<f64>, bo
 
 impl PreparedProfile {
     fn new(x: Option<&WidthProfile>, y: Option<&WidthProfile>, max_points: Option<usize>) -> Self {
-        let uniform = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let uniform = uniform_profile();
         let (x, y) = (x.unwrap_or(&uniform), y.unwrap_or(&uniform));
         let (mut at, smooth) = merged_profile_positions(x, y);
         // Each profile is a smooth curve through its own points: samples between the positions keep
@@ -693,18 +719,8 @@ impl PreparedProfile {
             if (x_step || y_step) && (!smooth || off_seam_places(p)) {
                 samples.push(ProfileSample { p, a: xa, b: ya });
             }
-            if let Some(&q) = at.get(k + 1)
-                && q - p > 1e-9
-            {
-                for j in 1..per_span {
-                    let f = p + (q - p) * j as f64 / per_span as f64;
-                    // Keep added samples away from the smooth seam pair.
-                    if smooth && !off_seam_places(f) {
-                        continue;
-                    }
-                    samples.push(ProfileSample { p: f, a: x.at(f), b: y.at(f) });
-                }
-            }
+            let added = added_profile_places(p, at.get(k + 1).copied(), per_span, smooth);
+            samples.extend(added.map(|f| ProfileSample { p: f, a: x.at(f), b: y.at(f) }));
         }
         Self { samples, smooth }
     }
@@ -767,7 +783,6 @@ fn must_keep_at(w: &WidthProfile, p: f64) -> bool {
 }
 
 /// Whether width profile `w` has a discontinuous step right at `p` (within `1e-12`).
-#[cfg(test)]
 fn steps_at(w: &WidthProfile, p: f64) -> bool {
     exact_step_around(w, p).is_some()
 }
@@ -5358,33 +5373,21 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
             None => {}
         }
         let sum = nx.saturating_add(ny);
-        if sum <= 2 * MAX_BLEND_PROFILE_POINTS {
+        // Too few points to pass the free tuples, even with 8 samples from each place to the next
+        // and a place at either end for a key without a profile.
+        if sum.saturating_add(2).saturating_mul(8) <= 2 * MAX_BLEND_PROFILE_POINTS {
             return 0;
         }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
         let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
+        // Thinned profiles get added samples only while they fit MAX_BLEND_PROFILE_POINTS.
+        if thinned && sum <= 2 * MAX_BLEND_PROFILE_POINTS {
+            return 0;
+        }
         let est = if !thinned {
-            let same_positions = match (&x.profile, &y.profile) {
-                (Some(xp), Some(yp)) => same_profile_positions(xp, yp),
-                _ => false,
-            };
-            if same_positions {
-                nx
-            } else {
-                // Unshifted/mixed path merging distinct grids keeps both input tables plus step duplicates
-                // (two tuples at most at one place), and the samples added between their positions.
-                let merged = match (&x.profile, &y.profile) {
-                    (Some(xp), Some(yp)) => merged_profile_positions(xp, yp).0.len(),
-                    (Some(xp), None) => xp.points.len(),
-                    (None, Some(yp)) => yp.points.len(),
-                    (None, None) => 0,
-                };
-                let steps = x.profile.as_ref().map_or(0, profile_step_tuples).saturating_add(y.profile.as_ref().map_or(0, profile_step_tuples));
-                let per_span = profile_samples_per_span(None, merged, false);
-                let added = merged.saturating_sub(1).saturating_mul(per_span - 1);
-                merged.saturating_add(steps).min(merged.saturating_mul(2)).saturating_add(added)
-            }
+            let uniform = uniform_profile();
+            unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform))
         } else {
             let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
             mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).min(sum.saturating_mul(2))
@@ -10172,14 +10175,14 @@ mod tests {
         let mut smooth = own.clone();
         WidthProfile::snap_seam(&mut smooth.points);
         assert!(smooth.smooth_seam() && !own.smooth_seam());
-        let weight = |x: &WidthProfile, y: &WidthProfile| {
-            let key = |p: &WidthProfile| {
-                let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
-                stroke.profile = Some(p.clone());
-                Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }
-            };
-            appearance_profile_weight(&key(x), &key(y), (StrokeClosure::Closed, StrokeClosure::Closed))
+        let key = |p: Option<&WidthProfile>, start: f64| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+            stroke.profile = p.cloned();
+            stroke.profile_start = start;
+            Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }
         };
+        let closed = (StrokeClosure::Closed, StrokeClosure::Closed);
+        let weight = |x: &WidthProfile, y: &WidthProfile| appearance_profile_weight(&key(Some(x), 0.0), &key(Some(y), 0.0), closed);
         for (x, y, want) in [(&smooth, &own, 2 * n - 1), (&own, &own, n), (&smooth, &smooth, n)] {
             let made = PreparedProfile::new(Some(x), Some(y), None).samples.len();
             assert_eq!(made, want);
@@ -10189,6 +10192,32 @@ mod tests {
         let made = PreparedProfile::new(Some(&x), Some(&y), None).samples.len();
         assert!(made > 3000, "{made}");
         assert_eq!(weight(&x, &y), profile_tuple_weight(made));
+
+        // Two profiles of 512 points have few enough to cost nothing, until samples are added
+        // between them. The same holds for one of them and a stroke without a profile.
+        let own = dense(MAX_BLEND_PROFILE_POINTS, 5.0);
+        let mut smooth = own.clone();
+        WidthProfile::snap_seam(&mut smooth.points);
+        for (x, y, want) in [(&smooth, Some(&own), 4089), (&own, None, 4089), (&own, Some(&own), 512), (&smooth, Some(&smooth), 512)] {
+            for (x, y) in [(Some(x), y), (y, Some(x))] {
+                assert_eq!(PreparedProfile::new(x, y, None).samples.len(), want);
+                assert_eq!(appearance_profile_weight(&key(x, 0.0), &key(y, 0.0), closed), profile_tuple_weight(want));
+            }
+        }
+        // Points too close together for samples between them are charged for themselves alone.
+        let at = |i: usize| ((i / 8) as f64 + (i % 8) as f64 * 1e-8) / (63.0 + 7e-8);
+        let close = WidthProfile { points: (0..512).map(|i| (at(i), 1.0 + (i % 2) as f64, 1.0)).collect() };
+        assert_eq!(PreparedProfile::new(Some(&close), None, None).samples.len(), 953);
+        assert_eq!(appearance_profile_weight(&key(Some(&close), 0.0), &key(None, 0.0), closed), 0);
+        // Profiles that start at different places are thinned instead, and cost nothing here.
+        let (a, b) = (key(Some(&smooth), 0.0), key(Some(&own), 0.25));
+        let (Some(x), Some(y)) = (a.stroke(), b.stroke()) else { panic!("strokes") };
+        let made = prepare_stroke_profile(x, y, closed).expect("the starts differ").samples.len();
+        assert_eq!((profile_tuple_weight(made), appearance_profile_weight(&a, &b, closed)), (0, 0), "{made}");
+        // Short profiles cost nothing.
+        let (x, y) = (dense(60, 5.0), dense(61, 5.0));
+        assert_eq!(weight(&x, &y), 0);
+        assert_eq!(profile_tuple_weight(PreparedProfile::new(Some(&x), Some(&y), None).samples.len()), 0);
     }
 
     #[test]
