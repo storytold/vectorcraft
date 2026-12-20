@@ -951,14 +951,18 @@ fn upright_glyphs_follow_the_fonts_vertical_metrics() {
 
 /// At a variable font's instance, an upright glyph's cell follows the instance's vertical metrics:
 /// its advance down the column and its vertical origin move by their variation deltas, from `VVAR`
-/// (with `VORG`, or with top side bearing deltas) or from the `gvar` deltas of its top and bottom
-/// phantom points.
+/// (with `VORG`, or with top side bearing deltas, which add to the glyph's top at the instance when
+/// its outline moves too) or from the `gvar` deltas of its top and bottom phantom points.
 #[test]
 fn upright_glyphs_take_a_variable_instances_vertical_metrics() {
-    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, VerticalVariations, varied_vertical_metrics_font};
+    use crate::test_fonts::{
+        VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, VARIED_VERTICAL_OUTLINE_RISE, VerticalVariations, varied_vertical_metrics_font,
+    };
     // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the origin by +100.
     let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
-    for kind in [VerticalVariations::VvarOrigin, VerticalVariations::VvarSideBearing, VerticalVariations::Gvar] {
+    let kinds =
+        [VerticalVariations::VvarOrigin, VerticalVariations::VvarSideBearing, VerticalVariations::VvarSideBearingOutline, VerticalVariations::Gvar];
+    for kind in kinds {
         let db = FontDb::with_font_dirs(vec![]);
         assert_eq!(db.add_font(varied_vertical_metrics_font(-200, 100, kind).expect("the test font builds")), 2, "Regular and Bold");
         let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
@@ -966,6 +970,10 @@ fn upright_glyphs_take_a_variable_instances_vertical_metrics() {
         let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
         assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "{kind:?}: the default weight: {advance} {origin}");
         let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        let expected_rise =
+            if matches!(kind, VerticalVariations::VvarSideBearingOutline) { 0.7 * f64::from(VARIED_VERTICAL_OUTLINE_RISE) } else { 0.0 };
+        assert!((rise - expected_rise).abs() < 0.5, "{kind:?}: the outline's rise at 610: {rise}");
         let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
         assert!((advance - 860.0).abs() < 0.01, "{kind:?}: the advance down the column at 610: {advance}");
         assert!((origin - 950.0).abs() < 1.0, "{kind:?}: the vertical origin at 610: {origin}");
