@@ -339,7 +339,7 @@ fn metric_label(metric: Metric) -> &'static str {
     }
 }
 
-fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
+fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option<&'static str>, lang: crate::i18n::Lang) -> bool {
     let tr = |text: &'static str| crate::i18n::tr(lang, text);
     let mut changed = false;
     ui.collapsing(tr("Linked glyph metrics"), |ui| {
@@ -364,16 +364,10 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_d
             ui.add(egui::DragValue::new(&mut studio.metric_link_offset).range(-16000..=16000)).labelled_by(offset.id);
         });
         if ui.button(tr("Set metric link")).clicked() {
-            match studio.set_metric_link(doc) {
-                Ok(()) => changed = true,
-                Err(error) => studio.error = error,
-            }
+            *action = Some("metric-link-set");
         }
         if ui.add_enabled(!studio.features.glyph_metric_links.is_empty(), egui::Button::new(tr("Update linked metrics"))).clicked() {
-            match studio.update_metric_links(doc, studio.features.clone()) {
-                Ok(()) => changed = true,
-                Err(error) => studio.error = error,
-            }
+            *action = Some("metric-link-update");
         }
         let mut remove = None;
         for (&ch, links) in &studio.features.glyph_metric_links {
@@ -540,35 +534,36 @@ impl Studio {
             app.ui.font_import_error = self.build(app, action).err();
             return;
         }
-        let result = if action == "settings" { self.store(&mut app.session) } else { self.build(app, action) };
+        let result = match action {
+            "settings" => self.store(&mut app.session),
+            "metric-link-set" => self.set_metric_link(&mut app.session),
+            "metric-link-update" => self.update_metric_links(&mut app.session, self.features.clone()),
+            _ => self.build(app, action),
+        };
         if let Err(error) = result {
             self.error = error;
         }
     }
 
-    fn update_metric_links(&mut self, doc: &vectorcraft_doc::Document, mut features: Features) -> Result<(), String> {
-        // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
-        for &ch in features.glyph_metric_links.keys() {
-            if !features.glyph_metrics.contains_key(&ch) {
-                let glyphs =
-                    collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &features, ch)?;
-                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
-                if outline.is_empty() {
-                    return Err("Draw the glyph before linking its metrics.".into());
-                }
-                let left_bearing = features.default_bearing(&glyphs, ch)?;
-                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
-            }
-        }
-        let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
-        let mut letters = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &features, format)?;
-        features.glyph_metrics = features.updated_linked_metrics(&letters)?;
-        features.apply(&mut letters)?;
-        self.features = features;
+    fn update_metric_links(&mut self, session: &mut vectorcraft_engine::Session, features: Features) -> Result<(), String> {
+        let mut params = self.feature_file_params();
+        params["features"] = serde_json::to_value(features).map_err(|error| error.to_string())?;
+        let result = session.execute("document.updateLinkedFontMetrics", &params).map_err(|error| match error {
+            vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
+            other => other.to_string(),
+        })?;
+        self.features = serde_json::from_value(result["features"].clone()).map_err(|error| error.to_string())?;
+        self.suggestion = None;
+        self.preview = None;
+        self.spacing = None;
+        self.mapped.clear();
+        self.checked_format = None;
+        self.audit = None;
+        self.clear_specimen_notice();
         Ok(())
     }
 
-    fn set_metric_link(&mut self, doc: &vectorcraft_doc::Document) -> Result<(), String> {
+    fn set_metric_link(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
         let mut target = self.metric_character.chars();
         let ch = target.next().filter(|_| target.next().is_none()).ok_or("Enter one mapped target character.")?;
         let mut features = self.features.clone();
@@ -585,7 +580,7 @@ impl Studio {
             Metric::Left => links.left = Some(link),
             Metric::Right => links.right = Some(link),
         }
-        self.update_metric_links(doc, features)
+        self.update_metric_links(session, features)
     }
 
     fn set_custom_metrics(&mut self, doc: &vectorcraft_doc::Document) -> Result<(), String> {
@@ -1865,7 +1860,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     changed = true;
                 }
             });
-            changed |= linked_metrics_ui(ui, &mut s, &st.doc, lang);
+            changed |= linked_metrics_ui(ui, &mut s, &mut action, lang);
             changed |= kerning_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("Apply kerning to groups"), |ui| {
                 let left = ui.label(tr("Left characters"));
@@ -3557,20 +3552,26 @@ mod tests {
             metric_link_offset: 20,
             ..Default::default()
         };
-        studio.set_metric_link(&doc)?;
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc.clone(), None);
+        let revision = session.active().ok_or("Missing drawing")?.revision;
+        studio.set_metric_link(&mut session)?;
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 620, left_bearing: 30 });
         studio.metric_character = "A".into();
         studio.set_custom_metrics(&doc)?;
         studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 700;
         assert_eq!(studio.features.glyph_metrics[&'B'].advance, 620);
-        studio.update_metric_links(&doc, studio.features.clone())?;
+        let result = session.execute("document.updateLinkedFontMetrics", &studio.feature_file_params()).map_err(|error| error.to_string())?;
+        let updated: Features = serde_json::from_value(result["features"].clone()).map_err(|error| error.to_string())?;
+        assert_eq!(updated.glyph_metrics[&'B'].advance, 720);
+        assert_eq!(session.active().ok_or("Missing drawing")?.revision, revision);
+        assert!(session.active().ok_or("Missing drawing")?.doc.unknown.get(KEY).is_none());
+        studio.update_metric_links(&mut session, studio.features.clone())?;
         assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 720, left_bearing: 30 });
         let before = studio.features.clone();
         studio.metric_link_source = "B".into();
-        assert!(studio.set_metric_link(&doc).is_err());
+        assert!(studio.set_metric_link(&mut session).is_err());
         assert_eq!(studio.features, before, "cyclic link cannot change saved rules or metrics");
-        let mut session = vectorcraft_engine::Session::new();
-        session.add_document(doc, None);
         studio.store(&mut session)?;
         let saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).ok_or("Missing settings")?;
         let reopened: Studio = serde_json::from_value(saved.clone()).map_err(|error| error.to_string())?;

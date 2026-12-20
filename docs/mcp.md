@@ -504,7 +504,7 @@ an inconsistent set of three links or an out-of-range result leaves the previous
 metrics and rules intact. Removing a link keeps its last numeric values. Resetting
 custom metrics for its target also removes that target's links. Export uses the
 stored numeric `glyphMetrics`. Saving link rules through `document.setFontSettings`
-does not recalculate them. Use Font Studio's **Update linked metrics** to apply
+does not recalculate them. Use `document.updateLinkedFontMetrics {sequence?, baseline?, autoSpace?, margin?, features?}` or Font Studio's **Update linked metrics** to apply
 saved rules before export when the artwork or source metrics have changed.
 An import stores `features.trueTypeBearings` so the other export formats
 can preserve the same horizontal placement. TrueType measures from the stored
