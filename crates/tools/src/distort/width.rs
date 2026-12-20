@@ -31,6 +31,13 @@
 //! they have the same widths they show as one point, and they do not show while both have the
 //! stroke's own weight, as they do when the first width point creates the profile.
 //!
+//! With Show a Start Arrow with the Width Tool on ([`ToolContext::width_start_arrow`], off by
+//! default), each closed subpath of a selected or hovered stroke with a width profile shows a
+//! triangle outside the stroke's edge where the profile starts. Dragging it previews
+//! `stroke.widthProfile.setStart {id, start}`, and Shift snaps it to anchors and eighths of the
+//! subpath. With the preference off the triangle is not drawn and takes no clicks or drags, except
+//! that a drag under way finishes, and a start set before still applies.
+//!
 //! A stroke drawn with a brush is left alone, as a width profile does not change it: a press or a
 //! double-click on it sends no command and shows why in the status bar ([`KEEPS_SIZE`]). Without
 //! Shift, the press or double-click deselects the width points, and the cursor over it offers no
@@ -46,7 +53,7 @@ use craft_geom::kurbo::{Line, ParamCurve, ParamCurveArclen, ParamCurveNearest, P
 use craft_geom::{BezPath, FillRule, Point, Rect, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, normalize_profile_start};
+use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile, normalize_profile_start};
 
 use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
@@ -114,6 +121,17 @@ struct Group {
     fixed: Vec<f64>,
     /// The stroke's half weight.
     half: f64,
+    /// A closed stroke whose profile has a smooth seam ([`WidthProfile::smooth_seam`]): the points
+    /// stay clear of the seam pair, which follows the curve through them.
+    smooth: bool,
+}
+
+impl Group {
+    /// Where a point slid to `t` stops at the ends of the profile.
+    fn stop(&self, t: f64) -> f64 {
+        let inset = if self.smooth { WidthProfile::SEAM_INSET } else { 0.0 };
+        t.clamp(inset, 1.0 - inset)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +167,9 @@ struct Drag {
     /// one of several selected points and the seam point of a closed stroke keep the mode the press
     /// gave them ([`WidthTool::switches_with_alt`]).
     live_alt: bool,
+    /// The profile when the drag began, if the widths ran round the path ([`runs_round`]). Each
+    /// preview starts from it, whatever the one before it left on the stroke.
+    round: Option<WidthProfile>,
 }
 
 impl Drag {
@@ -161,12 +182,15 @@ impl Drag {
             .iter()
             .enumerate()
             .map(|(i, &(t, l, r))| match (g.moving.contains(&i), self.mode) {
-                (true, Mode::Move) => ((t + dt).clamp(0.0, 1.0), l, r),
+                (true, Mode::Move) => (g.stop(t + dt), l, r),
                 (true, _) => (t, (l + dl).max(0.0), (r + dr).max(0.0)),
                 (false, _) => (t, l, r),
             })
             .collect();
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if g.smooth {
+            WidthProfile::snap_seam(&mut pts);
+        }
         Some(pts)
     }
 
@@ -746,6 +770,37 @@ pub fn closed_stroke(doc: &Document, owner: NodeId) -> bool {
     all && any
 }
 
+/// Whether every subpath `owner`'s stroke draws is closed ([`closed_stroke`]) and starts at a
+/// smooth anchor: one whose two handles point in opposite directions along one line. A width
+/// curve then has no corner of the path to follow at the start.
+pub fn smooth_closed_start(doc: &Document, owner: NodeId) -> bool {
+    let smooth = |a: &craft_geom::Anchor| {
+        let (i, o) = (a.h_in - a.p, a.h_out - a.p);
+        let (li, lo) = (i.hypot(), o.hypot());
+        li > 1e-9 && lo > 1e-9 && (i.x * o.y - i.y * o.x).abs() <= 1e-6 * li * lo && i.x * o.x + i.y * o.y < 0.0
+    };
+    closed_stroke(doc, owner)
+        && paths_of(doc, owner).into_iter().all(|id| match doc.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Path { path, .. }) => path.subpaths.iter().all(|sp| sp.anchors.first().is_some_and(smooth)),
+            _ => true,
+        })
+}
+
+/// Whether an edit of `owner`'s widths keeps them running round its closed subpaths as one loop:
+/// its profile has a smooth seam ([`WidthProfile::smooth_seam`]). Points that all have the same
+/// widths don't tell a smooth seam from ends of the same width, so those follow the path
+/// ([`smooth_closed_start`]).
+pub fn runs_round(doc: &Document, owner: NodeId) -> bool {
+    doc.node(owner)
+        .and_then(|n| n.appearance.stroke()?.profile.as_ref())
+        .is_some_and(|pr| pr.smooth_seam() && if pr.is_even() { smooth_closed_start(doc, owner) } else { closed_stroke(doc, owner) })
+}
+
+/// `owner`'s width profile, if its widths run round the path ([`runs_round`]).
+fn round_profile(doc: &Document, owner: NodeId) -> Option<WidthProfile> {
+    stroke_of(doc, owner).and_then(|st| st.profile.clone()).filter(|_| runs_round(doc, owner))
+}
+
 /// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
 /// applies to its closed subpaths and open subpaths ignore it.
 pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
@@ -827,10 +882,14 @@ impl WidthTool {
             if d > reach || skip(owner) {
                 return None;
             }
-            let closed = path.subpaths.get(sub).is_some_and(|sp| sp.closed);
-            let prof_t = st.profile_t(t, closed);
+            let sp = path.subpaths.get(sub)?;
+            let mut at = (st.profile_t(t, sp.closed), q, left_normal(tan));
+            if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
+                at = Self::off_seam(st, st.profile.as_ref(), sp, at);
+            }
+            let (prof_t, q, n) = at;
             let (left, right) = sides_at(st, prof_t);
-            Some((d, Spot { owner, id, sub, t: prof_t, p: q, n: left_normal(tan), left, right }))
+            Some((d, Spot { owner, id, sub, t: prof_t, p: q, n, left, right }))
         };
         let best_of = |ids: &mut dyn Iterator<Item = NodeId>| ids.filter_map(consider).min_by(|a, b| a.0.total_cmp(&b.0));
         // The selected paths first (a selected compound path: its members).
@@ -846,6 +905,18 @@ impl WidthTool {
         best_of(&mut all.into_iter().rev()).map(|b| b.1)
     }
 
+    /// The place (fraction along the profile, point and left normal) of a width point of `st` at
+    /// `at` on subpath `sp` when the width runs on across the start: one at the start moves just
+    /// inside it, or onto a width point `profile` already has there
+    /// ([`WidthProfile::place_off_seam`]), to the point of the path there.
+    fn off_seam(st: &StrokeLayer, profile: Option<&WidthProfile>, sp: &SubPath, at: (f64, Point, Vec2)) -> (f64, Point, Vec2) {
+        let t = profile.map_or_else(|| WidthProfile::off_seam(at.0), |pr| pr.place_off_seam(at.0));
+        if t == at.0 {
+            return at;
+        }
+        eval_fraction(sp, st.path_t(t, sp.closed)).map_or((t, at.1, at.2), |(p, tan)| (t, p, left_normal(tan)))
+    }
+
     /// The seam pair of `owner`'s profile on a closed stroke, when its two points show as one: its
     /// two indices, the first the one that shows. Both have the same widths, so they make no step.
     fn merged_seam(cx: &ToolContext, owner: NodeId) -> Option<(usize, usize)> {
@@ -855,11 +926,12 @@ impl WidthTool {
         (p.1 == q.1 && p.2 == q.2 && closed_stroke(cx.doc, owner)).then_some((a, b))
     }
 
-    /// The seam entries omitted from every subpath of this stroke.
+    /// The seam entries omitted from every subpath of this stroke: both when neither has a width a
+    /// user placed, as at the stroke's weight or where the width runs round ([`runs_round`]).
     fn hidden_seam(cx: &ToolContext, owner: NodeId) -> [Option<usize>; 2] {
         let Some((a, b)) = Self::merged_seam(cx, owner) else { return [None, None] };
         let at_weight = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.seam_is_weight());
-        [at_weight.then_some(a), Some(b)]
+        [(at_weight || runs_round(cx.doc, owner)).then_some(a), Some(b)]
     }
 
     /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`, optionally
@@ -939,8 +1011,12 @@ impl WidthTool {
         out
     }
 
-    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke.
+    /// Starting-point handles for every closed subpath of `owner`'s profiled stroke; none while
+    /// [`ToolContext::width_start_arrow`] is off.
     fn start_handles_for(&self, cx: &ToolContext, owner: NodeId) -> Vec<StartHandle> {
+        if !cx.width_start_arrow {
+            return vec![];
+        }
         let editable = cx.editable_in_isolation();
         if !editable(owner) || self.keeps_size(cx, owner) || !has_closed_subpath(cx.doc, owner) {
             return vec![];
@@ -1117,7 +1193,7 @@ impl WidthTool {
         }
         let Some(pr) = stroke_of(cx.doc, id).and_then(|s| s.profile.as_ref()) else { return vec![] };
         let seam = Self::merged_seam(cx, id);
-        let hidden = seam.map_or([None, None], |(a, b)| [pr.seam_is_weight().then_some(a), Some(b)]);
+        let hidden = Self::hidden_seam(cx, id);
         (0..pr.points.len()).filter(|i| !hidden.contains(&Some(*i)) && self.is_selected(id, pr.points[*i].0, seam.is_some())).collect()
     }
 
@@ -1145,7 +1221,13 @@ impl WidthTool {
             }
             _ => {}
         }
-        several.then(|| Group { points: st.profile.as_ref().map(|p| p.points.clone()).unwrap_or_default(), moving, fixed, half: st.width / 2.0 })
+        several.then(|| Group {
+            points: st.profile.as_ref().map(|p| p.points.clone()).unwrap_or_default(),
+            moving,
+            fixed,
+            half: st.width / 2.0,
+            smooth: runs_round(cx.doc, id),
+        })
     }
 
     /// Before a Copy press replaces the selection, check whether a plain press at `t` would
@@ -1197,9 +1279,10 @@ impl WidthTool {
                     // The seam point of a closed stroke stays where it is ([`Self::group`]).
                     (true, _, Some((id, ts))) if d.mode == Mode::Move => {
                         let fixed = d.group.as_ref().map(|g| g.fixed.as_slice()).unwrap_or_default();
+                        let stop = |t: f64| d.group.as_ref().map_or(t, |g| g.stop(t));
                         let stationary = |t: f64| fixed.iter().any(|s| (s - t).abs() <= SAME_T);
                         let selected_seam = ts.iter().any(|t| stationary(*t));
-                        let mut places: Vec<_> = ts.into_iter().map(|t| if stationary(t) { t } else { (t + dt).clamp(0.0, 1.0) }).collect();
+                        let mut places: Vec<_> = ts.into_iter().map(|t| if stationary(t) { t } else { stop(t + dt) }).collect();
                         // A new endpoint step separates the two formerly shared entries. Keep
                         // both selected, including when the selection was stored at the end.
                         if selected_seam && d.group_points().is_some_and(|points| vectorcraft_doc::WidthProfile::matched_seam(&points).is_none()) {
@@ -1260,6 +1343,28 @@ impl WidthTool {
             return acts;
         }
         self.release(cx, ev)
+    }
+
+    /// Stop the slid point at the profile limits.
+    fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
+        if let Some(profile) = &d.round
+            && let Some(st) = stroke_of(cx.doc, d.spot.owner)
+        {
+            (next_t, nq, nn) = Self::off_seam(st, Some(profile), sp, (next_t, nq, nn));
+        }
+        if d.mode == Mode::Move
+            && let Some(g) = &d.group
+        {
+            let unclamped = d.spot.t + d.move_dt;
+            let clamped = g.stop(unclamped);
+            if unclamped <= 0.0 || unclamped >= 1.0 || clamped != unclamped {
+                let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
+                if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
+                    (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
+                }
+            }
+        }
+        (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
     }
 
     fn with_select(mut params: serde_json::Value, select: bool) -> serde_json::Value {
@@ -1446,6 +1551,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed,
                             live_alt,
+                            round: round_profile(cx.doc, spot.owner),
                         }
                     }
                     None => {
@@ -1472,6 +1578,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed: false,
                             live_alt: false,
+                            round: round_profile(cx.doc, spot.owner),
                         }
                     }
                 };
@@ -1549,17 +1656,7 @@ impl Tool for WidthTool {
                         } else {
                             d.move_dt = next_t - d.spot.t;
                         }
-                        if d.mode == Mode::Move && d.group.is_some() {
-                            let unclamped = d.spot.t + d.move_dt;
-                            if unclamped <= 0.0 || unclamped >= 1.0 {
-                                let clamped = unclamped.clamp(0.0, 1.0);
-                                let cp_t = stroke_of(cx.doc, d.spot.owner).map_or(clamped, |st| st.path_t(clamped, sp.closed));
-                                if let Some((cp, ctan)) = eval_fraction_side(sp, cp_t, endpoint_side(sp.closed, clamped)) {
-                                    (next_t, nq, nn) = (clamped, cp, left_normal(ctan));
-                                }
-                            }
-                        }
-                        (d.t, d.spot.p, d.spot.n) = (next_t, nq, nn);
+                        Self::stop_slide(cx, d, sp, (next_t, nq, nn));
                     }
                 }
                 vec![Self::preview(d, cx.select_width_edited_paths)]
@@ -1725,10 +1822,47 @@ impl Tool for WidthTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PaintDefaults;
     use crate::testutil::*;
     use craft_geom::Point;
     use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Node, Selection, WidthProfile};
+
+    /// [`crate::testutil::cx`] with the start arrow on.
+    fn cx<'a>(doc: &'a Document, selection: &'a Selection, paint: &'a PaintDefaults) -> ToolContext<'a> {
+        ToolContext { width_start_arrow: true, ..crate::testutil::cx(doc, selection, paint) }
+    }
+
+    /// Every subpath must be closed and start at a smooth anchor.
+    #[test]
+    fn smooth_closed_start_requires_smooth_closed_members() {
+        let corner = SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(200.0, 200.0)], true);
+        let mut smooth = corner.clone();
+        smooth.anchors[0].h_in = Point::new(80.0, 100.0);
+        smooth.anchors[0].h_out = Point::new(130.0, 100.0);
+        let mut angled = smooth.clone();
+        angled.anchors[0].h_in = Point::new(100.0, 80.0);
+        let mut open = smooth.clone();
+        open.closed = false;
+
+        for (sp, expected) in [(smooth.clone(), true), (angled, false), (corner.clone(), false), (open, false)] {
+            let mut d = Document::new(500.0, 500.0);
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::path(id, PathData::single(sp), Appearance::default_art())).unwrap();
+            assert_eq!(smooth_closed_start(&d, id), expected);
+        }
+
+        for (second, expected) in [(corner, false), (smooth.clone(), true)] {
+            let mut d = Document::new(500.0, 500.0);
+            let (c, a, b) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+            let first = Arc::new(Node::path(a, PathData::single(smooth.clone()), Appearance::default()));
+            let second = Arc::new(Node::path(b, PathData::single(second), Appearance::default()));
+            let mut comp = Node::new(c, NodeKind::Compound { children: vec![first, second], rule: Default::default() });
+            comp.appearance = Appearance::default_art().into();
+            d.insert(Some(d.layers[0].id), 0, comp).unwrap();
+            assert_eq!(smooth_closed_start(&d, c), expected);
+        }
+    }
 
     #[test]
     fn retained_width_picks_follow_isolation_for_delete_and_overlays() {
@@ -1857,6 +1991,145 @@ mod tests {
             let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 300.0, 200.0));
             assert_eq!(preview(&actions).0, "stroke.widthPoint.set");
         }
+    }
+
+    /// Two points slid together along a closed path whose width runs on across the start: the one
+    /// that reaches the start stops just short of it and stays selected, and the width still runs
+    /// on there.
+    #[test]
+    fn a_group_move_to_a_smooth_start_stops_short_of_it() {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let (mut d, id) = doc_square(points);
+        let (s, p) = (Selection::default(), paint());
+        let mut tool = WidthTool { selected: Some((id, vec![0.25, 0.75])), ..Default::default() };
+        let c = cx(&d, &s, &p);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 200.0, 300.0));
+        let (command, params) = preview(&actions);
+        assert_eq!(command, "stroke.widthProfile.set");
+        let points = serde_json::from_value::<Vec<(f64, f64, f64)>>(params["points"].clone()).unwrap();
+        assert!(WidthProfile::has_smooth_seam(&points), "{points:?}");
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 300.0));
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        assert_eq!(tool.selected_indices(&cx(&d, &s, &p), id), vec![1, 2], "{:?}", tool.selected);
+    }
+
+    /// A slide that passes a place where every point has the same width still treats the start as
+    /// it did at the press, as the previewed command does.
+    #[test]
+    fn a_slide_keeps_the_seam_it_began_with() {
+        let (mut d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.25, 2.0, 2.0), (0.75, 1.0, 1.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)]);
+        let (s, p) = (Selection::default(), paint());
+        assert!(runs_round(&d, id));
+        let mut tool = WidthTool::default();
+        tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+        tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.0, 300.0));
+        // The preview dropped the point onto the narrow half of the step.
+        let points = vec![(0.0, 2.0, 2.0), (0.75, 2.0, 2.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)];
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        assert!(!runs_round(&d, id));
+        let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.0, 100.0));
+        let t = preview(&actions).1["t"].as_f64().unwrap();
+        assert!(t == WidthProfile::SEAM_INSET || t == 1.0 - WidthProfile::SEAM_INSET, "{t}");
+    }
+
+    /// A width point nearer the start than a new one can be, dragged away and back, returns to its
+    /// own place, whether or not the stroke shows each preview.
+    #[test]
+    fn a_point_dragged_back_next_to_a_smooth_start_returns_to_its_place() {
+        let round = |mut points: Vec<(f64, f64, f64)>| {
+            WidthProfile::snap_seam(&mut points);
+            points
+        };
+        for immediate in [true, false] {
+            let (mut d, id) = doc_square(round(vec![(0.0, 1.0, 1.0), (5e-5, 2.0, 2.0), (0.25, 1.0, 1.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]));
+            let (s, p) = (Selection::default(), paint());
+            let mut tool = WidthTool::default();
+            tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 100.04, 100.0));
+            let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 200.0, 300.0));
+            let (command, params) = preview(&actions);
+            assert_eq!(command, "stroke.widthPoint.set");
+            assert!((params["t"].as_f64().unwrap() - 0.625).abs() < 1e-9, "{params}");
+            if immediate {
+                let points = round(vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.0), (0.625, 2.0, 2.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]);
+                d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+            }
+            let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.04, 100.0));
+            assert_eq!(preview(&actions).1["t"], 5e-5, "immediate={immediate}");
+        }
+    }
+
+    /// A seam as wide as every other point keeps its handle on a path that starts at a corner, and
+    /// can be selected there.
+    #[test]
+    fn an_even_wide_seam_at_a_corner_keeps_its_handle() {
+        let (s, p) = (Selection::default(), paint());
+        for (width, shown) in [(2.0, vec![0, 1]), (1.0, vec![1])] {
+            let (d, id) = doc_square(vec![(0.0, width, width), (0.5, width, width), (1.0, width, width)]);
+            let c = cx(&d, &s, &p);
+            assert_eq!(WidthTool::all_points(&c, id).iter().map(|w| w.index).collect::<Vec<_>>(), shown, "{width}");
+            let tool = WidthTool { selected: Some((id, vec![0.0, 0.5])), ..Default::default() };
+            assert_eq!(tool.selected_indices(&c, id), shown, "{width}");
+        }
+    }
+
+    /// A width point slid or copied to a smooth start, and a place pressed there, show where the
+    /// command puts the point: just past the start, not at it.
+    #[test]
+    fn a_point_at_a_smooth_start_shows_where_it_goes() {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let (mut d, id) = doc_square(points);
+        let node = d.node_mut(id).unwrap();
+        if let NodeKind::Path { path, .. } = &mut node.kind {
+            let corners = [(0.0, 0.0), (20000.0, 0.0), (20000.0, 20000.0), (0.0, 20000.0)].map(|(x, y)| Point::new(x, y));
+            *path = PathData::single(SubPath::polyline(&corners, true));
+        }
+        // The profile starts half way along the top, and its point at 0.25 is half way down the right.
+        node.appearance.stroke_mut().unwrap().profile_start = 0.125;
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let want = Point::new(10000.0 + 80000.0 * WidthProfile::SEAM_INSET, 0.0);
+        for alt in [false, true] {
+            let mut tool = WidthTool::default();
+            let mods = Mods { alt, ..Default::default() };
+            tool.pointer(&c, &PointerEvent { mods, ..PointerEvent::new(PointerKind::Down, 20000.0, 10000.0) });
+            let actions = tool.pointer(&c, &PointerEvent { mods, ..PointerEvent::new(PointerKind::Drag, 10000.0, 0.0) });
+            let (command, params) = preview(&actions);
+            assert_eq!(command, if alt { "stroke.widthPoint.copy" } else { "stroke.widthPoint.set" });
+            assert_eq!(params["t"], WidthProfile::SEAM_INSET);
+            let shown = tool.drag.as_ref().unwrap().spot.p;
+            assert!(shown.distance(want) < 1e-6, "{alt}: {shown:?}");
+        }
+        let spot = WidthTool::spot_at(&c, Point::new(10000.0, 0.0), &|_| false).unwrap();
+        assert!(spot.t == WidthProfile::SEAM_INSET && spot.p.distance(want) < 1e-6, "{spot:?}");
+    }
+
+    #[test]
+    fn a_group_width_drag_keeps_a_smooth_seam() {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let (d, id) = doc_square(points);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool { selected: Some((id, vec![0.25, 0.75])), ..Default::default() };
+        let w = WidthTool::all_points(&c, id).into_iter().find(|w| w.t == 0.25).unwrap();
+        let from = w.p + w.n * w.left;
+        let to = w.p + w.n * (w.left + 5.0);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, from.x, from.y));
+        let actions = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let points = tool.drag.as_ref().unwrap().group_points().unwrap();
+        assert!(WidthProfile::has_smooth_seam(&points), "{points:?}");
+        assert_eq!(points.len(), 4);
+        assert_eq!((points[1].0, points[2].0), (0.25, 0.75));
+        assert!(points[1].1 > 3.0 && points[1].2 > 3.0);
+        assert!(points[2].1 > 1.0 && points[2].2 > 1.0);
+        let (command, params) = preview(&actions);
+        assert_eq!(command, "stroke.widthProfile.set");
+        let sent = serde_json::from_value::<Vec<(f64, f64, f64)>>(params["points"].clone()).unwrap();
+        assert!(WidthProfile::has_smooth_seam(&sent), "{sent:?}");
+        assert_eq!(sent, points);
     }
 
     #[test]
@@ -2764,6 +3037,51 @@ mod tests {
         assert!(t.pointer(&c3, &ev(PointerKind::Up, 150.0, 200.0, alt_shift)).is_empty());
         assert!(t.pointer(&c3, &ev(PointerKind::DoubleClick, 150.0, 200.0, alt_shift)).is_empty());
         assert_eq!(t.selected_indices(&c3, id3), vec![1]);
+    }
+
+    /// With the start arrow off, a closed profiled stroke shows its width points and no triangle,
+    /// and the pointer finds nothing where the triangle would be.
+    #[test]
+    fn start_arrow_off_draws_nothing_and_takes_no_pointer() {
+        let (d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.5, 1.5, 1.5), (1.0, 2.0, 2.0)]);
+        let mut s = Selection::default();
+        s.objects.push(id);
+        let p = paint();
+        let on = cx(&d, &s, &p);
+        let off = ToolContext { width_start_arrow: false, ..cx(&d, &s, &p) };
+        let triangles = |overlays: &[Overlay]| overlays.iter().filter(|o| matches!(o, Overlay::Highlight { .. })).count();
+        let at = WidthTool::default().visible_start_handles(&on)[0].center(&on);
+
+        let mut t = WidthTool { selected: Some((id, vec![0.5])), ..Default::default() };
+        t.pointer(&off, &ev(PointerKind::Move, at.x, at.y, Mods::default()));
+        let shown = t.overlays(&off);
+        assert_eq!(triangles(&shown), 0);
+        assert!(!shown.iter().any(|o| matches!(o, Overlay::HoverText { .. })), "no tooltip");
+        assert!(shown.iter().any(|o| matches!(o, Overlay::Handle { .. })), "the width points still show");
+        assert_eq!(t.cursor(&off, at, Mods::default()), Cursor::Width);
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            let x = if kind == PointerKind::Down { at.x } else { at.x + 100.0 };
+            let acts = t.pointer(&off, &ev(kind, x, at.y, Mods::default()));
+            assert!(acts.is_empty(), "{kind:?}: {acts:?}");
+        }
+
+        // Turned off while the triangle is hovered, it goes without another pointer move.
+        let mut t = WidthTool::default();
+        t.pointer(&on, &ev(PointerKind::Move, at.x, at.y, Mods::default()));
+        assert_eq!((triangles(&t.overlays(&on)), t.cursor(&on, at, Mods::default())), (1, Cursor::WidthPoint));
+        assert_eq!((triangles(&t.overlays(&off)), t.cursor(&off, at, Mods::default())), (0, Cursor::Width));
+
+        // Turned off during a drag, the dragged triangle stays until the release, which commits the
+        // drag. Then it is gone, and the next press finds no triangle.
+        assert_eq!(t.pointer(&on, &ev(PointerKind::Down, at.x, at.y, Mods::default())), vec![Action::Begin("Width Profile Start".into())]);
+        let acts = t.pointer(&off, &ev(PointerKind::Drag, at.x + 50.0, at.y, Mods::default()));
+        let [Action::Preview(cmd, v)] = acts.as_slice() else { panic!("expected a preview: {acts:?}") };
+        assert_eq!((cmd.as_str(), &v["id"]), ("stroke.widthProfile.setStart", &json!(id.0)));
+        assert!(v["start"].as_f64().unwrap() > 0.0, "{v}");
+        assert_eq!((triangles(&t.overlays(&off)), t.cursor(&off, at, Mods::default())), (1, Cursor::WidthPoint));
+        assert_eq!(t.pointer(&off, &ev(PointerKind::Up, at.x + 50.0, at.y, Mods::default())), vec![Action::Commit]);
+        assert_eq!(triangles(&t.overlays(&off)), 0);
+        assert!(t.pointer(&off, &ev(PointerKind::Down, at.x, at.y, Mods::default())).is_empty());
     }
 
     #[test]

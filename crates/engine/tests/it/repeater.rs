@@ -233,6 +233,99 @@ fn style_distorted_switch_applies_boundary_effects_to_the_repeated_art() {
 }
 
 #[test]
+fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
+    use vectorcraft_render::effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+    let mut s = session();
+    let (boundary, art) = shapes(&mut s);
+    s.execute("effect.apply", &json!({ "ids": [boundary.0], "effect": "distort.transform", "params": { "moveH": 40 } })).unwrap();
+    select(&mut s, &[boundary, art]);
+    s.execute("object.repeater.make", &json!({ "distorted": true })).unwrap();
+    // With each: how often the export warns when the Repeater fits in the allowance, and when not.
+    // The legacy .ai writer doesn't bake, so it writes every distorted Repeater undistorted.
+    // Flattening for EPS draws a live one with its distortion; the editing data doesn't.
+    let mut wrong = vec![];
+    for (params, fits, live) in [
+        (json!({ "format": "svg" }), 0, 1),
+        (json!({ "format": "pdf" }), 0, 1),
+        (json!({ "format": "ai" }), 0, 1),
+        (json!({ "format": "ai", "pdfCompatible": false }), 0, 1),
+        (json!({ "format": "ai", "aiVersion": "7" }), 1, 1),
+        (json!({ "format": "eps" }), 0, 0),
+        (json!({ "format": "eps", "editableEps": true }), 0, 1),
+        (json!({ "format": "dxf" }), 0, 1),
+        (json!({ "format": "emf" }), 0, 1),
+        (json!({ "format": "wmf" }), 0, 1),
+        (json!({ "format": "pict" }), 0, 1),
+        (json!({ "format": "hpgl" }), 0, 1),
+    ] {
+        let mut warned = || {
+            let out = s.execute("document.export", &params).unwrap();
+            out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count()
+        };
+        let got = (warned(), with_repeater_allowance(0, &mut warned));
+        if got != (fits, live) {
+            wrong.push(format!("{params}: {got:?}, not {:?}", (fits, live)));
+        }
+    }
+    // The EPS writer by itself, on art that was not flattened first.
+    let doc = s.doc().unwrap().doc.clone();
+    let o = vectorcraft_eps::EpsOptions { region: craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), ..Default::default() };
+    let warned = || vectorcraft_eps::export(&doc, &o, None, None).unwrap().warnings.iter().filter(|w| *w == REPEATER_UNDISTORTED).count();
+    let got = (warned(), with_repeater_allowance(0, warned));
+    if got != (0, 1) {
+        wrong.push(format!("the EPS writer: {got:?}, not (0, 1)"));
+    }
+    // Baking leaves the art of a placed document as it is, so its Repeater stays live in every file.
+    // As the art of an opacity mask or a pattern tile, it counts in the files that hold those.
+    let (mut masked, mut tiled) = (Document::clone(&doc), Document::clone(&doc));
+    let layer = doc.default_layer().unwrap();
+    let repeater = doc.node(layer).unwrap().children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Repeat(_))).unwrap().clone();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut square = Node::path(Document::clone(&doc).alloc_id(), path, vectorcraft_doc::Appearance::default_art());
+    square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    tiled.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![repeater.clone()]));
+    tiled.remove(repeater.id).unwrap();
+    tiled.insert(Some(layer), 0, square.clone()).unwrap();
+    square.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+    square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*repeater).clone(), true)));
+    masked.remove(repeater.id).unwrap();
+    masked.insert(Some(layer), 0, square).unwrap();
+    let mut clear = Document::clone(&doc);
+    clear.node_mut(repeater.id).unwrap().opacity = 0.0;
+    let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
+    for (what, doc, without) in [
+        ("a placed document", &*doc, &[][..]),
+        ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..]),
+        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "hpgl"][..]),
+    ] {
+        std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
+        let mut s = session();
+        s.execute("file.place", &json!({ "path": path.to_string_lossy() })).unwrap();
+        let mut placed = 0;
+        s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1, "the document is placed as one object");
+        for format in ["svg", "tiny12", "pdf", "ai", "ai7", "eps", "dxf", "emf", "wmf", "pict", "hpgl"] {
+            let params = match format {
+                "tiny12" => json!({ "format": "svg", "profile": "tiny12" }),
+                "ai7" => json!({ "format": "ai", "aiVersion": "7" }),
+                // The art and the editing data both lose the distortion: one warning.
+                "eps" => json!({ "format": "eps", "editableEps": true }),
+                _ => json!({ "format": format }),
+            };
+            let out = s.execute("document.export", &params).unwrap();
+            let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
+            let expected = usize::from(!without.contains(&format));
+            if warned != expected {
+                wrong.push(format!("{format}, in {what}: {warned}, not {expected}"));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn pasting_geometry_keeps_the_distortion_a_plain_boundary_stored() {
     let mut s = session();
     let (boundary, art) = shapes(&mut s);

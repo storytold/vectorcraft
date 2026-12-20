@@ -187,10 +187,13 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
+/// The note for an image that couldn't be decoded and drew nothing.
+pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
-    (vectorcraft_render::decode_failures() > failed).then_some("an image couldn't be decoded and is missing from the picture")
+    (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
 }
 
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
@@ -211,6 +214,32 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let drawn = draw();
     (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
+}
+
+/// What `draw` returns when it draws `doc`'s artboard rectangle `region` as a PNG export does, with
+/// that export's notes in its order. `draw` is given `doc` with its linked images and placed
+/// documents read from their files (`place::document::full_documents`). The notes are type
+/// on `region` that doesn't fit its frame, then a stroke outline drawn with its inner lobes
+/// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
+/// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
+/// no notes.
+pub fn with_png_export_warnings<R>(doc: &Document, region: Rect, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (full, linked) = super::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
+    let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(&full)));
+    if vectorcraft_doc::cancel::is_cancelled() {
+        return (drawn, Vec::new());
+    }
+    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
+    if lobes {
+        warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    warnings.extend(notes.into_iter().map(str::to_owned));
+    warnings.extend(super::fonts::substitution_warning(&full));
+    warnings.extend(linked);
+    (drawn, warnings)
 }
 
 /// Pixels per point of raster effects rendered as images (the document's raster effects

@@ -116,10 +116,10 @@ fn add_command_finds_the_menu_bars_items() {
 /// given with Rename Button… shows in the icon's place, and a command with no icon shows its label.
 #[test]
 fn a_button_shows_its_commands_icon() {
-    let mut panel = shown(&["object.group", "object.path.outlineStroke"], draw);
-    assert!(icon("object.group", ToolIcons::Classic).is_some() && icon("object.path.outlineStroke", ToolIcons::Classic).is_none());
+    let mut panel = shown(&["object.group", "help.safeMode"], draw);
+    assert!(icon("object.group", ToolIcons::Classic).is_some() && icon("help.safeMode", ToolIcons::Classic).is_none());
     assert!(panel.shows("Group") && panel.painted("Group").is_empty(), "Group shows its icon alone");
-    assert_eq!(panel.painted("Outline Stroke").len(), 1, "a command with no icon shows its label");
+    assert_eq!(panel.painted("Safe Mode").len(), 1, "a command with no icon shows its label");
     panel.app().run("toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Grp"})).unwrap();
     panel.frame();
     assert_eq!(panel.painted("Grp").len(), 1, "a label of its own shows");

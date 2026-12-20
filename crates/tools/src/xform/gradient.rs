@@ -527,7 +527,9 @@ fn first_paint<'a>(
         let mut seen = HashSet::new();
         return objects.iter().find_map(|&id| {
             let n = editable_paint_owner(doc, sel, id)?;
-            let stands_for_contents = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape();
+            // A gradient edit of a blend, like one of a group, goes to the objects in it.
+            let stands_for_contents =
+                matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.is_compound_shape();
             if stands_for_contents || crate::builder::is_live_paint(n) || !seen.insert(n.id) {
                 return None;
             }

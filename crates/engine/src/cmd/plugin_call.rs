@@ -59,6 +59,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.undo",
     "edit.redo",
     "edit.clearHistory",
+    "history.",
     "edit.copy",
     "edit.cut",
     "edit.paste",
