@@ -1003,9 +1003,9 @@ fn image_mesh_samples(
 
 /// Fail an edit of points of the objects `ids` if their bounds or any grid point or handle end
 /// lie outside the canvas's coordinate range or are not finite. The bounds can miss interior grid points.
-/// `Session::edit` checks the selected objects alone, and a command can name others.
+/// `Session::edit` checks the selected objects alone, and a command can name others. The edits of a
+/// top object's outline check its points themselves ([`check_outline_points`]).
 pub(super) fn check_edited_mesh_bounds(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
-    let in_range = |p: Point| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD;
     let grids_in_range = ids.iter().filter_map(|id| d.node(*id)).all(|n| match &n.kind {
         NodeKind::Mesh(m) => m.points.iter().all(|q| in_range(q.p) && q.handles.iter().all(|h| in_range(q.p + *h))),
         NodeKind::Envelope { kind, .. } => match &**kind {
@@ -1017,9 +1017,39 @@ pub(super) fn check_edited_mesh_bounds(d: &Document, ids: &[NodeId], cmd: &str) 
         _ => true,
     });
     if !grids_in_range || !crate::sanity::objects_in_range(d, ids) {
-        return Err(bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::MAX_COORD)));
+        return Err(out_of_range(cmd));
     }
     Ok(())
+}
+
+/// Is `p` finite and inside the canvas's coordinate range?
+fn in_range(p: Point) -> bool {
+    p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD
+}
+
+fn out_of_range(cmd: &str) -> EngineError {
+    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::MAX_COORD))
+}
+
+/// The anchors and handle ends ([`live::outline_handles`]) of a top object's outline `path` that
+/// are not [`in_range`], by the anchor's number and `None` for the anchor or its handle's number.
+fn far_outline_points(path: &PathData) -> BTreeMap<(usize, Option<usize>), Point> {
+    let mut far = BTreeMap::new();
+    let anchors = path.subpaths.iter().flat_map(|sp| sp.anchors.iter().enumerate().map(move |(i, a)| (live::outline_handles(sp, i), a)));
+    for (number, ([to_next, to_previous, ..], a)) in anchors.enumerate() {
+        let ends = [(Some(0), a.h_out, to_next != Vec2::ZERO), (Some(1), a.h_in, to_previous != Vec2::ZERO)];
+        let points = std::iter::once((None, a.p, true)).chain(ends);
+        far.extend(points.filter(|(_, p, there)| *there && !in_range(*p)).map(|(handle, p, _)| ((number, handle), p)));
+    }
+    far
+}
+
+/// Fail an edit that puts an anchor or handle end of a top object's outline `path` outside the
+/// canvas's coordinate range: the curve's bounds can miss a handle end. The points that were
+/// outside `before` it ([`far_outline_points`]), as a path's handles can be, may stay there.
+fn check_outline_points(path: &PathData, before: &BTreeMap<(usize, Option<usize>), Point>, cmd: &str) -> Result<()> {
+    let stayed = far_outline_points(path).iter().all(|(of, p)| before.get(of) == Some(p));
+    if stayed { Ok(()) } else { Err(out_of_range(cmd)) }
 }
 
 /// Run `f` on the gradient mesh `p.id` (one undo step `label`); with `envelopes`, a mesh
@@ -1144,9 +1174,11 @@ fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
 type AnchorEdit<'a> = &'a dyn Fn(&mut Anchor) -> Result<()>;
 
 /// Run `f` on anchors `points` of top object envelope `n`'s outline
-/// ([`live::outline_anchor`] numbers; one past the last fails it).
+/// ([`live::outline_anchor`] numbers; one past the last fails it, and so does a point it puts
+/// outside the coordinate range).
 fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
     let (path, corners) = outline_mut(n, cmd)?;
+    let far = far_outline_points(path);
     live::reshape_outline(path, corners, |path| {
         let pairs = live::outline_anchor_pairs(path, points);
         if pairs.len() != points.len() {
@@ -1155,7 +1187,7 @@ fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit
         for (si, ai) in pairs {
             f(path.anchor_mut(si, ai).ok_or_else(|| bad(cmd, "index out of range"))?)?;
         }
-        Ok(())
+        check_outline_points(path, &far, cmd)
     })
 }
 
@@ -1170,7 +1202,22 @@ pub(in crate::cmd) fn remove_anchors(d: &mut Document, id: NodeId, points: &BTre
     if points.last().is_some_and(|i| *i >= path.anchor_count()) {
         return Err(bad(cmd, "index out of range"));
     }
+    let far = far_outline_points(path);
+    // The numbers the anchors left have now. A subpath that would keep one anchor goes whole.
+    let (mut kept, mut start) = (vec![], 0);
+    for sp in &path.subpaths {
+        let end = start + sp.anchors.len();
+        let left: Vec<usize> = (start..end).filter(|i| !points.contains(i)).collect();
+        if left.len() >= 2 || left.len() == sp.anchors.len() {
+            kept.extend(left);
+        }
+        start = end;
+    }
     if live::remove_outline_anchors(path, corners, points) {
+        let stayed = |(number, handle): &(usize, Option<usize>), p: &Point| kept.get(*number).and_then(|was| far.get(&(*was, *handle))) == Some(p);
+        if !far_outline_points(path).iter().all(|(of, p)| stayed(of, p)) {
+            return Err(out_of_range(cmd));
+        }
         check_edited_mesh_bounds(d, &[id], cmd)
     } else {
         Err(bad(cmd, format!("a top object's outline keeps at least {} anchor points", live::MIN_OUTLINE_ANCHORS)))
@@ -1191,21 +1238,24 @@ pub(super) fn place_outline_point(
     let independent = switch_or(p, "independent", false, cmd)?;
     let place = |n: &mut Node| {
         let (path, corners) = outline_mut(n, cmd)?;
+        let far = far_outline_points(path);
         live::reshape_outline(path, corners, |path| {
             let past = || bad(cmd, "index out of range");
             let (si, ai) = live::outline_anchor(path, index).ok_or_else(past)?;
             let sp = path.subpaths.get_mut(si).ok_or_else(past)?;
             match handle {
-                Some(h) if live::set_outline_handle(sp, ai, h, q, independent) => Ok(()),
-                Some(0 | 1) => Err(bad(cmd, "an open outline has no handle on its straight closing segment")),
-                Some(_) => Err(bad(cmd, "an anchor of a top object's outline has only handle 0 (to the next anchor) and 1 (to the one before)")),
+                Some(h) if live::set_outline_handle(sp, ai, h, q, independent) => {}
+                Some(0 | 1) => return Err(bad(cmd, "an open outline has no handle on its straight closing segment")),
+                Some(_) => {
+                    return Err(bad(cmd, "an anchor of a top object's outline has only handle 0 (to the next anchor) and 1 (to the one before)"));
+                }
                 None => {
                     let a = sp.anchors.get_mut(ai).ok_or_else(past)?;
                     a.translate(q - a.p);
                     a.p = q;
-                    Ok(())
                 }
             }
+            check_outline_points(path, &far, cmd)
         })
     };
     let doc = &s.doc()?.doc;

@@ -487,6 +487,90 @@ fn unselected_interior_mesh_points_cannot_move_past_the_canvas() {
     }
 }
 
+/// Run `f` on the outline of top object envelope `e`, without a command.
+fn set_outline(s: &mut Session, e: NodeId, f: impl FnOnce(&mut craft_geom::PathData)) {
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { path, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    f(path);
+}
+
+/// A handle end of an outline can't go past the canvas's coordinate range, also where the curve
+/// it bends stays inside: not when it is placed, and not when its anchor moves.
+#[test]
+fn unselected_outline_handles_cannot_move_past_the_canvas() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let x = -2.0 * MAX_COORD;
+    let refused = |s: &mut Session, cmd: &str, params: Value| {
+        let (before, undo) = (node(s, e), undo_len(s));
+        let err = s.execute(cmd, &params).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "{cmd} {params}: {err}");
+        assert_eq!((node(s, e), undo_len(s)), (before, undo), "{cmd} {params}");
+    };
+    for cmd in ["object.mesh.movePoint", "object.envelope.setMeshPoint"] {
+        for handle in [0, 1] {
+            refused(&mut s, cmd, json!({"id": e.0, "index": 0, "handle": handle, "x": x, "y": 100, "independent": true}));
+        }
+    }
+    // A handle end inside the range, on its edge.
+    let edge = json!({"id": e.0, "index": 0, "handle": 0, "x": -MAX_COORD, "y": 100, "independent": true});
+    s.execute("object.mesh.movePoint", &edge).unwrap();
+    assert!(drawn(&s, e).x0 > -0.6 * MAX_COORD, "the curve stays well inside");
+    refused(&mut s, "object.mesh.movePoints", json!({"id": e.0, "points": [0], "dx": -1, "dy": 0}));
+    refused(&mut s, "object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": 99, "y": 100}));
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [0], "dx": 1, "dy": 0})).unwrap();
+}
+
+/// An outline can come with a handle end past the canvas's coordinate range, as a path can. Its
+/// other points can still be edited, and that handle can be put back inside.
+#[test]
+fn a_handle_that_was_past_the_canvas_does_not_lock_the_outline() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let x = -1.5 * MAX_COORD;
+    set_outline(&mut s, e, |path| path.anchor_mut(0, 0).unwrap().h_out = Point::new(x, 100.0));
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 3, "x": 320, "y": 210})).unwrap();
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [2], "dx": 5, "dy": 0})).unwrap();
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "handle": 1, "x": 90, "y": 150, "independent": true})).unwrap();
+    assert_eq!(outline(&s, e).anchors().next().unwrap().2.h_out, Point::new(x, 100.0));
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "handle": 0, "x": 120, "y": 90})).unwrap();
+    assert_eq!(outline(&s, e).anchors().next().unwrap().2.h_out, Point::new(120.0, 90.0));
+    // Removing anchor 1 makes anchor 4 number 3, and leaves its handle there. The small subpath
+    // before them goes with two of its anchors.
+    set_outline(&mut s, e, |path| {
+        path.anchor_mut(0, 4).unwrap().h_out = Point::new(x, 200.0);
+        let small = [(150.0, 150.0), (155.0, 150.0), (155.0, 155.0)].map(|p| craft_geom::Anchor::corner(Point::from(p)));
+        path.subpaths.insert(0, craft_geom::SubPath::new(small.to_vec(), true));
+    });
+    let points = [0, 1, 4].map(|i| json!({"id": e.0, "index": i}));
+    s.execute("edit.clear", &json!({ "points": points })).unwrap();
+    let path = outline(&s, e);
+    assert_eq!((path.subpaths.len(), path.anchor_count()), (1, 4));
+    assert_eq!(path.anchors().nth(3).unwrap().2.h_out, Point::new(x, 200.0));
+}
+
+/// Another handle can't be put where one past the canvas's coordinate range is, also when that one
+/// turns back inside with it, as the handles of a smooth anchor do.
+#[test]
+fn a_handle_cannot_take_the_place_of_one_past_the_canvas() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let far = Point::new(MAX_COORD + 50.0, 100.0);
+    set_outline(&mut s, e, |path| *path.anchor_mut(0, 0).unwrap() = craft_geom::Anchor::smooth(Point::new(100.0, 100.0), far));
+    set_outline(&mut s, e, |path| path.anchor_mut(0, 0).unwrap().h_in = Point::new(90.0, 100.0));
+    let before = node(&s, e);
+    for (index, handle) in [(0, 1), (3, 0)] {
+        let p = json!({"id": e.0, "index": index, "handle": handle, "x": far.x, "y": far.y});
+        let err = s.execute("object.mesh.movePoint", &p).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "{p}: {err}");
+        assert_eq!(node(&s, e), before, "{p}");
+    }
+}
+
 /// Removing an anchor refits its neighbors' handles, so a removal that leaves the outline past the
 /// canvas's coordinate range fails and changes nothing, for an envelope that isn't selected too.
 #[test]
@@ -495,11 +579,10 @@ fn unselected_envelope_outline_removal_checks_the_canvas_range() {
     let e = in_top_object(&mut s);
     s.execute("select.none", &json!({})).unwrap();
     // Move a surviving corner beyond the limit. Deleting anchor 1 on the top edge leaves it there.
-    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
-    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
-    let EnvelopeKind::TopObject { path, .. } = &mut **kind else { panic!("expected a top object envelope") };
-    let a = path.anchor_mut(0, 3).unwrap();
-    a.translate(Vec2::new(0.0, 2.0 * MAX_COORD - a.p.y));
+    set_outline(&mut s, e, |path| {
+        let a = path.anchor_mut(0, 3).unwrap();
+        a.translate(Vec2::new(0.0, 2.0 * MAX_COORD - a.p.y));
+    });
     let before = node(&s, e);
     let (undo, redo) = (undo_len(&s), s.doc().unwrap().history.redo.len());
     for (cmd, params) in [("object.mesh.deletePoint", json!({"id": e.0, "index": 1})), ("edit.clear", json!({"points": [{"id": e.0, "index": 1}]}))] {
