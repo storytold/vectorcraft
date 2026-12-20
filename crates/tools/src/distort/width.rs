@@ -910,11 +910,12 @@ impl WidthTool {
         (p.1 == q.1 && p.2 == q.2 && closed_stroke(cx.doc, owner)).then_some((a, b))
     }
 
-    /// The seam entries omitted from every subpath of this stroke.
+    /// The seam entries omitted from every subpath of this stroke: both when neither has a width a
+    /// user placed, as at the stroke's weight or where the width runs round ([`runs_round`]).
     fn hidden_seam(cx: &ToolContext, owner: NodeId) -> [Option<usize>; 2] {
         let Some((a, b)) = Self::merged_seam(cx, owner) else { return [None, None] };
-        let free = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.free_seam());
-        [free.then_some(a), Some(b)]
+        let at_weight = stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(|pr| pr.seam_is_weight());
+        [(at_weight || runs_round(cx.doc, owner)).then_some(a), Some(b)]
     }
 
     /// Visible width points of `owner`'s stroke on subpath `sub` of path `id`, optionally
@@ -1172,7 +1173,7 @@ impl WidthTool {
         }
         let Some(pr) = stroke_of(cx.doc, id).and_then(|s| s.profile.as_ref()) else { return vec![] };
         let seam = Self::merged_seam(cx, id);
-        let hidden = seam.map_or([None, None], |(a, b)| [pr.free_seam().then_some(a), Some(b)]);
+        let hidden = Self::hidden_seam(cx, id);
         (0..pr.points.len()).filter(|i| !hidden.contains(&Some(*i)) && self.is_selected(id, pr.points[*i].0, seam.is_some())).collect()
     }
 
@@ -1984,6 +1985,20 @@ mod tests {
         tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 300.0));
         d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
         assert_eq!(tool.selected_indices(&cx(&d, &s, &p), id), vec![1, 2], "{:?}", tool.selected);
+    }
+
+    /// A seam as wide as every other point keeps its handle on a path that starts at a corner, and
+    /// can be selected there.
+    #[test]
+    fn an_even_wide_seam_at_a_corner_keeps_its_handle() {
+        let (s, p) = (Selection::default(), paint());
+        for (width, shown) in [(2.0, vec![0, 1]), (1.0, vec![1])] {
+            let (d, id) = doc_square(vec![(0.0, width, width), (0.5, width, width), (1.0, width, width)]);
+            let c = cx(&d, &s, &p);
+            assert_eq!(WidthTool::all_points(&c, id).iter().map(|w| w.index).collect::<Vec<_>>(), shown, "{width}");
+            let tool = WidthTool { selected: Some((id, vec![0.0, 0.5])), ..Default::default() };
+            assert_eq!(tool.selected_indices(&c, id), shown, "{width}");
+        }
     }
 
     /// A width point slid or copied to a smooth start, and a place pressed there, show where the

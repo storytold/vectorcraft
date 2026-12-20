@@ -590,7 +590,7 @@ fn slopes_either_side(p: &WidthProfile, t: f64) -> (f64, f64) {
 #[test]
 fn a_smooth_seam_keeps_the_width_and_its_slope_across_the_start() {
     let p = smooth_loop();
-    assert!(p.smooth_seam() && p.free_seam());
+    assert!(p.smooth_seam() && !p.seam_is_weight());
     let (first, last) = (p.points[0], p.points[3]);
     assert_eq!((first.1, first.2), (last.1, last.2));
     assert!(first.1 > 1.0 + 1e-3 && first.1 < 6.0, "{first:?}");

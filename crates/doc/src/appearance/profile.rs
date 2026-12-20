@@ -198,12 +198,6 @@ impl WidthProfile {
     pub fn is_even(&self) -> bool {
         self.points.windows(2).all(|q| q[0].1 == q[1].1 && q[0].2 == q[1].2)
     }
-    /// Whether the profile of a closed path has a seam pair with no width a user placed:
-    /// [`Self::seam_is_weight`] or [`Self::smooth_seam`]. The Width tool shows no point at such a
-    /// seam. It always shows the ends of an open path.
-    pub fn free_seam(&self) -> bool {
-        self.seam_is_weight() || self.smooth_seam()
-    }
     /// Give both points of the seam pair ([`Self::seam`]) the widths the closed curve through the
     /// other points has at the start, so [`Self::smooth_seam`] holds. With one other point that
     /// curve is flat at its widths. Without a seam pair or another point, the points stay as they
