@@ -272,8 +272,8 @@ impl App {
         let mut explorer = super::windows_explorer_icons::Registry::default();
         let (on, now) = (self.app.session.prefs.explorer_app_icon, std::time::Instant::now());
         let carried = self.explorer_icons.tick(on, now, &mut explorer);
-        if let Some(at) = self.explorer_icons.retry_at() {
-            ctx.request_repaint_after(at.saturating_duration_since(now));
+        if let Some(wait) = self.explorer_icons.retry_in(now) {
+            ctx.request_repaint_after(wait);
         }
         if let Err(e) = carried {
             let message = format!("Couldn't change the icons File Explorer shows: {e}");

@@ -65,9 +65,9 @@ impl Mirror {
         Ok(())
     }
 
-    /// When a refused change is due for another try, for the app to draw a frame then.
-    pub(crate) fn retry_at(&self) -> Option<Instant> {
-        self.retry
+    /// How long after `now` a refused change is due for another try, for the app to draw a frame then.
+    pub(crate) fn retry_in(&self, now: Instant) -> Option<Duration> {
+        self.retry.map(|at| at.saturating_duration_since(now))
     }
 }
 
@@ -227,12 +227,13 @@ mod tests {
         assert!(refused.contains(setting::VALUE), "names the value: {refused}");
         mirror.tick(false, now, &mut explorer).unwrap();
         assert_eq!(explorer.writes, 1, "not tried in every frame");
-        assert_eq!(mirror.retry_at(), Some(now + RETRY));
+        assert_eq!(mirror.retry_in(now), Some(RETRY));
+        assert_eq!(mirror.retry_in(now + RETRY / 2), Some(RETRY / 2));
         mirror.tick(false, now + RETRY, &mut explorer).unwrap();
         assert_eq!((explorer.value, explorer.writes, explorer.refreshes), (Some(setting::ON), 2, 0));
         explorer.refuse = false;
         mirror.tick(false, now + RETRY * 2, &mut explorer).unwrap();
-        assert_eq!(mirror.retry_at(), None);
+        assert_eq!(mirror.retry_in(now + RETRY * 2), None);
         mirror.tick(false, now + RETRY * 3, &mut explorer).unwrap();
         assert_eq!((explorer.value, explorer.writes, explorer.refreshes), (None, 3, 1));
     }
