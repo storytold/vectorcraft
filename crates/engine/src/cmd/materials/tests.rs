@@ -53,11 +53,8 @@ fn painted(doc: &Document) -> ([u8; 4], [u8; 4]) {
 fn imported_material_names_reserve_space_for_the_collision_suffix() {
     let mut s = set_up();
     let data = vectorcraft_format::base64_encode(&texture_zip());
-    for (base, stem) in [
-        ("a".repeat(255), "a".repeat(254)),
-        ("b".repeat(256), "b".repeat(254)),
-        (format!("{}éz", "c".repeat(253)), "c".repeat(253)),
-    ] {
+    for (base, stem) in [("a".repeat(255), "a".repeat(254)), ("b".repeat(256), "b".repeat(254)), (format!("{}éz", "c".repeat(253)), "c".repeat(253))]
+    {
         command(&mut s, "material.new", json!({"name": base}));
         for n in [2, 3] {
             let imported = command(&mut s, "material.import", json!({"name":"Sample.zip","dataBase64":data,"materialName":base}));
