@@ -647,6 +647,86 @@ fn sliding_width_profile_start_point_on_closed_path_undoes_in_one_step() {
     assert_eq!(sc.doc().unwrap().doc.node(sc_id).unwrap().appearance.stroke().unwrap().profile_start_norm(), 0.0);
 }
 
+/// The centers of the start arrows the active tool draws.
+fn start_arrows(s: &mut Session, v: ViewInfo) -> Vec<(f64, f64)> {
+    s.overlays(v)
+        .iter()
+        .filter_map(|o| match o {
+            vectorcraft_tools::Overlay::Highlight { quad: [tip, b1, b2, _], .. } => {
+                Some(((tip.x * 2.0 + b1.x + b2.x) / 4.0, (tip.y * 2.0 + b1.y + b2.y) / 4.0))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Selection & Anchor Display › Show a Start Arrow with the Width Tool is off by default: the Width
+/// tool draws no start arrow, and a drag where it would be edits a width point, as a drag elsewhere
+/// on the stroke does, and leaves the start. On, the drag moves the start in one undo step.
+#[test]
+fn the_start_arrow_shows_and_drags_only_with_its_preference() {
+    let v = ViewInfo::default();
+    let lens = |on: bool| {
+        let (mut s, id, _) = circle();
+        s.execute("stroke.set", &json!({"ids": [id.0], "profile": "lens"})).unwrap();
+        if on {
+            s.execute("prefs.set", &json!({"key": "widthToolStartArrow", "value": true})).unwrap();
+        }
+        s.select_tool("width", v).unwrap();
+        (s, id)
+    };
+    let shown = start_arrows(&mut lens(true).0, v);
+    let [(x, y)] = shown[..] else { panic!("one closed subpath shows one arrow: {shown:?}") };
+    // The path's start moves by the drag: from its place to a quarter turn round the circle.
+    let (_, _, (ux, uy)) = circle();
+    let quarter = (100.0 * (-uy - ux), 100.0 * (ux - uy));
+
+    for on in [false, true] {
+        let (mut s, id) = lens(on);
+        assert_eq!(start_arrows(&mut s, v).is_empty(), !on);
+        let (steps, points) = (s.doc().unwrap().history.undo.len(), profile(&s, id));
+        drag(&mut s, v, (x, y), quarter);
+        let start = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile_start_norm();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "preference {on}");
+        assert_eq!(profile(&s, id) == points, on, "the width points change only without the arrow");
+        if on {
+            assert!((start - 0.25).abs() < 0.01 || (start - 0.75).abs() < 0.01, "a quarter of the path: {start}");
+        } else {
+            assert_eq!(start, 0.0);
+        }
+    }
+}
+
+/// A start already set draws the same with the start arrow's preference off and on, and the Width
+/// tool shows the width points in the same places.
+#[test]
+fn a_set_start_draws_the_same_without_the_start_arrow() {
+    let v = ViewInfo::default();
+    let (mut s, id, _) = circle();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": [[0, 1, 1], [0.5, 2, 2], [1, 1, 1]]})).unwrap();
+    s.select_tool("width", v).unwrap();
+    let pixels = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        vectorcraft_render::Renderer::new().render(doc, 500, 500, craft_geom::Affine::IDENTITY, &Default::default()).pixels
+    };
+    // The width points show while the pointer is over the stroke.
+    let width_handles = |s: &mut Session| -> Vec<craft_geom::Point> {
+        s.pointer(&PointerEvent::new(PointerKind::Move, 200.0, 100.0), v).unwrap();
+        let overlays = s.overlays(v).into_iter();
+        let handles = overlays.filter_map(|o| if let vectorcraft_tools::Overlay::Handle { p, .. } = o { Some(p) } else { None });
+        handles.collect()
+    };
+    let unturned = pixels(&s);
+    s.execute("stroke.widthProfile.setStart", &json!({"id": id.0, "start": 0.25})).unwrap();
+    assert!(!s.prefs.width_tool_start_arrow);
+    let (art, handles) = (pixels(&s), width_handles(&mut s));
+    assert!(art != unturned, "the start turns the profile with the arrow off");
+    assert!(!handles.is_empty());
+    s.execute("prefs.set", &json!({"key": "widthToolStartArrow", "value": true})).unwrap();
+    assert!(art == pixels(&s), "the art stays the same");
+    assert_eq!(handles, width_handles(&mut s));
+}
+
 #[test]
 fn select_width_edited_paths_preference_defaults_off_and_selects_when_enabled() {
     let v = ViewInfo::default();
@@ -917,6 +997,7 @@ fn width_tool_select_switch_handles_edge_cases_ancestors_and_settlement() {
         let (mut s, closed_id, (ux, uy)) = circle();
         s.prefs.real_time_drawing = realtime;
         s.execute("prefs.set", &json!({"key": "selectWidthEditedPaths", "value": true})).unwrap();
+        s.execute("prefs.set", &json!({"key": "widthToolStartArrow", "value": true})).unwrap();
         s.execute("stroke.set", &json!({"ids": [closed_id.0], "profile": "lens"})).unwrap();
         let other = NodeId(s.execute("shape.line", &json!({"x1": 10, "y1": 10, "x2": 80, "y2": 10})).unwrap()["id"].as_u64().unwrap());
         s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
@@ -929,5 +1010,7 @@ fn width_tool_select_switch_handles_edge_cases_ancestors_and_settlement() {
         s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0 - 100.0 * uy, 200.0 + 100.0 * ux), v).unwrap();
         s.execute("command.batch", &json!({"commands": []})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects, vec![closed_id], "realtime={realtime}: settled start drag selects path");
+        let moved = s.doc().unwrap().doc.node(closed_id).unwrap().appearance.stroke().unwrap().profile_start_norm();
+        assert!(moved != 0.0, "realtime={realtime}: the drag moved the start");
     }
 }

@@ -13869,8 +13869,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
+- `widthToolStartArrow` (Selection & Anchor Display › Show a Start Arrow with the Width Tool, off by default): when on,
+  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a stroke with a width profile, and
+  dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle is not drawn and
+  takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a width point where
+  the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart` works, either way. If
+  the preference is turned off during a drag of the triangle, that drag still finishes.
 - `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
-  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's starting-point triangle, or pressing
+  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's start arrow, or pressing
   Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from
   the Width tool selects that path in the same undo step when it is not already covered by the selection (including via
   an ancestor group). Unchanged or canceled actions leave the selection alone. The underlying width commands
@@ -14560,14 +14566,15 @@ profile, which runs along every subpath (the Width tool shows each subpath's poi
 stroked path or compound path, an Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
 stroke's current width in one undo step without opening Width Point Edit. On any path or compound path that has at least
-one closed subpath and a variable width profile, dragging a closed subpath's starting-point triangle (hold `Shift` to
-snap to path anchors and eighths; or call `stroke.widthProfile.setStart {id, start}`) shifts where the profile starts
-along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing its
-existing value succeeds without adding an undo step); open subpaths on the same path or compound path ignore
-`profileStart` and always run from `0`. Width-point `t` coordinates on closed subpaths are measured relative to the
-shifted profile (`(pathFraction - start) mod 1`), so after `start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places
-the width point at path fraction `0.35` (and targeting path fraction `0.1` requires `t: 0.85`). A path or compound path
-with no closed subpaths shows no start triangle and rejects `stroke.widthProfile.setStart`.
+one closed subpath and a variable width profile, `stroke.widthProfile.setStart {id, start}` shifts where the profile
+starts along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing
+its existing value succeeds without adding an undo step). With the `widthToolStartArrow` preference on, dragging a
+closed subpath's start arrow with the Width tool does the same (hold `Shift` to snap to path anchors and eighths). Open
+subpaths on the same path or compound path ignore `profileStart` and always run from `0`. Width-point `t` coordinates
+on closed subpaths are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
+`start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
+fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpaths shows no start arrow and rejects
+`stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn

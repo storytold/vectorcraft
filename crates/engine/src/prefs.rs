@@ -214,6 +214,10 @@ pub struct Prefs {
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
     pub select_width_edited_paths: bool,
+    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a stroke with a
+    /// width profile that drags where the profile starts. Off (the default), the tool does not draw
+    /// it and it takes no clicks or drags; a start already set keeps drawing as it was set.
+    pub width_tool_start_arrow: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -812,6 +816,7 @@ impl Default for Prefs {
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
             select_width_edited_paths: false,
+            width_tool_start_arrow: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,

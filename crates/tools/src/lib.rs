@@ -907,6 +907,7 @@ pub(crate) mod testutil {
             auto_add_delete: true,
             select_new_art: true,
             select_width_edited_paths: false,
+            width_start_arrow: false,
             selection_tolerance: 3.0,
             anchor_size: 3,
             theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
