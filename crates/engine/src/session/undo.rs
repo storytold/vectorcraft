@@ -338,6 +338,12 @@ impl Session {
     /// Remove canceled entries and steps, keeping the parts of shared batches that still ran. `held_first` is the first
     /// canceled entry of the document of the interaction set aside for the command that cancels the groups.
     fn remove_undo_group_journal(&mut self, mut journal: Vec<(usize, Option<usize>)>, steps: &[BatchSteps], held_first: Option<usize>) {
+        // A batch that fails after this step brings the groups back, with their entries.
+        if !journal.is_empty()
+            && let Some(stash) = &mut self.batch_stash
+        {
+            stash.journal.get_or_insert_with(|| self.journal.clone());
+        }
         // A batch that edited two of the documents is in both groups.
         journal.sort_unstable();
         journal.dedup_by_key(|&mut (n, _)| n);
