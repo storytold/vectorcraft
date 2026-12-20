@@ -2945,8 +2945,10 @@ centered or justified, where laying it out breaks the lines where the file does.
 share an edge or center, a font, size and an even leading of at most twice the size, all filled, all stroked or all
 both, come back as one point type object, each line ended by a Return and aligned on what they share; so do centered
 and right-aligned lines ending in spaces that a frame would not break at. A last line set closer to the line after it
-goes with that one. Invisible lines that don't end in a space, lines filled or stroked with a gradient or pattern, and overlapping lines that are
-stroked, see-through or blended stay a line per object. The twice-the-size limit is VectorCraft's own. A stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
+goes with that one. Invisible lines that don't end in a space, lines filled or stroked with a gradient or pattern, and
+overlapping lines that are stroked, see-through or blended stay a line per object. Lines that don't end in a space join
+into at most 512 runs of one style; a longer stack of them is more than one object. Both limits, twice the size and 512
+runs, are VectorCraft's own. A stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
 apart by gaps wider than a space keep their places. Strokes stay live strokes (width, cap, join, miter limit, dash and paint), and
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,

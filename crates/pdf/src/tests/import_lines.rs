@@ -481,6 +481,26 @@ fn lines_join_where_one_object_draws_what_they_did() {
 }
 
 #[test]
+fn unwrapped_lines_with_many_runs_join_in_blocks() {
+    use std::fmt::Write as _;
+
+    let mut content = String::new();
+    let mut expected = vec![];
+    for i in 0..600 {
+        let fill = if i % 2 == 0 { "1 0 0 rg" } else { "0 0 1 rg" };
+        let y = 7300 - i * 12;
+        write!(content, "BT {fill} /F1 10 Tf 20 {y} Td ({i}) Tj ET ").unwrap();
+        expected.push(i.to_string());
+    }
+    let page = PdfPage { resources: HELVETICA.into(), ..PdfPage::new(100.0, 7400.0, &content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+    assert!(t.len() > 1);
+    assert!(t.iter().any(|t| t.runs.len() > 1));
+    assert!(t.iter().all(|t| t.runs.len() <= 512));
+    assert_eq!(plain(&t).join("\n"), expected.join("\n"));
+}
+
+#[test]
 fn lines_with_different_stroke_weights_join_when_their_ink_is_apart() {
     for (first, second, want) in [(7.0, 0.5, 1), (0.5, 7.0, 1), (7.0, 6.0, 2)] {
         let content = format!("BT 0 0 1 RG 2 Tr /F1 10 Tf {first} w 20 60 Td (HHH) Tj {second} w 0 -12 Td (HHH) Tj ET");

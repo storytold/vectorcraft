@@ -173,8 +173,12 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
     let mut edges = Edge::ALL.to_vec();
     let (mut leading, mut para): (Option<f64>, Option<f64>) = (None, None);
     let mut next_takes_last = false;
+    let mut runs = t0.runs.len();
     for n in nodes.iter().skip(1) {
         let Some((t, f)) = line(n, lines) else { break };
+        if !wraps && leading.is_none() && runs + t.runs.len() > MAX_POINT_RUNS {
+            break;
+        }
         let s = t.first_style();
         // Lines that weren't wrapped are told apart by how they are painted too (filled, stroked or
         // both), and unpainted ones (the text of a scanned page) stay where they are.
@@ -208,6 +212,7 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
         ys.push(at.y);
         spans.push(span);
         wraps = f.wraps;
+        runs += t.runs.len();
     }
     Some(Block { edge: edges.first().copied()?, leading, para, ys, spans, next_takes_last })
 }
@@ -424,6 +429,10 @@ fn laid_out(head: &Node, texts: &[(&TextObject, &LineFacts)], b: &Block, justify
 /// The furthest apart (in ems) the baselines of lines that weren't wrapped may be and still be
 /// read as one point type object: further apart, they are labels one below another.
 const MAX_POINT_LEADING: f64 = 2.0;
+
+/// The most style runs lines that weren't wrapped are joined into: the PDF export goes through an
+/// object's glyphs once per run.
+const MAX_POINT_RUNS: usize = 512;
 
 /// Does a line of `laid` reach down into the next ones, with its run and object strokes (miter
 /// spikes included)?
