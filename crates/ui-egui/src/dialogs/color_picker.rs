@@ -11,8 +11,9 @@
 //! Artwork shows the library that Limit to Library limits to and the document's swatches as they
 //! were before its preview, and its OK on a global or spot swatch gives the row that swatch. The OK for a Save for Web colour table cell shifts the cell's
 //! colour in the table instead ([`super::save_for_web::take_palette_pick`]).
-//! Over a CMYK document the view draws each swatch as its nearest CMYK reproduction, and a pick
-//! takes the swatch's own color.
+//! Over a CMYK document the view maps RGB and Lab swatches to their nearest CMYK reproduction.
+//! Inks and grays keep their display colors. A picker for a screen or web color draws all swatches
+//! raw. A pick takes the swatch's own color.
 //!
 //! Fields agents set with `ui.dialog.set`: the framework picker's (`color`, `mode`, `webColors`,
 //! `swatches`, `library`). `stroke`, `artboard` and `color` come from the opener.
@@ -352,9 +353,9 @@ pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, 
     drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks)
 }
 
-/// `dialog` with the swatches of its Color Swatches view, `view`, drawn as their nearest CMYK reproduction when it edits
-/// a CMYK document (`cmyk`), as the Swatches panel draws them. `inks`: the profiles of that document when it is not the
-/// front one. Display only: a pick takes the swatch's own color.
+/// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document.
+/// Inks and grays keep their display colors. For screen or web colors, `cmyk` is false and all
+/// swatches draw raw. `inks` supplies the profiles of a script's document. A pick takes the swatch's own color.
 fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     if !cmyk {
         return dialog;
@@ -370,7 +371,11 @@ fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, in
     dialog.swatches_drawn(move |at| {
         let (shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
         Some(match &gamut {
-            Some(gamut) => *mapped.get_or_init(|| gamut.nearest(*shown).unwrap_or(*shown)),
+            Some(gamut) => *mapped.get_or_init(|| {
+                #[cfg(test)]
+                crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
+                gamut.nearest(*shown).unwrap_or(*shown)
+            }),
             None => printable_display(true, *shown),
         })
     })
@@ -711,6 +716,38 @@ pub(super) fn rows_changed() -> String {
     tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
+/// Whether the parent asks for a screen or web color.
+fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> bool {
+    dialogs.with(|h| {
+        let open = h.open_dialogs();
+        let Some(dialog) = open.iter().find(|d| d.id == parent) else { return false };
+        // The shared dialogs use framework keys of their own or have no key.
+        let kind = if h.get_by_id::<craft::ui::patterns::form_dialogs::HostedSaveForWeb>(parent).is_some() {
+            Some(super::save_for_web::KIND)
+        } else if h.get_by_id::<craft::draw::ui::slice::SliceOptionsDialog>(parent).is_some() {
+            Some(super::slices::OPTIONS)
+        } else {
+            dialog.key.as_deref()
+        };
+        match kind {
+            Some(
+                super::save_for_web::KIND
+                | super::slices::OPTIONS
+                | super::navigator_panel_options::KEY
+                | super::layer_options::KEY
+                | super::document_setup::KIND
+                | super::live_paint_bucket::KIND
+                | super::live_paint_selection::KIND
+                | super::live_paint_gaps::KIND
+                | super::shape_builder_options::KIND
+                | super::tile_edge_color::KIND,
+            ) => true,
+            Some(super::artboard_options::KIND) => key == super::artboard_options::GUIDE_LABEL,
+            _ => false,
+        }
+    })
+}
+
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
 /// each open picker's colour on the art, hands it the screen picks, and settles the ones that
 /// closed.
@@ -730,8 +767,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
         let over_recolor = super::recolor::is_recolor(&dialogs, parent);
         let (swatches, listed) = swatch_view_of(app, over_recolor);
-        // A Save for Web color table cell becomes a web color, which is not printed.
-        let printed = cmyk && !super::save_for_web::is_palette(&dialogs, parent, &key);
+        let printed = cmyk && !is_screen_color(&dialogs, parent, &key);
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)

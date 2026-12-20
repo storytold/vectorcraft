@@ -261,8 +261,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// How many colors [`map_to_gamut`] mapped on this thread.
-    static GAMUT_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many swatch gamut mappings ran on this thread.
+    pub(crate) static GAMUT_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`indicator_color`] for a painter without the app: `cmyk` is whether the document it shows the colour for is in CMYK

@@ -1130,7 +1130,7 @@ mod tests {
             let mut app = app();
             app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
             choose_base(&mut app, base);
-            let printable = printable_display(true, srgba(&base));
+            let printable = crate::panels::color::gamut(&app).nearest(srgba(&base)).expect("gray outside the CMYK gamut");
             assert_ne!(printable.to_hex(), srgba(&base).to_hex(), "the gray is outside the CMYK gamut");
             let mut panel = Panel::new(app, show);
             panel.room(egui::vec2(360.0, 900.0)).frame();

@@ -2364,7 +2364,6 @@ fn swatch_view_panel(mode: &str, open: impl FnOnce(&mut VectorcraftApp)) -> crat
     let (picker, ctx) = (id(&panel.app()), panel.ctx().clone());
     panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
     panel.frame();
-    panel.frame();
     panel
 }
 
@@ -2397,10 +2396,49 @@ fn a_cmyk_documents_swatch_view_draws_printable_colors_and_picks_stored_ones() {
     assert_eq!(previews_of(&mut panel, VIVID), 1, "an RGB document's view shows the swatch itself");
 }
 
+/// A CMYK document's picker draws screen colors raw and art colors as they print.
+#[test]
+fn dialog_swatch_views_follow_the_use_of_the_color() {
+    use crate::dialogs::{artboard_options, layer_options};
+    use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+    use craft::color_ui::ui::ColorChoice;
+    use craft::ui::runtime::requests::ColorRequest;
+
+    for (artboard, key, printed) in
+        [(false, ColorChoice::CUSTOM_KEY, false), (true, artboard_options::GUIDE_LABEL, false), (true, artboard_options::BACKGROUND, true)]
+    {
+        let mut panel = swatch_view_panel("cmyk", |app| {
+            let request = ColorRequest::new(key, srgba(&Color::WHITE));
+            if artboard {
+                app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+                app.dialogs().unwrap().with(|h| {
+                    h.get_mut::<artboard_options::ArtboardOptionsDialog>().unwrap().requests.request_color(request);
+                });
+            } else {
+                let layer = app.session.doc().unwrap().doc.layers[0].id;
+                app.run(layer_options::KEY, json!({"id": layer.0})).unwrap();
+                app.dialogs().unwrap().with(|h| {
+                    h.get_mut::<layer_options::LayerOptionsDialog>().unwrap().color_request = Some(request);
+                });
+            }
+            let ctx = app.ui_ctx.clone().unwrap();
+            frame(app, &ctx);
+        });
+        if printed {
+            assert_shown_printable(&mut panel, VIVID, 1);
+        } else {
+            let printable = crate::panels::color::indicator_color(&panel.app(), VIVID);
+            assert_ne!(printable.to_hex(), VIVID.to_hex());
+            assert_eq!((previews_of(&mut panel, VIVID), previews_of(&mut panel, printable)), (1, 0), "{key}");
+        }
+    }
+}
+
 /// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
 /// is in front.
 #[test]
 fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
+    use crate::panels::color::GAMUT_MAPS;
     use crate::tests::panel_harness::previews_of;
 
     let profiles = (None, Some(cms::FOGRA52_CMYK.to_string()));
@@ -2409,9 +2447,14 @@ fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
     let front = shown(printable_display(true, srgba(&VIVID)));
     assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
 
+    let before = GAMUT_MAPS.get();
     let mut panel = swatch_view_panel("rgb", |app| open_for_script(app, Color::WHITE, true, profiles.clone()));
+    let mapped = GAMUT_MAPS.get();
+    assert!(mapped > before, "the first frame maps the swatches");
     let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));
     assert_eq!(previews, [1, 0, 0], "previews through the script's profile, the front one and as stored");
+    panel.frame();
+    assert_eq!(GAMUT_MAPS.get(), mapped, "later frames reuse the mapped swatches");
     assert_eq!(pick_vivid(&mut panel), srgba(&VIVID));
 }
 

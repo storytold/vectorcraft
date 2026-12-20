@@ -51,9 +51,9 @@ use crate::panels::transform::artboard_rect;
 
 /// The field of the guide label, as `artboard.setProps` and `artboard.new` take it: a layer
 /// color's name, `#rrggbb`, or null for none.
-const GUIDE_LABEL: &str = "guideLabel";
+pub(super) const GUIDE_LABEL: &str = "guideLabel";
 /// The key of the Background Color row's custom-color request.
-const BACKGROUND: &str = "background";
+pub(super) const BACKGROUND: &str = "background";
 /// The preference and field of Fade Region Outside Artboard: while the Artboard tool is active,
 /// the canvas draws everything outside the artboards darker.
 const FADE: &str = "fadeRegionOutsideArtboard";
@@ -169,7 +169,7 @@ pub struct ArtboardOptionsDialog {
     value: ArtboardOptionsValue,
     setup: Setup,
     held: HeldAnswer<ArtboardOptionsValue>,
-    requests: HostRequests,
+    pub(super) requests: HostRequests,
 }
 
 impl ArtboardOptionsDialog {
