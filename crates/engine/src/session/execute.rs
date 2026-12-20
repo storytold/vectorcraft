@@ -88,9 +88,14 @@ pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked:
         return Vec::new();
     }
     let ids: BTreeSet<NodeId> = picked.iter().map(|(id, _)| *id).collect();
+    let paths = (ids.len() > 1).then(|| before.index_paths(ids.iter().copied()));
+    let old_node = |id| match &paths {
+        Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
+        None => before.node_uncached(id),
+    };
     let layout = |n| EditPoints::of(n).map(|points| points.layout());
     ids.into_iter()
-        .filter(|id| match (before.node_uncached(*id), after.node(*id)) {
+        .filter(|id| match (old_node(*id), after.node(*id)) {
             (Some(old), Some(new)) => old != new && layout(old) != layout(new),
             _ => true,
         })

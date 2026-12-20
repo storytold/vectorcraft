@@ -213,8 +213,8 @@ impl Coons {
 
     /// The anchors the corners of [`Self::from_top_object`] lie on, as a saved file would give
     /// them: `corners` when they fit the outline, else those found from it. The patch is the same
-    /// with them. `None` when a corner lies between two anchors, two corners share one, or the
-    /// outline has too few points to have corners.
+    /// with them. `None` when a corner lies between two anchors, two corners share one, the found
+    /// corners don't run in the patch's direction, or the outline has too few points to have corners.
     pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>) -> Option<[u32; 4]> {
         Self::top_object(path, corners)?.1
     }
@@ -334,7 +334,7 @@ impl Coons {
             Some(if reversed { other_way(i) } else { i })
         };
         let on_anchors = fitting.or(match [tl, tr, br, bl].map(anchor) {
-            [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]).filter(|c| fits(c) || fits(&c.map(other_way))),
+            [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]).filter(|c| if reversed { fits(&c.map(other_way)) } else { fits(c) }),
             _ => None,
         });
         // Anchor numbers are kept as `u32`, as a file stores them.

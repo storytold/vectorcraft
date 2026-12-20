@@ -221,6 +221,29 @@ mod tests {
         assert_eq!(Coons::top_object_corners(&outline(), Some([999, 3, 2, 1])), Some([0, 2, 3, 4]));
     }
 
+    /// The four box corners run counterclockwise, but the crossings give the outline positive signed area.
+    #[test]
+    fn inferred_corners_against_the_patch_direction_are_not_kept() {
+        let mut path = PathData::single(closed(&[
+            (0.0, 0.0),
+            (80.0, 50.0),
+            (0.0, 100.0),
+            (50.0, 20.0),
+            (100.0, 100.0),
+            (20.0, 50.0),
+            (100.0, 0.0),
+            (50.0, 80.0),
+        ]));
+        assert!(path.subpaths[0].signed_area() > 0.0);
+        let mut corners = None;
+        let at = Coons::from_top_object(&path, corners).unwrap().corners();
+        assert_eq!(at, [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(Point::from));
+        assert_eq!(Coons::top_object_corners(&path, None), None);
+        move_by(&mut path, &mut corners, 0, Vec2::new(0.0, 0.01));
+        let moved = Coons::from_top_object(&path, corners).unwrap().corners();
+        assert!(at.iter().zip(moved).all(|(a, b)| a.distance(b) <= 0.01 + 1e-9));
+    }
+
     /// An edit that moves nothing leaves corners that were found from the outline that way, and so
     /// does one that makes another subpath the outline.
     #[test]
