@@ -11883,7 +11883,10 @@ by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAn
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
 the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
 Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
-and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+and do not keep the key's turn. With anchor points selected, `object.align`, `object.distribute` and
+`object.distributeSpacing` use the places where the canvas draws the points, the key anchor and the key object, and the
+other points of a turned key stay where they are drawn. When the edit changes the direction of the spine at the key, the
+key turns with the spine and its points end up off the line.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
