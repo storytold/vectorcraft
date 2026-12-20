@@ -332,7 +332,7 @@ fn shaper_sources_are_no_targets() {
     assert!(!gives_corner(&Targets::for_drawing(&d, &[], None, None)));
     assert!(!gives_corner(&Targets::for_anchor_drag(&d, &Selection::default())));
     assert!(!gives_corner(&Targets::for_handle(&d, face)));
-    assert!(!object_boxes(&d, &[face]).contains(&Rect::new(0.0, 300.0, 150.0, 400.0)), "the source shapes' bounds");
+    assert!(!object_boxes(&d, &[face], false).contains(&Rect::new(0.0, 300.0, 150.0, 400.0)), "the source shapes' bounds");
     let near = Rect::new(146.0, 296.0, 154.0, 304.0);
     assert!(!gives_corner(&Targets::points_near(&d, &[g], near)));
     assert!(gives_corner(&Targets::points_near(&d, &[b], near)));
@@ -1557,6 +1557,199 @@ fn angle_guides_hide_guide_paths_without_hiding_artwork() {
     for targets in [Targets::for_drawing(&doc, &[], None, None), Targets::for_angle_guides(&hidden, &[])] {
         assert!(targets.parallel_edge(&hidden, a, b).is_some(), "ordinary artwork still matches");
     }
+}
+
+/// A triangle whose anchors, edges and center line up with nothing else in [`doc_with_rect`].
+fn guide_triangle() -> craft_geom::PathData {
+    craft_geom::PathData::single(SubPath::polyline(&[Point::new(310.0, 320.0), Point::new(410.0, 380.0), Point::new(330.0, 440.0)], true))
+}
+
+/// A hovering or drawn point snaps to a guide object, locked or not, until the guides are hidden,
+/// before the press or during the drag, and again once they are shown.
+#[test]
+fn a_drawn_point_leaves_hidden_guide_objects_alone() {
+    let (mut d, _) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    let (s, p) = (Selection::default(), paint());
+    let shown = cx(&d, &s, &p);
+    let locked = ToolContext { guides: false, ..shown };
+    let hidden = guides_hidden(&shown);
+    let corner = Point::new(310.0, 320.0);
+    let near = corner + Vec2::new(1.5, 1.0);
+    // Beside the first edge, clear of the lines through the anchors and the center.
+    let beside = corner.lerp(Point::new(410.0, 380.0), 0.3) + Vec2::new(-1.0, 1.7);
+    let mut snap = DrawSnap::default();
+    // One `DrawSnap` for all: locked and hidden guides differ only by whether they are drawn.
+    for (c, pulls) in [(&hidden, false), (&locked, true), (&shown, true), (&hidden, false), (&locked, true)] {
+        assert_eq!(snap.hover(c, near, &[], None), if pulls { corner } else { near });
+        assert_eq!(snap.hover(c, beside, &[], None) != beside, pulls, "the edge");
+    }
+    // A tool that keeps a hover's snapped point looks again once locked guides are hidden.
+    assert!(!snap.is_current(&hidden, &[]));
+    assert!(super::SnapSettings::of(&locked) != super::SnapSettings::of(&hidden));
+    snap.press(&shown, Point::new(40.0, 40.0), &[], None);
+    for (c, pulls) in [(&hidden, false), (&shown, true)] {
+        assert_eq!(snap.drag(c, near, None), if pulls { corner } else { near });
+        assert_eq!(snap.lands_on_target(c, near, None), pulls);
+        assert_eq!(snap.point_within_reach(c, near).is_some(), pulls);
+        assert_eq!(snap.snapped_to_point(c, near, corner), pulls);
+    }
+    // The art still pulls.
+    assert_eq!(snap.drag(&hidden, Point::new(201.0, 199.0), None), Point::new(200.0, 200.0));
+    // The Knife's straight cut gathers targets of its own.
+    assert_eq!(snap.press_on_paths(&shown, near), corner);
+    assert_eq!(snap.press_on_paths(&hidden, near), near);
+}
+
+/// An ellipse's circle touches a guide object until the guides are hidden (Snap to Tangent).
+#[test]
+fn a_drawn_circle_touches_no_hidden_guide_object() {
+    let (mut d, _) = doc_with_rect();
+    add_guide_object(&mut d, craft_geom::shapes::line(Point::new(330.0, 300.0), Point::new(450.0, 420.0)));
+    let (s, p) = (Selection::default(), paint());
+    let shown = cx(&d, &s, &p);
+    let hidden = guides_hidden(&shown);
+    // The line is 60√2 / 2 from (330, 360), which its middle third faces.
+    let center = Point::new(330.0, 360.0);
+    let r = 60.0 / 2.0_f64.sqrt();
+    let mut snap = DrawSnap::default();
+    snap.press(&shown, center, &[], None);
+    let to = center + Vec2::new(r + 2.0, 0.0);
+    let touched = snap.circle_radius(&shown, center, to, to, r + 2.0).unwrap();
+    assert!((touched - r).abs() < 1e-6, "{touched}");
+    assert_eq!(snap.circle_radius(&hidden, center, to, to, r + 2.0), None);
+}
+
+/// Dragged anchors, direction handles and bounding-box handles gather their targets when the drag
+/// begins: the guide objects among them stop pulling when the guides are hidden during it.
+#[test]
+fn a_drag_leaves_guide_objects_hidden_during_it_alone() {
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let hidden = guides_hidden(&shown);
+    let corner = Point::new(310.0, 320.0);
+    let near = corner + Vec2::new(1.5, 1.0);
+    let mut anchor = s.clone();
+    anchor.anchors.insert(rect, [(0, 0)].into_iter().collect());
+    for gather in [&|| Targets::for_anchor_drag(&d, &anchor) as Targets, &|| Targets::for_handle(&d, rect)] as [&dyn Fn() -> Targets; 2] {
+        let snap = PointSnap::moving(&shown, gather);
+        assert_eq!(snap.snap(&shown, near).0, corner);
+        assert_eq!(snap.snap(&hidden, near).0, near);
+        let snap = PointSnap::moving(&hidden, gather);
+        assert_eq!(snap.snap(&hidden, near).0, near);
+        assert_eq!(snap.snap(&shown, near).0, corner, "shown during the drag");
+    }
+    // The right side, 2 pt from the guide object's left edge.
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let right = |c: &ToolContext, snap: &PointSnap| {
+        let a = Affine::translate((100.0, 0.0)) * Affine::scale_non_uniform(2.12, 1.0) * Affine::translate((-100.0, 0.0));
+        snap.snap_scale(c, &bx, Handle::Right, a, false, false).0.transform_rect_bbox(bx.rect).x1
+    };
+    let snap = PointSnap::scaling_selection(&shown);
+    assert!((right(&shown, &snap) - 310.0).abs() < 1e-9);
+    assert!((right(&hidden, &snap) - 312.0).abs() < 1e-9);
+}
+
+/// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
+/// objects; hiding them stops both.
+#[test]
+fn a_drag_follows_guides_locked_then_hidden() {
+    let (mut d, _) = doc_with_rect();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 455.0));
+    add_guide_object(&mut d, guide_triangle());
+    let (s, p) = (Selection::default(), paint());
+    let shown = cx(&d, &s, &p);
+    let locked = ToolContext { guides: false, ..shown };
+    let hidden = guides_hidden(&shown);
+    let snap = PointSnap::new(&shown, || Targets::for_drawing(&d, &[], None, None));
+    for (c, ruler, object) in [(&shown, 455.0, 310.0), (&locked, 456.5, 310.0), (&hidden, 456.5, 311.5), (&shown, 455.0, 310.0)] {
+        assert_eq!(snap.snap(c, Point::new(456.5, 60.0)).0.x, ruler);
+        assert_eq!(snap.snap(c, Point::new(311.5, 321.0)).0.x, object);
+    }
+}
+
+/// Forgetting the guide objects leaves exactly the targets of the same art without them and their
+/// order, also where guide objects lie on the art, in front of it and behind it, and the spacing
+/// boxes of groups measured without them.
+#[test]
+fn forgotten_guide_objects_leave_the_art_as_it_was() {
+    let (mut d, rect) = doc_with_rect();
+    let l = d.layers[0].id;
+    // Anchors at the rectangle's sides, behind it: alike in x, so only the order tells them apart.
+    let behind = d.alloc_id();
+    let diamond = [Point::new(100.0, 150.0), Point::new(150.0, 100.0), Point::new(200.0, 150.0)];
+    let diamond = craft_geom::PathData::single(SubPath::polyline(&diamond, true));
+    d.insert(Some(l), 0, Node::path(behind, diamond, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let group = d.alloc_id();
+    d.insert(Some(l), usize::MAX, Node::group(group, vec![])).unwrap();
+    let member = d.alloc_id();
+    let square = craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 340.0, 140.0));
+    d.insert(Some(group), 0, Node::path(member, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let without = d.clone();
+    let on_the_rect = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)));
+    for (parent, at) in [(group, usize::MAX), (l, 0)] {
+        let mut copy = d.node(on_the_rect).unwrap().clone();
+        copy.id = d.alloc_id();
+        d.insert(Some(parent), at, copy).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let mut anchor = Selection::default();
+    anchor.anchors.insert(rect, [(0, 0)].into_iter().collect());
+    let gather = |d: &Document| {
+        let c = cx(d, &s, &p);
+        [Targets::for_drawing(d, &[], None, None), Targets::for_anchor_drag(d, &anchor), Targets::for_move(&c, &[]), Targets::for_drawing_spacing(&c)]
+    };
+    let (shown, expected) = (cx(&d, &s, &p), gather(&without));
+    for (mut t, expected) in gather(&d).into_iter().zip(expected) {
+        let gathered = (t.points.len(), t.boxes.clone());
+        t.forget_hidden_guides(&ToolContext { guides: false, ..shown });
+        assert_eq!((t.points.len(), t.boxes.clone()), gathered, "locked guides stay");
+        t.forget_hidden_guides(&guides_hidden(&shown));
+        assert_ne!((t.points.len(), t.boxes.clone()), gathered);
+        assert_eq!(t.points, expected.points);
+        assert_eq!((t.xs, t.ys), (expected.xs, expected.ys));
+        assert_eq!(t.segments, expected.segments);
+        assert_eq!(t.boxes, expected.boxes);
+    }
+    let hidden = guides_hidden(&shown);
+    let t = ShownTargets::new(Targets::for_move(&hidden, &[]));
+    assert_eq!(t.of(&hidden).boxes, Targets::for_move(&cx(&without, &s, &p), &[]).boxes, "hidden from the start");
+    assert_eq!(t.of(&shown).boxes, Targets::for_move(&shown, &[]).boxes, "shown again");
+}
+
+/// A guide object that does not show itself still counts in its group's bounds, until the guides are
+/// hidden.
+#[test]
+fn spacing_boxes_lose_an_invisible_guide_in_a_group() {
+    let (mut d, rect) = doc_with_rect();
+    let (l, group) = (d.layers[0].id, d.alloc_id());
+    let guide = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(300.0, 100.0, 340.0, 140.0)));
+    d.node_mut(guide).unwrap().visible = false;
+    let members = [rect, guide].map(|id| d.remove(id).unwrap());
+    d.insert(Some(l), 0, Node::group(group, members.into())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let shown = cx(&d, &s, &p);
+    let mut t = Targets::for_move(&shown, &[]);
+    assert_eq!(t.boxes, [Rect::new(100.0, 100.0, 340.0, 200.0)]);
+    t.forget_hidden_guides(&guides_hidden(&shown));
+    assert_eq!(t.boxes, [Rect::new(100.0, 100.0, 200.0, 200.0)]);
+}
+
+/// Hidden guide objects with more anchors than the targets gather, in front of the art, take none
+/// of the art's targets.
+#[test]
+fn hidden_guide_objects_use_up_none_of_the_arts_targets() {
+    let (mut d, _) = doc_with_rect();
+    let many: Vec<Point> = (0..=targets::BUDGET).map(|k| Point::new(300.0 + k as f64 * 1e-3, 320.0 + (k % 7) as f64)).collect();
+    add_guide_object(&mut d, craft_geom::PathData::single(SubPath::polyline(&many, false)));
+    add_guide_object(&mut d, guide_triangle());
+    let (s, p) = (Selection::default(), paint());
+    let hidden = guides_hidden(&cx(&d, &s, &p));
+    assert_eq!(DrawSnap::default().hover(&hidden, Point::new(101.5, 99.0), &[], None), Point::new(100.0, 100.0));
 }
 
 #[test]

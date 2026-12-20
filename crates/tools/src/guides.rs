@@ -31,6 +31,7 @@ pub use snap::{
 };
 pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path};
 use targets::Kind;
+pub(crate) use targets::ShownTargets;
 pub use targets::Targets;
 #[cfg(test)]
 use targets::{lines_near, object_boxes};
@@ -124,6 +125,7 @@ impl GuideStyle {
 }
 
 /// A ruler guide as a snap target.
+#[derive(Clone)]
 struct Ruler {
     vertical: bool,
     pos: f64,
