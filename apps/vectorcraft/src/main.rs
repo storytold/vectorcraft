@@ -947,13 +947,13 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "wgpu")]
     let compositor = gpu::preferred_compositor(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
-    let chosen_gpu = !gpu::automatic(&gpu_pref, power_env);
+    let uses_display_context = gpu::uses_display_context(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
-    if !chosen_gpu {
+    if uses_display_context {
         let listed: Vec<String> = displays.iter().map(ToString::to_string).collect();
         log::info!("display GPUs (PCI vendor:device): {}", if listed.is_empty() { "unknown".to_string() } else { listed.join(", ") });
     } else {
-        log::info!("graphics processor chosen by the user ({power:?}): which GPU drives the display isn't considered");
+        log::info!("graphics processor preference is {gpu_pref:?}; power override {power_env:?}");
     }
     #[cfg(feature = "wgpu")]
     let startup = std::sync::Arc::new(gpu::Startup::default());
@@ -1066,6 +1066,7 @@ fn main() -> std::process::ExitCode {
                 &gpu_pref,
                 (power_env, named_adapter.as_deref()),
                 eframe::wgpu::Backends::from_env(),
+                left_out.listing,
                 || gpu::windows_opengl(&left_out),
             );
             create.native_adapter_selector = Some(gpu::selector(
@@ -1081,7 +1082,6 @@ fn main() -> std::process::ExitCode {
             // and Windows recovery policy without duplicating the saved-adapter chooser.
             create.instance_descriptor.flags =
                 (eframe::wgpu::InstanceFlags::from_build_config() - eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
-            create.instance_descriptor.backends = left_out.backends(create.instance_descriptor.backends);
             // DX12 shaders compile with FXC, part of Windows: wgpu's default loads whichever
             // dxcompiler.dll the search path finds, and one without its dxil.dll fails every shader,
             // losing the device before the first frame (#1194). `WGPU_DX12_COMPILER` picks another.

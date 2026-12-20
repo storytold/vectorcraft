@@ -127,7 +127,9 @@ fn selected_with(
     let inputs = selection_inputs(candidates, preference, debug, displays, compositor, skip, crashed);
     let eligible: Vec<Candidate> = inputs.indices.iter().map(|&i| candidates[i].clone()).collect();
     match craft_gpu_device::select(&eligible, &inputs.preference) {
-        Some(selection) => (inputs.indices.get(selection.index).copied(), selection.notices, inputs.retried),
+        Some(selection) => {
+            (inputs.indices.get(selection.index).copied(), inputs.notice.into_iter().chain(selection.notices).collect(), inputs.retried)
+        }
         None => (None, Vec::new(), inputs.retried),
     }
 }
@@ -216,15 +218,14 @@ fn the_primary_display_decides_between_gpus_that_both_drive_a_monitor() {
     assert_eq!(selected(&c, &Preference::Auto, &[monitor(AMD_IGPU), monitor(INTEL_IGPU)], None, None, &[]), Some(1));
 }
 
-/// Without a real matching display the shared policy stays in charge, including an empty list.
+/// A display with no usable match has the same result as an empty display list.
 #[test]
-fn displays_no_adapter_matches_leave_the_power_preference_in_charge() {
+fn displays_no_adapter_matches_leave_the_platform_default_in_charge() {
     let c = ryzen_desktop();
-    for preference in [Preference::Auto, Preference::LowPower] {
-        let expected = craft_gpu_device::select(&c, &preference).unwrap().index;
-        for displays in [vec![monitor(INTEL_IGPU)], vec![primary((0, 0))], Vec::new()] {
-            assert_eq!(selected(&c, &preference, &displays, None, None, &[]), Some(expected));
-        }
+    let expected_automatic = if AUTOMATIC == PowerPreference::LowPower { 1 } else { 0 };
+    for displays in [vec![monitor(INTEL_IGPU)], vec![primary((0, 0))], Vec::new()] {
+        assert_eq!(selected(&c, &Preference::Auto, &displays, None, None, &[]), Some(expected_automatic));
+        assert_eq!(selected(&c, &Preference::LowPower, &displays, None, None, &[]), Some(1));
     }
     assert_eq!(selected(&[], &Preference::Auto, &[primary(NVIDIA_3090)], None, None, &[]), None);
 }
@@ -239,20 +240,20 @@ fn a_named_adapter_comes_before_the_one_driving_the_display() {
     assert_eq!(selected(&c, &Preference::Auto, &[primary(NVIDIA_3090)], None, None, &[]), Some(1));
 }
 
-/// A user's own choice (Preferences or `WGPU_POWER_PREF`) is kept as it is; only Automatic
-/// looks at the displays.
 #[test]
-fn only_automatic_considers_which_gpu_drives_the_display() {
-    assert!(automatic(&Preference::Auto, None));
-    for preference in [Preference::LowPower, Preference::Software, Preference::Adapter(AdapterKey::default())] {
-        assert!(!automatic(&preference, None));
+fn only_automatic_and_a_saved_adapter_can_use_display_context() {
+    for preference in [Preference::Auto, Preference::Adapter(AdapterKey::default())] {
+        assert!(uses_display_context(&preference, None));
+        for env in [PowerPreference::LowPower, PowerPreference::HighPerformance, PowerPreference::None] {
+            assert!(!uses_display_context(&preference, Some(env)));
+            assert!(preferred_displays(&preference, Some(env)).is_empty());
+            assert!(preferred_compositor(&preference, Some(env)).is_none());
+        }
+    }
+    for preference in [Preference::LowPower, Preference::Software] {
+        assert!(!uses_display_context(&preference, None));
         assert!(preferred_displays(&preference, None).is_empty());
         assert!(preferred_compositor(&preference, None).is_none());
-    }
-    for env in [PowerPreference::LowPower, PowerPreference::HighPerformance, PowerPreference::None] {
-        assert!(!automatic(&Preference::Auto, Some(env)));
-        assert!(preferred_displays(&Preference::Auto, Some(env)).is_empty());
-        assert!(preferred_compositor(&Preference::Auto, Some(env)).is_none());
     }
 }
 
@@ -348,22 +349,32 @@ fn issue_502() -> Vec<Candidate> {
 }
 
 #[test]
-fn automatic_without_a_context_uses_the_shared_policy() {
-    let c = issue_502();
-    assert_eq!(selected(&c, &Preference::Auto, &[], None, None, &[]), craft_gpu_device::select(&c, &Preference::Auto).map(|s| s.index));
-    assert_eq!(effective_preference(&c, &Preference::Auto, None, &[], None, None), Preference::Auto);
+fn automatic_keeps_the_systems_order_on_linux_and_saves_power_elsewhere() {
+    let candidates = issue_502();
+    assert_eq!(automatic_preference(&candidates, &[], None, PowerPreference::None), Preference::Adapter(AdapterKey::of(&candidates[0])));
+    let reversed = [candidates[2].clone(), candidates[3].clone(), candidates[1].clone(), candidates[0].clone()];
+    assert_eq!(automatic_preference(&reversed, &[], None, PowerPreference::None), Preference::Adapter(AdapterKey::of(&candidates[1])));
+    assert_eq!(
+        craft_gpu_device::select(&candidates, &automatic_preference(&candidates, &[], None, PowerPreference::LowPower)).map(|s| s.index),
+        Some(1)
+    );
+    let expected = if AUTOMATIC == PowerPreference::LowPower { 1 } else { 0 };
+    assert_eq!(selected(&candidates, &Preference::Auto, &[], None, None, &[]), Some(expected));
 }
 
 #[test]
 fn shared_preferences_and_missing_choices_keep_the_shared_fallback_notices() {
     let c = ryzen_desktop();
-    assert_eq!(selected(&c, &Preference::Auto, &[], None, None, &[]), Some(0));
     assert_eq!(selected(&c, &Preference::LowPower, &[], None, None, &[]), Some(1));
     assert_eq!(selected(&c, &Preference::Software, &[], None, None, &[]), Some(4));
     let missing = AdapterKey { name: "unplugged".into(), backend: "vulkan".into(), vendor: 0x1002, device: 0xffff, ..Default::default() };
     let (actual, notices, _) = selected_with(&c, &Preference::Adapter(missing.clone()), (None, None), &[primary(AMD_IGPU)], None, &[], &[]);
-    assert_eq!(actual, Some(0), "missing saved key uses shared Auto, not the panel hint");
-    assert!(notices.contains(&Notice::AdapterMissing(missing)));
+    assert_eq!(actual, Some(1));
+    assert!(notices.contains(&Notice::AdapterMissing(missing.clone())));
+    assert_eq!(selected(&c, &Preference::Adapter(missing), &[primary(AMD_IGPU)], Some(NVIDIA_3090), None, &[]), Some(0));
+    let saved = Preference::Adapter(AdapterKey::of(&c[0]));
+    assert_eq!(selected(&c, &saved, &[primary(AMD_IGPU)], None, None, &[]), Some(0));
+    assert_eq!(selected(&c, &saved, &[primary(AMD_IGPU)], None, None, &[key(&c[0])]), Some(1));
     let no_software = &c[..4];
     let (_, notices, _) = selected_with(no_software, &Preference::Software, (None, None), &[], None, &[], &[]);
     assert!(notices.contains(&Notice::NoSoftwareAdapter));
@@ -428,7 +439,8 @@ fn wgpu_adapter_name_picks_an_adapter_first_and_the_rest_stay_as_fallbacks() {
     let c = ryzen_desktop();
     assert_eq!(selected(&c, &Preference::Auto, &[], None, Some("radeon"), &[]), Some(1));
     assert_eq!(selected(&c, &Preference::Auto, &[], None, Some("radeon"), &[key(&c[1])]), Some(3));
-    assert_eq!(selected(&c, &Preference::Auto, &[], None, Some("missing"), &[]), Some(0));
+    let expected = if AUTOMATIC == PowerPreference::LowPower { 1 } else { 0 };
+    assert_eq!(selected(&c, &Preference::Auto, &[], None, Some("missing"), &[]), Some(expected));
 }
 
 /// A Windows machine lists every GPU twice (Vulkan and DX12): power saving still takes the
@@ -473,9 +485,6 @@ fn the_native_descriptor_is_shared_and_saved_choice_does_not_mask_backends() {
 fn windows_lists_opengl_once_a_start_leaves_an_adapter_out() {
     let crashed = LeftOut { adapters: vec![key(&issue_2243()[0])], ..LeftOut::default() };
     assert!(windows_opengl(&crashed));
-    let listing = LeftOut { opengl_only: true, ..LeftOut::default() };
-    assert!(windows_opengl(&listing));
-    assert_eq!(listing.backends(Backends::DX12 | Backends::GL), Backends::GL);
 }
 
 /// OpenGL stays where it drew before #4150's fix: a GPU without a Direct3D 12 driver (DX12 lists
@@ -493,10 +502,6 @@ fn windows_lists_opengl_without_a_dx12_gpu_or_with_an_adapter_named() {
     assert!(opengl_needed(&start, false, false, || hardware(false)), "WARP alone: the GPU draws through OpenGL, not the CPU");
     assert!(opengl_needed(&start, false, true, || hardware(true)), "a named adapter may be an OpenGL one");
     assert!(opengl_needed(&start, true, false, || hardware(true)), "a restart left an adapter out");
-    let listing = LeftOut { opengl_only: true, ..LeftOut::default() };
-    asked.set(false);
-    assert!(opengl_needed(&listing, false, false, || hardware(true)));
-    assert!(!asked.get(), "DX12 isn't listed once OpenGL must be");
     assert!(any_hardware(&[DeviceType::Cpu, DeviceType::IntegratedGpu]));
     assert!(any_hardware(&[DeviceType::VirtualGpu]));
     assert!(!any_hardware(&[DeviceType::Cpu]), "WARP");
@@ -508,12 +513,12 @@ fn power_preference_follows_the_environment_then_the_preference() {
     let c = ryzen_desktop();
     assert_eq!(
         effective_preference(&c, &Preference::Software, Some(PowerPreference::LowPower), &[primary(NVIDIA_3090)], None, None),
-        Preference::LowPower
+        (Preference::LowPower, None)
     );
     for env in [PowerPreference::None, PowerPreference::HighPerformance] {
-        assert_eq!(effective_preference(&c, &Preference::LowPower, Some(env), &[primary(AMD_IGPU)], None, None), Preference::Auto);
+        assert_eq!(effective_preference(&c, &Preference::LowPower, Some(env), &[primary(AMD_IGPU)], None, None), (Preference::Auto, None));
     }
-    assert_eq!(effective_preference(&c, &Preference::Software, None, &[], None, None), Preference::Software);
+    assert_eq!(effective_preference(&c, &Preference::Software, None, &[], None, None), (Preference::Software, None));
 }
 
 /// The preference the engine saves is the one the app reads back before the window opens.
@@ -765,8 +770,8 @@ fn a_start_that_never_showed_a_frame_leaves_its_adapter_out_of_the_next() {
     let left_out = second.track(&dir, &Preference::Auto, false);
     assert_eq!(left_out.adapters, [key(&c[0])]);
     assert_eq!(left_out.crash, Some(Crash::Adapter { key: key(&c[0]), name: c[0].name.clone() }));
-    assert!(!left_out.opengl_only);
-    assert_eq!(left_out.backends(Backends::DX12 | Backends::GL), Backends::DX12 | Backends::GL);
+    assert_eq!(left_out.listing, ListingRecovery::Normal);
+    assert_eq!(left_out.listing, ListingRecovery::Normal);
     let selected = selected(&c, &Preference::Auto, &[], None, None, &left_out.adapters).unwrap();
     assert_ne!(AdapterKey::of(&c[selected]), AdapterKey::of(&c[0]));
     second.picked(&AdapterKey::of(&c[selected]), &c[selected].name, true);
@@ -816,15 +821,65 @@ fn a_crash_while_listing_lists_opengl_alone() {
         assert_eq!(left_out, LeftOut::default());
     } else {
         assert_eq!(left_out.crash, Some(Crash::Listing));
-        assert_eq!(left_out.backends(Backends::DX12 | Backends::GL), Backends::GL);
-        assert_eq!(left_out.backends(Backends::PRIMARY | Backends::GL), Backends::GL);
-        assert_eq!(left_out.backends(Backends::METAL), Backends::METAL, "no OpenGL to fall back to");
+        assert_eq!(left_out.listing, ListingRecovery::OpenGl);
+        for (native, windows, expected) in [
+            (Backends::DX12 | Backends::GL, true, Backends::GL),
+            (Backends::PRIMARY | Backends::GL, false, Backends::GL),
+            (Backends::METAL, false, Backends::METAL),
+        ] {
+            assert_eq!(
+                instance_backends(native, windows, &Preference::Auto, (None, None), None, left_out.listing, || panic!("no recovery probe")),
+                expected,
+            );
+        }
     }
     // Listing OpenGL alone found nothing that can show the window: the next start lists every
     // backend again.
     second.none_left();
     second.ended();
     assert_eq!(next_start(&dir, false), LeftOut::default());
+}
+
+fn saved_backend_listing_recovery(backend: &str) {
+    let saved = Preference::Adapter(AdapterKey { backend: backend.into(), ..Default::default() });
+    let (initial, _) = StartRecord::begin(None, "test", &saved);
+    let (mut recovering, crash) = StartRecord::begin(Some(initial), "test", &saved);
+    assert_eq!(crash, Some(Crash::Listing));
+    let listing = recovering.listing_recovery(&saved, true);
+    assert_eq!(listing, ListingRecovery::Dx12);
+    let backends = |listing, override_mask| {
+        instance_backends(Backends::PRIMARY, true, &saved, (None, None), override_mask, listing, || panic!("no recovery probe"))
+    };
+    assert_eq!(backends(listing, None), Backends::DX12);
+    assert_eq!(backends(listing, Some(Backends::VULKAN)), Backends::VULKAN);
+
+    recovering.starting.as_mut().unwrap().recovering_dx12 = true;
+    let (after_crash, crash) = StartRecord::begin(StartRecord::parse(&recovering.to_json()), "test", &saved);
+    assert_eq!(crash, Some(Crash::Listing));
+    assert_eq!(backends(after_crash.listing_recovery(&saved, true), None), Backends::GL);
+
+    let mut no_usable_dx12 = recovering.clone();
+    no_usable_dx12.dx12_unavailable = true;
+    no_usable_dx12.ended();
+    let (after_no_adapter, crash) = StartRecord::begin(StartRecord::parse(&no_usable_dx12.to_json()), "test", &saved);
+    assert_eq!(crash, None);
+    assert_eq!(backends(after_no_adapter.listing_recovery(&saved, true), None), Backends::GL);
+
+    recovering.picked(&AdapterKey { backend: "dx12".into(), ..Default::default() }, "Direct3D 12 adapter", true);
+    recovering.presented();
+    let (next_start, crash) = StartRecord::begin(StartRecord::parse(&recovering.to_json()), "test", &saved);
+    assert_eq!(crash, None);
+    assert_eq!(backends(next_start.listing_recovery(&saved, true), None), Backends::DX12);
+}
+
+#[test]
+fn a_saved_vulkan_listing_crash_tries_dx12_before_opengl() {
+    saved_backend_listing_recovery("vulkan");
+}
+
+#[test]
+fn a_saved_opengl_listing_crash_tries_dx12_before_opengl() {
+    saved_backend_listing_recovery("gl");
 }
 
 /// An explicit backend or adapter debug choice ignores historical crashes; when that
@@ -912,7 +967,7 @@ fn crashes_are_forgotten_in_another_version_or_under_another_preference() {
     record.picked(&actual, "GPU", true);
     let (record, crash) = StartRecord::begin(Some(record), "0.9.0", &preference);
     assert_eq!(crash, Some(Crash::Adapter { key: adapter_fingerprint(&actual), name: "GPU".into() }));
-    assert_eq!(record.left_out(None, false).adapters, [adapter_fingerprint(&actual)]);
+    assert_eq!(record.left_out(None, &Preference::Auto, false).adapters, [adapter_fingerprint(&actual)]);
     assert_eq!(StartRecord::parse(&record.to_json()), Some(record.clone()));
     assert!(StartRecord::begin(Some(record.clone()), "0.9.1", &preference).0.crashed.is_empty());
     for other in [
@@ -1060,7 +1115,7 @@ fn oversized_complete_identities_fit_and_roundtrip_the_recovery_record() {
     assert!(record.crashed.iter().all(|r| r.name.len() <= 128));
     let (restarted, crash) = StartRecord::begin(StartRecord::parse(&text), &huge, &preference);
     assert!(matches!(crash, Some(Crash::Adapter { ref key, .. }) if *key == adapter_fingerprint(&actual)));
-    assert!(restarted.left_out(None, false).adapters.contains(&adapter_fingerprint(&actual)));
+    assert!(restarted.left_out(None, &Preference::Auto, false).adapters.contains(&adapter_fingerprint(&actual)));
     let other = Preference::Adapter(AdapterKey { driver: format!("{huge}x"), ..actual.clone() });
     let (changed, crash) = StartRecord::begin(Some(record), &huge, &other);
     assert_eq!(crash, None, "a change beyond the bounded human label resets the complete preference scope");
@@ -1085,30 +1140,54 @@ fn oversized_complete_identities_fit_and_roundtrip_the_recovery_record() {
 fn power_overrides_bypass_saved_api_enumeration_without_disabling_recovery() {
     let saved = Preference::Adapter(AdapterKey { backend: "vulkan".into(), name: "Saved GPU".into(), ..Default::default() });
     let power = (Some(PowerPreference::LowPower), None);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, (None, None), None, || false), Backends::DX12 | Backends::VULKAN);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, power, None, || false), Backends::DX12);
-    let saved_gl = Preference::Adapter(AdapterKey { backend: "gl".into(), name: "Saved GL".into(), ..Default::default() });
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, power, None, || false), Backends::DX12);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, power, None, || true), Backends::DX12 | Backends::GL);
     assert_eq!(
-        instance_backends(Backends::PRIMARY, true, &saved, power, Some(Backends::VULKAN), || panic!("override needs no probe")),
+        instance_backends(Backends::PRIMARY, true, &saved, (None, None), None, ListingRecovery::Normal, || false),
+        Backends::DX12 | Backends::VULKAN
+    );
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, power, None, ListingRecovery::Normal, || false), Backends::DX12);
+    let saved_gl = Preference::Adapter(AdapterKey { backend: "gl".into(), name: "Saved GL".into(), ..Default::default() });
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, power, None, ListingRecovery::Normal, || false), Backends::DX12);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved_gl, power, None, ListingRecovery::Normal, || true), Backends::DX12 | Backends::GL);
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, power, Some(Backends::VULKAN), ListingRecovery::Normal, || panic!(
+            "override needs no probe"
+        )),
         Backends::VULKAN
     );
-    assert_eq!(instance_backends(Backends::METAL, false, &saved, (None, None), None, || panic!("not Windows")), Backends::METAL);
+    assert_eq!(
+        instance_backends(Backends::METAL, false, &saved, (None, None), None, ListingRecovery::Normal, || panic!("not Windows")),
+        Backends::METAL
+    );
 }
 
 #[test]
 fn named_adapter_override_uses_vulkan_only_with_an_explicit_backend() {
     let saved = Preference::Adapter(AdapterKey { backend: "vulkan".into(), name: "Saved GPU".into(), ..Default::default() });
     let named = (None, Some("Other GPU"));
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named, None, || true), Backends::DX12 | Backends::GL);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &Preference::Auto, named, None, || true), Backends::DX12 | Backends::GL);
-    let named_with_power = (Some(PowerPreference::HighPerformance), named.1);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named_with_power, None, || true), Backends::DX12 | Backends::GL);
+    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named, None, ListingRecovery::Normal, || true), Backends::DX12 | Backends::GL);
     assert_eq!(
-        instance_backends(Backends::PRIMARY, true, &saved, named, Some(Backends::VULKAN), || panic!("override needs no probe")),
+        instance_backends(Backends::PRIMARY, true, &Preference::Auto, named, None, ListingRecovery::Normal, || true),
+        Backends::DX12 | Backends::GL
+    );
+    let named_with_power = (Some(PowerPreference::HighPerformance), named.1);
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, named_with_power, None, ListingRecovery::Normal, || true),
+        Backends::DX12 | Backends::GL
+    );
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, named, Some(Backends::VULKAN), ListingRecovery::Normal, || panic!(
+            "override needs no probe"
+        )),
         Backends::VULKAN
     );
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, named, Some(Backends::DX12), || panic!("override needs no probe")), Backends::DX12);
-    assert_eq!(instance_backends(Backends::PRIMARY, true, &saved, (None, Some("")), None, || false), Backends::DX12 | Backends::VULKAN);
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, named, Some(Backends::DX12), ListingRecovery::Normal, || panic!(
+            "override needs no probe"
+        )),
+        Backends::DX12
+    );
+    assert_eq!(
+        instance_backends(Backends::PRIMARY, true, &saved, (None, Some("")), None, ListingRecovery::Normal, || false),
+        Backends::DX12 | Backends::VULKAN
+    );
 }

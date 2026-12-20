@@ -63,17 +63,19 @@ pub const STARTUP_FRAMES: u64 = 10;
 /// interface and compiles its shaders, a second at most on a slow machine.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Only Automatic without a debug power override uses the app's display/compositor context.
-pub fn automatic(preference: &Preference, env: Option<PowerPreference>) -> bool {
-    env.is_none() && matches!(preference, Preference::Auto)
+const AUTOMATIC: PowerPreference = if cfg!(any(windows, target_os = "macos")) { PowerPreference::LowPower } else { PowerPreference::None };
+
+/// Automatic and a missing saved adapter use the display/compositor context.
+pub fn uses_display_context(preference: &Preference, env: Option<PowerPreference>) -> bool {
+    env.is_none() && matches!(preference, Preference::Auto | Preference::Adapter(_))
 }
 
 pub fn preferred_displays(preference: &Preference, env: Option<PowerPreference>) -> Vec<DisplayGpu> {
-    if automatic(preference, env) { display_gpus() } else { Vec::new() }
+    if uses_display_context(preference, env) { display_gpus() } else { Vec::new() }
 }
 
 pub fn preferred_compositor(preference: &Preference, env: Option<PowerPreference>) -> Option<(u32, u32)> {
-    if automatic(preference, env) { crate::compositor_gpu::compositor_gpu() } else { None }
+    if uses_display_context(preference, env) { crate::compositor_gpu::compositor_gpu() } else { None }
 }
 
 /// The adapter name requested for this launch.
@@ -89,10 +91,16 @@ pub fn instance_backends(
     saved: &Preference,
     debug: (Option<PowerPreference>, Option<&str>),
     backend_override: Option<Backends>,
+    listing: ListingRecovery,
     opengl_recovery: impl FnOnce() -> bool,
 ) -> Backends {
     if let Some(backends) = backend_override {
         return backends;
+    }
+    match listing {
+        ListingRecovery::Dx12 => return Backends::DX12,
+        ListingRecovery::OpenGl if windows || native.contains(Backends::GL) => return Backends::GL,
+        _ => {}
     }
     if !windows {
         return native;
@@ -123,12 +131,11 @@ pub fn windows_opengl(left_out: &LeftOut) -> bool {
 /// [`windows_opengl`], with a restart leaving adapters out (`skipping`) and an adapter named
 /// (`named`): `dx12_hardware` is asked only when nothing else decides.
 fn opengl_needed(left_out: &LeftOut, skipping: bool, named: bool, dx12_hardware: impl FnOnce() -> bool) -> bool {
-    left_out.opengl_only || !left_out.adapters.is_empty() || skipping || named || !dx12_hardware()
+    !left_out.adapters.is_empty() || skipping || named || !dx12_hardware()
 }
 
 /// Whether Direct3D 12 lists a hardware adapter; WARP, its software one, doesn't count. A driver
-/// that crashes here crashes a start while it lists the adapters, which the next start answers with
-/// OpenGL alone.
+/// that crashes here leaves a listing crash for the next start to recover from.
 #[cfg(windows)]
 fn dx12_lists_hardware() -> bool {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -372,8 +379,29 @@ fn composites(candidate: &Candidate, compositor: Option<(u32, u32)>) -> bool {
     (candidate.vendor != 0 || candidate.device != 0) && compositor == Some((candidate.vendor, candidate.device))
 }
 
-/// Resolve only app-specific context into a shared preference. The SDK remains responsible for
-/// generic power/device ordering, duplicate drivers, unsafe drivers and saved-adapter fallback.
+/// Prefer the GPU the compositor or display uses. Without that context, retain the
+/// platform default from before saved preferences were introduced.
+fn automatic_preference(candidates: &[Candidate], displays: &[DisplayGpu], compositor: Option<(u32, u32)>, power: PowerPreference) -> Preference {
+    let context = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.usable && !c.is_software() && c.backend != Backend::Gl && (composites(c, compositor) || drives(c, displays).0))
+        .max_by_key(|(i, c)| (composites(c, compositor), drives(c, displays).1, std::cmp::Reverse(*i)));
+    if let Some((_, candidate)) = context {
+        return Preference::Adapter(AdapterKey::of(candidate));
+    }
+    if power == PowerPreference::LowPower {
+        return Preference::LowPower;
+    }
+
+    // Keep the native enumeration order among usable hardware, with OpenGL and software as fallbacks.
+    candidates
+        .iter()
+        .filter(|c| c.usable)
+        .min_by_key(|c| (c.is_software(), c.backend == Backend::Gl))
+        .map_or(Preference::Auto, |c| Preference::Adapter(AdapterKey::of(c)))
+}
+
 fn effective_preference(
     candidates: &[Candidate],
     saved: &Preference,
@@ -381,30 +409,28 @@ fn effective_preference(
     displays: &[DisplayGpu],
     compositor: Option<(u32, u32)>,
     named: Option<&str>,
-) -> Preference {
+) -> (Preference, Option<Notice>) {
     if let Some(name) = named.map(str::to_lowercase).filter(|n| !n.is_empty())
         && let Some(candidate) = candidates.iter().find(|c| c.usable && c.name.to_lowercase().contains(&name))
     {
-        return Preference::Adapter(AdapterKey::of(candidate));
+        return (Preference::Adapter(AdapterKey::of(candidate)), None);
     }
     if let Some(power) = env_power {
-        return if power == PowerPreference::LowPower { Preference::LowPower } else { Preference::Auto };
+        let preference = if power == PowerPreference::LowPower { Preference::LowPower } else { Preference::Auto };
+        return (preference, None);
     }
-    if !matches!(saved, Preference::Auto) {
-        // In particular a missing saved key goes through SDK Auto, not our contextual override.
-        return saved.clone();
-    }
-    let context = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.usable && !c.is_software() && c.backend != Backend::Gl && (composites(c, compositor) || drives(c, displays).0))
-        .max_by_key(|(i, c)| (composites(c, compositor), drives(c, displays).1, std::cmp::Reverse(*i)));
-    context.map_or(Preference::Auto, |(_, c)| Preference::Adapter(AdapterKey::of(c)))
+    let notice = match saved {
+        Preference::Auto => None,
+        Preference::Adapter(key) if !candidates.iter().any(|c| c.usable && key.matches(c)) => Some(Notice::AdapterMissing(key.clone())),
+        _ => return (saved.clone(), None),
+    };
+    (automatic_preference(candidates, displays, compositor, AUTOMATIC), notice)
 }
 
 struct SelectionInputs {
     indices: Vec<usize>,
     preference: Preference,
+    notice: Option<Notice>,
     retried: bool,
 }
 
@@ -423,26 +449,26 @@ fn selection_inputs(
     let inputs = |left_out: &[String]| {
         let indices: Vec<usize> = (0..candidates.len()).filter(|&i| eligible[i].usable && !excluded(candidates, i, left_out)).collect();
         let filtered: Vec<Candidate> = indices.iter().map(|&i| candidates[i].clone()).collect();
-        let preference = effective_preference(&filtered, saved, debug.0, displays, compositor, debug.1);
+        let (preference, notice) = effective_preference(&filtered, saved, debug.0, displays, compositor, debug.1);
         if let Preference::Adapter(key) = &preference {
             // The SDK tolerates unknown fields when comparing keys. Keep an exact eligible
             // match ahead of that fallback so a different driver cannot displace it.
             let (exact_indices, exact): (Vec<_>, Vec<_>) =
                 indices.iter().copied().zip(&filtered).filter(|(_, c)| AdapterKey::of(c) == *key).map(|(i, c)| (i, c.clone())).unzip();
             if craft_gpu_device::select(&exact, &preference).is_some() {
-                return (exact_indices, exact, preference);
+                return (exact_indices, exact, preference, notice);
             }
         }
-        (indices, filtered, preference)
+        (indices, filtered, preference, notice)
     };
     let left_out: Vec<String> = skip.iter().chain(crashed).cloned().collect();
-    let (indices, filtered, preference) = inputs(&left_out);
+    let (indices, filtered, preference, notice) = inputs(&left_out);
     if craft_gpu_device::select(&filtered, &preference).is_some() || crashed.is_empty() {
-        return SelectionInputs { indices, preference, retried: false };
+        return SelectionInputs { indices, preference, notice, retried: false };
     }
-    let (indices, filtered, preference) = inputs(skip);
+    let (indices, filtered, preference, notice) = inputs(skip);
     let retried = craft_gpu_device::select(&filtered, &preference).is_some();
-    SelectionInputs { indices, preference, retried }
+    SelectionInputs { indices, preference, notice, retried }
 }
 
 /// The adapters [`SKIP_ENV`] lists.
@@ -491,24 +517,23 @@ pub enum Crash {
     Adapter { key: String, name: String },
 }
 
+/// Which backends to list after a crash that occurred before an adapter was picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListingRecovery {
+    #[default]
+    Normal,
+    Dx12,
+    OpenGl,
+}
+
 /// What a start leaves out because earlier starts crashed ([`Startup::track`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
     /// Fingerprints of the complete adapter keys that crashed a start.
     pub adapters: Vec<String>,
-    /// A start crashed while listing the adapters: list OpenGL's alone. Never on macOS, where wgpu
-    /// has no OpenGL adapters to fall back to.
-    pub opengl_only: bool,
+    pub listing: ListingRecovery,
     /// The crash the last start ended in, when this start leaves something out for it.
     pub crash: Option<Crash>,
-}
-
-impl LeftOut {
-    /// `backends` to list: OpenGL alone after a crash while listing, when it is among them;
-    /// otherwise `backends`.
-    pub fn backends(&self, backends: Backends) -> Backends {
-        if self.opengl_only && backends.contains(Backends::GL) { Backends::GL } else { backends }
-    }
 }
 
 /// An adapter in [`START_FILE`]: its full-key fingerprint and bounded human name.
@@ -525,6 +550,8 @@ struct Starting {
     adapter: Option<Recorded>,
     /// The listing found an adapter of a backend other than OpenGL.
     native: bool,
+    /// This start is trying Direct3D 12 alone after a saved backend listing crashed.
+    recovering_dx12: bool,
 }
 
 /// What [`START_FILE`] holds.
@@ -540,6 +567,8 @@ struct StartRecord {
     crashed: Vec<Recorded>,
     /// A start crashed while listing the adapters.
     listing_crashed: bool,
+    /// Isolated Direct3D 12 recovery crashed or found no adapter that could draw.
+    dx12_unavailable: bool,
 }
 
 impl StartRecord {
@@ -550,7 +579,9 @@ impl StartRecord {
         let version = version_fingerprint(version);
         let preference = preference_fingerprint(preference);
         let mut record = previous.filter(|r| r.version == version && r.preference == preference).unwrap_or_default();
-        let crash = record.starting.take().map(|s| match s.adapter {
+        let previous_start = record.starting.take();
+        let recovering_dx12 = previous_start.as_ref().is_some_and(|s| s.recovering_dx12);
+        let crash = previous_start.map(|s| match s.adapter {
             Some(Recorded { key, name }) => Crash::Adapter { key, name },
             None => Crash::Listing,
         });
@@ -561,7 +592,10 @@ impl StartRecord {
                     record.crashed.remove(0);
                 }
             }
-            Some(Crash::Listing) => record.listing_crashed = true,
+            Some(Crash::Listing) => {
+                record.listing_crashed = true;
+                record.dx12_unavailable |= recovering_dx12;
+            }
             _ => {}
         }
         record.version = version;
@@ -570,21 +604,30 @@ impl StartRecord {
         (record, crash)
     }
 
-    /// What this start leaves out: nothing when `explicit` ([`explicit_choice`]). `crash` is the
-    /// one [`begin`](Self::begin) found.
-    fn left_out(&self, crash: Option<Crash>, explicit: bool) -> LeftOut {
+    fn listing_recovery(&self, preference: &Preference, windows: bool) -> ListingRecovery {
+        if !self.listing_crashed {
+            return ListingRecovery::Normal;
+        }
+        let saved_backend = matches!(preference, Preference::Adapter(key) if matches!(key.backend.as_str(), "vulkan" | "gl"));
+        if windows && saved_backend && !self.dx12_unavailable { ListingRecovery::Dx12 } else { ListingRecovery::OpenGl }
+    }
+
+    /// What this start leaves out. The explicit backend or adapter environment override wins.
+    fn left_out(&self, crash: Option<Crash>, preference: &Preference, explicit: bool) -> LeftOut {
         if explicit {
             return LeftOut::default();
         }
-        let opengl_only = self.listing_crashed && !cfg!(target_os = "macos");
-        let crash = crash.filter(|c| matches!(c, Crash::Adapter { .. }) || opengl_only);
-        LeftOut { adapters: self.crashed.iter().map(|c| c.key.clone()).collect(), opengl_only, crash }
+        let listing = if cfg!(target_os = "macos") { ListingRecovery::Normal } else { self.listing_recovery(preference, cfg!(windows)) };
+        let crash = crash.filter(|c| matches!(c, Crash::Adapter { .. }) || listing != ListingRecovery::Normal);
+        LeftOut { adapters: self.crashed.iter().map(|c| c.key.clone()).collect(), listing, crash }
     }
 
-    /// The adapter this start picked, after a listing that found one of a backend other than
-    /// OpenGL when `native`.
+    /// The adapter picked, and whether the listing found a backend other than OpenGL.
     fn picked(&mut self, key: &AdapterKey, name: &str, native: bool) {
-        self.starting = Some(Starting { adapter: Some(Recorded { key: adapter_fingerprint(key), name: recorded_name(name) }), native });
+        if let Some(starting) = &mut self.starting {
+            starting.adapter = Some(Recorded { key: adapter_fingerprint(key), name: recorded_name(name) });
+            starting.native = native;
+        }
     }
 
     /// The listing found no adapter that can show the window: nothing is left to leave out, so the
@@ -592,6 +635,7 @@ impl StartRecord {
     fn none_left(&mut self) {
         self.crashed.clear();
         self.listing_crashed = false;
+        self.dx12_unavailable = false;
     }
 
     /// The window's first frame reached the screen: the adapter it was drawn on, and the listing
@@ -601,8 +645,9 @@ impl StartRecord {
         if let Some(adapter) = starting.adapter {
             self.crashed.retain(|c| c.key != adapter.key);
         }
-        if starting.native {
+        if starting.native && !starting.recovering_dx12 {
             self.listing_crashed = false;
+            self.dx12_unavailable = false;
         }
     }
 
@@ -619,9 +664,13 @@ impl StartRecord {
             "gpuPreference": self.preference,
             "crashed": self.crashed.iter().map(recorded).collect::<Vec<_>>(),
             "listingCrashed": self.listing_crashed,
+            "dx12Unavailable": self.dx12_unavailable,
         });
         if let (Some(s), Some(map)) = (&self.starting, v.as_object_mut()) {
-            map.insert("starting".into(), serde_json::json!({ "adapter": s.adapter.as_ref().map(recorded), "native": s.native }));
+            map.insert(
+                "starting".into(),
+                serde_json::json!({ "adapter": s.adapter.as_ref().map(recorded), "native": s.native, "recoveringDx12": s.recovering_dx12 }),
+            );
         }
         v.to_string()
     }
@@ -658,6 +707,7 @@ impl StartRecord {
                     Some(a) => Some(recorded(a)?),
                 },
                 native: s.get("native")?.as_bool()?,
+                recovering_dx12: s.get("recoveringDx12").map_or(Some(false), serde_json::Value::as_bool)?,
             }),
         };
         let crashed = v.get("crashed")?.as_array()?;
@@ -671,6 +721,7 @@ impl StartRecord {
             starting,
             crashed: crashed.iter().take(CRASHED_LIMIT).map(recorded).collect::<Option<_>>()?,
             listing_crashed: v.get("listingCrashed")?.as_bool()?,
+            dx12_unavailable: v.get("dx12Unavailable").map_or(Some(false), serde_json::Value::as_bool)?,
         })
     }
 }
@@ -728,6 +779,7 @@ pub struct Startup {
     ready: OnceLock<Instant>,
     /// [`START_FILE`] while the start runs ([`Self::track`]).
     start: Mutex<Option<StartFile>>,
+    recovering_dx12: AtomicBool,
     /// Shared selection notices for translated app UI after eframe has picked its adapter.
     notices: Mutex<Vec<Notice>>,
 }
@@ -747,7 +799,7 @@ impl Startup {
 
     /// Record this start in `dir`'s [`START_FILE`] until the window's first frame reaches the
     /// screen or the app ends without crashing, and say what it leaves out for the starts that
-    /// crashed before (see the module docs). `preference` is Preferences ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Âº Performance ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Âº Graphics
+    /// crashed before (see the module docs). `preference` is Preferences › Performance › Graphics
     /// Processor as a shared preference; `explicit` is [`explicit_choice`]. When the file can't be used (it can't be
     /// written, or another copy of the app is starting), nothing is recorded or left out.
     pub fn track(&self, dir: &Path, preference: &Preference, explicit: bool) -> LeftOut {
@@ -762,8 +814,13 @@ impl Startup {
                 return LeftOut::default();
             }
         };
-        let (record, crash) = StartRecord::begin(previous, vectorcraft_ui_egui::os_window::version(), preference);
-        let left_out = record.left_out(crash.clone(), explicit);
+        let (mut record, crash) = StartRecord::begin(previous, vectorcraft_ui_egui::os_window::version(), preference);
+        let left_out = record.left_out(crash.clone(), preference, explicit);
+        let recovering_dx12 = left_out.listing == ListingRecovery::Dx12;
+        if let Some(starting) = &mut record.starting {
+            starting.recovering_dx12 = recovering_dx12;
+        }
+        self.recovering_dx12.store(recovering_dx12, Ordering::Relaxed);
         match &crash {
             Some(Crash::Adapter { key, name }) => {
                 log::warn!("the last start ended on graphics adapter {name} ({key}) before the window's first frame reached the screen")
@@ -777,8 +834,10 @@ impl Startup {
         if !left_out.adapters.is_empty() {
             log::warn!("leaving out the graphics adapters earlier starts crashed on: {}", left_out.adapters.join(", "));
         }
-        if left_out.opengl_only {
-            log::warn!("an earlier start crashed while it listed the graphics adapters: listing OpenGL's alone");
+        match left_out.listing {
+            ListingRecovery::Dx12 => log::warn!("a saved graphics backend crashed during listing: trying Direct3D 12 alone"),
+            ListingRecovery::OpenGl => log::warn!("an earlier graphics listing failed: trying OpenGL alone"),
+            ListingRecovery::Normal => {}
         }
         let mut file = StartFile { file, record };
         file.write();
@@ -801,7 +860,9 @@ impl Startup {
 
     /// [`selector`] found no adapter that can show the window.
     fn none_left(&self) {
-        self.update(StartRecord::none_left, false);
+        if !self.recovering_dx12.load(Ordering::Relaxed) {
+            self.update(StartRecord::none_left, false);
+        }
     }
 
     /// The window's first frame reached the screen, or the window started minimized.
@@ -931,7 +992,13 @@ pub fn selector(
 ) -> NativeAdapterSelectorMethod {
     let skip = skipped();
     Arc::new(move |adapters, surface| {
-        let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::of(a, surface)).collect();
+        let mut candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::of(a, surface)).collect();
+        if startup.recovering_dx12.load(Ordering::Relaxed) {
+            // WARP does not qualify as native recovery while OpenGL is still available to try.
+            for candidate in &mut candidates {
+                candidate.usable &= !candidate.is_software();
+            }
+        }
         *inventory.lock().unwrap_or_else(PoisonError::into_inner) = eligible_inventory(&candidates);
         let inputs = selection_inputs(&candidates, &preference, (debug.0, debug.1.as_deref()), &displays, compositor, &skip, &crashed);
         if inputs.retried {
@@ -949,7 +1016,7 @@ pub fn selector(
             startup.none_left();
             return Err("the shared graphics selection is not in the enumerated adapters".to_string());
         };
-        *startup.notices.lock().unwrap_or_else(PoisonError::into_inner) = selection.notices;
+        *startup.notices.lock().unwrap_or_else(PoisonError::into_inner) = inputs.notice.into_iter().chain(selection.notices).collect();
         let actual_key = AdapterKey::of(chosen);
         log::info!("drawing on {actual_key}; saved preference {preference:?}, effective preference {:?}", inputs.preference);
         startup.picked(&actual_key, &chosen.name, candidates.iter().any(|c| c.backend != Backend::Gl));
@@ -1133,8 +1200,6 @@ fn next(why: Option<String>, graphics_failed: bool, frames: u64, picked: Option<
 /// docs), otherwise why it failed. `outcome` is eframe's result, or the message of a panic that
 /// ended it.
 pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Result<(), String> {
-    // Whatever follows, this start didn't crash; a new app records its own start.
-    startup.ended();
     let (why, graphics_failed) = match outcome {
         Ok(Ok(())) => (None, false),
         Ok(Err(e)) => (Some(e.to_string()), graphics_error(&e)),
@@ -1142,6 +1207,17 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
     };
     let frames = startup.ui.get().map_or(0, egui::Context::cumulative_frame_nr);
     let picked = startup.adapter.get().map(String::as_str);
+    let try_opengl = graphics_failed && picked.is_none() && frames < STARTUP_FRAMES && startup.recovering_dx12.load(Ordering::Relaxed);
+    if try_opengl {
+        startup.update(|record| record.dx12_unavailable = true, false);
+    }
+    // End this start and release the file lock before a replacement process reads it.
+    startup.ended();
+    if try_opengl {
+        let why = why.unwrap_or_default();
+        log::error!("Direct3D 12 could not show the window during recovery ({why}): starting again on OpenGL");
+        return restart(&encode_skip(&skipped()), false).map_err(|e| format!("{why}; starting again failed: {e}"));
+    }
     match next(why.clone(), graphics_failed, frames, picked, skipped(), Software::from_env()) {
         Next::Done => Ok(()),
         Next::Stop(e) => Err(e),
