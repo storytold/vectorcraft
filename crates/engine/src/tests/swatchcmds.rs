@@ -274,6 +274,66 @@ fn add_used_colors_global_leaves_registration_links_alone() {
     assert_eq!(fill(&s, plain), Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(name), tint: 1.0 });
 }
 
+/// A `swatch` that is not a string is an error in the commands that take a paint and in
+/// `library.add`, also when another paint or an edit is given with it. The document, its undo
+/// history and the paint for new art stay as they were.
+#[test]
+fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Plain", "color": "#123456"}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let live = run(&mut s, "livePaint.make", json!({"ids": [a.0]}))["id"].clone();
+    let plain = rect_filled(&mut s, json!({"color": "#123456"}));
+    rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let calls = [
+        ("paint.setFill", json!({"swatch": 5, "color": "#ff0000"})),
+        ("paint.setFill", json!({"swatch": ["Plain"], "none": true})),
+        ("paint.setStroke", json!({"swatch": {}, "gradient": {}})),
+        ("paint.setStroke", json!({"swatch": false, "opacity": 40})),
+        ("appearance.setItem", json!({"index": 0, "swatch": 5, "opacity": 40})),
+        ("livePaint.fill", json!({"group": live, "point": [5, 5], "swatch": 5})),
+        ("livePaint.strokeEdge", json!({"group": live, "point": [5, 0], "swatch": 5, "width": 3})),
+        ("swatch.new", json!({"name": "New", "swatch": 5})),
+        ("swatch.edit", json!({"name": "Plain", "paint": {"swatch": 5, "color": "#ff0000"}})),
+        ("library.add", json!({"kind": "fillColor", "swatch": 5, "color": "#ff0000"})),
+        ("library.add", json!({"kind": "fillColor", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "graphic", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "fillGradient", "swatch": 5})),
+    ]
+    .map(|(cmd, p)| (cmd.to_string(), p, "`swatch` must be a string".to_string()));
+    let before = s.paint.clone();
+    let wrong = crate::tests::not_refused(&mut s, &calls);
+    assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+    assert_eq!(s.paint, before);
+    assert_eq!(run(&mut s, "library.list", json!({}))["libraries"], json!([]), "no library was made for a refused item");
+}
+
+/// A null `swatch` names none, so a command reads its other params as it does without it: a placed
+/// gradient keeps its vector, `span` places a gradient, and a `tint` has no swatch to apply to.
+#[test]
+fn a_null_swatch_reads_as_one_left_out() {
+    let mut s = session();
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "global": true}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    for params in [json!({"gradient": {"start": [2, 3], "end": [8, 4]}}), json!({"gradient": {}, "span": "selection"})] {
+        run(&mut s, "paint.setFill", params.clone());
+        let want = fill(&s, a);
+        assert!(matches!(&want, Paint::Gradient(g) if g.geom.is_some()), "{params} places the gradient");
+        run(&mut s, "edit.undo", json!({}));
+        let mut with_null = params;
+        with_null["swatch"] = Value::Null;
+        run(&mut s, "paint.setFill", with_null);
+        assert_eq!(fill(&s, a), want);
+    }
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"swatch": null, "tint": 50, "color": "#ff0000"})).is_err(), "a tint without a swatch");
+    assert!(s.execute("swatch.new", &json!({"swatch": null, "tint": 50})).is_err(), "a tint of a gradient fill");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"swatch": "Teal"}));
+    let name = run(&mut s, "swatch.new", json!({"swatch": null, "tint": 50}))["name"].as_str().unwrap().to_string();
+    assert!(matches!(&doc(&s).swatch(&name).unwrap().paint, Paint::Solid { swatch: Some(l), tint, .. } if l == "Teal" && *tint == 0.5));
+}
+
 #[test]
 fn unused_matches_links_tints_colors_gradients_and_patterns_exactly() {
     let mut s = session();

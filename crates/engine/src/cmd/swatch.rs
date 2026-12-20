@@ -177,10 +177,10 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             .unwrap_or_else(|| s.paint.fill.clone());
             // `tint` alone: that tint of the global colour the current fill links to.
             match (super::paint::tint_param(p, C)?, &paint) {
-                (Some(t), Paint::Solid { swatch: Some(l), .. }) if p.get("swatch").is_none() => {
+                (Some(t), Paint::Solid { swatch: Some(l), .. }) if !super::paint::names_swatch(p) => {
                     vec![s.doc()?.doc.tint_paint(l, t).ok_or_else(|| bad(C, format!("`{l}` isn't a global or spot colour")))?]
                 }
-                (Some(_), _) if p.get("swatch").is_none() => return Err(bad(C, "`tint` needs a global or spot colour")),
+                (Some(_), _) if !super::paint::names_swatch(p) => return Err(bad(C, "`tint` needs a global or spot colour")),
                 _ => vec![paint],
             }
         }
