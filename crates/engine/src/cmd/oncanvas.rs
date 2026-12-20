@@ -21,6 +21,18 @@ pub(crate) fn stored_offset(doc: &Document, id: NodeId, d: Vec2) -> Vec2 {
     if m == Affine::IDENTITY { d } else { offset(m.inverse(), d) }
 }
 
+/// Offset `d` on the canvas as an offset of where an object is stored that `m`
+/// ([`drawn_transform`]) takes to where it is drawn. One within the rounding of a turn is none.
+pub(crate) fn stored_move(m: Affine, d: Vec2) -> Vec2 {
+    if m == Affine::IDENTITY {
+        d
+    } else if d.hypot() <= SAME {
+        Vec2::ZERO
+    } else {
+        offset(m.inverse(), d)
+    }
+}
+
 /// Offset `d` turned and scaled by `m`.
 fn offset(m: Affine, d: Vec2) -> Vec2 {
     (m.with_translation(Vec2::ZERO) * d.to_point()).to_vec2()

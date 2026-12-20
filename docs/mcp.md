@@ -11923,14 +11923,21 @@ by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAn
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
 the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
 Eraser, Slide Anchor and other freehand path tools use the stored coordinates
-and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+and do not keep the key's turn. With anchor points selected, `object.align`, `object.distribute` and
+`object.distributeSpacing` use the places where the canvas draws the points, the key anchor and the key object, and the
+other points of a turned key stay where they are drawn. When the edit changes the direction of the spine at the key, the
+key turns with the spine and its points end up off the line. A pixel-aligned path is snapped to the pixel grid after the
+edit, which can move its other points when a segment becomes horizontal or vertical.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
 nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
-the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
-its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+the path where it is drawn. A path or compound path that is itself a key of a blend, with or without Align to Path,
+stays one key when a command cuts it into pieces: the pieces become subpaths of the key, or a group in its place when
+they look different (the fill and the dashes from Expand Dashes into Paths, or the run that takes its own paint with
+`splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no steps between the pieces.
+`object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
@@ -23407,6 +23414,13 @@ The ranges are VectorCraft's own:
 | `arcMode` | `rectangle`, `ellipse`, `polygon`, `star`, `configure` | `whole`, `pie` (or `slice`), `chord`, `arc` (or `open`) (`whole`) |
 
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
+A shape that is moved, turned, scaled, skewed or mirrored keeps its settings, and `configure` draws it where it is then.
+An edit that changes a shape's anchors, handles or segments in another way makes it a plain path, which `configure`
+leaves as it is; reversing the path is such an edit, and a snap to the pixel grid is not. A shape drawn as a single
+straight line keeps its settings only through a move: when it is turned, scaled, skewed or mirrored it becomes a plain
+path, since the line does not show the shape's size across it. When a rectangle cut to a pie, chord or arc has rounded
+corners that a skew stretched, or that an older version drew elliptical, they are cut round when a setting changes or
+when `radius` or `radii` gives the lengths they have. These rules are VectorCraft's own.
 `isStar: false` without `spokeRatio` makes a star a polygon that keeps the star's ratio, and `isStar: true` without
 `spokeRatio` gives it that ratio back (0.5 for a polygon that was never a star, or whose stored ratio is outside 0 to 1).
 On a polygon or star, `spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with
