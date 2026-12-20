@@ -445,11 +445,9 @@ impl Kept {
         o: &FlattenOptions,
         expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
     ) -> Result<Self> {
-        if !self.outline_repeats.is_empty() {
-            // The planner selected these images before placement. Keep the opaque property on
-            // the source so new copies inherit it and rediscovery cannot lose a sibling's work.
-            make_colorized_images_opaque(d, &self.opaque);
-        }
+        // Only the original planner knows which images can become opaque without hiding ink.
+        // Rediscover the text steps after placing copies, retaining that earlier decision.
+        let opaque = std::mem::take(&mut self.opaque);
         while !self.outline_repeats.is_empty() {
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
@@ -458,6 +456,7 @@ impl Kept {
             }
             self = Self::of(d, self.id, o);
         }
+        self.opaque = opaque;
         Ok(self)
     }
 
@@ -2669,18 +2668,14 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             }
         }
     }
-    make_colorized_images_opaque(d, &k.opaque);
-    Ok(root)
-}
-
-fn make_colorized_images_opaque(d: &mut Document, ids: &[NodeId]) {
-    for &id in ids {
+    for id in k.opaque {
         if let Some(n) = d.node_mut(id) {
             // The canvas keeps drawing its white pixels clear without Overprint Preview.
             let mut e = n.extras_mut();
             (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
         }
     }
+    Ok(root)
 }
 
 /// Whether `n` is a path with a visible stroke (outlining turns it into a fill).
