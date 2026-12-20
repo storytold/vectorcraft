@@ -873,6 +873,7 @@ pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Diff
 pub(super) struct PageComparison<'a> {
     page: vectorcraft_render::Rendered,
     layers: Cow<'a, Document>,
+    layer_renderer: vectorcraft_render::Renderer,
     scale: f64,
     samples: u32,
 }
@@ -885,13 +886,16 @@ impl<'a> PageComparison<'a> {
         #[cfg(test)]
         REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
         let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), visible, page, scale, samples);
-        Self { page: rendered, layers, scale, samples }
+        // The two documents' images can share their keys and have different pixels. Keep a
+        // separate renderer for the same candidate layers across all the boards weighed.
+        #[cfg(test)]
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(count.get() + 1));
+        Self { page: rendered, layers, layer_renderer: vectorcraft_render::Renderer::new(), scale, samples }
     }
 
     /// The share of differing pixels. Choosing an artboard uses the total alone.
-    pub(super) fn difference(&self, board: Rect) -> f64 {
-        // The two documents' images can share their keys and have different pixels.
-        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), &self.layers, board, self.scale, self.samples);
+    pub(super) fn difference(&mut self, board: Rect) -> f64 {
+        let rendered = comparison_render(&mut self.layer_renderer, &self.layers, board, self.scale, self.samples);
         let Some(pixels) = comparable_pixels(&self.page, &rendered) else { return 1.0 };
         let area = self.page.width as usize * self.page.height as usize;
         let different = pixels.take(area).filter(|(a, b)| differ(a, b)).count();
@@ -902,6 +906,7 @@ impl<'a> PageComparison<'a> {
 #[cfg(test)]
 thread_local! {
     static REFERENCE_PAGE_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANDIDATE_LAYER_RENDERERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1230,6 +1235,50 @@ pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_artboards_share_one_layer_renderer() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (layers, boards, _) = squares(4, 20.3, None);
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(0));
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        for board in boards {
+            assert!(comparison.difference(board) < 0.01);
+        }
+        assert_eq!(CANDIDATE_LAYER_RENDERERS.with(|count| count.replace(0)), 1, "the same layer document keeps one renderer");
+    }
+
+    #[test]
+    fn candidate_artboards_reuse_the_layers_render_work() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (mut layers, boards, ids) = squares(2, 20.3, None);
+        layers.node_mut(ids[0]).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "threeD.extrude".into(),
+            params: serde_json::json!({"depth": 20.0, "position": "isometricTop"}),
+            visible: true,
+        });
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let first = comparison.difference(boards[0]);
+        assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate");
+        assert!(comparison.layer_renderer.stats.three_d_built > 0, "the first comparison built the solid");
+        comparison.difference(boards[1]);
+        assert_eq!(comparison.difference(boards[0]), first);
+        assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate again");
+        assert_eq!(comparison.layer_renderer.stats.three_d_built, 0, "the solid's geometry was kept between candidates");
+    }
+
+    #[test]
+    fn candidate_differences_match_fresh_renderers() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (layers, boards, _) = squares(3, 20.3, Some(1));
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        for board in [boards[0], boards[1], boards[2], boards[0]] {
+            let fresh = difference(&visible, page[0], &layers, board).any;
+            let reused = comparison.difference(board);
+            assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
+        }
+        assert!(comparison.difference(boards[0]) < comparison.difference(boards[1]));
+    }
 
     /// One page that differs only in its type and another that differs only in its art keep both
     /// shares when they are taken together.

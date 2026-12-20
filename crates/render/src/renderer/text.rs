@@ -5,6 +5,7 @@ use super::{
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
+use crate::text_geom::RunItems;
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
 
@@ -255,13 +256,13 @@ impl Renderer {
             ctx.set_stroke(kurbo::Stroke::new(self.hairline));
             ctx.stroke_path(&p);
             // Colour bitmap glyphs: their boxes, as images show in outline mode.
-            for (_, image, to_text) in &g.images {
+            for (image, to_text) in g.images.iter() {
                 let mut b = image.rect().to_path(0.1);
                 b.apply_affine(t.xf * *to_text);
                 self.hairline(ctx, f, &b, [0, 0, 0, 255]);
             }
             // COLR glyphs draw their layers filled black.
-            for (_, art) in &g.colours {
+            for art in g.colours.iter() {
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
             self.draw_inlines(ctx, f, t, g);
@@ -325,11 +326,11 @@ impl Renderer {
         for (i, run) in t.runs.iter().enumerate() {
             let (overprint_fill, overprint_stroke) = overprints_for_run((i, run));
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
-            for (_, image, to_text) in g.images.iter().filter(|(r, ..)| *r == i) {
+            for (image, to_text) in g.images.of(i) {
                 overprint(ctx, false);
                 self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
             }
-            for (_, art) in colours.iter().filter(|(r, _)| *r == i) {
+            for art in colours.of(i) {
                 overprint(ctx, false);
                 self.draw_colour_glyph(ctx, f, art, t.xf);
             }
@@ -859,8 +860,9 @@ fn type_paints(n: &Node, t: &TextObject, g: &TextGeom, opaque: bool) -> Option<V
         let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke));
         for (p, paint) in [fill, stroke].into_iter().flatten() {
             let solid = opaque && matches!(paint, vectorcraft_color::Paint::Solid { .. });
-            // A run's fill and stroke overlap along every outline, so they never share a group.
-            let own_fill = matches!(p, TypePaint::Stroke(_)) && groups.last().is_some_and(|last| last.contains(&TypePaint::Fill(i)));
+            // A run's fill and stroke overlap along every outline, so they never share a group. The
+            // fill, when there is one, was added just before the stroke.
+            let own_fill = matches!(p, TypePaint::Stroke(_)) && groups.last().is_some_and(|last| last.last() == Some(&TypePaint::Fill(i)));
             match groups.last_mut() {
                 Some(last) if joins && solid && !own_fill => last.push(p),
                 _ => groups.push(vec![p]),
@@ -907,7 +909,7 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
 
 /// The foreground of a COLR glyph comes from the original run. Its ink is
 /// separated once along with the glyph's font palette.
-fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<Vec<(usize, Arc<Node>)>> {
+fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom) -> Option<RunItems<Arc<Node>>> {
     if g.colours.is_empty() {
         return None;
     }
@@ -924,5 +926,6 @@ fn separation_glyph_colours(f: &Frame, node: &Node, t: &TextObject, g: &TextGeom
     if let Some(xf) = f.text_snap(t) {
         layout.snap_to_pixels(xf);
     }
-    Some(layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect())
+    let colours = layout.glyphs.iter().filter(|g| !g.off_path).filter_map(|g| Some((g.run, Arc::new(g.placed_colour(Affine::IDENTITY)?)))).collect();
+    Some(RunItems::new(colours))
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::i18n::LangExt as _;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
 use egui::vec2;
 use vectorcraft_color::Color;
 
@@ -696,29 +696,6 @@ fn with_nothing_selected_it_lists_what_new_art_gets() {
     assert!(shown, "no {want:?}");
 }
 
-/// How many of the panel's filled rectangles and gradient meshes show `color`, a mesh at one of its vertices at least.
-fn previews_of(panel: &mut Panel, color: Color) -> usize {
-    let [r, g, b, _] = color.to_rgba8(1.0);
-    let color = egui::Color32::from_rgb(r, g, b);
-    let (shapes, _) = panel.paint_at(1.0);
-    let shows = |shape: &&egui::Shape| match shape {
-        egui::Shape::Rect(rect) => rect.fill == color,
-        egui::Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
-        _ => false,
-    };
-    shapes.iter().filter(shows).count()
-}
-
-/// `previews` previews of the panel show `stored`, an out-of-gamut color of its CMYK document, as its nearest CMYK
-/// reproduction, and none shows it as stored. Returns that reproduction.
-fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize) -> Color {
-    let printable = crate::panels::color::indicator_color(&panel.app(), stored);
-    assert_ne!(printable.to_hex(), stored.to_hex(), "{stored:?} is outside the CMYK gamut");
-    assert_eq!(previews_of(panel, printable), previews, "previews of {stored:?} as its nearest CMYK color");
-    assert_eq!(previews_of(panel, stored), 0, "previews of {stored:?} as stored");
-    printable
-}
-
 /// In a CMYK document the object's thumbnail and its Fill and Stroke swatches show out-of-gamut RGB and Lab paints as
 /// their nearest CMYK reproduction, a gradient's stops included; the object keeps the paints it has. An RGB document's
 /// panel shows them as they are.
@@ -754,6 +731,33 @@ fn a_cmyk_documents_object_rows_show_printable_colors() {
     panel.app().run("paint.setStroke", json!({"color": "#00ff00"})).unwrap();
     assert_eq!(previews_of(&mut panel, blue), 2, "an RGB document shows the fill itself");
     assert_eq!(previews_of(&mut panel, Color::rgb8(0, 255, 0)), 1, "an RGB document shows the stroke itself");
+}
+
+/// The swatch list a Fill swatch opens in a CMYK document shows out-of-gamut swatches, a gradient's stops included, as
+/// printable colors, and repaints when the CMYK profile changes while it is open. Picking one applies the swatch's own
+/// color.
+#[test]
+fn a_cmyk_documents_swatch_list_shows_printable_colors() {
+    if !crate::testing::in_own_process("panels::appearance::tests::a_cmyk_documents_swatch_list_shows_printable_colors") {
+        return;
+    }
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#00ff00"}]);
+    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill swatch");
+    panel.frame();
+    assert!(panel.shows("Vivid Blue") && panel.shows("Vivid Ramp"), "the list is open");
+    let shown = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    panel.app().run("edit.colorSettings", json!({"cmyk": vectorcraft_color::cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let again = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert_ne!(again, shown, "the other profile prints the colors differently");
+    panel.click("Vivid Blue");
+    assert_eq!(node(&panel.app()).appearance.fill_paint().color(), Some(blue), "the pick applies the stored color");
 }
 
 /// With nothing selected, the rows of a CMYK document show what new art gets as printable colors too.
