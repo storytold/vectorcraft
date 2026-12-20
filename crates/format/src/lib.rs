@@ -698,12 +698,14 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Plain layer art with no type, graph labels, named type styles or other stored
     // artwork has nothing for the three recursive type validators to normalize. Detect that
     // case during the required flag scan, and conservatively validate any mask or stored art.
-    let mut validate_type = !doc.char_styles.is_empty()
-        || !doc.para_styles.is_empty()
-        || !doc.symbols.is_empty()
+    let stored_art = !doc.symbols.is_empty()
         || !doc.graph_designs.is_empty()
         || !doc.patterns.is_empty()
         || doc.pattern_edit.as_ref().is_some_and(|edit| edit.original.is_some());
+    let mut validate_type = !doc.char_styles.is_empty() || !doc.para_styles.is_empty() || stored_art;
+    // The tag repair recursively edits layer art, stored art and masks. With no tags,
+    // it only raises the next id to its existing value. Reuse this scan to skip that walk.
+    let mut validate_tags = stored_art;
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
@@ -713,6 +715,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         dimensions |= extras.dimension.is_some();
         connectors |= extras.connector.is_some();
         validate_type = validate_type || matches!(&n.kind, vectorcraft_doc::NodeKind::Text(_)) || extras.graph.is_some() || extras.mask.is_some();
+        validate_tags = validate_tags || extras.mask.is_some() || extras.attrs.as_deref().is_some_and(|attrs| !attrs.tags.is_empty());
     });
     // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
     // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
@@ -731,9 +734,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     }
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
-    #[cfg(test)]
-    tests::TAG_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-    doc.tidy_tags();
+    if validate_tags {
+        #[cfg(test)]
+        tests::TAG_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.tidy_tags();
+    }
     // Untrusted: the raster effects resolution, within 1 to 2400 ppi (72 when it isn't finite).
     doc.raster_effects_ppi = Some(doc.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
     // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
