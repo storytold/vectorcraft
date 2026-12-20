@@ -305,7 +305,8 @@ fn lerp_degrees(a: f64, b: f64, t: f64) -> f64 {
 /// freeform, one is a contour gradient, one is freeform and the other runs along or across its
 /// stroke, or their freeform points differ in number when either key has its own points. With
 /// `boxes`, two freeform gradients without points interpolate their automatic key points if the
-/// counts agree; otherwise the colors interpolate and the points fit each step automatically.
+/// counts agree and no stop has a swatch link or plates; otherwise the colors interpolate and the
+/// points fit each step automatically.
 /// Without `boxes`, gradients are placed in one space, and one that fits its object takes the
 /// other's place.
 fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&StepBoxes>) -> Option<GradientPaint> {
@@ -330,6 +331,7 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&S
             return lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t);
         }
         if free(a) && free(b)
+            && !a.gradient.stops.iter().chain(&b.gradient.stops).any(|s| s.swatch.is_some() || s.plates.is_some())
             && let Some(g) = lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t)
         {
             return Some(g);
@@ -8617,6 +8619,21 @@ mod tests {
             let first = gradient.gradient.stops[0].color.to_rgb();
             assert!((first[1] - (1.0 - t as f32)).abs() < 1e-4, "from white to red: {first:?}");
         }
+    }
+
+    #[test]
+    fn linked_freeform_stops_keep_points_automatic() {
+        let mut g = red_to_blue(GradientKind::Freeform);
+        g.gradient.stops[0].swatch = Some("Ink".into());
+        g.gradient.stops[0].tint = 0.5;
+        g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
+        let wide = smooth_key((50.0, 50.0), (400.0, 100.0), gradient_fill(g.clone()), Paint::None, 0.0);
+        let tall = smooth_key((450.0, 50.0), (100.0, 400.0), gradient_fill(g), Paint::None, 0.0);
+        let step = Lerp::new(&wide, &tall, (None, None)).at(0.5);
+        let gradient = step_gradient(&step);
+        assert!(!gradient.has_freeform_points());
+        assert_eq!(gradient.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+        assert_eq!(gradient.gradient.stops[0].tint, 0.5);
     }
 
     #[test]
