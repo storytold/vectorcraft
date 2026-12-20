@@ -434,7 +434,6 @@ pub(super) fn plugin_layout(manifest: &Manifest) -> (Vec<Param>, Vec<ParamTab>) 
         }
         conditions.insert(name.as_str(), own);
     }
-    let stable_groups = manifest.params.iter().any(|(_, p)| p.ui.tab.is_some() || p.ui.beside_next);
     let mut shared = Vec::new();
     let mut tabs = Vec::new();
     for (tab, sections) in manifest.tab_sections() {
@@ -442,9 +441,7 @@ pub(super) fn plugin_layout(manifest: &Manifest) -> (Vec<Param>, Vec<ParamTab>) 
         for (group, members) in sections {
             if let Some(group) = group {
                 let mut head = Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang()))));
-                if stable_groups {
-                    head.key = format!("section:{group}");
-                }
+                head.key = format!("section:{group}");
                 rows.push(head);
             }
             for (key, p) in members {

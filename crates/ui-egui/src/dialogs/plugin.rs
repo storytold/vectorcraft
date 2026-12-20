@@ -556,7 +556,6 @@ fn build(
     canvas: Option<egui::Id>,
 ) -> impl for<'b> Fn(&'b mut DialogFields) -> ParamDialog<'b> + Send + 'static {
     let rows_in = std::sync::Mutex::new((lang(), form::plugin_layout(&m)));
-    let uses_layout = m.params.iter().any(|(_, p)| p.ui.tab.is_some() || p.ui.beside_next);
     move |fields| {
         let (shared, tabs) = {
             let mut made = rows_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -569,13 +568,9 @@ fn build(
         if !look.description.is_empty() {
             rows.push(Param::read_only_text("description", "", look.description.clone()).full_width());
         }
-        if uses_layout {
-            rows.extend(shared);
-        } else {
-            // Keep the established layout of manifests without tabs or pairs.
-            let shown = m.visible(&form::json_of(&shared, fields));
-            rows.extend(shared.into_iter().filter(|p| shown.contains(p.key.as_str())));
-        }
+        // Native rows enforce their conditions; filtering by parameter names here would
+        // discard the section headers and lose a hidden field's paired position.
+        rows.extend(shared);
         let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).tabs(tabs).previews(look.previews).values(Bind::bound(fields));
         if let Some(canvas) = canvas.filter(|_| look.previews) {
             dialog = dialog.canvas(canvas);
