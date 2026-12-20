@@ -359,6 +359,11 @@ pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps,
     // existing solid approximation for shading meshes; an editable stroke can retain its dashes.
     let period: f64 = dashes.iter().sum();
     if dash.is_dashed() {
+        // The outline expander skips zero-length dash segments. A live stroke preserves their
+        // round or square caps, including dots in an otherwise positive dash pattern.
+        if !allow_solid_dash_fallback && dashes.contains(&0.0) {
+            return None;
+        }
         if period > 0.0 && kurbo::Shape::perimeter(path, 1e-3) / period < MAX_OUTLINE_DASHES {
             style = style.with_dashes(dash.offset, dashes);
         } else if !allow_solid_dash_fallback {

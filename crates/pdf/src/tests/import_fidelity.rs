@@ -1584,6 +1584,17 @@ fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
     assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 78.0)));
     assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 74.0)));
 }
+/// A zero-length round-capped dash paints a dot, which the outline expander can omit.
+#[test]
+fn mixed_zero_length_dashes_remain_editable_on_an_off_page_stroke() {
+    let d = open(&one_page("0 G 8 w 1 J [0 8 4 8] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_none());
+    let stroke = art.appearance.stroke().expect("editable stroke with dots");
+    assert!(stroke.dash.as_ref().is_some_and(|dash| dash.pattern.first() == Some(&0.0) && dash.is_dashed()));
+}
 /// Keep a dense dash editable when expanding it would exceed the existing dash budget.
 #[test]
 fn an_off_page_stroke_beyond_the_dash_budget_stays_editable() {
