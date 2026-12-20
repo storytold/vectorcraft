@@ -129,9 +129,8 @@ fn settle(app: &mut VectorcraftApp) {
 /// How many frames [`settle`] pumps before it gives up on the check ending.
 const SETTLE_FRAMES: usize = 100;
 
-/// Press Save Summary… once the shown Summary's check has ended, and let the press write. The button is below the
-/// warnings, so a check that starts or ends between the frame that finds the button and the frames that click it moves the
-/// button away from the click. The scan of the installed fonts starts another check when it ends, so it ends first.
+/// Press Save Summary… once the shown Summary's check has ended, and let the press write. The scan of the installed fonts
+/// starts another check when it ends, so it ends first.
 fn press_save_summary(app: &mut VectorcraftApp) {
     let _ = vectorcraft_text::FontDb::global().catalog().families();
     settle(app);
@@ -1544,17 +1543,18 @@ fn settling_checks_again_after_a_stale_result() {
     assert_eq!(written[0].0, "/tmp/stale-summary.txt");
 }
 
-/// The warnings of a check that ends while a frame shows it running move Save Summary… away from where that frame drew
-/// it. [`press_save_summary`] finds the button after the move, so its click reaches the button.
+/// Save Summary… keeps its place when the warnings of a check that ends replace the line that shows it running. A click
+/// aimed at the button before the check ended still reaches it and writes the file.
 #[test]
-fn pressing_save_summary_waits_for_the_check_that_moves_the_button() {
-    if !crate::testing::in_own_process("dialogs::save_pdf::tests::pressing_save_summary_waits_for_the_check_that_moves_the_button") {
+fn save_summary_keeps_its_place_when_the_check_ends_under_a_click() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_keeps_its_place_when_the_check_ends_under_a_click") {
         return;
     }
     let (mut app, written) = app();
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
     let jobs = holding_jobs(&mut app);
-    save_panel(&mut app, |_| Some("/tmp/moved-summary.txt".into()));
+    save_panel(&mut app, |_| Some("/tmp/steady-summary.txt".into()));
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
     set_field(&app, "section", json!("summary"));
     // The first frame starts the check; the second shows it running.
@@ -1566,11 +1566,12 @@ fn pressing_save_summary_waits_for_the_check_that_moves_the_button() {
     // From now on a running check ends as a pass begins: that pass still shows it running, and takes its result at the end.
     let ending = jobs.clone();
     app.ui_ctx.as_ref().unwrap().on_begin_pass("end the held checks", std::sync::Arc::new(move |_| ending.run_all()));
-    press_save_summary(&mut app);
+    press(&mut app, "Save Summary…");
+    settle(&mut app);
 
+    assert!(!summary(&app).contains(CHECKING), "{}", summary(&app));
+    assert_eq!(control_rect(&mut app, "Save Summary…"), while_checking, "the warnings do not move the button");
     assert_eq!(written.borrow().len(), 1, "{}", app.ui.status);
-    let checked = control_rect(&mut app, "Save Summary…");
-    assert!(!checked.contains(while_checking.center()), "the warnings move the button: {while_checking} to {checked}");
 }
 
 /// The Summary checks the artboards in the range, not the others: a page outside it that the file can't hold does not
