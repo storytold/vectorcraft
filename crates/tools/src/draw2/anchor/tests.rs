@@ -1580,6 +1580,12 @@ fn scissors_cut_location_rejects_stale_or_invalid_segment_hits() {
     }
 }
 
+/// [`AnchorTool::scissors_canonical_end`] on subpath `si` of object `id`, when there is one.
+fn canonical_end(cx: &ToolContext, id: NodeId, si: usize, p: Point) -> Option<ScissorsCut> {
+    let sp = drawn::subpath(cx.doc, id, si)?;
+    AnchorTool::scissors_canonical_end(cx, (id, si), &sp, p)
+}
+
 /// Every subpath treated as an open end at an art snap stays excluded when that
 /// snap gives way. A separate nearby path can still receive the fallback cut.
 #[test]
@@ -1643,15 +1649,13 @@ fn scissors_fallback_excludes_all_canonical_open_ends() {
                 selection.set([selected]);
                 let c = cx(&d, &selection, &paint);
                 let snap = Point::new(100.0, 300.0);
-                let canonical_end = |id, si, p| AnchorTool::scissors_canonical_end(&c, (id, si), &*drawn::subpath(&d, id, si)?, p);
-                assert!(canonical_end(rectangle, 0, snap).is_none());
-                assert!(canonical_end(empty, 0, snap).is_none());
-                assert!(canonical_end(NodeId(u64::MAX), 0, snap).is_none());
-                assert!(canonical_end(selected, usize::MAX, snap).is_none());
-                assert!(canonical_end(selected, 0, snap).is_some());
-                assert!(canonical_end(d.layers[0].id, 0, snap).is_none());
+                assert!(canonical_end(&c, rectangle, 0, snap).is_none());
+                assert!(canonical_end(&c, empty, 0, snap).is_none());
+                assert!(canonical_end(&c, NodeId(u64::MAX), 0, snap).is_none());
+                assert!(canonical_end(&c, selected, usize::MAX, snap).is_none());
+                assert!(canonical_end(&c, d.layers[0].id, 0, snap).is_none());
                 if nearby {
-                    assert!(canonical_end(target, 0, Point::new(100.0, 301.0)).is_none(), "an interior hit remains eligible");
+                    assert!(canonical_end(&c, target, 0, Point::new(100.0, 301.0)).is_none(), "an interior hit remains eligible");
                 }
                 let mut tool = AnchorTool::new("scissors");
                 let raw = Point::new(if end { 98.5 } else { 101.5 }, 300.0);
