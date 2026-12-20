@@ -147,10 +147,10 @@ fn a_drag_held_near_the_left_edge_scrolls_to_art_left_of_the_artboard() {
     frame(&mut app, &ctx, vec![button(edge, false)]);
 }
 
-/// At the highest zoom a slow drag on a 240 Hz display scrolls by under a thousandth of a document point a frame. The
-/// view still moves on in every frame.
+/// At the highest zoom a slow drag on a 240 Hz display asks for under a thousandth of a document point a frame. The
+/// view scrolls by all of those steps together.
 #[test]
-fn a_slow_drag_at_the_highest_zoom_scrolls_in_every_frame() {
+fn a_slow_drag_at_the_highest_zoom_scrolls_the_view() {
     let (mut app, ctx, _) = zoomed_in("rectangle");
     app.session.execute("select.none", &json!({})).unwrap();
     app.view_mut().unwrap().zoom = vectorcraft_engine::WindowView::ZOOM_RANGE.1;
@@ -168,14 +168,16 @@ fn a_slow_drag_at_the_highest_zoom_scrolls_in_every_frame() {
         out.textures_delta.clear();
         center(app)
     };
-    let mut last = held(&mut app, vec![egui::Event::PointerMoved(edge)]);
-    for _ in 0..4 {
-        let now = held(&mut app, vec![]);
-        let step = now.x - last.x;
-        assert!(step > 0.0 && step < 1e-3, "a slow step to the right: {last:?} then {now:?}");
-        assert_eq!(now.y, last.y, "and only right");
-        last = now;
+    let before = held(&mut app, vec![egui::Event::PointerMoved(edge)]);
+    let mut after = before;
+    for _ in 0..24 {
+        after = held(&mut app, vec![]);
     }
+    // These 24 frames last a tenth of a second. The view shows the steps to the nearest pixel.
+    let moved = (after.x - before.x) * app.view().unwrap().zoom;
+    let slowest = f64::from(craft::ui::canvas::Autoscroll::MIN_SPEED) / 10.0;
+    assert!(moved >= slowest - 1.0, "the view scrolls right by {moved} points, at least {slowest}");
+    assert_eq!(after.y, before.y, "and only right");
     held(&mut app, vec![button(edge, false)]);
 }
 
