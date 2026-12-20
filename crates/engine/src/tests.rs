@@ -16,7 +16,7 @@ mod assets_3d;
 mod attributes;
 mod bboxrotate;
 mod bevels;
-mod blendfidelity;
+pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendspine;
 mod brushlib;
@@ -296,6 +296,14 @@ fn session() -> Session {
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
     NodeId(r["id"].as_u64().unwrap())
+}
+
+/// Takes the typing in progress back out of the document, leaving its edit to be applied when it is kept.
+pub(crate) fn unapply_typing(s: &mut Session) {
+    let st = s.active_mut().unwrap();
+    let it = st.interaction.as_ref().unwrap();
+    st.doc = it.doc.clone();
+    st.revision = it.revision;
 }
 
 /// The active document's selected ruler guides, by their `guide.list` indexes.

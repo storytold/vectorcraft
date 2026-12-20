@@ -4,7 +4,7 @@
 
 use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
+use vectorcraft_doc::live::{BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -1086,4 +1086,148 @@ fn options_that_change_nothing_or_are_refused_record_no_undo_step() {
     let defaults = s.execute("object.blend.info", &json!({})).unwrap();
     assert!(s.execute("object.blend.options", &json!({"orientation": "sideways"})).is_err());
     assert_eq!(s.execute("object.blend.info", &json!({})).unwrap(), defaults);
+}
+
+/// A hexagon (6 anchors) and a circle (4 anchors) blended together.
+fn hexagon_to_circle(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+    let a = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 100, "radius": 60, "sides": 6})).unwrap());
+    let b = id_of(&s.execute("shape.ellipse", &json!({"x": 240, "y": 40, "width": 120, "height": 120})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [a.0, b.0], "steps": 2})).unwrap());
+    (a, b, g)
+}
+
+/// A blend's key objects and spec.
+fn keys_and_spec(s: &Session, g: NodeId) -> (Vec<std::sync::Arc<Node>>, BlendSpec) {
+    match node(s, g).kind {
+        NodeKind::Blend { children, spec } => (children, *spec),
+        _ => panic!("not a blend"),
+    }
+}
+
+/// The matches a blend of `keys` would work out with none stored.
+fn best_matches(keys: &[std::sync::Arc<Node>]) -> Vec<BlendPairMatches> {
+    vectorcraft_doc::blend::blend_matches(keys, &BlendSpec::default())
+}
+
+/// Store a match for blend `g`'s first pair of keys other than the best one, and return it.
+fn store_other_match(s: &mut Session, g: NodeId) -> BlendMatch {
+    let (_, sp) = keys_and_spec(s, g);
+    let best = &sp.matches[0].contours[0];
+    let other = BlendMatch { start: (best.start + 1) % 6, ..best.clone() };
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    match &mut doc.node_mut(g).unwrap().kind {
+        NodeKind::Blend { spec, .. } => {
+            spec.matches = vec![BlendPairMatches { contours: vec![other.clone()], ..sp.matches[0].clone() }];
+        }
+        _ => panic!("not a blend"),
+    }
+    other
+}
+
+#[test]
+fn make_blend_stores_the_start_its_closed_contours_are_matched_to() {
+    let mut s = session();
+    let (a, b, g) = hexagon_to_circle(&mut s);
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(sp.matches.len(), 1, "one pair of keys");
+    assert_eq!(sp.matches[0].keys, [a, b]);
+    assert_eq!(sp.matches[0].contours.len(), 1, "one pair of closed contours");
+    assert_eq!(sp.matches[0].contours[0].anchors, [6, 4]);
+    assert_eq!(sp.matches, best_matches(&keys));
+}
+
+#[test]
+fn an_added_anchor_saves_the_new_match_for_a_later_resize() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    let kept = store_other_match(&mut s, g);
+    let last = id_of(&s.execute("shape.polygon", &json!({"cx": 500, "cy": 100, "radius": 60, "sides": 6})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [g.0, last.0]})).unwrap());
+    let original = keys_and_spec(&s, g).1.matches;
+    s.execute("path.insertAnchor", &json!({"id": last.0, "segment": 0, "t": 0.5})).unwrap();
+    let (keys, spec) = keys_and_spec(&s, g);
+    let mut rematched = best_matches(&keys);
+    assert_ne!(rematched[1].layout, original[1].layout);
+    rematched[0].contours = vec![kept];
+    assert_eq!(spec.matches, rematched, "the anchor edit saves its match immediately");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(keys_and_spec(&s, g).1.matches, original);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(keys_and_spec(&s, g).1.matches, rematched);
+
+    s.execute("object.transform", &json!({"ids": [g.0], "matrix": [2, 0, 0, 1, 0, 0]})).unwrap();
+    let (keys, spec) = keys_and_spec(&s, g);
+    assert_eq!(spec.matches, rematched, "the resize keeps the match saved by the anchor edit");
+    assert_eq!(vectorcraft_doc::blend::blend_matches(&keys, &spec), rematched);
+}
+
+/// Make Blend of two blends keeps the matches of the pairs of keys in each of them.
+#[test]
+fn make_blend_of_two_blends_keeps_both_blends_matches() {
+    let mut s = session();
+    let (_, _, g1) = hexagon_to_circle(&mut s);
+    let c = id_of(&s.execute("shape.polygon", &json!({"cx": 100, "cy": 300, "radius": 60, "sides": 6})).unwrap());
+    let d = id_of(&s.execute("shape.ellipse", &json!({"x": 240, "y": 240, "width": 120, "height": 120})).unwrap());
+    let g2 = id_of(&s.execute("object.blend.make", &json!({"ids": [c.0, d.0], "steps": 2})).unwrap());
+    let first = store_other_match(&mut s, g1);
+    let second = store_other_match(&mut s, g2);
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [g1.0, g2.0]})).unwrap());
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(keys.len(), 4);
+    let contours = |i: usize| sp.matches.iter().find(|p| p.keys == [keys[i].id, keys[i + 1].id]).map(|p| p.contours.clone());
+    assert_eq!(contours(0), Some(vec![first]), "the first blend's pair keeps its match");
+    assert_eq!(contours(2), Some(vec![second]), "the second blend's pair keeps its match");
+    assert_eq!(contours(1), Some(best_matches(&keys[1..3])[0].contours.clone()), "the new pair is matched");
+}
+
+/// After Reverse Front to Back each pair blends the other way, and its contours are matched again.
+#[test]
+fn reverse_front_to_back_matches_each_pair_again() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    sel(&mut s, &[g]);
+    s.execute("object.blend.reverseFrontToBack", &json!({})).unwrap();
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(sp.matches.first().and_then(|m| m.contours.first()).map(|m| m.anchors), Some([4, 6]));
+    assert_eq!(sp.matches, best_matches(&keys));
+}
+
+/// A blend that takes in another key keeps the match its own keys were made with, even where the
+/// keys would now match elsewhere, and matches the new pair.
+#[test]
+fn a_blend_taking_more_keys_keeps_its_pairs_matches() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    let kept = store_other_match(&mut s, g);
+    let (keys, _) = keys_and_spec(&s, g);
+    assert_ne!(Some(kept.start), best_matches(&keys).first().map(|p| p.contours[0].start), "the kept start is not the best one");
+    let c = id_of(&s.execute("shape.polygon", &json!({"cx": 500, "cy": 100, "radius": 60, "sides": 5})).unwrap());
+    let g2 = id_of(&s.execute("object.blend.make", &json!({"ids": [g.0, c.0]})).unwrap());
+    let (keys, sp) = keys_and_spec(&s, g2);
+    assert_eq!(keys.len(), 3);
+    assert_eq!(sp.matches[0].contours, vec![kept], "the first pair keeps its match");
+    assert_eq!(sp.matches[1], best_matches(&keys[1..])[0], "the new pair is matched");
+}
+
+/// A start picked for a key in Blend Options matches the pairs it is in again and leaves the
+/// other pairs' matches as they are; picking the start it already has records no undo step.
+#[test]
+fn a_picked_start_matches_its_pairs_again() {
+    let mut s = session();
+    let (_, _, g) = hexagon_to_circle(&mut s);
+    let c = id_of(&s.execute("shape.polygon", &json!({"cx": 500, "cy": 100, "radius": 60, "sides": 6})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"ids": [g.0, c.0]})).unwrap());
+    let kept = store_other_match(&mut s, g);
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null, 1]})).unwrap();
+    let (keys, sp) = keys_and_spec(&s, g);
+    assert_eq!(sp.starts, vec![None, None, Some(1)]);
+    let picked = vectorcraft_doc::blend::blend_matches(&keys, &BlendSpec { starts: sp.starts.clone(), ..BlendSpec::default() });
+    assert_eq!(sp.matches.len(), 2);
+    assert_eq!(sp.matches[0].contours, vec![kept], "the other pair keeps its match");
+    assert_eq!(sp.matches[1], picked[1], "the pair with the picked start is matched again");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("object.blend.options", &json!({"id": g.0, "starts": [null, null, 1]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "an unchanged start recorded an undo step");
 }

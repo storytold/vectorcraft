@@ -16,7 +16,7 @@ use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Guide, NodeId};
 
-use crate::guides::{PointSnap, Targets};
+use crate::guides::{PointSnap, ShownTargets, Targets};
 use crate::{Action, Cursor, Overlay, PixelOp, PointerEvent, PointerKind, ToolContext};
 
 /// The ruler guide under `p`, by its index in `guide.list`: the nearest within the selection
@@ -122,7 +122,7 @@ struct GuideSnap {
     /// With Smart Guides the art's and the artboards' edges, centres and anchors, else with Snap
     /// to Point the anchors, and how near (in screen pixels) they pull; none with pixels or the
     /// grid snapping instead, or nothing on.
-    targets: Option<(Targets, f64)>,
+    targets: Option<(ShownTargets, f64)>,
     /// The target the guide snapped to.
     snapped: Vec<Overlay>,
 }
@@ -133,9 +133,9 @@ impl GuideSnap {
         let targets = if cx.snaps_to_pixel(PixelOp::Moving) || cx.snap_to_grid {
             None
         } else if cx.smart_guides {
-            Some((targets().styled(cx), cx.snapping_tolerance))
+            Some((ShownTargets::new(targets().styled(cx)), cx.snapping_tolerance))
         } else if cx.snap_to_point {
-            Some((targets().anchors_only(), cx.snap_tolerance))
+            Some((ShownTargets::new(targets().anchors_only()), cx.snap_tolerance))
         } else {
             None
         };
@@ -159,7 +159,7 @@ impl GuideSnap {
             return cx.snap_grid_axis(v);
         }
         let Some((t, tol)) = &self.targets else { return v };
-        let (at, snapped) = t.snap_guide(vertical, v, cx.tol(*tol));
+        let (at, snapped) = t.of(cx).snap_guide(vertical, v, cx.tol(*tol));
         self.snapped = snapped;
         at
     }
