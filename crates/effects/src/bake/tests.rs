@@ -1932,7 +1932,11 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         Node::new(NodeId(865), NodeKind::Text(Box::new(t)))
     };
     let (even, uneven) = (Affine::scale(2.0), Affine::scale_non_uniform(2.0, 1.0));
+    d.symbols.push(symbol("Type", text(Paint::None, paint("Tile"), Affine::IDENTITY)));
+    let instance = |xf| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
     for (what, n, bent) in [
+        ("the stroke of type in an instance", instance(even), false),
+        ("the stroke of type in an instance scaled unevenly", instance(uneven), true),
         ("a fill", square(paint("Tile"), Paint::None, None), true),
         ("a stroke", square(Paint::None, paint("Tile"), None), true),
         ("a brushed stroke", square(Paint::None, paint("Tile"), Some("Pen")), false),
