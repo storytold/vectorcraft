@@ -184,6 +184,7 @@ impl Renderer {
             outline_type_ids: Vec::new(),
             outline_type: false,
             proof_art: None,
+            proof_source_art: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
             hairline: 1.0,
@@ -311,7 +312,8 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
-        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then(|| doc.symbol_boxes().quick());
+        let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
+        let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;

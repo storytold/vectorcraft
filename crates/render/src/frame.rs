@@ -321,7 +321,7 @@ pub(crate) struct Frame<'a> {
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
-    /// Original resources and their shared symbol index while drawing separated art.
+    /// Source-colored resources and their overprint blends while drawing separated art.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,

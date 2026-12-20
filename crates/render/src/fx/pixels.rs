@@ -277,7 +277,7 @@ impl Renderer {
                 && p.separation_proof().is_some()
                 && chain.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
         });
-        let source_opts = plate.map(|_| crate::RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() });
+        let source_opts = plate.map(|_| crate::RenderOptions { proof: None, overprint_preview: true, ..f.opts.clone() });
         let source_symbols = plate.and(f.unseparated);
         let screen_colors = Frame {
             ink: if plate.is_some() { ink.screen() } else { separated.map_or(ink, Ink::screen) },

@@ -827,6 +827,7 @@ pub(crate) struct PlacedProof {
     plates: Option<Arc<crate::proof::PlateLut>>,
     doc: Option<Arc<vectorcraft_doc::Document>>,
     source: Option<Arc<vectorcraft_doc::Document>>,
+    source_art: Option<crate::proof::Prepared>,
 }
 
 impl Renderer {
@@ -890,6 +891,9 @@ impl Renderer {
             if let Some(original) = source.as_deref() {
                 let prepared = crate::proof::prepare(original, f.opts, &mut kept.art).into_owned();
                 proof_doc = Some(kept.doc.insert(Arc::new(prepared)).clone());
+                if let Some(std::borrow::Cow::Owned(prepared)) = crate::proof::source_colors(original, f.opts, &mut kept.source_art) {
+                    source = Some(Arc::new(prepared));
+                }
             }
             child_plates = crate::proof::plate_lut_kept(f.opts, &e.doc, kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);

@@ -786,6 +786,18 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     out
 }
 
+/// The original colors of a separated drawing, with overprint blends prepared as they are in
+/// Overprint Preview. A Bitmap cutoff can then use the same source symbols as ordinary Rasterize.
+pub(crate) fn source_colors<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Option<Prepared>) -> Option<Cow<'a, Document>> {
+    if opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
+        let source = RenderOptions { overprint_preview: true, ..Default::default() };
+        Some(prepare(doc, &source, kept))
+    } else {
+        *kept = None;
+        None
+    }
+}
+
 /// The source and plate-prepared art of each pattern, reusing the previous tile's art by position.
 fn prepare_patterns(doc: &Document, earlier: Option<&Prepared>, how: &How) -> Vec<ArtPair> {
     let empty = (Vec::new(), Vec::new());
