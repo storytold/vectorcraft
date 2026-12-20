@@ -299,8 +299,9 @@ fn arc_anchor_angles(pie: (f64, f64), anchors: u32) -> Vec<f64> {
     let sp = &path.subpaths[0];
     assert!(sp.closed && path.subpaths.len() == 1);
     assert_eq!(sp.anchors[0].p, Point::ZERO, "a slice starts at the center");
-    sp.anchors[1..]
+    sp.anchors
         .iter()
+        .skip(1)
         .map(|a| {
             let (x, y) = (a.p.x / 100.0, -a.p.y / 50.0);
             assert!((x.hypot(y) - 1.0).abs() < 1e-9, "{:?} is off the ellipse", a.p);

@@ -60,7 +60,7 @@ fn is_pie(path: &PathData, n: usize) {
     let sp = &path.subpaths[0];
     assert!(sp.closed && sp.anchors.len() == n + 1, "{sp:?}");
     assert!(sp.anchors[0].p.distance(Point::new(150.0, 150.0)) < 1e-9, "{sp:?}");
-    for a in &sp.anchors[1..] {
+    for a in sp.anchors.iter().skip(1) {
         let r = ((a.p.x - 150.0) / 100.0).hypot((a.p.y - 150.0) / 50.0);
         assert!((r - 1.0).abs() < 1e-9, "{:?} is off the outline", a.p);
     }
