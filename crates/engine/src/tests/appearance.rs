@@ -888,6 +888,45 @@ fn per_fill_offset_path_renders() {
     assert!(px[0] > 200 && px[3] > 200, "{px:?}");
 }
 
+/// A negative Offset Path keeps a ring whose counter is narrower than twice the offset (#12686).
+#[test]
+fn negative_offset_path_keeps_a_ring_with_a_narrow_counter() {
+    let mut s = session();
+    let ring = "M100 100L200 100L200 140L100 140ZM120 118L120 122L180 122L180 118Z";
+    let id = NodeId(run(&mut s, "path.create", json!({"d": ring}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": -5}, "item": null}));
+    let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+    // The walls above and below the counter were 18 high and are now 8 high.
+    for (y, alpha) in [(102, 0), (109, 255), (116, 0), (120, 0), (124, 0), (131, 255), (138, 0)] {
+        assert_eq!(pixels.pixel(150, y)[3], alpha, "row {y}");
+    }
+}
+
+/// A small negative Offset Path thins a letter that has a counter and does not remove it (#12686).
+#[test]
+fn small_negative_offset_path_keeps_letters_with_counters() {
+    let inked = |offset: Option<f64>| {
+        let mut s = session();
+        let text = json!({"x": 100, "y": 200, "text": "g", "size": 72, "font": "Source Sans 3"});
+        let id = NodeId(run(&mut s, "text.create", text)["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        if let Some(offset) = offset {
+            run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": offset}, "item": null}));
+        }
+        let pixels = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+        (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| pixels.pixel(x, y)[3] > 0).count()
+    };
+    let mut last = inked(None);
+    for offset in [-0.5, -1.0, -1.5] {
+        let left = inked(Some(offset));
+        assert!(left > 0 && left < last, "offset {offset}: {left} pixels, {last} before");
+        last = left;
+    }
+}
+
 #[test]
 fn text_fill_items_composite_with_their_opacity() {
     let mut s = session();
