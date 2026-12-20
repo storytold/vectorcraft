@@ -21158,7 +21158,15 @@ including a transition to no document. Both automatic events share the quarter-s
 for interactions and text editing to finish. Older hosts refuse unknown event names in `panelEvents`.
 Before any manual event, a pending edit (a Shape Builder merge, an edit in progress) is
 finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
-panel needs a person's approval of the permissions it lists, `ui.panel` among them. A failing plug-in of another kind
+panel needs a person's approval of the permissions it lists, `ui.panel` among them.
+At API level 6, a `number` or `int` panel item can request `widget: "slider"` beside its number field. The item needs
+finite increasing `min` and `max`, a finite positive span and a usable id; integer sliders need at least two exactly
+representable whole numbers. The host validates the controls before accepting the answer's commands or state.
+The slider sends its `change` only when the edit commits, through the same transaction as other panel controls;
+number-only rows retain their behavior. A panel that requires sliders declares `api: 6` so older hosts refuse it.
+See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new permission or command authority is
+granted by the slider.
+A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
 no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`
