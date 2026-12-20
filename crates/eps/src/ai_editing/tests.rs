@@ -1544,10 +1544,11 @@ fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
         for max in 1..=read {
             let out = write(max);
             let (back, mut drawn) = (crate::ai_alone(&out.program).unwrap().0, false);
-            let red = Color::rgb(1.0, 0.0, 0.0);
-            let copy = |i: &AppearanceItem| matches!(i.paint(), Paint::Solid { color, .. } if *color == red);
+            // The copies' paths: not clipping paths, and not the black art around the Repeater.
+            let black = |i: &AppearanceItem| matches!(i.paint(), Paint::Solid { color, .. } if *color == Color::BLACK);
+            let copy = |n: &Node| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && !n.appearance.items.iter().any(black);
             for layer in &back.layers {
-                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| drawn |= n.appearance.items.iter().any(copy));
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| drawn |= copy(n));
             }
             let warned = out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
             assert_eq!(warned, drawn, "{what}, room for {max}: {:?}", out.warnings);

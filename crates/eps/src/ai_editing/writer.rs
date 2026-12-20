@@ -199,7 +199,8 @@ pub(super) struct Writer<'a> {
     symbol_nodes: u64,
     /// The objects written so far, counted as the reader counts the objects it reads.
     objects: usize,
-    /// How many objects were written that are not groups or unpainted paths. The objects of
+    /// How many objects were written that are not groups, unpainted clipping paths or the paths
+    /// that carry a clipping object's dictionary. The objects of
     /// definitions and of opacity masks count only while those are written.
     painted: usize,
     /// How many times a Repeater's copies were written without its distortion
@@ -1464,9 +1465,11 @@ impl<'a> Writer<'a> {
             .or_else(|| vectorcraft_effects::clip_outline(first).map(|(o, _)| PathData::from_bezpath(&o)).filter(points))
             .or_else(|| finite_bounds(first).map(shapes::rectangle));
         let Some(outline) = outline else { return };
-        let (start, state, gs, objects) = (self.body.len(), self.state, self.gs, self.objects);
+        let (start, state, gs, objects, painted) = (self.body.len(), self.state, self.gs, self.objects, self.painted);
         self.state(first.locked, !first.visible);
         self.plain_object(&outline, FillRule::NonZero, None, None, Xy::of(first).object());
+        // The path carries the dictionary and is not one of the object's copies.
+        self.painted = painted;
         if self.objects == objects {
             // Without the path, its lock and hidden lines are taken out too, and no dictionary follows.
             self.body.truncate(start);
@@ -1701,12 +1704,8 @@ impl<'a> Writer<'a> {
     /// points and painting operator (`*u` … `*U` around several).
     fn plain_object(&mut self, path: &PathData, rule: FillRule, fill: Option<&FillLayer>, stroke: Option<&StrokeLayer>, xy: Xy) {
         let subpaths: Vec<&SubPath> = path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).collect();
-        let painted = self.painted;
         if subpaths.is_empty() || !self.take_objects(object_count(subpaths.len())) {
             return;
-        }
-        if fill.is_none() && stroke.is_none() {
-            self.painted = painted;
         }
         self.paint_state(fill, stroke, xy, rule);
         let op = paint_op(fill.is_some(), stroke.is_some());
