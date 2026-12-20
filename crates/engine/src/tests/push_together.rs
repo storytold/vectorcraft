@@ -287,7 +287,7 @@ fn lines_and_open_paths_stop_at_what_is_in_their_way() {
 #[test]
 fn containers_and_live_objects_count_by_what_they_draw() {
     type Make = fn(&mut Session, NodeId) -> NodeId;
-    let kinds: [(&str, Make); 7] = [
+    let kinds: [(&str, Make); 8] = [
         ("group with a hidden member", |s, id| {
             let hidden = rect(s, 0.0, 0.0, 150.0, 100.0);
             select(s, &[id, hidden]);
@@ -326,6 +326,20 @@ fn containers_and_live_objects_count_by_what_they_draw() {
             let image = ImageObject { key: String::new(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
             let st = s.doc_mut().unwrap();
             std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap().kind = NodeKind::Image(Box::new(image));
+            id
+        }),
+        ("rotated placed document", |s, id| {
+            let placed = vectorcraft_doc::PlacedDocument {
+                key: String::new(),
+                link: vectorcraft_doc::LinkInfo::new("/synthetic.pdf"),
+                bounding: false,
+                page_box: Default::default(),
+                width: 1.0,
+                height: 1.0,
+                xf: Affine::new([50.0, -100.0, 50.0, 100.0, 0.0, 100.0]),
+                placement: Default::default(),
+            };
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().kind = NodeKind::PlacedDocument(Box::new(placed));
             id
         }),
     ];
@@ -571,6 +585,54 @@ fn a_stroked_clipping_path_uses_its_transformed_outline() {
         assert!(reply.get("warning").is_none());
         all_near(&lefts(&s, &[next]), &[42.0], 1e-6);
     }
+}
+
+/// The mask members' boxes overlap after the move, but their triangular regions do not.
+#[test]
+fn an_empty_overlap_mask_stays_put_and_stops_nothing() {
+    for bounds_kind in ["geometric", "preview"] {
+        let mut s = session();
+        let anchor = rect(&mut s, 0.0, 20.0, 10.0, 10.0);
+        let art = rect(&mut s, 40.0, 0.0, 80.0, 60.0);
+        let a = path(&mut s, "M50 0 L100 0 L50 50 Z");
+        let b = path(&mut s, "M80 50 L80 10 L40 50 Z");
+        select(&mut s, &[a, b]);
+        let mask = made(run(&mut s, "object.group", json!({})));
+        select(&mut s, &[art, mask]);
+        let group = made(run(&mut s, "object.clippingMask.make", json!({})));
+        let member = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap();
+        member.transform(Affine::translate((20.0, 0.0)), false);
+        // With a live effect, the geometric clip box is estimated from the members' boxes.
+        member.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
+        let next = rect(&mut s, 200.0, 20.0, 10.0, 10.0);
+        select(&mut s, &[anchor, next]);
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let before = bounds(&s, b);
+        select(&mut s, &[group, next]);
+        let steps = undo_steps(&s);
+        let e = s.execute("object.pushTogether", &json!({"bounds": bounds_kind})).unwrap_err().to_string();
+        assert!(e.contains("select at least two objects"), "{e}");
+        assert_eq!(undo_steps(&s), steps);
+        assert_eq!(bounds(&s, b), before);
+        assert_eq!(bounds(&s, next).x0, 200.0);
+
+        select(&mut s, &[anchor, group, next]);
+        let reply = run(&mut s, "object.pushTogether", json!({"bounds": bounds_kind}));
+        assert!(reply.get("warning").is_none());
+        all_near(&lefts(&s, &[anchor, next]), &[0.0, 10.0], 1e-9);
+        assert_eq!(bounds(&s, b), before);
+    }
+}
+
+#[test]
+fn accumulated_spacing_that_overflows_changes_nothing() {
+    let mut s = session();
+    let ids = [rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 50.0, 0.0, 10.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0)];
+    select(&mut s, &ids);
+    let (before, steps) = (ids.map(|id| bounds(&s, id)), undo_steps(&s));
+    let e = s.execute("object.pushTogether", &json!({"spacing": 1e308})).unwrap_err().to_string();
+    assert!(e.contains("the objects are too far apart"), "{e}");
+    assert_eq!((ids.map(|id| bounds(&s, id)), undo_steps(&s)), (before, steps));
 }
 
 /// A group's own stroke goes around its members, and preview bounds take it in.

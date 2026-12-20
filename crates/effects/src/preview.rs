@@ -300,7 +300,8 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     Drawn::without_3d(symbols).drawn_art(n)
 }
 
-/// Like [`drawn_art`], leaving member evaluation and clipping regions to the caller.
+/// Like [`drawn_art`], evaluating members when needed for a container's own effects, live objects
+/// or symbols. Other member evaluation and clipping regions are left to the caller.
 pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     Drawn::without_3d(symbols).own_art(n).map(|(art, _)| art)
 }

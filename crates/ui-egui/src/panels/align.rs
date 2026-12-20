@@ -188,7 +188,8 @@ impl Button {
     }
 
     /// The engine command a click on the button runs now: the artboard command with the Artboard
-    /// tool chosen, else the object command.
+    /// tool chosen, else the object command. Push Together has no artboard command and keeps its
+    /// object command, which `run_button` refuses with the Artboard tool chosen.
     pub(crate) fn command_now(self, app: &VectorcraftApp) -> &'static str {
         self.artboard_command().filter(|_| on_artboards(app)).unwrap_or_else(|| self.command())
     }
@@ -381,15 +382,15 @@ pub(crate) fn button_enabled(app: &VectorcraftApp, b: &Button) -> bool {
         // Two or more objects and ruler guides (#1597), or anchor points, which may all be on one
         // path; or the artboards [`artboards_distribute`] asks for.
         Button::Distribute(..) | Button::Spacing(_) => boards.map_or(n >= 2 || has_anchors(app), |_| artboards_distribute(app)),
-        Button::Push(_) => boards.is_none() && selection_len(app) >= 2 && !has_anchors(app),
+        Button::Push(_) => boards.is_none() && vectorcraft_engine::find_command(b.command()).is_some_and(|c| (c.enabled)(&app.session).is_ok()),
     }
 }
 
 /// Why the Align or Distribute button `b` can't run now, as [`crate::menus::why_off`] answers for
 /// its command: `None` while it can, else `Some` with the reason when one is known. While
 /// [`button_enabled`] dims it, the reason is how many artboards it needs with the Artboard tool
-/// chosen, else the engine's for the object command it runs, whose check `button_enabled` repeats;
-/// otherwise the engine's for the command a click runs.
+/// chosen, else the engine's for the object command it runs; otherwise the engine's for the command
+/// a click runs.
 pub(crate) fn why_off(app: &VectorcraftApp, b: &Button) -> Option<Option<String>> {
     if button_enabled(app, b) {
         return crate::menus::why_off(app, b.command_now(app));

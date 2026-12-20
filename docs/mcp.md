@@ -13736,23 +13736,26 @@ Objects in each other's way keep the order of their left (top) edges. An object 
 just after the other's edge (0.001 pt), even when the outlines do not touch yet. The key object (`select.key`) stays
 where it is, and the others come to it from both sides. Without one the first object stays. Each object stops at the
 first outline in its way, whichever object that is. An object with nothing in its way stays where it is. Objects that
-overlap are pushed apart. When nothing has to move, no undo step is recorded. An object aligned to the pixel grid
-snaps to it after the move, as with Align and Distribute, so it can end up to half a point from the meeting point.
+overlap are pushed apart. An object without an outline, such as a clip group whose clipping region is empty, stays put
+and stops nothing. A path without paint still counts. When nothing has to move, no undo step is recorded. An object
+aligned to the pixel grid snaps to it after the move, as with Align and Distribute, so it can end up to half a point
+from the meeting point.
 
 `bounds` is `"preview"` or `"geometric"`, and the Use Preview Bounds preference decides without it. Preview takes in
 strokes and geometry effects, and not shadows, glows or blurs. Type counts by its glyphs, a clip group by its clipping
-path, and images and placed files by their frame. Gradient meshes, 3D art, art in perspective, type with inline
-graphics and brushed strokes count by their box. An envelope, a compound shape or, with preview bounds, an object with
-a geometry effect that holds one of these counts by its own box. A selected object whose outline takes too much work to follow counts
-by its box. So does each part of an object that is nested too deep, while the rest of that object still counts by its
-outline. In both cases the reply includes a `warning` string, even when nothing moves.
+path, and images and placed files by their frame. Gradient meshes, art in perspective and type with inline graphics
+count by their box. 3D art and brushed strokes count by their box with preview bounds, and by their path with geometric
+bounds. An envelope, a compound shape or, with preview bounds, an object with a geometry effect that holds one of
+these members also counts by its own box. A selected object whose outline takes too much work to
+follow counts by its box. So does each part of an object that is nested too deep, while the rest of that object still
+counts by its outline. In both cases the reply includes a `warning` string, even when nothing moves.
 
 The command needs two or more objects selected whole: it is an error with anchor points selected, and selected ruler
 guides stay where they are. The General preference `alignPushTogether` (Show Push Together Buttons, off by default)
-adds its two buttons to the Align panel's Distribute Spacing row. They send the Distribute Spacing value, which the
-panel keeps at 0 or more for objects, so a negative spacing goes through the command. They are also the UI commands
-`align.pushTogetherVertical` and `align.pushTogetherHorizontal`, which work whether or not the buttons are shown and
-are an error with the Artboard tool chosen. Push Together is VectorCraft's own.
+adds its two buttons to the Align panel's Distribute Spacing row. They send the Distribute Spacing value. The field
+accepts only nonnegative values for objects, but a negative value entered for artboards is retained and sent. They
+are also the UI commands `align.pushTogetherVertical` and `align.pushTogetherHorizontal`, which work whether or not
+the buttons are shown and are an error with the Artboard tool chosen. Push Together is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignPushTogether","value":true}}}

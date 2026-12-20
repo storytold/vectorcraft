@@ -132,18 +132,22 @@ pub(super) struct Outline {
 
 impl Outline {
     /// The outline of object `n` along x when `horiz`, else along y. With `preview` the geometry
-    /// effects and the strokes count. `None` when the object has no finite size.
+    /// effects and the strokes count. `None` when nothing is drawn or no finite outline or box exists.
     pub(super) fn of(doc: &Document, n: &Node, preview: bool, horiz: bool) -> Option<Self> {
         let symbols = doc.symbol_boxes();
         let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), limited: false, found: vec![] };
         let (mut drawn, mut boxed) = (shapes(), shapes());
         drawn.drawn(n, 0);
-        let mut limited = drawn.limited || drawn.left.is_none();
+        let mut limited = drawn.limited || drawn.left.is_none() || symbols.bounds_work_limit_hit();
         let outline = drawn.left.and_then(|_| pieces(&drawn.found, horiz, &mut limited));
-        let mut outline = outline.and_then(Self::new).or_else(|| {
-            boxed.boxed(n);
-            pieces(&boxed.found, horiz, &mut limited).and_then(Self::new)
-        })?;
+        let mut outline = match outline {
+            Some(pieces) if !pieces.is_empty() || !limited => Self::new(pieces),
+            _ => {
+                limited = true;
+                boxed.boxed(n);
+                pieces(&boxed.found, horiz, &mut limited).and_then(Self::new)
+            }
+        }?;
         outline.limited = limited || symbols.bounds_work_limit_hit();
         Some(outline)
     }
@@ -335,13 +339,21 @@ impl<'a> Placement<'a> {
 /// The outlines of `shapes` as straight pieces with x along the axis when `horiz`, else y. `None`
 /// when a coordinate is not finite or there are more than [`MAX_SEGMENTS`], which sets `limited`.
 fn pieces(shapes: &[(BezPath, bool)], horiz: bool, limited: &mut bool) -> Option<Vec<Piece>> {
+    if shapes.iter().any(|(path, _)| !path.is_finite()) {
+        *limited = true;
+        return None;
+    }
     let size = shapes
         .iter()
         .filter(|(path, _)| !path.elements().is_empty())
         .map(|(path, _)| path.control_box())
         .reduce(|a, b| a.union(b))
         .map(|r| r.width().max(r.height()))
-        .filter(|s| s.is_finite())?;
+        .unwrap_or(0.0);
+    if !size.is_finite() {
+        *limited = true;
+        return None;
+    }
     let tolerance = (size * 1e-4).min(1e-3).max(size * 1e-7);
     let place = |p: Point| if horiz { (p.y, p.x) } else { (p.x, p.y) };
     let mut out = vec![];
@@ -374,6 +386,7 @@ fn pieces(shapes: &[(BezPath, bool)], horiz: bool, limited: &mut bool) -> Option
         }
         add_line(&mut out, &line, *filled);
     }
+    *limited |= !finite;
     finite.then_some(out)
 }
 
@@ -428,7 +441,7 @@ impl Shapes<'_, '_> {
     }
 
     fn add(&mut self, path: BezPath, filled: bool) {
-        if self.charge(path.elements().len()) {
+        if !path.elements().is_empty() && self.charge(path.elements().len()) {
             self.found.push((path, filled));
         }
     }
@@ -806,6 +819,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wide_outline_stops_objects_on_both_sides() {
+        let wide = outline(&[(100.0, 0.0), (110.0, 0.0), (110.0, 1000.0), (100.0, 1000.0)]);
+        let mut outlines = vec![square(0.0, 0.0, 10.0), wide, square(300.0, 0.0, 10.0)];
+        outlines.extend((0..100).map(|i| square(400.0 + f64::from(i) * 20.0, 20.0 + f64::from(i) * 9.0, 5.0)));
+        let mut index = Placement::new(&outlines);
+        assert!(index.rows.len() > 8);
+        assert!(index.row_range(&outlines[1]).count() > 8);
+        let placed = index.shifts(1, 0.0);
+        assert_eq!(placed[..3], [90.0, 0.0, -190.0]);
+        assert!(index.wide.iter().any(|&(i, _)| i == 1));
+    }
+
+    #[test]
+    fn an_infinite_overall_span_uses_one_row() {
+        let outlines = [square(0.0, -1e308, 1e293), square(2e293, 1e308, 1e293)];
+        let mut index = Placement::new(&outlines);
+        assert!(!index.span.is_finite());
+        assert_eq!(index.rows.len(), 1);
+        assert_eq!(index.shifts(0, 0.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_single_point_has_no_outline() {
+        let path = BezPath::from_vec(vec![PathEl::MoveTo(Point::ZERO)]);
+        let mut limited = false;
+        assert!(pieces(&[(path, false)], true, &mut limited).unwrap().is_empty());
+        assert!(!limited);
+    }
+
     /// A silhouette keeps one piece for a side that hides many others, however many there are.
     #[test]
     fn hidden_sides_do_not_split_the_silhouette() {
@@ -819,7 +862,7 @@ mod tests {
         let path = BezPath::from_vec(vec![PathEl::MoveTo(Point::ZERO), PathEl::LineTo(Point::new(f64::NAN, 1.0))]);
         let mut limited = false;
         assert_eq!(pieces(&[(path, true)], true, &mut limited), None);
-        assert!(!limited);
+        assert!(limited);
     }
 
     #[test]
