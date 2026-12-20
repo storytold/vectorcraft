@@ -4301,7 +4301,7 @@ mod tests {
                 let [_, s, v] = base.map_or([0.0, 1.0, 1.0], |b| b.to_hsb());
                 for (radius, want) in [(DiscRadius::Saturation, [200.0, 0.3, v]), (DiscRadius::Brightness, [200.0, s, 0.3])] {
                     let (got, want) = (added_color(base, 200.0, 0.3, false, radius).to_rgb(), hsb_to_rgb(want));
-                    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{base:?}: {got:?}, not {want:?}");
+                    assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{base:?}: {got:?}, not {want:?}");
                 }
             }
             let cell = edit_tab::shade_color(200.0, [0.3, 0.6]);

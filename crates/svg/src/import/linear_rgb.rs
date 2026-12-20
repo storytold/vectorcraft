@@ -161,7 +161,7 @@ mod tests {
             assert!(baked.len() > 2, "{}", baked.len());
             for s in &baked {
                 let (got, want) = (s.color.to_rgb(), mix(a.to_rgb(), b.to_rgb(), s.offset));
-                assert!(got.iter().zip(want).all(|(x, y)| (x - y).abs() < 1.0 / 255.0), "at {}: {got:?}, not {want:?}", s.offset);
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "at {}: {got:?}, not {want:?}", s.offset);
             }
         });
     }

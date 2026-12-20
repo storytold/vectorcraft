@@ -928,7 +928,7 @@ mod tests {
             let (shown, other) = (a.to_rgb(), b.to_rgb());
             let want = [0, 1, 2].map(|i| (shown[i] + other[i]) / 2.0);
             let got = average_color(&Gradient::new(GradientKind::Freeform, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)])).to_rgb();
-            assert!(got.iter().zip(want).all(|(x, y)| (x - y).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
         });
     }
 }

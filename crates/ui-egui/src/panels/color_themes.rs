@@ -970,7 +970,8 @@ mod tests {
         cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
             let c = Color::rgb(0.5, 0.3, 0.4);
             let back = color_of_values(&values_in(&c, ColorPanelMode::HsbSliders));
-            assert!(working_rgb(&back).iter().zip(working_rgb(&c)).all(|(a, b)| (a - b).abs() < 1e-3), "{back:?}, not {c:?}");
+            let (got, want) = (working_rgb(&back), working_rgb(&c));
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-3), "{back:?}, not {c:?}");
         });
     }
 

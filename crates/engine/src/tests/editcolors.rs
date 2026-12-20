@@ -512,8 +512,9 @@ fn image_grays_do_not_depend_on_the_working_space() {
         pixels(&s, id)
     };
     let (want, got) = (grays(), in_prophoto(grays));
+    assert_eq!((got.len(), want.len()), (4, 4));
     for (g, w) in got.iter().zip(&want) {
-        assert!(g.iter().zip(w).all(|(a, b)| a.abs_diff(*b) <= 1), "{got:?}, not {want:?}");
+        assert!((0..4).all(|i| g[i].abs_diff(w[i]) <= 1), "{got:?}, not {want:?}");
     }
 }
 

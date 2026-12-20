@@ -747,7 +747,8 @@ mod tests {
             let fills = highlight_fills(vectorcraft_three_d::Highlight { flat: [0.4, 0.3, 0.2], ramp: None });
             let [AppearanceItem::Fill(fill)] = fills.as_slice() else { panic!("one fill: {fills:?}") };
             let got = fill.paint.color().unwrap().to_rgb();
-            assert!(got.iter().zip([0.4, 0.3, 0.2]).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{got:?}");
+            let want = [0.4, 0.3, 0.2];
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}");
         });
     }
 

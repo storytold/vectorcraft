@@ -69,9 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) → {changed, notChanged, warning?}",
             has_selection,
-            |s, p| {
-                recolor(s, p, "edit.colors.toRGB", "Convert to RGB", &|c| c.in_model(Model::Rgb))
-            }
+            |s, p| { recolor(s, p, "edit.colors.toRGB", "Convert to RGB", &|c| c.in_model(Model::Rgb)) }
         ),
         cmd!(
             "edit.colors.toIndexed",

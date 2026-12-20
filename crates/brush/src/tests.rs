@@ -3807,7 +3807,7 @@ fn hue_shift_turns_the_shown_hue_under_a_wide_working_space() {
         let turned = (h + to.to_hsb()[0] - key.to_hsb()[0]).rem_euclid(360.0);
         let want = vectorcraft_color::hsb_to_rgb([turned, s, v]);
         let got = n.appearance.fill_paint().color().unwrap().to_rgb();
-        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
     });
 }
 

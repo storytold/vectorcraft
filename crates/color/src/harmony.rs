@@ -7,8 +7,8 @@ use craft_color_ui::harmony as rules;
 pub use craft_color_ui::harmony::{GuideOptions, Harmony, THEME_SIZE, Variation};
 use craft_theme::Srgba;
 
-use crate::recolor::Palette;
 use crate::Color;
+use crate::recolor::Palette;
 
 /// The framework's colour for `c` (display sRGB).
 fn srgba(c: Color) -> Srgba {
@@ -296,7 +296,8 @@ mod tests {
     fn harmony_colors_show_as_the_rule_gives_them_under_a_wide_working_space() {
         crate::tests::in_prophoto(|| {
             let shows = |c: Color, want: [f32; 3]| {
-                assert!(c.to_rgb().iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{c:?} shows {:?}, not {want:?}", c.to_rgb());
+                let got = c.to_rgb();
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{c:?} shows {got:?}, not {want:?}");
             };
             for base in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
                 let want = Harmony::Triad.apply(srgba(base));

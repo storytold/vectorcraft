@@ -1301,7 +1301,7 @@ mod tests {
             let (shown, other) = (a.to_rgb(), b.to_rgb());
             let want = [0, 1, 2].map(|i| shown[i] * 0.75 + other[i] * 0.25);
             let got = m.color_at(0, 0, 0.5, 0.5).0.to_rgb();
-            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
             let green = Color::rgb(0.0, 1.0, 0.0);
             let mut flat = GradientMesh::for_path(&square, 1, 1, green, MeshAppearance::Flat, 0.0).unwrap();
             assert_eq!(flat.color_at(0, 0, 0.3, 0.6).0, green);

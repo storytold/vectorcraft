@@ -998,7 +998,7 @@ mod tests {
         crate::tests::in_prophoto(|| {
             let shows = |c: Color, want: [f32; 3], what: &str| {
                 let got = c.to_rgb();
-                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{what}: {c:?} shows {got:?}, not {want:?}");
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{what}: {c:?} shows {got:?}, not {want:?}");
             };
             let c = Color::rgb(0.5, 0.3, 0.4);
             let [h, s, v] = c.to_hsb();

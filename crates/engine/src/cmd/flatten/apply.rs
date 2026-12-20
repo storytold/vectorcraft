@@ -3267,7 +3267,7 @@ mod ramp_tests {
             let want = cms::with_active(srgb.clone(), || shown(sa, sb, ramp));
             let got = cms::with_active(wide.clone(), || shown(a, b, ramp));
             for (g, w) in got.iter().zip(&want) {
-                assert!(g.iter().zip(w).all(|(x, y)| (x - y).abs() < 2.0 / 255.0), "gradient {ramp}: {g:?}, not {w:?}");
+                assert!((0..3).all(|i| (g[i] - w[i]).abs() < 2.0 / 255.0), "gradient {ramp}: {g:?}, not {w:?}");
             }
         }
     }

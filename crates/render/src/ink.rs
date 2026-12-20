@@ -1014,7 +1014,7 @@ mod tests {
             for c in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
                 let want = c.to_rgb().map(|v| (v - 0.2).max(0.0));
                 let got = Ink::darkened_color(&c, 0.2, false).to_rgb();
-                assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{c:?}: {got:?}, not {want:?}");
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{c:?}: {got:?}, not {want:?}");
             }
         });
     }
