@@ -251,7 +251,11 @@ impl Renderer {
         } else {
             let line = match self.cached_stroke(f, chars, bp, &pieces.line, st, width, fine) {
                 Some(o) => o,
-                None => Arc::new(uncached_outline(&pieces.line, st, width, f.px * 0.25, fine)),
+                None => {
+                    #[cfg(test)]
+                    UNCACHED_DRAW_STROKES.with(|n| n.set(n.get() + 1));
+                    Arc::new(uncached_outline(&pieces.line, st, width, f.px * 0.25, fine))
+                }
             };
             // Miters, caps and heads can reach past the paint box: a paint drawn as pixels covers
             // them too.
@@ -733,6 +737,8 @@ thread_local! {
     pub(crate) static CROP_STROKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// How many stroke outlines of nodes [`Renderer::cached_stroke`] has made on this thread.
     pub(crate) static STROKES_OUTLINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many stroke outlines the draw path made without using a kept outline.
+    static UNCACHED_DRAW_STROKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many sets of gradient stroke slices [`Renderer::fill_path_gradient`] has made on this
     /// thread.
     pub(crate) static SLICES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -742,6 +748,41 @@ thread_local! {
     /// How many shapes [`Renderer::draw_cut_shape`] and [`Renderer::outline_shape`] have cut to
     /// the guard band on this thread.
     pub(crate) static SHAPES_CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod effect_stroke_tests {
+    use super::*;
+    use craft_geom::{Point, shapes};
+    use serde_json::json;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect};
+
+    #[test]
+    fn roughened_stroke_keeps_its_outline_in_warm_frames() {
+        let mut doc = Document::new(200.0, 200.0);
+        let id = doc.alloc_id();
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.effects.push(Effect {
+            id: "distort.roughen".into(),
+            params: json!({"size": 5, "relative": true}),
+            visible: true,
+        });
+        let node = Node::path(id, shapes::star(Point::new(100.0, 100.0), 40.0, 20.0, 5, 0.0), appearance);
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+
+        let opts = crate::RenderOptions::default();
+        let before = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        let mut renderer = Renderer::new();
+        let view = Affine::scale(1.6);
+        let first = renderer.render(&doc, 320, 320, view, &opts);
+        assert!(first.pixels.chunks_exact(4).any(|rgba| rgba[3] != 0), "the stroke is painted");
+        let after_first = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        assert!(after_first > before, "cold render outlines the effected path");
+        let second = renderer.render(&doc, 320, 320, view, &opts);
+        assert_eq!(second.pixels, first.pixels);
+        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), after_first, "unchanged effected stroke is not outlined again");
+    }
 }
 
 /// Paint `p` of a slice ([`Slices`]) moved by `by`: a gradient's start, end and focal point moved.
