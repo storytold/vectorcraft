@@ -1959,7 +1959,11 @@ fn finish_edits_before_glyph_artboards(app: &mut VectorcraftApp, command: &str) 
 
 /// The audit found no issues and every check ran.
 fn audit_passed(audit: &vectorcraft_engine::font_export::OutlineAudit) -> bool {
-    audit.issues.is_empty() && audit.named_issues.is_empty() && audit.variation_error.is_none() && audit.weight_error.is_none() && audit.component_error.is_none()
+    audit.issues.is_empty()
+        && audit.named_issues.is_empty()
+        && audit.variation_error.is_none()
+        && audit.weight_error.is_none()
+        && audit.component_error.is_none()
 }
 
 /// Lists the outline check's findings one glyph per row and returns the artboard to open.
@@ -2025,10 +2029,13 @@ fn show_outline_audit(
                     if glyph_button(ui, *ch, tr("Go to glyph artboard"), true).clicked() {
                         jump = Some(*index);
                     }
-                    let text: Vec<_> = issues.iter().map(|issue| {
-                        let message = crate::i18n::tr(lang, &issue.message);
-                        if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
-                    }).collect();
+                    let text: Vec<_> = issues
+                        .iter()
+                        .map(|issue| {
+                            let message = crate::i18n::tr(lang, &issue.message);
+                            if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                        })
+                        .collect();
                     ui.label(text.join(" "));
                 });
             } else if let Some((name, index, issues)) = named.get(row - glyphs.len()) {
@@ -2036,10 +2043,13 @@ fn show_outline_audit(
                     if Button::new(format!("{name} {}", tr("Go to glyph artboard"))).show(ui).clicked() {
                         jump = Some(*index);
                     }
-                    let text: Vec<_> = issues.iter().map(|issue| {
-                        let message = crate::i18n::tr(lang, &issue.message);
-                        if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
-                    }).collect();
+                    let text: Vec<_> = issues
+                        .iter()
+                        .map(|issue| {
+                            let message = crate::i18n::tr(lang, &issue.message);
+                            if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                        })
+                        .collect();
                     ui.label(text.join(" "));
                 });
             }

@@ -6,8 +6,8 @@
 use crate::cmd::bad;
 use crate::font_design::Letters;
 use crate::font_export::{
-    Features, GLYPH_ADVANCE_RANGE, KEY, OutlineSource, artboard_to_font, audit_outlines, default_baseline, default_margin, glyph_artboards,
-    outline_path, outline_sources, rounded_advance, named_glyph_artboards, resolved_fill, GlyphIdentity,
+    Features, GLYPH_ADVANCE_RANGE, GlyphIdentity, KEY, OutlineSource, artboard_to_font, audit_outlines, default_baseline, default_margin,
+    glyph_artboards, named_glyph_artboards, outline_path, outline_sources, resolved_fill, rounded_advance,
 };
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
@@ -77,7 +77,8 @@ impl<K: Copy + Ord + std::fmt::Display> Issues<K> {
     fn add_error(&mut self, ch: K, error: &str) {
         let (message, detail) = error.split_once('\n').unwrap_or((error, ""));
         // Export errors name the glyph on their second line; the issue already carries it.
-        let detail = detail.strip_prefix(ch.to_string().as_str()).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map_or(detail, str::trim_start);
+        let detail =
+            detail.strip_prefix(ch.to_string().as_str()).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map_or(detail, str::trim_start);
         match known_message(message) {
             Some(message) => self.0.insert((ch, message, detail.into())),
             None => self.0.insert((ch, "The outline cannot be exported.", error.replace('\n', " "))),
@@ -344,15 +345,22 @@ fn audit_named_artboards(
             }
         }
     }
-    let nominal = |identity| match identity { GlyphIdentity::Nominal(character) => Some(character), GlyphIdentity::Named(_) => None };
+    let nominal = |identity| match identity {
+        GlyphIdentity::Nominal(character) => Some(character),
+        GlyphIdentity::Named(_) => None,
+    };
     let advances = advances.into_iter().filter_map(|(identity, advance)| nominal(identity).map(|character| (character, advance))).collect();
     let shapes = shapes.into_iter().filter_map(|(identity, paths)| nominal(identity).map(|character| (character, paths))).collect();
     let mut character_issues = Issues(BTreeSet::new());
     let mut named_issues = Vec::new();
     for (identity, message, detail) in issues.0 {
         match identity {
-            GlyphIdentity::Nominal(character) => { character_issues.0.insert((character, message, detail)); }
-            GlyphIdentity::Named(name) => named_issues.push(NamedOutlineIssue { glyph: name.to_owned(), index: named[name], message: message.to_owned(), detail }),
+            GlyphIdentity::Nominal(character) => {
+                character_issues.0.insert((character, message, detail));
+            }
+            GlyphIdentity::Named(name) => {
+                named_issues.push(NamedOutlineIssue { glyph: name.to_owned(), index: named[name], message: message.to_owned(), detail })
+            }
         }
     }
     named_issues.sort_by(|a, b| (a.index, &a.message, &a.detail).cmp(&(b.index, &b.message, &b.detail)));
@@ -405,7 +413,12 @@ fn collect_shapes<K: Copy + Ord + std::fmt::Display>(doc: &Document, boards: &Bo
 }
 
 /// The glyph a piece of artwork belongs to and its outline in font units, or `None` after reporting why export skips it.
-fn source_shape<K: Copy + Ord + std::fmt::Display>(doc: &Document, boards: &Boards<K>, source: &OutlineSource<'_>, issues: &mut Issues<K>) -> Option<(K, (PathData, FillRule))> {
+fn source_shape<K: Copy + Ord + std::fmt::Display>(
+    doc: &Document,
+    boards: &Boards<K>,
+    source: &OutlineSource<'_>,
+    issues: &mut Issues<K>,
+) -> Option<(K, (PathData, FillRule))> {
     let &OutlineSource { bounds, rule, node, clipped, filled } = source;
     let center = bounds.center();
     let Some(&(ch, board, matrix)) = boards.iter().find(|(_, r, _)| r.contains(center)) else {
@@ -947,7 +960,11 @@ mod tests {
         open.line_to((2220., 300.));
         let doc = glyph_doc(
             &["A", "glyph:A.alt", "glyph:empty", "glyph:open"],
-            vec![shapes::rectangle(Rect::new(100., 100., 300., 300.)), shapes::rectangle(Rect::new(740., 100., 940., 300.)), PathData::from_bezpath(&open)],
+            vec![
+                shapes::rectangle(Rect::new(100., 100., 300., 300.)),
+                shapes::rectangle(Rect::new(740., 100., 940., 300.)),
+                PathData::from_bezpath(&open),
+            ],
         )?;
         let features = Features {
             variation_sequences: vec![crate::font_opentype::VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],
@@ -955,10 +972,15 @@ mod tests {
         };
         let result = audit(&doc, false, &features)?;
         assert!(result.issues.is_empty());
-        assert_eq!(result.named_issues.iter().map(|issue| (issue.glyph.as_str(), issue.index, issue.message.as_str())).collect::<Vec<_>>(),
-            vec![("empty", 2, NO_OUTLINE), ("open", 3, "Close all paths on this artboard.")]);
+        assert_eq!(
+            result.named_issues.iter().map(|issue| (issue.glyph.as_str(), issue.index, issue.message.as_str())).collect::<Vec<_>>(),
+            vec![("empty", 2, NO_OUTLINE), ("open", 3, "Close all paths on this artboard.")]
+        );
         assert!(result.variation_error.as_deref().is_some_and(|error| error.contains("missing")));
-        let valid = Features { variation_sequences: vec![crate::font_opentype::VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("A.alt".into()) }], ..Default::default() };
+        let valid = Features {
+            variation_sequences: vec![crate::font_opentype::VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("A.alt".into()) }],
+            ..Default::default()
+        };
         assert!(audit(&doc, true, &valid)?.variation_error.is_none());
         Ok(())
     }
