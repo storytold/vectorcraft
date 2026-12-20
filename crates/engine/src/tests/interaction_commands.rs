@@ -20,11 +20,12 @@ fn pointer(s: &mut Session, kind: PointerKind, x: f64, y: f64) {
 }
 
 /// A new 400 × 400 pt document with Real-time Drawing `real_time`, holding one 20 × 20 pt rectangle
-/// (returned), nothing selected, and the Rectangle tool chosen.
+/// (returned), nothing selected, and the Rectangle tool chosen. Its creation date is fixed, so the documents of two
+/// sessions made in different seconds compare equal.
 fn session(real_time: bool) -> (Session, NodeId) {
     let mut s = Session::new();
     s.prefs.real_time_drawing = real_time;
-    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400, "created": 1_577_836_800})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     let other = s.doc().unwrap().selection.objects[0];
     s.execute("select.none", &json!({})).unwrap();
