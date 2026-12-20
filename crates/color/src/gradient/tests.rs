@@ -399,6 +399,9 @@ fn placements_interpolate_by_middle_angle_and_length() {
             assert_eq!(aspect(0.6).to_bits(), to.aspect.to_bits());
         }
     }
+    let from = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let to = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (0.0, 10.0)) };
+    assert_eq!(from.lerp(&to, GradientKind::Conic, 0.5).aspect.to_bits(), (-0.0_f64).to_bits());
 }
 
 #[test]

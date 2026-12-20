@@ -1175,11 +1175,7 @@ impl GradientGeom {
         let turn = (to - from + half).rem_euclid(2.0 * half) - half;
         let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
         let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
-        out.aspect = if self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
-            mix(self.aspect, other.aspect)
-        } else {
-            mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect })
-        };
+        out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });
         if self.focal.is_some() || other.focal.is_some() {
             let place = |g: &Self| g.unit_frame().map(|m| m.inverse() * g.focal_point());
             let (a, b) = (place(self), place(other));
