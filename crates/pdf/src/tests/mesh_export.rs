@@ -245,10 +245,10 @@ fn a_mesh_of_mixed_colour_models_still_exports() {
 }
 
 /// The RGB corners of a mesh of mixed models are written in one RGB space: sRGB when the file tags
-/// RGB, else the working space's own numbers.
+/// RGB, the working space's own numbers when untagged, or the destination's numbers when converted.
 #[test]
 fn a_mixed_mesh_keeps_its_colors_under_a_wide_working_space() {
-    use vectorcraft_color::cms::{Cms, ColorSettings, PROPHOTO_RGB, with_active};
+    use vectorcraft_color::cms::{Cms, ColorSettings, DISPLAY_P3, PROPHOTO_RGB, with_active};
     let mixed = |r: usize, c: usize| match (r + c) % 3 {
         0 => Color::rgb(0.5, 0.3, 0.4),
         1 => Color::gray(0.4),
@@ -257,9 +257,18 @@ fn a_mixed_mesh_keeps_its_colors_under_a_wide_working_space() {
     let settings = ColorSettings { rgb: PROPHOTO_RGB.into(), ..Default::default() };
     let cms = std::sync::Arc::new(Cms::new(&settings).unwrap());
     let shown = with_active(cms.clone(), || [mixed(0, 0), mixed(0, 1), mixed(1, 1)].map(|c| c.to_rgb()));
-    for (profiles, tagged) in [(ProfileInclusion::All, true), (ProfileInclusion::None, false)] {
+    let destination = Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), ..Default::default() }).unwrap();
+    for (profiles, convert, expected) in [
+        (ProfileInclusion::All, false, shown),
+        (ProfileInclusion::None, false, shown.map(|c| cms.srgb_to_rgb(c))),
+        (ProfileInclusion::None, true, shown.map(|c| destination.srgb_to_rgb(c))),
+    ] {
         let mut options = PdfOptions::default();
         options.settings.output.profiles = Some(profiles);
+        if convert {
+            options.settings.output.conversion = ColorConversion::Destination;
+            options.settings.output.destination = DISPLAY_P3.into();
+        }
         let bytes = with_active(cms.clone(), || export(&doc(mixed, 1.0), &options).unwrap());
         // Read with sRGB as the working space, the corners are the numbers in the file.
         let mut corners = vec![];
@@ -268,10 +277,10 @@ fn a_mixed_mesh_keeps_its_colors_under_a_wide_working_space() {
                 corners.extend(m.points.iter().map(|p| p.color.to_rgb()));
             }
         });
-        assert!(!corners.is_empty(), "{profiles:?}: the mesh comes back");
-        for want in shown.map(|c| if tagged { c } else { cms.srgb_to_rgb(c) }) {
+        assert!(!corners.is_empty(), "{profiles:?}, convert={convert}: the mesh comes back");
+        for want in expected {
             let near = |got: &[f32; 3]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0);
-            assert!(corners.iter().any(near), "{profiles:?}: no corner is {want:?}: {corners:?}");
+            assert!(corners.iter().any(near), "{profiles:?}, convert={convert}: no corner is {want:?}: {corners:?}");
         }
     }
 }

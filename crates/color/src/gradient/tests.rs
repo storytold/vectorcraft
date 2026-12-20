@@ -1121,6 +1121,23 @@ fn ink_tints_follow_the_perceptual_curve() {
     assert!(!g.fits_ink_tints());
 }
 
+/// The tint at a Perceptual midpoint is independent of clipping by the working RGB space.
+#[test]
+fn ink_tints_do_not_depend_on_the_working_rgb_space() {
+    use crate::cms::{self, Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let ink = Color::cmyk(1.0, 0.0, 1.0, 0.0);
+    let g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let srgb = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_tints(&ink, &[])).unwrap();
+    let narrow = cms::register_icc(&crate::tests::narrow_rgb_icc(), Some("Ink Tint Narrow RGB".into())).unwrap().name;
+    let settings = ColorSettings { rgb: narrow.clone(), ..settings };
+    let mixed = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_tints(&ink, &[])).unwrap();
+    assert!(cms::unregister_icc(&narrow));
+    let midpoint = |tints: &[(f32, f32, f32)]| tints.iter().find(|t| t.0 == 0.5).unwrap().1;
+    assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
+}
+
 /// A Perceptual gradient's curve as mixes of its stops' inks: the stops on the curve at their
 /// offsets, each weighted so the two stops' colors mixed in display RGB have the lightness of
 /// the color on the curve there.

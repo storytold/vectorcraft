@@ -94,11 +94,9 @@ impl Color {
             _ => cms::active().display_rgb(self),
         }
     }
-    /// The RGB color that shows as the display (sRGB) color `rgb`: its numbers converted into the
-    /// working RGB space of the active color settings, the inverse of [`Color::to_rgb`]. A color
-    /// outside that space gives its nearest numbers there, each clipped to the space. Display
-    /// numbers passed to [`Color::rgb`] instead would be converted to the display a second time
-    /// under a working space other than sRGB.
+    /// The display (sRGB) color `rgb` converted to the working RGB space. Colors outside that
+    /// space are clipped by the conversion and show as the nearest color it gives. With sRGB as
+    /// the working space, the numbers are kept as they are.
     pub fn from_display_rgb(rgb: [f32; 3]) -> Self {
         let [r, g, b] = if cms::rgb_is_srgb() { rgb } else { cms::active().srgb_to_rgb(rgb) };
         Color::Rgb { r, g, b }
@@ -677,10 +675,11 @@ mod tests {
             shows(c.invert(), shown.map(|v| 1.0 - v), "inverse");
             let [h, s, v] = rgb_to_hsb(shown);
             shows(c.complement(), hsb_to_rgb([h + 180.0, s, v]), "complement");
-            let ink = Color::cmyk(0.2, 0.6, 0.1, 0.1);
-            let rgb = ink.in_model(cms::Model::Rgb);
-            assert_eq!(rgb.model(), cms::Model::Rgb);
-            shows(rgb, ink.to_rgb(), "CMYK in RGB");
+            for color in [Color::cmyk(0.2, 0.6, 0.1, 0.1), Color::gray(0.4), Color::lab(60.0, 40.0, 30.0)] {
+                let rgb = color.in_model(cms::Model::Rgb);
+                assert_eq!(rgb.model(), cms::Model::Rgb);
+                shows(rgb, color.to_rgb(), color.model_name());
+            }
         });
     }
 

@@ -877,7 +877,11 @@ mod tests {
         assert!(!before.is_empty() && before.iter().all(|v| v.color == ends[0]), "{before:?} vs {:?}", ends[0]);
         assert!(!after.is_empty() && after.iter().all(|v| v.color == ends[1]), "{after:?} vs {:?}", ends[1]);
         let between = all(&|x| from - 1e-3 <= x && x <= to + 1e-3);
-        assert!(!between.is_empty() && between.iter().all(|v| v.color != ends[0]), "the span starts from the mix: {between:?}");
+        let near = |a: Color32, b: Color32| a.to_array().into_iter().zip(b.to_array()).all(|(a, b)| a.abs_diff(b) <= 1);
+        for (edge, mix) in [(from, mixes[0]), (to, mixes[1])] {
+            let at_edge: Vec<_> = between.iter().filter(|v| (v.pos.x - edge).abs() < 1e-3).collect();
+            assert!(!at_edge.is_empty() && at_edge.iter().all(|v| near(v.color, mix)), "{at_edge:?} vs {mix:?}");
+        }
     }
 
     /// A linear gradient at 90 degrees runs from its start stop at the bottom to its end stop at the

@@ -671,11 +671,12 @@ impl Gradient {
     /// [`Self::expanded_stops`], each stop that stands for a midpoint with that midpoint (`None`
     /// on the gradient's own stops and a Perceptual gradient's other in-between stops).
     pub fn expanded(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>)> + '_ {
-        self.expanded_with_stops().map(|(t, c, o, mid, _)| (t, c, o, mid))
+        self.expanded_with_stops().map(|(t, c, o, mid, _, _)| (t, c, o, mid))
     }
     /// [`Self::expanded`], each of the gradient's own stops with its index in [`Self::stops`]
-    /// (`None` on the stops in between).
-    fn expanded_with_stops(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>, Option<usize>)> + '_ {
+    /// (`None` on the stops in between), and each stop of a Perceptual or hue curve in between
+    /// with the index of the stop before it and its mix position.
+    fn expanded_with_stops(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>, Option<usize>, Option<(usize, f32)>)> + '_ {
         // Direct interpolation matches `sample` only for strictly increasing offsets.
         let increasing = self.stops.windows(2).all(|w| w[0].offset < w[1].offset);
         // Otherwise (repeated or unsorted offsets) each midpoint is looked up as `sample` would
@@ -696,7 +697,7 @@ impl Gradient {
                     Some(reach) => reach.sample_with(&self.stops, t, &mix),
                     None => between(s, n, t, &mix),
                 };
-                (t, c, o, Some(s.midpoint), None)
+                (t, c, o, Some(s.midpoint), None, None)
             });
             // Perceptual and the hue methods: stops along the mix (`v`) where a straight line would
             // stray from it, the midpoint (v = ½) among them, placed through the midpoint as
@@ -706,15 +707,16 @@ impl Gradient {
                     let mid = v == 0.5;
                     let t = curve_offset(s, n, v);
                     let o = s.opacity + (n.opacity - s.opacity) * v;
-                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None)
+                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
                 })
             });
-            std::iter::once((s.offset, s.color, s.opacity, None, Some(i))).chain(classic).chain(perceptual.into_iter().flatten())
+            std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(perceptual.into_iter().flatten())
         })
     }
     /// A gradient of tints of one ink `ink` (its color at 100%; paper white is 0% of it) as
     /// (offset, tint, opacity) at each of [`Self::expanded_stops`]: the tint (0..1) whose OKLab
-    /// lightness is the lightness of the color there, found to [`TINT_STEPS`] halvings, except at
+    /// lightness is the lightness of the color there (for a Perceptual mix, before conversion to
+    /// the working RGB space), found to [`TINT_STEPS`] halvings, except at
     /// the gradient's own stops, which take their tints from `stop_tints` (one per stop, in
     /// order) where it has one. Mixed linearly between them, the tints follow a Perceptual
     /// gradient's curve. `None` when the ink's lightness is within [`MIN_INK_LIGHTNESS_SPAN`] of
@@ -730,8 +732,7 @@ impl Gradient {
         if curve.len() > MAX_INK_TINTS {
             return None;
         }
-        let tint = |c: &Color| {
-            let want = lightness(c);
+        let tint = |want| {
             let (mut lo, mut hi) = (0.0f32, 1.0f32);
             for _ in 0..TINT_STEPS {
                 let mid = (lo + hi) / 2.0;
@@ -743,7 +744,23 @@ impl Gradient {
             }
             (lo + hi) / 2.0
         };
-        Some(curve.into_iter().map(|(t, c, o, _, i)| (t, i.and_then(|i| stop_tints.get(i).copied()).unwrap_or_else(|| tint(&c)), o)).collect())
+        Some(
+            curve
+                .into_iter()
+                .map(|(t, c, o, _, i, mix)| {
+                    let tint = i.and_then(|i| stop_tints.get(i).copied()).unwrap_or_else(|| {
+                        let want = match mix {
+                            Some((i, v)) if self.method == GradientMethod::Perceptual && self.stops[i].color != self.stops[i + 1].color => {
+                                srgb_to_oklab(perceptual_mix_display(&self.stops[i].color, &self.stops[i + 1].color, v))[0]
+                            }
+                            _ => lightness(&c),
+                        };
+                        tint(want)
+                    });
+                    (t, tint, o)
+                })
+                .collect(),
+        )
     }
     /// Does the gradient's curve ([`Self::expanded`]) have at most [`MAX_INK_TINTS`] stops, so
     /// [`Self::ink_tints`] finds tints for it?
@@ -895,7 +912,7 @@ impl Gradient {
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
         let first = match expanded.iter().rev().find(|(t, ..)| *t == from) {
-            Some(&(_, color, opacity, _, source)) if d > 0.0 => copied(0.0, color, opacity, source),
+            Some(&(_, color, opacity, _, source, _)) if d > 0.0 => copied(0.0, color, opacity, source),
             _ => stop(0.0, from),
         };
         let mut stops = vec![first];
@@ -904,7 +921,7 @@ impl Gradient {
                 expanded
                     .into_iter()
                     .filter(|(t, ..)| *t > from && *t < to)
-                    .map(|(t, color, opacity, _, source)| copied((t - from) / d, color, opacity, source)),
+                    .map(|(t, color, opacity, _, source, _)| copied((t - from) / d, color, opacity, source)),
             );
         }
         stops.push(stop(1.0, to));
