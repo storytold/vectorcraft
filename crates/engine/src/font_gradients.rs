@@ -139,9 +139,8 @@ fn radial_encoding(frame: Affine, focal: Point, repeats: u32, off_center: bool) 
     // exactly. Balance the two quantizations at the actual size of this period too.
     let [a, b, c, d, _, _] = frame.as_coeffs();
     let balanced = ((a.hypot(b).min(c.hypot(d)) * 65536.).sqrt().round().clamp(1., 1024.) as u16).max(1);
-    let spans = [
-        1000, 1024, 800, 640, 512, 500, 400, 320, 256, 250, 200, 160, 128, 125, 100, 80, 64, 50, 40, 32, 25, 20, 16, 10, 8, 4, 2, 1, balanced,
-    ];
+    let spans =
+        [1000, 1024, 800, 640, 512, 500, 400, 320, 256, 250, 200, 160, 128, 125, 100, 80, 64, 50, 40, 32, 25, 20, 16, 10, 8, 4, 2, 1, balanced];
     let to_unit = frame.inverse();
     let n = f64::from(repeats);
     let mut best = None;
