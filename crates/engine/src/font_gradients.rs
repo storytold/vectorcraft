@@ -2,7 +2,7 @@
 use crate::font_design::Letters;
 use crate::font_export::{outline_path, outline_sources};
 use crate::font_opentype::{Plan, rules};
-use craft_geom::{Affine, Rect, Shape};
+use craft_geom::{Affine, Point, Rect, Shape};
 use std::collections::{BTreeMap, BTreeSet};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Node};
@@ -122,6 +122,58 @@ fn fixed_transform(transform: Affine) -> Result<[i32; 6], String> {
     Ok(output)
 }
 
+/// Pick integer radius and focal coordinates together with the fixed-point affine. Off-center
+/// repeats extrapolate both the ellipse basis and the displacement from focus to center, so
+/// a small error in either can become visible at the farthest repetition.
+fn radial_encoding(frame: Affine, focal: Point, repeats: u32, off_center: bool) -> Result<(u16, [i16; 2], Affine), String> {
+    let coordinates = |span: u16| {
+        let factor = f64::from(span);
+        (span, [(focal.x * factor).round() as i16, (focal.y * factor).round() as i16], frame * Affine::scale(1. / factor))
+    };
+    if !off_center || repeats == 1 {
+        return Ok(coordinates(if off_center { 1000 } else { (1000 / repeats).max(1) as u16 }));
+    }
+
+    // Retain the original 1000-point representation as a candidate. Dyadic radii can make
+    // common small period transforms exact; decimal radii can represent many focal offsets
+    // exactly. Balance the two quantizations at the actual size of this period too.
+    let [a, b, c, d, _, _] = frame.as_coeffs();
+    let balanced = ((a.hypot(b).min(c.hypot(d)) * 65536.).sqrt().round().clamp(1., 1024.) as u16).max(1);
+    let spans = [
+        1000, 1024, 800, 640, 512, 500, 400, 320, 256, 250, 200, 160, 128, 125, 100, 80, 64, 50, 40, 32, 25, 20, 16, 10, 8, 4, 2, 1, balanced,
+    ];
+    let to_unit = frame.inverse();
+    let n = f64::from(repeats);
+    let mut best = None;
+    let mut best_error = f64::INFINITY;
+    for span in spans {
+        let (span, center, transform) = coordinates(span);
+        let Ok(fixed) = fixed_transform(transform) else { continue };
+        let represented = Affine::new(fixed.map(|v| f64::from(v) / 65536.));
+        if represented.determinant() == 0. {
+            continue;
+        }
+        let relative = to_unit * represented * Affine::scale(f64::from(span));
+        let [a, b, c, d, _, _] = relative.as_coeffs();
+        let represented_focal = relative * Point::new(f64::from(center[0]) / f64::from(span), f64::from(center[1]) / f64::from(span));
+        let focal_error = represented_focal - focal;
+        let center_error = relative * Point::ORIGIN - Point::ORIGIN;
+        // Bound positional error on the farthest ellipse in the ideal period's unit space.
+        // The Frobenius norm bounds the error of the ellipse basis in every direction.
+        let drift = (center_error * n + focal_error * (1. - n)).hypot();
+        let basis_error = (a - 1.).hypot(b).hypot(c.hypot(d - 1.));
+        let error = focal_error.hypot().max(drift + n * basis_error);
+        if error < best_error {
+            best = Some((span, center, transform));
+            best_error = error;
+            if error == 0. {
+                break;
+            }
+        }
+    }
+    best.ok_or_else(|| "Gradient placement is outside the COLR coordinate range.".into())
+}
+
 fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) -> Result<craft_font_color::Layer, String> {
     use craft_font_color::{ColorStop, Extend, Fill, Gradient, Layer};
     use std::borrow::Cow;
@@ -188,11 +240,8 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
             let period = geom.period(GradientKind::Radial, repeats);
             let frame = period.unit_frame().ok_or("A radial color gradient must have a nonzero extent.")?;
             let focal = frame.inverse() * period.focal_point();
-            // Keep the original focal coordinate precision for an off-center radial; a
-            // centered gradient can use shorter integer radii like the linear case.
-            let span = if period.focal.is_some() { 1000 } else { (1000 / repeats).max(1) as u16 };
-            let focal = [(focal.x * f64::from(span)).round() as i16, (focal.y * f64::from(span)).round() as i16];
-            (Fill::Radial { centers: [focal, [0, 0]], radii: [0, span], gradient }, frame * Affine::scale(1. / f64::from(span)))
+            let (span, focal, transform) = radial_encoding(frame, focal, repeats, period.focal.is_some())?;
+            (Fill::Radial { centers: [focal, [0, 0]], radii: [0, span], gradient }, transform)
         }
         GradientKind::Conic => (Fill::Sweep { center: [0, 0], angles: [-16384, 16384], gradient }, geom.conic_frame() * Affine::scale(0.001)),
         _ => return Err("This gradient cannot be represented by COLR.".into()),
