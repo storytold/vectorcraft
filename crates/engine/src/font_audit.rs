@@ -92,12 +92,7 @@ impl GlyphFilter {
 }
 
 /// A comparison affects a family together. Include the regular glyph and all corresponding weight sources.
-fn weight_glyphs(
-    mapped: &[(char, usize)],
-    features: &Features,
-    audit: Option<&OutlineAudit>,
-    with_findings: bool,
-) -> Result<BTreeSet<char>, String> {
+fn weight_glyphs(mapped: &[(char, usize)], features: &Features, audit: Option<&OutlineAudit>, with_findings: bool) -> Result<BTreeSet<char>, String> {
     let masters = features.metric_masters()?;
     for ch in masters.iter().flat_map(|(base, sources)| std::iter::once(base).chain(sources)) {
         if mapped.binary_search_by_key(ch, |(character, _)| *character).is_err() {
@@ -969,10 +964,9 @@ mod tests {
         assert_eq!(GlyphFilter::ComposedGlyphs.characters(&mapped, &features, None), Ok(Some(['B', 'C'].into())));
         assert_eq!(GlyphFilter::CustomMetrics.characters(&mapped, &features, None), Ok(Some(['A'].into())));
         assert_eq!(GlyphFilter::AttachedMarks.characters(&mapped, &features, None), Ok(Some(['\u{0301}'].into())));
-        for malformed in [
-            Features { mark_anchors: "invalid".into(), ..features.clone() },
-            Features { base_anchors: "Z=top:200:700".into(), ..features.clone() },
-        ] {
+        for malformed in
+            [Features { mark_anchors: "invalid".into(), ..features.clone() }, Features { base_anchors: "Z=top:200:700".into(), ..features.clone() }]
+        {
             assert!(GlyphFilter::AttachedMarks.characters(&mapped, &malformed, None).is_err());
         }
         for rule in ["B=A+invalid", "B=A+Z", "Z=A", "B=A@invalid", "B=A,B=C"] {

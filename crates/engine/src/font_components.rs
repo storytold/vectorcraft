@@ -378,19 +378,11 @@ pub(crate) fn attached_marks(bases: &str, marks: &str) -> std::collections::BTre
 }
 
 /// Identifies attached marks while retaining invalid-anchor errors for user-facing role queries.
-pub(crate) fn checked_attached_marks(
-    bases: &str,
-    marks: &str,
-    mapped: &[(char, usize)],
-) -> Result<std::collections::BTreeSet<char>, String> {
+pub(crate) fn checked_attached_marks(bases: &str, marks: &str, mapped: &[(char, usize)]) -> Result<std::collections::BTreeSet<char>, String> {
     attached_marks_for(bases, marks, &|text| mapped_character(text, mapped))
 }
 
-fn attached_marks_for(
-    bases: &str,
-    marks: &str,
-    glyph: &impl Fn(&str) -> Result<char, String>,
-) -> Result<std::collections::BTreeSet<char>, String> {
+fn attached_marks_for(bases: &str, marks: &str, glyph: &impl Fn(&str) -> Result<char, String>) -> Result<std::collections::BTreeSet<char>, String> {
     let anchors = read_anchors(bases, marks, glyph)?;
     Ok(anchors.marks.keys().copied().filter(|&ch| anchors.attaches(ch)).collect())
 }
