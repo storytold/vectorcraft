@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide Objects Below",
             ["Object", "Path"],
             None,
-            "{} cut the objects below with the selected path (which is removed); a key of a blend becomes one compound path of its pieces → {ids}",
+            "{} cut the objects below with the selected path (which is removed); a key of a blend stays one path, with the pieces as its subpaths → {ids}",
             has_selected_path,
             divide_objects_below
         ),
@@ -2869,8 +2869,8 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
             if inside.is_empty() || outside.is_empty() {
                 continue;
             }
-            let pieces = super::draw2::pieces_in_place(d, t, vec![outside, inside]);
-            let pieces: Vec<Node> = pieces.into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
+            let pieces: Vec<Node> = [outside, inside].into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
+            let pieces = as_one_key(d, t, pieces);
             out.extend(pieces.iter().map(|p| p.id));
             cut.put(d, t, pieces)?;
         }

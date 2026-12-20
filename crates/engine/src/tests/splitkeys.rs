@@ -169,22 +169,29 @@ fn erasing_and_slicing_a_key_keeps_one_key() {
     });
 }
 
-/// Divide Objects Below makes one compound path of a key's two pieces.
+/// Divide Objects Below leaves a key its id, its name and its axes.
 #[test]
 fn dividing_a_key_below_a_path_keeps_one_key() {
     let mut s = session();
     let (g, keys) = blend_of_three(&mut s, BOX);
+    s.edit("Name", |d, _| {
+        let n = d.node_mut(keys[1]).unwrap();
+        (n.name, n.bbox_angle) = (Some("Key".into()), 30.0);
+        Ok(())
+    })
+    .unwrap();
     let (places, objects) = (keys.map(|k| drawn(&s, k)), made(&s, g));
     let cutter = path(&mut s, "M350 50 L450 50 L450 200 L350 200 Z");
     select(&mut s, &[cutter]);
-    s.execute("object.path.divideObjectsBelow", &json!({})).unwrap();
-    let now = keys_of(&s, g);
-    assert_eq!((now.len(), made(&s, g)), (3, objects));
-    for (id, place) in now.iter().zip(places) {
+    let r = s.execute("object.path.divideObjectsBelow", &json!({})).unwrap();
+    assert_eq!((keys_of(&s, g), made(&s, g)), (keys.to_vec(), objects));
+    assert_eq!(r["ids"], json!([keys[1].0]));
+    for (id, place) in keys.iter().zip(places) {
         assert_near(drawn(&s, *id), place, "the keys stay in place");
     }
-    let NodeKind::Compound { children, .. } = node(&s, now[1]).kind else { panic!("not a compound path") };
-    assert_eq!(children.len(), 2);
+    let key = node(&s, keys[1]);
+    assert_eq!((key.name.as_deref(), key.bbox_angle), (Some("Key"), 30.0));
+    assert_eq!(key.path_data().unwrap().subpaths.len(), 2);
 }
 
 /// A trim or a split where other paths cross a key keeps the key, and the key anchor on it follows
