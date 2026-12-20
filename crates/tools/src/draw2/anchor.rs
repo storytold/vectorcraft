@@ -13,7 +13,8 @@
 //! the anchor, handles and all, as while drawing with the Pen. Blend spine points and handles
 //! follow the same conversions (#2544).
 //! Scissors: hover and click snap as the Pen does; click a path to split it there (Alt = add,
-//! as the Add Anchor Point tool does).
+//! as the Add Anchor Point tool does). While hovering, the nearest point a click could cut is
+//! highlighted, following the hover live even while the pointer is not on that point.
 //! Add, Delete and Anchor Point edit the path of selected type on a path outside perspective as
 //! they edit a path's (#10862); Delete leaves it two anchors at least, and Scissors does not cut it.
 
@@ -163,6 +164,40 @@ impl ScissorsCut {
         // An open path cannot be split at either of its existing end points.
         (sp.closed || (ai > 0 && ai + 1 < sp.anchors.len())).then_some(anchor.p)
     }
+}
+
+/// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
+/// far the pointer is from it: the point the hover highlights while the pointer is not itself
+/// on a cut. A point only counts when a cut can be made there, so an open path's end, which a
+/// click cannot split, is passed over for the nearest point that can be cut.
+fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
+    use craft_geom::kurbo::{ParamCurveNearest, Rect};
+    let mut best: Option<(f64, Point)> = None;
+    for id in super::candidate_paths(cx) {
+        let Some(path) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        for (si, sp) in path.subpaths.iter().enumerate() {
+            for seg in 0..sp.segment_count() {
+                let c = sp.segment(seg);
+                if let Some((best_sq, _)) = best {
+                    // A segment's curve lies inside its control points' box: skip one whose
+                    // box is already farther away than the best point found.
+                    let reach = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
+                    let dx = (reach.x0 - raw.x).max(raw.x - reach.x1).max(0.0);
+                    let dy = (reach.y0 - raw.y).max(raw.y - reach.y1).max(0.0);
+                    if dx * dx + dy * dy >= best_sq {
+                        continue;
+                    }
+                }
+                let near = c.nearest(raw, 1e-6);
+                let Some(p) = ScissorsCut::Segment { id, si, seg, t: near.t }.point(cx) else { continue };
+                let d = p.distance(raw);
+                if best.is_none_or(|(best_sq, _)| d * d < best_sq) {
+                    best = Some((d * d, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// The cursor reuses the last hover's point, with DrawSnap checking its target inputs. The
@@ -978,8 +1013,11 @@ impl Tool for AnchorTool {
             if p == h.snapped {
                 out.extend_from_slice(self.scissors_snap.guides());
             }
-            if let Some(p) = cut.and_then(|cut| cut.point(cx)) {
-                out.push(Overlay::Anchor { p, color: FEEDBACK, filled: false, size: 7.0 });
+            // The cut point itself is highlighted: a solid mark on the exact point. With no
+            // cut under the pointer, the nearest point that could be cut is highlighted.
+            let p = cut.and_then(|cut| cut.point(cx)).or_else(|| scissors_nearest_point(cx, h.raw));
+            if let Some(p) = p {
+                out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 7.0 });
             }
         }
         if cx.measurement_labels

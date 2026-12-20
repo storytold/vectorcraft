@@ -1197,7 +1197,7 @@ fn review_8655_markers(tool: &AnchorTool, context: &ToolContext) -> Vec<Point> {
     tool.overlays(context)
         .into_iter()
         .filter_map(|overlay| match overlay {
-            Overlay::Anchor { p, color, filled: false, size } if color == crate::draw2::FEEDBACK && size == 7.0 => Some(p),
+            Overlay::Anchor { p, color, filled: true, size } if color == crate::draw2::FEEDBACK && size == 7.0 => Some(p),
             _ => None,
         })
         .collect()
@@ -1281,14 +1281,14 @@ fn review_8655_scissors_marker_matches_the_fresh_split_geometry() {
     observed.extend(review_8655_endpoint_action_controls());
     // Every split/guide control above executes before the missing-feedback oracle on old code.
     for (scenario, markers, cut) in observed {
-        assert_eq!(markers.len(), 1, "REGRESSION: scenario{scenario} needs exactly one hollow7px FEEDBACK anchor: {markers:?}");
-        assert!(markers[0].distance(cut) < 1e-6, "REGRESSION: marker and actual fresh split disagree: {markers:?} versus{cut:?}");
+        assert_eq!(markers.len(), 1, "REGRESSION: scenario{scenario} needs exactly one solid7px FEEDBACK anchor: {markers:?}");
+        assert!(markers[0].distance(cut) < 1e-6, "REGRESSION: marker and expected highlighted point disagree: {markers:?} versus{cut:?}");
     }
 }
 
 /// Two lines end at one point. Just inside one of them, the snap to the shared end stays, with
-/// either line selected: the cursor, the marker and the press agree that the end cannot be cut,
-/// and no short piece is cut off.
+/// either line selected: the cursor and the press agree that the end cannot be cut (the
+/// highlight moves to the nearest point that can), and no short piece is cut off.
 #[test]
 fn scissors_cursor_marker_and_press_agree_at_a_shared_end_after_selection_changes() {
     let (mut d, _) = doc_with_rect();
@@ -1319,7 +1319,11 @@ fn scissors_cursor_marker_and_press_agree_at_a_shared_end_after_selection_change
     assert!(tool.current_scissors_hover(&after).is_some(), "the hover stays current across the selection change");
     for (context, selected) in [(&before, below), (&after, above)] {
         assert_eq!(tool.cursor(context, raw, Mods::default()), Cursor::ScissorsNotAllowed, "{selected:?} selected");
-        assert!(review_8655_markers(&tool, context).is_empty(), "{selected:?} selected");
+        // The shared end cannot be cut, so the nearest point that can is highlighted instead:
+        // the pointer's own place on the line below the end.
+        let markers = review_8655_markers(&tool, context);
+        assert_eq!(markers.len(), 1, "{selected:?} selected");
+        assert!(markers[0].distance(Point::new(150.0, 300.8)) < 1e-6, "{selected:?} selected: {markers:?}");
     }
     let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
     let [Action::Exec(command, args)] = &actions[..] else { panic!("the press still reports the end: {actions:?}") };
@@ -1376,7 +1380,7 @@ fn review_8655_scissors_selection_change_cannot_reuse_the_wrong_marker() {
 }
 
 #[test]
-fn review_8655_scissors_feedback_clears_on_miss_alt_stale_and_leave() {
+fn review_8655_scissors_feedback_on_miss_alt_stale_and_leave() {
     let (d, _) = doc_with_rect();
     let selected = Selection::default();
     let paint = paint();
@@ -1389,8 +1393,12 @@ fn review_8655_scissors_feedback_clears_on_miss_alt_stale_and_leave() {
     let stale = ToolContext { zoom: 2.0, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
     assert!(tool.overlays(&stale).is_empty(), "CONTROL: stale zoom shows neither guides nor marker");
     tool.pointer(&context, &PointerEvent::new(PointerKind::Move, 20.0, 20.0));
-    assert!(tool.pointer(&context, &PointerEvent::new(PointerKind::Down, 20.0, 20.0)).is_empty());
-    assert!(tool.overlays(&context).is_empty(), "CONTROL: a true miss has no cut feedback");
+    assert!(
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Down, 20.0, 20.0)).is_empty(),
+        "CONTROL: a press far from every path cuts nothing"
+    );
+    // Far from the path, the nearest point that could be cut is still highlighted.
+    assert_eq!(review_8655_markers(&tool, &context), [Point::new(100.0, 100.0)], "CONTROL: a far hover highlights the nearest cut point");
     tool.pointer(&context, &PointerEvent::new(PointerKind::Move, at.x, at.y));
     let alt = Mods { alt: true, ..Mods::default() };
     let event = PointerEvent::new(PointerKind::Down, at.x, at.y);
@@ -1404,6 +1412,50 @@ fn review_8655_scissors_feedback_clears_on_miss_alt_stale_and_leave() {
     assert!(valid[0].distance(Point::new(170.0, 200.0)) < 1e-6);
 }
 
+/// Hovering with Scissors highlights the nearest point a click could cut, not the segment
+/// it sits on: on a path it is the point the press cuts; off the path, where a press cuts
+/// nothing, it is still the nearest such point; with Alt held no point is highlighted.
+#[test]
+fn scissors_hover_highlights_the_nearest_point_it_could_cut() {
+    let (d, id) = doc_with_rect();
+    let selected = Selection::default();
+    let paint = paint();
+    let context = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    for at in [Point::new(150.0, 100.6), Point::new(199.4, 150.0)] {
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        let overlays = tool.overlays(&context);
+        assert!(
+            !overlays.iter().any(|o| matches!(o, Overlay::Path { color, .. } if *color == crate::draw2::FEEDBACK)),
+            "the segment the point sits on is not highlighted at {at:?}"
+        );
+        let markers = review_8655_markers(&tool, &context);
+        assert_eq!(markers.len(), 1, "the cut point is highlighted at {at:?}");
+        let actions = tool.pointer(&context, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert!(markers[0].distance(scissors_cut_at(&d, id, &actions)) < 1e-6, "the highlighted point is the point the press cuts");
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+        assert!(review_8655_markers(&tool, &context).is_empty(), "the release clears the highlight");
+    }
+    // At an anchor, the anchor itself is the highlighted point.
+    let corner = Point::new(200.0, 100.0);
+    tool.pointer(&context, &PointerEvent::new(PointerKind::Move, corner.x, corner.y));
+    assert_eq!(review_8655_markers(&tool, &context), [corner]);
+    // Off the path the nearest cut point is still highlighted, though a press there cuts
+    // nothing: just outside pick range above the top side, and far away at the corner.
+    for (at, nearest) in [(Point::new(150.0, 92.0), Point::new(150.0, 100.0)), (Point::new(20.0, 20.0), Point::new(100.0, 100.0))] {
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        let markers = review_8655_markers(&tool, &context);
+        assert_eq!(markers.len(), 1, "the nearest cut point is highlighted from {at:?}");
+        assert!(markers[0].distance(nearest) < 1e-6, "from {at:?}: {markers:?}");
+        assert!(tool.pointer(&context, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty(), "a press at {at:?} cuts nothing");
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+    }
+    // Alt (Add Anchor Point) highlights no point.
+    let alt = PointerEvent::new(PointerKind::Move, 150.0, 100.6).with_mods(Mods { alt: true, ..Mods::default() });
+    tool.pointer(&context, &alt);
+    assert!(review_8655_markers(&tool, &context).is_empty(), "Alt adds an anchor: no cut point is highlighted");
+}
+
 /// The successful point is owned by path.split's consumer, including endpoint rejection and
 /// its canonical anchor threshold. Keep the emitted Down action itself unchanged.
 fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
@@ -1411,6 +1463,7 @@ fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
     let (open_doc, rectangle, selected) = scissors_crossing();
     let open_cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&open_doc, &selected, &paint) };
     let mut tool = AnchorTool::new("scissors");
+    let mut endpoints = Vec::new();
     for (anchor, endpoint) in [(0, Point::new(145.0, 90.0)), (1, Point::new(165.0, 130.0))] {
         tool.pointer(&open_cx, &PointerEvent::new(PointerKind::Move, endpoint.x, endpoint.y));
         let endpoint_markers = review_8655_markers(&tool, &open_cx);
@@ -1422,7 +1475,8 @@ fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
         assert_ne!(owner, rectangle);
         assert!(!open_doc.node(owner).unwrap().path_data().unwrap().subpaths[0].closed);
         assert_eq!(scissors_cut_at(&open_doc, owner, &actions), endpoint);
-        assert!(endpoint_markers.is_empty(), "an open path's end point has no successful-cut marker");
+        // The end itself cannot be cut: the nearest point that can be is highlighted instead.
+        endpoints.push((7 + anchor, endpoint_markers, Point::new(endpoint.x, 100.0)));
         tool.pointer(&open_cx, &PointerEvent::new(PointerKind::Up, endpoint.x, endpoint.y));
     }
     let interior = Point::new(155.0, 110.0);
@@ -1469,7 +1523,8 @@ fn review_8655_endpoint_action_controls() -> Vec<(usize, Vec<Point>, Point)> {
     assert!(projected.distance(Point::new(100.0, 100.0)) < 1e-6);
     assert!(projected.distance(start) > 1e-5, "CONTROL: raw curve evaluation differs from the committed canonical anchor");
     assert!(scissors_labels(&tool, &context).is_empty(), "grid contact adds no Smart Guide label");
-    vec![(5, interior_markers, interior), (6, markers, start)]
+    endpoints.extend([(5, interior_markers, interior), (6, markers, start)]);
+    endpoints
 }
 
 /// The Anchor Point tool does not edit area type frames, so a selected area type frame's corner
@@ -1676,7 +1731,9 @@ fn scissors_fallback_excludes_all_canonical_open_ends() {
                     assert_eq!(args["id"], selected.0);
                     let t = args["t"].as_f64().unwrap();
                     assert!(if end { t >= 1.0 - 1e-6 } else { t <= 1e-6 }, "the press still reports the canonical end: {t}");
-                    assert!(markers.is_empty());
+                    // The end cannot be cut, so the nearest point that can is highlighted:
+                    // the pointer's own projection on the long curve through the snap.
+                    assert!(markers.first().is_some_and(|p| p.distance(Point::new(raw.x, 300.0)) < 1e-6), "{markers:?}");
                 }
             }
         }

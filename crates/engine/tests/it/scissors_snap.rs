@@ -178,7 +178,7 @@ fn review_8655_scissors_session_feedback_is_the_committed_cut_endpoint() {
         let markers: Vec<_> = overlays
             .iter()
             .filter_map(|o| match o {
-                Overlay::Anchor { p, color, filled: false, size } if *color == vectorcraft_tools::draw2::FEEDBACK && *size == 7.0 => Some(*p),
+                Overlay::Anchor { p, color, filled: true, size } if *color == vectorcraft_tools::draw2::FEEDBACK && *size == 7.0 => Some(*p),
                 _ => None,
             })
             .collect();
@@ -203,7 +203,7 @@ fn review_8655_scissors_session_feedback_is_the_committed_cut_endpoint() {
         assert_eq!(path(&session, crossing), other);
         assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1);
         assert!(
-            session.overlays(view).iter().all(|o| !matches!(o, Overlay::Anchor { color, filled:false, size, .. }
+            session.overlays(view).iter().all(|o| !matches!(o, Overlay::Anchor { color, filled:true, size, .. }
             if *color == vectorcraft_tools::draw2::FEEDBACK && *size == 7.0)),
             "CONTROL: Up clears cut feedback"
         );
@@ -221,7 +221,7 @@ fn review_8655_scissors_session_feedback_is_the_committed_cut_endpoint() {
     }
     let endpoint_controls = review_8655_session_endpoint_controls();
     for (pixel_preview, markers, cut) in observed {
-        assert_eq!(markers.len(), 1, "REGRESSION: Pixel Preview{pixel_preview} needs one hollow7px FEEDBACK anchor");
+        assert_eq!(markers.len(), 1, "REGRESSION: Pixel Preview{pixel_preview} needs one solid7px FEEDBACK anchor");
         assert!(markers[0].distance(cut) < 1e-6, "REGRESSION: preview{markers:?} must mark the actual committed endpoint{cut:?}");
     }
     for (markers, cut) in endpoint_controls {
@@ -378,7 +378,10 @@ fn scissors_without_snapping_preserves_an_endpoint_above_a_nearby_path() {
     let redo = session.doc().unwrap().history.redo.len();
 
     session.pointer(&PointerEvent::new(PointerKind::Move, 150.0, 298.0), view).unwrap();
-    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    // The stub's end cannot be cut; the nearest point that can, on the line below, is highlighted.
+    let markers = review_8655_session_markers(&session.overlays(view));
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(Point::new(150.0, 300.0)) < 1e-6, "{markers:?}");
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 298.0), view).unwrap_err();
     assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 298.0), view).unwrap();
@@ -406,7 +409,10 @@ fn scissors_without_snapping_preserves_an_exact_endpoint_across_subpaths() {
     let redo = session.doc().unwrap().history.redo.len();
 
     session.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 300.0), view).unwrap();
-    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    // The end cannot be cut; the nearest point that can, the middle anchor above, is highlighted.
+    let markers = review_8655_session_markers(&session.overlays(view));
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(Point::new(100.0, 302.0)) < 1e-6, "{markers:?}");
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 300.0), view).unwrap_err();
     assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 300.0), view).unwrap();
@@ -536,7 +542,10 @@ fn scissors_preserves_the_endpoint_snap_on_a_lone_open_line() {
 
     let raw = Point::new(100.8, 300.0);
     session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
-    assert!(review_8655_session_markers(&session.overlays(view)).is_empty(), "the snapped endpoint has no cut marker");
+    // The snapped end cannot be cut; the nearest point that can, where the pointer is, is highlighted.
+    let markers = review_8655_session_markers(&session.overlays(view));
+    assert_eq!(markers.len(), 1, "the snapped endpoint is not highlighted: {markers:?}");
+    assert!(markers[0].distance(raw) < 1e-6, "{markers:?}");
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
     assert!(error.to_string().contains("cannot split an open path at its end point"), "preserve the snapped endpoint error: {error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
@@ -564,7 +573,10 @@ fn scissors_without_snapping_does_not_redirect_an_endpoint_to_its_own_subpath() 
 
     // The first segment is within pick reach, but the click is on this subpath's end.
     session.pointer(&PointerEvent::new(PointerKind::Move, 120.0, 302.0), view).unwrap();
-    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    // The end cannot be cut; the nearest point that can, on the first segment, is highlighted.
+    let markers = review_8655_session_markers(&session.overlays(view));
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(Point::new(120.0, 300.0)) < 1e-6, "{markers:?}");
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 302.0), view).unwrap_err();
     assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 302.0), view).unwrap();
@@ -590,7 +602,10 @@ fn scissors_without_snapping_preserves_an_exact_endpoint_on_a_short_segment() {
     let redo = session.doc().unwrap().history.redo.len();
 
     session.pointer(&PointerEvent::new(PointerKind::Move, 100.0, 300.0), view).unwrap();
-    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    // The end cannot be cut; the nearest point that can, the next anchor, is highlighted.
+    let markers = review_8655_session_markers(&session.overlays(view));
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(Point::new(102.0, 300.0)) < 1e-6, "{markers:?}");
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 300.0), view).unwrap_err();
     assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 300.0), view).unwrap();
@@ -690,7 +705,10 @@ fn scissors_without_snapping_excludes_all_subpaths_with_endpoint_hits() {
     let undo = session.doc().unwrap().history.undo.len();
 
     session.pointer(&PointerEvent::new(PointerKind::Move, 120.0, 302.0), view).unwrap();
-    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    // Neither end can be cut; the nearest point that can, on the first segment, is highlighted.
+    let markers = review_8655_session_markers(&session.overlays(view));
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(Point::new(120.0, 300.0)) < 1e-6, "{markers:?}");
     let error = session.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 302.0), view).unwrap_err();
     assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 302.0), view).unwrap();
@@ -718,7 +736,9 @@ fn scissors_without_snapping_preserves_a_click_just_inside_a_lone_endpoint() {
     assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
     session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
 
-    assert!(markers.is_empty(), "the endpoint hit must not offer a cut on its own subpath");
+    // The press still cuts nothing, but the nearest point that could be cut is highlighted.
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert!(markers[0].distance(raw) < 1e-6, "{markers:?}");
     assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
     assert_eq!(session.doc().unwrap().selection, selection);
     assert_eq!(session.doc().unwrap().history.undo.len(), undo);
@@ -750,7 +770,9 @@ fn scissors_preserves_a_snap_to_a_shared_endpoint_of_two_open_lines() {
     session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
 
     assert!(overlays.iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 300.0) && text == "anchor")));
-    assert!(markers.is_empty(), "neither subpath ending at the rejected snap offers a cut");
+    // Neither end is highlighted; the nearest point that could be cut, under the pointer, is.
+    assert_eq!(markers.len(), 1, "{markers:?}");
+    assert!(markers[0].distance(raw) < 1e-6, "{markers:?}");
     assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
     assert_eq!(session.doc().unwrap().selection, selection);
     assert_eq!(session.doc().unwrap().history.undo.len(), undo);
@@ -761,7 +783,7 @@ fn review_8655_session_markers(overlays: &[Overlay]) -> Vec<Point> {
     overlays
         .iter()
         .filter_map(|o| match o {
-            Overlay::Anchor { p, color, filled: false, size } if *color == vectorcraft_tools::draw2::FEEDBACK && *size == 7.0 => Some(*p),
+            Overlay::Anchor { p, color, filled: true, size } if *color == vectorcraft_tools::draw2::FEEDBACK && *size == 7.0 => Some(*p),
             _ => None,
         })
         .collect()
@@ -911,7 +933,9 @@ fn scissors_canonical_endpoint_passes_on_at_the_click_then_the_stored_anchor() {
                 assert_eq!(session.doc().unwrap().history.undo.len(), undo + 1);
             } else {
                 assert!(result.unwrap_err().to_string().contains("cannot split an open path at its end point"));
-                assert!(markers.is_empty());
+                // The rejected end itself is never highlighted; at most the nearest other point is.
+                assert!(markers.len() <= 1, "{end} {crossing}: {markers:?}");
+                assert!(markers.iter().all(|p| p.distance(stored) > 1e-3), "{end} {crossing}: {markers:?}");
                 assert_eq!(json!(session.doc().unwrap().doc.as_ref()), before);
                 assert_eq!(session.doc().unwrap().history.undo.len(), undo);
             }
@@ -965,7 +989,10 @@ fn scissors_canonical_endpoint_excludes_its_own_crossing_subpath() {
             } else {
                 let error = result.expect_err("a canonical endpoint must reject its own crossing");
                 assert!(error.to_string().contains("cannot split an open path at its end point"), "end={end}, other={other}: {error}");
-                assert!(markers.is_empty());
+                // The rejected end itself is never highlighted; at most the nearest other point is.
+                let stored = if end { sp.anchors.last().unwrap().p } else { sp.anchors[0].p };
+                assert!(markers.len() <= 1, "end={end}: {markers:?}");
+                assert!(markers.iter().all(|p| p.distance(stored) > 1e-3), "end={end}: {markers:?}");
                 assert_eq!(json!(session.doc().unwrap().doc.as_ref()), before);
                 assert_eq!(session.doc().unwrap().history.undo.len(), undo);
             }
