@@ -10068,7 +10068,7 @@ category `patterns`, hold pattern swatches drawn in code; adding one also adds i
 (the same pattern the document has is reused, and a name another pattern or swatch has gets a number).
 New art takes no pattern that the document in front lacks. After an `edit.undo` that removes the pattern, or a switch to
 a document without it, the fill or stroke for new art is the last one before it that the document can draw (no paint
-when there was none). VectorCraft looks back over the last 32 paints, and past those to the one before the patterns. `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
+when there was none). VectorCraft looks back over up to 30 patterns, then takes the paint from before them. `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
 chosen, or taken from a selected object, in the meantime.
 `swatch.resetDefaults {replace?}` brings back the missing default swatches.
 
@@ -10622,6 +10622,8 @@ the maximum. `rotateByTone: true` adds rotation from zero for white to `toneRota
 copy the color it reads. Direct copies and symbol copies both replace gradient paints and paint on type paths.
 `scaling: "none"` and `colorizer: "none"` are the defaults. The boundary is
 sampled over white using the document's color profiles. Release keeps the boundary's appearance.
+The layout and the sample follow the plug-in effects the boundary draws: installing or removing a plug-in evaluates
+them again in every open document, with no undo step, and a saved document stays saved. Opening a file does the same.
 A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. A size within one part in a billion of a whole number of steps holds that many steps, so turning a Repeater does not change how many rings, stripes, tiles or spaced copies it counts. `object.repeater.make` rejects a boundary with no filled area, and a supplied
 `boundary: null` is invalid. These are VectorCraft's own rules and defaults.
 `object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns
@@ -19513,7 +19515,8 @@ dialog open.
 
 ## Warichu
 
-`text.setFormat` and `text.setRangeStyle {warichu?, warichuLines?, warichuGap?, warichuScale?, warichuAlign?}` set the
+`text.setFormat` and `text.setRangeStyle {warichu?, warichuLines?, warichuGap?, warichuScale?, warichuAlign?,
+warichuCharsBefore?, warichuCharsAfter?}` set the
 Character panel menu's Warichu and Warichu Settings of the characters (the menu items show with Show East Asian
 Options). Warichu characters are set at `warichuScale` percent of their size (10 to 100, default 50) and stacked on
 `warichuLines` lines (a whole number from 1 to 6, default 2) inside their line: one above the other in horizontal type
@@ -19528,28 +19531,35 @@ marked `warichu` are stacked with their block instead of being set across the co
 characters are set in their bidi order, so right-to-left text reads from the right. The Insert Aki before the block's
 first character and after its last is space before and after the block. The text is split between the lines where
 their lengths come nearest an even share, after a space or a CJK character when there are enough such places, and
-between any two characters otherwise; a block has no more lines than characters. The block is as long as its longest
-line and is not broken across lines: a block longer than its line stays whole and runs past the line's end, as No Break
+between any two characters otherwise; a block has no more lines than characters. The Line Breaking Options
+`warichuCharsBefore` and `warichuCharsAfter` (whole numbers from 1 to 10, default 1) set the fewest characters a line
+of the block holds before a break to its next line and after one (a ligature counts as every character it draws); a
+line between two breaks holds at least the larger of the two, places after a space or a CJK character are kept when
+they can give every line its characters, and a block too short for its `warichuLines` with them is set on the most
+lines it fills. The block is as long as its
+longest line and is not broken across lines: a block longer than its line stays whole and runs past the line's end, as No Break
 text does. `warichuAlign` sets each line along the block: `"left"`, `"center"` or `"right"` (top, center or bottom in
 vertical type), `"justifyLeft"`, `"justifyCenter"` or `"justifyRight"` (every line but the last spread to the block's
 length, the last set left, centered or right) or `"justifyAll"`. `"auto"`, the default, sets the lines as
 `"justifyLeft"` does. These rules, the ranges and the defaults are VectorCraft's own; the public page
-<https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html> describes the Lines, Line Gap, Scale and
-Alignment settings. Type on a path sets warichu characters at their own size along the path. The canvas and every
-export draw the stacked lines; SVG, PDF and the `.ai` writers write type with warichu as outlines, as they do ruby.
+<https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html> describes the Lines, Line Gap, Scale,
+Alignment and Line Breaking Options settings. Type on a path sets warichu characters at their own size along the
+path. The canvas and every export draw the stacked lines; SVG, PDF and the `.ai` writers write type with warichu as outlines, as they do ruby.
 None of the settings turns `warichu` on. All are saved only when they differ from the defaults, and character styles
 carry them (`charStyle.new`, `charStyle.setAttrs` and `charStyle.edit` refuse a value outside the range). A value
-outside its range is refused with `` `warichuLines` must be a whole number from 1 to 6 `` or
+outside its range is refused with `` `warichuLines` must be a whole number from 1 to 6 ``,
+`` `warichuCharsBefore` must be a whole number from 1 to 10 `` or
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
-undo step; a `text.setFormat` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
+undo step; a `text.setFormat` or `text.setRangeStyle` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
 blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
 icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation
 key is `warichuSettings.warichuAlign`, and each button's key adds its id (`warichuSettings.warichuAlign.center`).
 Setting the dialog's `warichuAlign` field to a value that is not one of those ids is refused and leaves the field as it
-was. OK with a field that is not a number returns `Lines must be a number`,
-`Line Gap must be a number` or `Scale must be a number` and keeps the dialog open. The dialog's `preview` field is its
-Preview box, which starts as the `warichuPreview` preference sets it (off by default). With Preview on, the text the
+was. The dialog's Line Breaking Options section holds `warichuCharsBefore` (Characters Before Break) and
+`warichuCharsAfter` (Characters After Break). OK with a field that is not a number returns that field's label
+followed by `must be a number` (`Lines must be a number`, `Line Gap must be a number`) and keeps the dialog open. The
+dialog's `preview` field is its Preview box, which starts as the `warichuPreview` preference sets it (off by default). With Preview on, the text the
 dialog opened on shows the changed values as they are edited, and OK keeps them as one undo step; turning Preview off
 or Cancel puts the text back. The dialog writes its Preview box back to `warichuPreview` when it closes or is opened
 again. When the characters of the story a Type tool range is in change while the dialog is open (typing, or an earlier
@@ -21836,7 +21846,7 @@ what `object.blend.options` set with no blend selected (`object.blend.info` read
 else Smooth Color and Align to Page. Smooth Color counts the steps between each pair of keys on its own, from the
 keys' colors and visible bounds rather than along the spine. The counts below are VectorCraft's own values. The
 colors compared are each key's solid fill and stroke, the fills and strokes of two text objects' runs at the same fraction of their characters, and
-those of two groups' members paired in order. For a single point paired with a path or compound path that is not one, they are the
+those of the members a group pairs with another group's members or with a shape (see below). For a single point paired with a path or compound path that is not one, they are the
 point's own fills and strokes and the ones they replace, so a gradient the point only takes from the other key is not
 compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
@@ -22005,8 +22015,24 @@ both keys are paths or compound paths and either one is a single point (a one-cl
 steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
 rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
 painted ones where both keys paint, so a stroked, unfilled shape blended to a filled point gives stroked steps without the point's fill,
-and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths unless one key is a single point (a step of
+and the other key keeps its start and direction unless a start is picked. Groups pair their members in stacking order. These pairing
+rules are VectorCraft's own. The members that only the larger group has pair with the smaller group's members in
+turn, starting from its first; one whose turn falls on a group or a live object such as a blend,
+an envelope or a repeat, or that meets an empty group, grows out of the other group's center. Only paths, compound paths, text,
+images, symbol instances, placed documents and meshes can be shared, and only paths and compound paths can be shared with an
+opacity mask. A nonclipping group blended to a path, compound path or live shape pairs every
+member with that shape, so each step is a group, and the shape's fills and strokes
+stay on the members. The original shapes of a Shaper group and the hidden source image of an Image Trace object take no part,
+and a group with no other members gives scaled copies of the nearer key against a shape. Steps draw what they make from hidden
+members, as they do from hidden keys. Paired paths and compound
+paths morph; a pair whose kinds cannot interpolate, such as type and a path, gives scaled copies of the nearer member.
+Each pair of keys, and each
+pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
+4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
+nearer key. The count includes the anchors an open contour gains to run out and back against a closed one. The same happens
+when giving the paired contours equal anchor counts would take more than about 50 million segment comparisons besides those of the
+costliest pair. A clipping group pairs only with a clipping group of as many members; against any other key its steps are
+scaled copies of the nearer key. Compound paths stay compound paths unless one key is a single point (a step of
 one subpath is a plain path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the

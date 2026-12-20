@@ -815,6 +815,9 @@ impl VectorcraftApp {
         if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
             self.status(warning);
         }
+        // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
+        // same way. One that installs below is followed in the frame it asks for.
+        self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
