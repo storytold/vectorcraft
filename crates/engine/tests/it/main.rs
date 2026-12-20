@@ -27,6 +27,7 @@ mod eraser_open_fill;
 mod eyedropper_sources;
 mod find_replace_paras;
 mod font_reflow_selection;
+mod gpu_backend;
 mod gradient_mesh;
 mod graph_design_patterns;
 mod group3_reference;

@@ -736,6 +736,67 @@ fn finish_pending_update(nightly: bool) {
     }
 }
 
+/// Present startup recovery and shared-selector notices without changing their order.
+#[cfg(feature = "wgpu")]
+fn graphics_startup_status(app: &mut VectorcraftApp, summary: &str, left_out: &gpu::LeftOut, startup: &gpu::Startup) {
+    let selection = startup.selection_status();
+    // An explicit renderer restart on macOS can still use the GPU.
+    if gpu::software_start() && !cfg!(target_os = "macos") {
+        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
+        app.status(format!(
+            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
+            gpu::NEEDS
+        ));
+    } else if !gpu::skipped().is_empty() {
+        // A processor chosen in Settings can be the one that can't show the window.
+        if selection.saved_preference {
+            app.status(format!(
+                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
+            ));
+        } else {
+            app.status(format!("The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"));
+        }
+    } else if let Some(crash) = &left_out.crash {
+        app.status(match crash {
+            gpu::Crash::Adapter { name, .. } => format!(
+                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
+            ),
+            gpu::Crash::Listing => {
+                let mode = match left_out.listing {
+                    gpu::ListingRecovery::Normal => "",
+                    gpu::ListingRecovery::Dx12 => " with Direct3D 12 alone",
+                    gpu::ListingRecovery::OpenGl => " with OpenGL alone",
+                };
+                format!(
+                    "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary}{mode}. To try the other graphics backends again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
+                )
+            }
+        });
+    }
+    for notice in selection.notices {
+        let message = match notice {
+            craft_gpu_device::Notice::AdapterMissing(key) => Some(
+                vectorcraft_ui_egui::tl!("The saved graphics adapter {adapter} is unavailable; VectorCraft is using its automatic choice.")
+                    .replace("{adapter}", &key.to_string()),
+            ),
+            craft_gpu_device::Notice::NoSoftwareAdapter => {
+                Some(vectorcraft_ui_egui::tl!("No software graphics adapter is available; VectorCraft is using its automatic choice.").to_string())
+            }
+            craft_gpu_device::Notice::SoftwareOnly => {
+                Some(vectorcraft_ui_egui::tl!("Graphics hardware is unavailable; VectorCraft is drawing with a software adapter.").to_string())
+            }
+            _ => None,
+        };
+        if let Some(message) = message {
+            if app.ui.status.is_empty() {
+                app.status(message);
+            } else {
+                app.status(format!("{}\n{message}", app.ui.status));
+            }
+        }
+    }
+}
+
 /// macOS: queues the files an earlier start was asked to open before it started this one on
 /// another renderer. Returns the error when they could not be read, for the window to report.
 #[cfg(all(target_os = "macos", feature = "wgpu"))]
@@ -871,45 +932,45 @@ fn main() -> std::process::ExitCode {
     // An engine preference the window's start reads before the app exists.
     let engine_pref = |key: &str| settings.lock().get().ui.engine_prefs.get(key).cloned();
     #[cfg(feature = "wgpu")]
-    let gpu_pref_value = engine_pref("gpuPreference");
-    #[cfg(feature = "wgpu")]
-    let gpu_pref = gpu_pref_value.as_ref().and_then(serde_json::Value::as_str);
+    let gpu_pref = serde_json::from_value::<vectorcraft_engine::Prefs>(serde_json::json!({"gpuPreference": engine_pref("gpuPreference")}))
+        .unwrap_or_default()
+        .gpu_preference;
     // Preferences › Performance › Low-Latency Drawing; anything but `true` in the file is off.
     #[cfg(feature = "wgpu")]
     let low_latency_drawing = engine_pref("lowLatencyDrawing").and_then(|v| v.as_bool()).unwrap_or(false);
     #[cfg(feature = "wgpu")]
     let power_env = eframe::wgpu::PowerPreference::from_env();
     #[cfg(feature = "wgpu")]
-    let power = gpu::power_preference(gpu_pref, power_env);
+    let power = power_env.unwrap_or_else(|| gpu_pref.power());
     // Automatic draws on the GPU that drives the (primary) display: a GPU without a monitor reset
     // its driver and took every monitor down (pdfcraft#378). Logged first: the first question in
     // every black-window report.
     #[cfg(feature = "wgpu")]
-    let displays = gpu::preferred_displays(gpu_pref, power_env);
+    let displays = gpu::preferred_displays(&gpu_pref, power_env);
     // Under Wayland, the GPU the compositor draws with comes even before those (src/compositor_gpu.rs).
     #[cfg(feature = "wgpu")]
-    let compositor = gpu::preferred_compositor(gpu_pref, power_env);
+    let compositor = gpu::preferred_compositor(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
-    let chosen_gpu = !gpu::automatic(gpu_pref, power_env);
+    let uses_display_context = gpu::uses_display_context(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
-    if !chosen_gpu {
+    if uses_display_context {
         let listed: Vec<String> = displays.iter().map(ToString::to_string).collect();
         log::info!("display GPUs (PCI vendor:device): {}", if listed.is_empty() { "unknown".to_string() } else { listed.join(", ") });
     } else {
-        log::info!("graphics processor chosen by the user ({power:?}): which GPU drives the display isn't considered");
+        log::info!("graphics processor preference is {gpu_pref:?}; power override {power_env:?}");
     }
     #[cfg(feature = "wgpu")]
     let startup = std::sync::Arc::new(gpu::Startup::default());
+    #[cfg(feature = "wgpu")]
+    let graphics_adapters = Arc::new(std::sync::Mutex::new(Vec::new()));
     // A driver that crashes the process while the window starts leaves this start recorded in the
     // log folder; the next start leaves that adapter out (#2243). Runs without preferences, which
     // write no log file, don't record their starts.
     #[cfg(feature = "wgpu")]
     let left_out = match log_dir().filter(|_| prefs_enabled()) {
-        Some(dir) => startup.track(&dir, gpu_pref, gpu::explicit_choice()),
+        Some(dir) => startup.track(&dir, &gpu_pref, gpu::explicit_choice()),
         None => gpu::LeftOut::default(),
     };
-    #[cfg(feature = "wgpu")]
-    let crash = left_out.crash.clone();
     // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › User Interface › Linux
     // Display Server › X11 opens the window through XWayland instead, where file drops work (#1151),
     // and the other choices do so when a pen is attached, where the pen draws (#2028, #4967).
@@ -996,15 +1057,33 @@ fn main() -> std::process::ExitCode {
         log::info!("requested window surface: {}", presentation::describe(&options.wgpu_options.surface, &presentation, low_latency_drawing));
         // Only adapters that can show the window, in the order `gpu` gives (#306, #502).
         if let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
-            create.native_adapter_selector = Some(gpu::selector(power, displays, compositor, left_out.adapters.clone(), startup.clone()));
-            // Nothing draws or dispatches indirectly, so wgpu's check of indirect arguments only
-            // costs a compute shader at start-up, one some drivers can't compile (OCLP-patched
-            // Metal on an Iris Pro, #651). `WGPU_VALIDATION_INDIRECT_CALL=1` turns it back on.
+            let named_adapter = gpu::adapter_name_override();
+            create.instance_descriptor = craft_gpu_device::native_descriptor();
+            // Windows drivers can crash while Vulkan enumerates, before shared selection can
+            // reject an unsafe adapter (#806). Keep ordinary starts on DX12; an explicit saved
+            // Vulkan adapter opts in. Debug environment masks always take precedence.
+            create.instance_descriptor.backends = gpu::instance_backends(
+                create.instance_descriptor.backends,
+                cfg!(windows),
+                &gpu_pref,
+                (power_env, named_adapter.as_deref()),
+                eframe::wgpu::Backends::from_env(),
+                left_out.listing,
+                || gpu::windows_opengl(&left_out),
+            );
+            create.native_adapter_selector = Some(gpu::selector(
+                gpu_pref.clone(),
+                (power_env, named_adapter),
+                displays,
+                compositor,
+                left_out.adapters.clone(),
+                startup.clone(),
+                graphics_adapters.clone(),
+            ));
+            // Nothing draws or dispatches indirectly (#651). Keep the app's existing validation
+            // and Windows recovery policy without duplicating the saved-adapter chooser.
             create.instance_descriptor.flags =
                 (eframe::wgpu::InstanceFlags::from_build_config() - eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL).with_env();
-            let env_set = std::env::var_os("WGPU_BACKEND").is_some();
-            let opengl = cfg!(windows) && !env_set && gpu::windows_opengl(&left_out);
-            create.instance_descriptor.backends = left_out.backends(gpu::backends(create.instance_descriptor.backends, env_set, opengl));
             // DX12 shaders compile with FXC, part of Windows: wgpu's default loads whichever
             // dxcompiler.dll the search path finds, and one without its dxil.dll fails every shader,
             // losing the device before the first frame (#1194). `WGPU_DX12_COMPILER` picks another.
@@ -1059,6 +1138,9 @@ fn main() -> std::process::ExitCode {
             eframe::run_native(vectorcraft_ui_egui::os_window::name(), options, app_creator)
         }
     };
+    // The window creator owns a clone; finish still needs the startup state after it returns.
+    #[cfg(feature = "wgpu")]
+    let window_startup = startup.clone();
     let outcome = vectorcraft_engine::guard::catch_panic(|| {
         run(
             options,
@@ -1117,6 +1199,11 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services);
+                #[cfg(feature = "wgpu")]
+                {
+                    let adapters = graphics_adapters.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+                    app = app.with_graphics_adapters(adapters);
+                }
                 load_prefs(&mut app, &settings);
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
@@ -1180,35 +1267,7 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    // On macOS wgpu draws a fallback start only when `WGPU_BACKEND` or
-                    // `WGPU_ADAPTER_NAME` names the graphics, and then it draws on the GPU (#11042).
-                    if gpu::software_start() && !cfg!(target_os = "macos") {
-                        // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
-                        app.status(format!(
-                            "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
-                            gpu::NEEDS
-                        ));
-                    } else if !gpu::skipped().is_empty() {
-                        // A processor chosen in Settings can be the one that can't show the window.
-                        if chosen_gpu {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary} (Settings › Performance › Graphics Processor › Automatic uses the one that drives your display)"
-                            ));
-                        } else {
-                            app.status(format!(
-                                "The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"
-                            ));
-                        }
-                    } else if let Some(crash) = &crash {
-                        app.status(match crash {
-                            gpu::Crash::Adapter { name, .. } => format!(
-                                "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
-                            ),
-                            gpu::Crash::Listing => format!(
-                                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor or start with WGPU_BACKEND set"
-                            ),
-                        });
-                    }
+                    graphics_startup_status(&mut app, &summary, &left_out, &window_startup);
                     app.graphics_adapter = Some(summary);
                     app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
                 }

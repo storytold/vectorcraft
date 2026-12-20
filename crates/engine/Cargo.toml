@@ -28,6 +28,7 @@ craft-objects = ["dep:craft-objects", "dep:md-5"]
 material-archives = ["dep:craft-zip"]
 
 [dependencies]
+craft-gpu-device = { workspace = true }
 craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
