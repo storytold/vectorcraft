@@ -734,9 +734,13 @@ fn a_cmyk_documents_object_rows_show_printable_colors() {
 }
 
 /// The swatch list a Fill swatch opens in a CMYK document shows out-of-gamut swatches, a gradient's stops included, as
-/// printable colors. Picking one applies the swatch's own color.
+/// printable colors, and repaints when the CMYK profile changes while it is open. Picking one applies the swatch's own
+/// color.
 #[test]
 fn a_cmyk_documents_swatch_list_shows_printable_colors() {
+    if !crate::testing::in_own_process("panels::appearance::tests::a_cmyk_documents_swatch_list_shows_printable_colors") {
+        return;
+    }
     let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
     let mut app = app_with_a_selected_rectangle();
     app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
@@ -747,8 +751,11 @@ fn a_cmyk_documents_swatch_list_shows_printable_colors() {
     panel.click("Fill swatch");
     panel.frame();
     assert!(panel.shows("Vivid Blue") && panel.shows("Vivid Ramp"), "the list is open");
-    assert_shown_printable(&mut panel, blue, 1);
-    assert_shown_printable(&mut panel, green, 1);
+    let shown = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    panel.app().run("edit.colorSettings", json!({"cmyk": vectorcraft_color::cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let again = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert_ne!(again, shown, "the other profile prints the colors differently");
     panel.click("Vivid Blue");
     assert_eq!(node(&panel.app()).appearance.fill_paint().color(), Some(blue), "the pick applies the stored color");
 }

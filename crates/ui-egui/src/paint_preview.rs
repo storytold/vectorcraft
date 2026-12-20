@@ -214,11 +214,8 @@ pub fn rect_face(paint: &Paint) -> FacePaint {
 /// few of its faces maps those alone. `cmyk` is as `printable_paint` takes it, and `colors` is the key of the color
 /// settings in use ([`crate::panels::color_key`]).
 pub(crate) fn printable_rect_face(cmyk: bool, colors: u64, paint: &Paint) -> FacePaint {
-    if !cmyk {
-        return rect_face(paint);
-    }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (colors, serde_json::to_string(paint).unwrap_or_default()).hash(&mut hasher);
+    (cmyk, colors, serde_json::to_string(paint).unwrap_or_default()).hash(&mut hasher);
     let paint = paint.clone();
     FacePaint::new(hasher.finish(), move |cx, rect| paint_rect(cx, rect, &printable_paint(cmyk, &paint)))
 }

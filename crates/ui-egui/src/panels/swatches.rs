@@ -892,7 +892,8 @@ fn thumb(t: &Thumbs, cx: &ContentPainterCx<'_>, rect: Rect, info: ThumbInfo<'_, 
 /// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient,
 /// a pattern (its rendered tile from `pattern`'s document), None's slash or Registration's mark inside, and the corner
 /// of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
-/// mode: the tile then shows out-of-gamut colors as [`printable_paint`] gives them, as the art painted with them does.
+/// mode: the tile then shows out-of-gamut colors, those of Lab spot inks too, as [`printable_paint`] gives them, since
+/// the canvas draws the art painted with them in CMYK.
 /// `kind` is (global, spot).
 pub(super) fn paint_swatch(
     cx: &ContentPainterCx<'_>,
