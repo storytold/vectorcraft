@@ -1573,13 +1573,22 @@ fn pattern_inline_mask_cache_matches_each_proof_mode() {
         ..Default::default()
     };
     let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 100, 80, Affine::IDENTITY, options).pixels;
-    let expected_overprint = draw(&mut Renderer::new(), &overprint);
-    let expected_separate = draw(&mut Renderer::new(), &separate);
+    // Tile caches are thread local and survive creating a new Renderer.
+    // Isolate the reference renders and each switch order on separate threads.
+    let fresh = |options| std::thread::scope(|scope| scope.spawn(|| draw(&mut Renderer::new(), options)).join().unwrap());
+    let expected_overprint = fresh(&overprint);
+    let expected_separate = fresh(&separate);
     assert!(expected_overprint != expected_separate, "the mask coverage differs between proof modes");
-    let mut renderer = Renderer::new();
-    assert_eq!(draw(&mut renderer, &overprint), expected_overprint);
-    assert!(draw(&mut renderer, &separate) == expected_separate, "separation must use its own tile");
-    let mut renderer = Renderer::new();
-    assert_eq!(draw(&mut renderer, &separate), expected_separate);
-    assert!(draw(&mut renderer, &overprint) == expected_overprint, "overprint must use its own tile");
+    for (first, expected_first, second, expected_second) in [
+        (&overprint, &expected_overprint, &separate, &expected_separate),
+        (&separate, &expected_separate, &overprint, &expected_overprint),
+    ] {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut renderer = Renderer::new();
+                assert!(draw(&mut renderer, first) == *expected_first, "fresh mode");
+                assert!(draw(&mut renderer, second) == *expected_second, "switched mode must use its own tile");
+            }).join().unwrap()
+        });
+    }
 }
