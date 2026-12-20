@@ -325,6 +325,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
     /// Original colors prepared for overprinting inside a transparent Bitmap effect.
     pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
+    /// Original resources for opacity masks, also while drawing a Bitmap source.
+    pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,

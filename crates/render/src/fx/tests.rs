@@ -3191,6 +3191,7 @@ fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_
         plates: None,
         unseparated: None,
         bitmap_source: None,
+        mask_source: None,
         unseparated_art: None,
         neutral_editor_marks: false,
         editor_reference: 255,

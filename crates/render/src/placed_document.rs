@@ -917,6 +917,7 @@ impl Renderer {
             plates: child_plates.as_deref().or(f.plates),
             unseparated: unseparated.as_ref(),
             bitmap_source: bitmap_source.as_ref(),
+            mask_source: unseparated.as_ref(),
             unseparated_art: None,
             ..*f
         };
