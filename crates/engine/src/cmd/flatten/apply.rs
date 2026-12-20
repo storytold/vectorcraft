@@ -544,6 +544,7 @@ fn source_repeat(d: &Document, id: NodeId) -> Option<NodeId> {
 fn place_selected_repeat_sources(
     d: &mut Document,
     mut work: Vec<Kept>,
+    ids: &mut Vec<NodeId>,
     o: &FlattenOptions,
     expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
 ) -> Result<Vec<Kept>> {
@@ -567,9 +568,27 @@ fn place_selected_repeat_sources(
                 remaining.push(k);
             }
         }
+        // A selected translucent sibling may already have been replaced by flat art. Its
+        // replacement must follow the copies too, so it remains in the resulting selection.
+        let mut flat_by_repeat = std::collections::BTreeMap::<NodeId, Vec<NodeId>>::new();
+        ids.retain(|id| {
+            if let Some(repeat) = source_repeat(d, *id).filter(|repeat| repeats.contains(repeat)) {
+                flat_by_repeat.entry(repeat).or_default().push(*id);
+                false
+            } else {
+                true
+            }
+        });
         for (repeat, group) in by_repeat {
-            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().flat_map(|k| std::iter::once(k.id).chain(k.opaque.iter().copied())).map(|id| (id, vec![])).collect();
+            let flat = flat_by_repeat.remove(&repeat).unwrap_or_default();
+            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group
+                .iter()
+                .flat_map(|k| std::iter::once(k.id).chain(k.opaque.iter().copied()))
+                .chain(flat.iter().copied())
+                .map(|id| (id, vec![]))
+                .collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
+            ids.extend(flat.iter().flat_map(|id| tracked[id].iter().copied()));
             let opaque: HashSet<_> = group.iter().flat_map(|k| k.opaque.iter()).flat_map(|id| tracked[id].iter().copied()).collect();
             for k in group {
                 for id in &tracked[&k.id] {
@@ -2467,7 +2486,7 @@ pub(super) fn apply(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    for k in place_selected_repeat_sources(d, plan.work, o, &mut expansion)? {
+    for k in place_selected_repeat_sources(d, plan.work, &mut ids, o, &mut expansion)? {
         let k = k.place_outline_repeats(d, o, &mut expansion)?;
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
@@ -3863,6 +3882,48 @@ mod tests {
     #[test]
     fn flatten_several_repeat_source_roots_places_their_common_repeat_once() {
         check_repeat_source_selection(false, true);
+    }
+
+    #[test]
+    fn flatten_selected_repeat_type_and_translucent_sibling_keeps_both_selections() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = || {
+            let (mut s, repeat, selected) = repeat_source_selection(false, false);
+            let mut sibling = None;
+            s.doc().unwrap().doc.node(repeat).unwrap().walk(&mut |node| {
+                if node.path_data().is_some() {
+                    sibling = Some(node.id);
+                }
+            });
+            let sibling = sibling.unwrap();
+            s.edit("Translucent source", |d, _| {
+                d.node_mut(sibling).unwrap().opacity = 0.5;
+                Ok(())
+            }).unwrap();
+            (s, repeat, selected[0], sibling)
+        };
+        let (mut actual, repeat, text, sibling) = fixture();
+        let (mut expected, expected_repeat, _, _) = fixture();
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
+        let mut ids = vec![];
+        expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |node| {
+            if matches!(&node.kind, NodeKind::Text(t) if t.plain_text() == "Hi") || node.path_data().is_some() {
+                ids.push(node.id.0);
+            }
+        });
+        expected.execute("object.flattenTransparency", &json!({"ids": ids, "textToOutlines": true})).unwrap();
+        let result = actual.execute("object.flattenTransparency", &json!({"ids": [text.0, sibling.0], "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        assert!(!matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+        let selected = result["ids"].as_array().unwrap();
+        assert_eq!(selected.len(), 8);
+        assert!(selected.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()));
+        let region = Rect::new(0., 0., 700., 700.);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0);
     }
 
     #[test]
