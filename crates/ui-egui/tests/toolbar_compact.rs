@@ -52,7 +52,6 @@ struct ToolbarGeometry {
     cells: Vec<Rect>,
     row_pitch: Option<f32>,
     column_pitch: Option<f32>,
-    panel_width: f32,
 }
 
 fn pitch(mut centers: Vec<f32>) -> Option<f32> {
@@ -139,14 +138,11 @@ impl ToolbarFrames {
         tools.sort();
         let mut cells: Vec<Rect> = found.into_iter().map(|(_, r)| r).collect();
         cells.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
-        // PLAN: assumed the Tools rail's screen-reader name is "Tools"
-        let panel_width = self.nodes.iter().find(|n| n.label() == Some("Tools")).and_then(access_rect).map_or(0.0, |r| r.width());
         ToolbarGeometry {
             tools,
             row_pitch: pitch(cells.iter().map(|r| r.center().y).collect()),
             column_pitch: pitch(cells.iter().map(|r| r.center().x).collect()),
             cells,
-            panel_width,
         }
     }
 
@@ -156,6 +152,17 @@ impl ToolbarFrames {
         let geometry = self.frame();
         assert!(geometry.cells.len() > 10 && !geometry.tools.is_empty(), "actual Tools widgets were measured: {geometry:?}");
         geometry
+    }
+
+    /// The width of the Tools rail, the one toolbar named "Tools" while no other toolbar or torn-off strip is open. The bar
+    /// that drags the rail has the same name, and the order of the nodes differs between builds.
+    fn rail_width(&self) -> f32 {
+        let named: Vec<_> = self.nodes.iter().filter(|n| n.label() == Some("Tools")).map(|n| (n.role(), access_rect(n))).collect();
+        let rails: Vec<Option<Rect>> = named.iter().filter(|(role, _)| *role == egui::accesskit::Role::Toolbar).map(|(_, rect)| *rect).collect();
+        match rails[..] {
+            [Some(rail)] if rail.is_positive() => rail.width(),
+            _ => panic!("the window shows one toolbar named Tools, with a size; the nodes with that name: {named:?}"),
+        }
     }
 
     fn tool_rect(&self, tool: &str) -> Rect {
@@ -203,15 +210,16 @@ fn compact_tools_advanced_and_edited_layouts_keep_their_tool_sets() {
             } else {
                 app.run("toolbar.removeTool", json!({"tool": "selection"})).unwrap();
             }
-            observations.push(ToolbarFrames::new(app, 1600.0).settled());
+            let mut frames = ToolbarFrames::new(app, 1600.0);
+            observations.push((frames.settled(), frames.rail_width()));
         }
-        let regular = &observations[0];
-        let compact = &observations[1];
+        let (regular, regular_width) = &observations[0];
+        let (compact, compact_width) = &observations[1];
         assert_eq!(regular.tools, compact.tools, "same Advanced/edited tool IDs, advanced={advanced}");
         assert_eq!(regular.cells.len(), compact.cells.len());
         assert!(compact.row_pitch.unwrap() < regular.row_pitch.unwrap());
         assert!(compact.column_pitch.unwrap() < regular.column_pitch.unwrap());
-        assert!(compact.panel_width < regular.panel_width);
+        assert!(compact_width < regular_width, "the compact rail is narrower: {compact_width} against {regular_width}");
         if !advanced {
             assert!(!compact.tools.iter().any(|id| id == "selection"), "the user's main-toolbar edit remains");
         }

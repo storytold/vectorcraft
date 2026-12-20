@@ -305,7 +305,7 @@ fn outline_view_fills_live_color_glyphs_without_filling_inlines() {
         }
     }
     let mut glyph = BezPath::new();
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut glyph);
     }
     glyph.apply_affine(t.xf);
@@ -358,7 +358,7 @@ fn outline_view_leaves_color_glyph_clip_boxes_hollow() {
         }
     }
     let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut clips, &mut layers);
     }
     clips.apply_affine(t.xf);
@@ -393,7 +393,7 @@ fn outline_view_clips_color_glyph_layers_to_their_clip_box() {
         }
     }
     let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut clips, &mut layers);
     }
     clips.apply_affine(t.xf);

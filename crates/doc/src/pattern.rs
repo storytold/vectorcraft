@@ -531,6 +531,7 @@ pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate:
 }
 
 fn zero_ids(n: &mut Node) {
+    n.resolve_blend_matches();
     n.id = NodeId(0);
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
@@ -2023,8 +2024,8 @@ impl RepeatSpec {
         count.repeat_costs.borrow_mut().insert(key, cost);
         cost
     }
-    /// One copy of the repeated art placed by `m` (ids 0).
-    fn copy(&self, instance: RepeatInstance) -> Node {
+    /// One placed copy of the repeated art.
+    fn copy(&self, instance: RepeatInstance, keep_source_ids: bool) -> Node {
         #[cfg(test)]
         tests::COPIES_MADE.with(|n| n.set(n.get() + 1));
         let paint = instance.color.map(|rgb| {
@@ -2041,7 +2042,9 @@ impl RepeatSpec {
                 if let Some(paint) = &paint {
                     color_repeat_copy(&mut n, paint);
                 }
-                zero_ids(&mut n);
+                if !keep_source_ids {
+                    zero_ids(&mut n);
+                }
                 Arc::new(n)
             })
             .collect();
@@ -2051,12 +2054,12 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        self.expand_with(doc, |_| true).unwrap_or_default()
+        self.expand_with(doc, false, |_| true).unwrap_or_default()
     }
 
     /// The same expansion, reserving the cost of its output before cloning any source art.
-    pub(crate) fn expand_bounded(&self, doc: Option<&Document>, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
-        self.expand_with(doc, |instances| {
+    pub(crate) fn expand_bounded(&self, doc: Option<&Document>, keep_source_ids: bool, reserve: impl FnOnce(usize) -> bool) -> Option<Vec<Node>> {
+        self.expand_with(doc, keep_source_ids, |instances| {
             if instances.is_empty() {
                 return true;
             }
@@ -2083,12 +2086,12 @@ impl RepeatSpec {
         })
     }
 
-    fn expand_with(&self, doc: Option<&Document>, fits: impl FnOnce(&[RepeatInstance]) -> bool) -> Option<Vec<Node>> {
+    fn expand_with(&self, doc: Option<&Document>, keep_source_ids: bool, fits: impl FnOnce(&[RepeatInstance]) -> bool) -> Option<Vec<Node>> {
         let instances = self.placed_instances(doc);
         if !fits(&instances) {
             return None;
         }
-        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance)).collect();
+        let copies: Vec<Node> = instances.into_iter().map(|instance| self.copy(instance, keep_source_ids)).collect();
         let mut art = match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let outline = if g.distorted { None } else { g.boundary_distortion.as_ref().and_then(|d| d.outline.clone()) };
@@ -2107,7 +2110,9 @@ impl RepeatSpec {
                 if let Some((path, rule)) = clip_path {
                     clip.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
                 }
-                zero_ids(&mut clip);
+                if !keep_source_ids {
+                    zero_ids(&mut clip);
+                }
                 clip.appearance = crate::Appearance::basic(Paint::None, Paint::None, 0.0).into();
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                     *clipping = true;
@@ -2253,7 +2258,7 @@ impl RepeatSpec {
                     .iter()
                     .fold(0_u64, |work, node| work.saturating_add(crate::symbols::copy_measurement_cost(node, symbols.measures_exact_geometry())));
                 symbols.charge_repeat_measurement(work)?;
-                let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color, ..*instance });
+                let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color, ..*instance }, false);
                 placed.bounds_in_frame(symbols, to_frame, visual)
             });
             if symbols.geometric_work_limit_hit() {
@@ -2301,6 +2306,51 @@ impl RepeatSpec {
             return (!transforms.is_empty()).then(|| self.clipping_bounds(g)).flatten();
         }
         transforms.iter().map(|m| m.transform_rect_bbox(source)).reduce(|a, b| a.union(b))
+    }
+
+    /// Reach of the actual placements without clipping the copies to the boundary.
+    /// Measure each source and linear transform once, then move its box to each cell.
+    pub(crate) fn unclipped_copy_reach(
+        &self,
+        symbols: &SymbolBoxes<'_>,
+        mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
+    ) -> Option<Rect> {
+        let layout = symbols.document().symbol_boxes();
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(&layout));
+        let mut measured = HashMap::new();
+        let mut bounds = None;
+        let mut placed_any = false;
+        let mut add = |m: Affine, source: Option<usize>| {
+            placed_any = true;
+            let [a, b, c, d, x, y] = m.as_coeffs();
+            let linear = [a, b, c, d];
+            let box_at_origin = measured
+                .entry((source, linear.map(f64::to_bits)))
+                .or_insert_with(|| reach(self.instance_art(source), Affine::new([a, b, c, d, 0.0, 0.0])));
+            bounds = craft_geom::union_opt(bounds, box_at_origin.map(|b| b + craft_geom::Vec2::new(x, y)));
+        };
+        if self.individual_grid().is_some() || self.template_layout() {
+            let (source, interrupted) = self.budget_source_bounds(count.geometry());
+            let kept = self.kept(&count, count.nodes(self.repeated()));
+            let placements = self.placed_in(source, interrupted, count.geometry(), kept)?;
+            let choices = self.source_choices(placements.grid_source, count.geometry(), Some(&layout));
+            for instance in &placements.kept {
+                let (m, source) = choices.as_ref().map_or((instance.transform, instance.source), |choices| choices.place(instance));
+                add(m, source);
+            }
+        } else {
+            for m in self.transforms_in(&count) {
+                add(m, None);
+            }
+        }
+        // The boundary itself is part of the expanded clipped group's outline.
+        if placed_any
+            && let RepeatKind::Repeater(grid) = &self.kind
+            && grid.clipped
+        {
+            bounds = craft_geom::union_opt(bounds, self.clipping_bounds(grid));
+        }
+        bounds
     }
 
     /// The bounds of unclipped `copies`, each a placement and the box of the art it places, for an
@@ -2425,7 +2475,7 @@ impl RepeatSpec {
                         self.repeated().iter().fold(0_u64, |work, node| work.saturating_add(crate::symbols::copy_measurement_cost(node, exact)))
                     });
                     symbols.charge_repeat_measurement(work)?;
-                    let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color: None, ..*instance });
+                    let placed = self.copy(RepeatInstance { transform: Affine::new([a, b, c, d, 0.0, 0.0]), color: None, ..*instance }, false);
                     placed.bounds_in_frame(symbols, to_frame, visual)
                 }
             });
@@ -4260,6 +4310,41 @@ mod tests {
     }
 
     #[test]
+    fn unclipped_reach_uses_the_actual_repeater_sources_and_placements() {
+        let doc = Document::new(200.0, 200.0);
+        let first = sq(0.0, 0.0, 10.0);
+        let second = sq(30.0, 20.0, 20.0);
+        let boundary = sq(0.0, 0.0, 100.0);
+        let mut repeat = RepeatSpec::repeater(vec![first, second], boundary);
+        for clipped in [false, true] {
+            for selection in [SourceSelection::Together, SourceSelection::Cycle] {
+                let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+                grid.clipped = clipped;
+                grid.source_selection = selection;
+                let symbols = doc.symbol_boxes();
+                let reach = repeat
+                    .unclipped_copy_reach(&symbols, |nodes, transform| {
+                        nodes
+                            .iter()
+                            .filter_map(|n| n.geometric_bounds_with(&symbols).map(|b| transform.transform_rect_bbox(b)))
+                            .reduce(|a, b| a.union(b))
+                    })
+                    .unwrap();
+                let expanded = repeat.expand(Some(&doc));
+                assert!(!expanded.is_empty());
+                let drawn = if clipped {
+                    expanded[0].children().unwrap().iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+                } else {
+                    expanded.iter().filter_map(|n| n.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b))
+                }
+                .unwrap();
+                assert!(reach.inflate(1e-6, 1e-6).contains_rect(drawn));
+                assert!(drawn.inflate(1e-6, 1e-6).contains_rect(reach));
+            }
+        }
+    }
+
+    #[test]
     fn template_accepts_tiny_sources() {
         use crate::repeater_template::{RepeaterTemplate, TemplateArea};
         let mut source = sq(0.0, 0.0, 1e-10);
@@ -4602,7 +4687,7 @@ mod tests {
             let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
             grid.source_selection = selection;
             let reserved = Cell::new(0);
-            let bounded = r.expand_bounded(None, |n| {
+            let bounded = r.expand_bounded(None, false, |n| {
                 reserved.set(n);
                 true
             });
@@ -4633,7 +4718,7 @@ mod tests {
         assert_eq!(children[0].appearance.fill_paint(), Paint::None);
         assert_eq!(children[0].appearance.stroke_paint(), Paint::None, "no member paint or effect reaches the clip");
         let reserved = Cell::new(0);
-        let bounded = r.expand_bounded(None, |n| {
+        let bounded = r.expand_bounded(None, false, |n| {
             reserved.set(n);
             true
         });

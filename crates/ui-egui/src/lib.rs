@@ -23,6 +23,14 @@ macro_rules! tl {
     };
 }
 
+/// A UI string literal kept in English here, for code that translates it where it is drawn, as
+/// [`i18n::note`] does. The untranslated report lists it with the `tl!` literals.
+macro_rules! tl_later {
+    ($s:literal) => {
+        $s
+    };
+}
+
 pub mod addons;
 /// Agents in the open window, through “Let AI agents use this window” or, with the `AI-MCP` flag,
 /// the ArtCraft Launcher's switch (desktop).
@@ -188,7 +196,8 @@ pub struct VectorcraftApp {
     run_count: u64,
     /// The control channel's requests and their replies, while the host opened one.
     pub(crate) channel: Option<ControlChannel>,
-    /// A `ui.pointer` or `ui.tool.select` held until the synthetic input sent before it reached the tool.
+    /// A control request held for a later frame, such as a `ui.pointer` or `ui.tool.select` held until the synthetic
+    /// input sent before it reached the tool ([`VectorcraftApp::run_control`]).
     deferred_control: Option<ControlRequest>,
     /// The dialog that the request [`control::handle`] answered last set with `action: "confirm"`, when that confirm
     /// filed the dialog's held OK: its reply shows it as `dialog` ([`control::HeldConfirm`]).
@@ -432,14 +441,14 @@ impl VectorcraftApp {
     /// modal dialog opened since: a command or a canvas gesture waits while one does. This includes
     /// job progress, which is a modal layer.
     pub(crate) fn any_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal, true)
+        self.dialog_open(OpenFilter::Modal, true, false)
     }
 
     /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
     /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
     /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
-        self.dialog_open(OpenFilter::Asks, false)
+        self.dialog_open(OpenFilter::Asks, false, false)
     }
 
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
@@ -452,20 +461,25 @@ impl VectorcraftApp {
     /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
     /// it is true.
     pub(crate) fn dialog_has_keys(&self) -> bool {
-        self.dialog_open(OpenFilter::Modal, false)
+        self.dialog_open(OpenFilter::Modal, false, false)
+    }
+
+    /// A delivered menu-bar command may run before the menu's popup leaves the last-pass overlay stack.
+    /// Actual modal layers, pending app modals and other popups still have the keys.
+    pub(crate) fn dialog_has_keys_for_menu_pick(&self) -> bool {
+        self.dialog_open(OpenFilter::Modal, false, true)
     }
 
     /// Whether a layer matching the filter, a popup or a pending app modal is open. Without `flyouts`, a popup that a
-    /// panel body shows in (an icon column's flyout) is left out.
-    fn dialog_open(&self, filter: OpenFilter, flyouts: bool) -> bool {
-        // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
-        let popup = |ctx: &egui::Context| {
-            overlay::top(ctx)
-                .and_then(|id| overlay::entry(ctx, id))
-                .is_some_and(|e| e.rank == overlay::Rank::Popup && (flyouts || !panel_docking::panel_layer(self, e.id)))
-        };
-        self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
-            || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
+    /// panel body shows in (an icon column's flyout) is left out. `menu_pick` leaves out the menu bar's own popup family.
+    fn dialog_open(&self, filter: OpenFilter, flyouts: bool, menu_pick: bool) -> bool {
+        let left_out: &[egui::Id] = if flyouts { &[] } else { panel_docking::panel_layers(self) };
+        self.ui_ctx.as_ref().is_some_and(|ctx| layer_open_for(ctx, filter, left_out, menu_pick)) || self.modal_pending()
+    }
+
+    /// Whether the dialog host has a modal dialog open, drawn yet or not.
+    pub(crate) fn modal_pending(&self) -> bool {
+        self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }
 
     /// The background job service: the one the window's host installed, the app's own host (the one
@@ -484,4 +498,21 @@ impl VectorcraftApp {
     pub(crate) fn files_host(&self) -> Arc<Host> {
         self.ui_ctx.as_ref().and_then(Host::try_of_ctx).unwrap_or_else(|| self.host.clone())
     }
+}
+
+/// Whether the last pass showed a layer matching the filter, or a popup that is not one of `left_out` on top.
+pub(crate) fn layer_open(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id]) -> bool {
+    layer_open_for(ctx, filter, left_out, false)
+}
+
+fn layer_open_for(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id], menu_pick: bool) -> bool {
+    // A delivered menu command leaves out the entire menu family, but other popups still own keys.
+    if menu_pick {
+        return overlay::any_open(ctx, filter)
+            || overlay::open_popups(ctx).iter().any(|(id, _, _)| !left_out.contains(id) && !craft::ui::menu::bar::owns_popup(ctx, *id));
+    }
+    // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
+    let popup =
+        || overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup && !left_out.contains(&e.id));
+    overlay::any_open(ctx, filter) || popup()
 }
