@@ -1940,7 +1940,7 @@ fn the_task_bar_paint_palette_opens_at_its_chip_when_enabled() {
         rig.click("Fill");
         assert!(rig.app().session.fill_active);
         assert!(rig.app().ui.paint_popover.is_some());
-        rig.click("Red");
+        rig.click("Red, #ed1c24");
         let (fill, stroke) = crate::panels::current_paints(&rig.app());
         assert_eq!(fill.color().unwrap().to_hex(), "#ed1c24", "the palette recolors the Fill");
         assert_eq!(stroke.color().unwrap().to_hex(), "#2244cc", "the other proxy is unchanged");
@@ -1979,7 +1979,7 @@ fn the_task_bar_paint_palette_recolors_only_the_edited_characters() {
     app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
     on_canvas(&mut app, |rig| {
         rig.click("Fill");
-        rig.click("Red");
+        rig.click("Red, #ed1c24");
     });
     assert_eq!(crate::panels::character::text_editing(&app), Some((NodeId(t), 2, 5)));
     let NodeKind::Text(after) = kind(&app, t) else { panic!("text expected") };
