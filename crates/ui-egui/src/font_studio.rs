@@ -391,18 +391,18 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
                 }
             }
         }
-        if let Some((ch, metric)) = remove {
-            if let Some(links) = studio.features.glyph_metric_links.get_mut(&ch) {
-                match metric {
-                    Metric::Advance => links.advance = None,
-                    Metric::Left => links.left = None,
-                    Metric::Right => links.right = None,
-                }
-                if links.advance.is_none() && links.left.is_none() && links.right.is_none() {
-                    studio.features.glyph_metric_links.remove(&ch);
-                }
-                changed = true;
+        if let Some((ch, metric)) = remove
+            && let Some(links) = studio.features.glyph_metric_links.get_mut(&ch)
+        {
+            match metric {
+                Metric::Advance => links.advance = None,
+                Metric::Left => links.left = None,
+                Metric::Right => links.right = None,
             }
+            if links.advance.is_none() && links.left.is_none() && links.right.is_none() {
+                studio.features.glyph_metric_links.remove(&ch);
+            }
+            changed = true;
         }
     });
     changed
