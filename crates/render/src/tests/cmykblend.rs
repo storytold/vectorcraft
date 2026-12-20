@@ -1561,23 +1561,25 @@ fn pattern_inline_mask_cache_matches_each_proof_mode() {
     pattern.tile = area;
     document.patterns.push(pattern);
     let mut owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Masked type"), Paint::None, 0.0));
-    owner.appearance.effects.push(transparent_bitmap());
+    let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut owner.appearance.items[0] else { panic!("pattern fill") };
+    fill.effects.push(transparent_bitmap());
     add(&mut document, owner);
     let overprint = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
     let separate = RenderOptions {
         background: None,
         artboards: false,
+        overprint_preview: true,
         proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
         ..Default::default()
     };
     let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 100, 80, Affine::IDENTITY, options).pixels;
     let expected_overprint = draw(&mut Renderer::new(), &overprint);
     let expected_separate = draw(&mut Renderer::new(), &separate);
-    assert_ne!(expected_overprint, expected_separate, "the mask coverage differs between proof modes");
+    assert!(expected_overprint != expected_separate, "the mask coverage differs between proof modes");
     let mut renderer = Renderer::new();
     assert_eq!(draw(&mut renderer, &overprint), expected_overprint);
-    assert_eq!(draw(&mut renderer, &separate), expected_separate, "separation must use its own tile");
+    assert!(draw(&mut renderer, &separate) == expected_separate, "separation must use its own tile");
     let mut renderer = Renderer::new();
     assert_eq!(draw(&mut renderer, &separate), expected_separate);
-    assert_eq!(draw(&mut renderer, &overprint), expected_overprint, "overprint must use its own tile");
+    assert!(draw(&mut renderer, &overprint) == expected_overprint, "overprint must use its own tile");
 }
