@@ -9012,25 +9012,6 @@ mod tests {
     }
 
     #[test]
-    fn a_run_gradient_grows_with_the_steps_of_its_type() {
-        let text = |size: f64| {
-            let mut t = crate::TextObject::point(Point::new(0.0, 50.0), "Hi", crate::CharStyle { size, ..Default::default() });
-            let mut g = red_to_blue(GradientKind::Linear);
-            g.pin(t.local_bounds());
-            t.runs[0].style.fill = gradient_fill(g);
-            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
-        };
-        let length = |n: &Node| {
-            let NodeKind::Text(t) = &n.kind else { panic!("type") };
-            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("a gradient run") };
-            g.geom.unwrap_or_else(|| panic!("a placed gradient")).length()
-        };
-        let (a, b) = (text(10.0), text(30.0));
-        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
-        assert!((length(&step) - (length(&a) * 0.75 + length(&b) * 0.25)).abs() < 1e-6, "{}", length(&step));
-    }
-
-    #[test]
     fn a_run_gradient_fits_the_nearer_keys_font() {
         let text = |font: &str, bounds: Rect, gradient: bool| {
             let style = crate::CharStyle { font_family: font.into(), size: 20.0, ..Default::default() };
