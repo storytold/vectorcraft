@@ -657,6 +657,8 @@ These rules are VectorCraft's own:
 
 ## Material library
 
+Scroll the 3D and Materials panel to reach the library controls when its dock is short or narrow.
+
 The Materials page contains built-in scalar presets and the active drawing's reusable materials. Import a named
 texture set from a ZIP or folder, a single image, a supported MaterialX surface or a glTF/GLB material. File Open
 also accepts the material formats into an active drawing. It selects the imported material in the panel. ZIP

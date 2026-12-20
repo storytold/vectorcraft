@@ -9377,6 +9377,8 @@ Classic effects have their own surface settings. See [three-d.md](three-d.md#mat
 
 ## Material library
 
+The 3D and Materials dock scrolls vertically to keep the library controls reachable in a short or narrow panel.
+
 - `material.list {}` and `material.get {name,builtIn?}` read the document's materials and built-in scalar presets.
 - `material.import {path | dataBase64+name,materialName?}` imports a texture-set ZIP/folder, image, MaterialX,
   glTF or GLB. The external references of MaterialX or glTF must resolve within the source file's folder and

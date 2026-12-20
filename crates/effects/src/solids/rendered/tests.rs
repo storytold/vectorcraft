@@ -1158,7 +1158,9 @@ fn check_counts_raster_work_only_for_drawn_triangles() {
         "drawing both solids takes more raster work than the solid's own image"
     );
     assert!(
-        render_layer(&two, &lighting, Layer::Solid(0), settings, 72.0, false, &limits(one), &Textures::default()).is_ok(),
+        measure(&two, &lighting, settings, 72.0, false, &limits(one))
+            .and_then(|measured| render_layer(&two, &lighting, Layer::Solid(0), settings, measured, &limits(one), &Textures::default()))
+            .is_ok(),
         "the image draws within the limit check accepts"
     );
 }
