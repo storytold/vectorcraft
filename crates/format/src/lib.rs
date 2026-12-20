@@ -731,6 +731,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     }
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
+    #[cfg(test)]
+    tests::TAG_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
     doc.tidy_tags();
     // Untrusted: the raster effects resolution, within 1 to 2400 ppi (72 when it isn't finite).
     doc.raster_effects_ppi = Some(doc.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0);
@@ -1155,6 +1157,7 @@ mod tests {
 
     thread_local! {
         pub(super) static TYPE_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static TAG_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -1178,6 +1181,104 @@ mod tests {
         assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 0, "plain path art needs no type normalization traversal");
     }
 
+    #[test]
+    fn native_load_without_tags_avoids_tag_repair_walk() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        for with_type in [false, true] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let mut path = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+            path.edit_attrs(|a| a.note = "An attribute without tags".into());
+            let group = doc.alloc_id();
+            doc.insert(Some(layer), 0, Node::group(group, vec![Arc::new(path)])).unwrap();
+            if with_type {
+                let text_id = doc.alloc_id();
+                let text = TextObject::point(craft_geom::Point::new(50.0, 50.0), "Type", CharStyle::default());
+                doc.insert(Some(layer), 1, Node::new(text_id, NodeKind::Text(Box::new(text)))).unwrap();
+            }
+            doc.raise_next_id(1000);
+            TAG_VALIDATION_PASSES.with(|n| n.set(0));
+            let loaded = load(&save_file(&doc)).unwrap();
+            assert_eq!(loaded.node_count(), doc.node_count());
+            assert_eq!(loaded.node(id).unwrap().extras().attrs.as_ref().unwrap().note, "An attribute without tags");
+            assert_eq!(loaded.peek_next_id(), 1000);
+            assert_eq!(TAG_VALIDATION_PASSES.with(std::cell::Cell::get), 0, "no tags, with type: {with_type}");
+        }
+    }
+
+    #[test]
+    fn native_load_repairs_tag_limits_and_ids_in_all_stored_art_locations() {
+        use vectorcraft_doc::{GraphDesign, MAX_TAG_TEXT, MAX_TAGS, ObjectTag, OpacityMask, PatternDef, PatternEdit, Symbol};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Location {
+            Layer,
+            Mask,
+            Symbol,
+            GraphDesign,
+            Pattern,
+            PatternOriginal,
+        }
+        for location in [Location::Layer, Location::Mask, Location::Symbol, Location::GraphDesign, Location::Pattern, Location::PatternOriginal] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let mut object = Node::path(id, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+            object.edit_attrs(|attrs| {
+                attrs.note = "Still here".into();
+                attrs.tags = vec![
+                    ObjectTag { id: 700, name: "kept".into(), value: "keep".into() },
+                    ObjectTag { id: 700, name: "duplicate".into(), value: "second".into() },
+                    ObjectTag { id: 0, name: "missing".into(), value: "third".into() },
+                    ObjectTag { id: 701, name: "x".repeat(MAX_TAG_TEXT + 1), value: "oversized name".into() },
+                    ObjectTag { id: 702, name: "oversized value".into(), value: "y".repeat(MAX_TAG_TEXT + 1) },
+                ];
+                attrs.tags.extend((0..MAX_TAGS).map(|i| ObjectTag { id: 1000 + i as u64, name: format!("tag {i}"), value: "valid".into() }));
+            });
+            match location {
+                Location::Layer => {
+                    doc.insert(Some(layer), 0, object).unwrap();
+                }
+                Location::Mask => {
+                    let owner = doc.alloc_id();
+                    let rect = Node::path(owner, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                    doc.insert(Some(layer), 0, rect.with_mask(Some(Box::new(OpacityMask::new(object, true))))).unwrap();
+                }
+                Location::Symbol => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(object), dynamic: false }),
+                Location::GraphDesign => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(object) }),
+                Location::Pattern => doc.patterns.push(PatternDef::new("P", vec![Arc::new(object)])),
+                Location::PatternOriginal => {
+                    doc.pattern_edit = Some(PatternEdit { pattern: "P".into(), layer, original: Some(PatternDef::new("P", vec![Arc::new(object)])) });
+                }
+            }
+            TAG_VALIDATION_PASSES.with(|n| n.set(0));
+            let loaded = load(&save_file(&doc)).unwrap();
+            assert_eq!(TAG_VALIDATION_PASSES.with(std::cell::Cell::get), 1, "{location:?}");
+            let mut found = 0;
+            for root in loaded.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                    if let Some(attrs) = node.extras().attrs.as_ref().filter(|a| !a.tags.is_empty()) {
+                        found += 1;
+                        assert_eq!(attrs.note, "Still here", "{location:?}");
+                        let tags = &attrs.tags;
+                        assert_eq!(tags.len(), MAX_TAGS, "{location:?}");
+                        assert_eq!((tags[0].id, tags[0].name.as_str(), tags[0].value.as_str()), (700, "kept", "keep"), "{location:?}");
+                        assert_eq!((tags[1].id, tags[1].name.as_str()), (1061, "duplicate"), "{location:?}");
+                        assert_eq!((tags[2].id, tags[2].name.as_str()), (1062, "missing"), "{location:?}");
+                        for (i, tag) in tags[3..].iter().enumerate() {
+                            assert_eq!(tag.id, 1000 + i as u64, "{location:?}");
+                            assert_eq!(tag.name, format!("tag {i}"), "{location:?}");
+                            assert_eq!(tag.value, "valid", "{location:?}");
+                        }
+                    }
+                });
+            }
+            assert_eq!(found, 1, "{location:?}");
+            assert_eq!(loaded.peek_next_id(), 1063, "{location:?}");
+        }
+    }
     fn load_with_type_checks(doc: &Document) -> Document {
         TYPE_VALIDATION_PASSES.with(|n| n.set(0));
         let loaded = load(&save_file(doc)).unwrap();
