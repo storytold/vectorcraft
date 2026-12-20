@@ -105,6 +105,10 @@ pub enum CustomShape {
         radii_relative: bool,
         #[serde(default)]
         spoke_ratio: Option<f64>,
+        /// A polygon's ratio from when it was a star, which it takes again when it is made a star
+        /// without a new ratio. `None` on a star.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        star_ratio: Option<f64>,
         #[serde(default)]
         rounded: f64,
         #[serde(default)]
@@ -136,21 +140,32 @@ pub enum CustomShape {
 }
 
 impl CustomShape {
-    /// Regenerate the path for this customizable shape.
+    /// Regenerate the path for this customizable shape in the document. Rectangle corners follow
+    /// the live rectangle's rounding, with arc cuts made in the rectangle's own space.
     pub fn to_path(&self) -> PathData {
         match self {
             CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, pie, arc_mode } => {
-                let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
-                let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
-                let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
-                let rect_path = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds);
+                let live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+                if *arc_mode == EllipseMode::Whole {
+                    return live.to_path();
+                }
+                // A sheared rectangle's corners are cut in the document; the arc is still cut in
+                // the rectangle's own space, so the pie angles keep their meaning.
+                let rect_path = if live.sheared_rectangle_outline().is_some() {
+                    live.to_path().transformed(xf.inverse())
+                } else {
+                    let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+                    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
+                    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
+                    shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds)
+                };
                 let cut = shapes::apply_shape_arc(rect_path, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode);
                 cut.transformed(*xf)
             }
             CustomShape::Ellipse { w, h, pie, arc_mode, xf } => {
                 shapes::ellipse_arc(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, *arc_mode).transformed(*xf)
             }
-            CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode } => {
+            CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode, .. } => {
                 let raw = match spoke_ratio {
                     Some(ratio) => {
                         // Any ratio a live star takes (0 to 1) draws as it is.
@@ -226,7 +241,9 @@ impl CustomShape {
             CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
             _ => false,
         };
-        self.to_live_shape().is_none() || angles
+        // A polygon's `LiveShape` keeps no star ratio either.
+        let star_ratio = matches!(self, CustomShape::Polygon { star_ratio: Some(_), .. });
+        self.to_live_shape().is_none() || angles || star_ratio
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -251,7 +268,7 @@ impl CustomShape {
     }
 
     /// Read a [`CustomShape`] from `n`: either from its `vc-shape-tools` attribute entry (synced with
-    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path.
+    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path when it has neither.
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = n
@@ -262,6 +279,9 @@ impl CustomShape {
             .filter(|(_, text)| text.len() <= MAX_STORED)
             .and_then(|(_, text)| serde_json::from_str::<CustomShape>(text).ok());
         match (stored, live.as_deref()) {
+            // A stored shape that has a live shape was written with it, so without one the path
+            // was expanded or edited and is not a shape any more, even when it still looks like a star.
+            (Some(s), None) if s.to_live_shape().is_some() => None,
             (Some(s), None) => Some(s),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
             (None, None) => Self::detect_star_from_path(path),
@@ -320,13 +340,26 @@ impl CustomShape {
                 Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf })
             }
             LiveShape::Polygon { radius, sides, xf, radii, kinds, radii_relative } => {
-                let (spoke_ratio, rounded, randomized, pie, arc_mode) = match stored {
-                    Some(CustomShape::Polygon { spoke_ratio, rounded, randomized, pie, arc_mode, .. }) => {
-                        (spoke_ratio, rounded, randomized, pie, arc_mode)
+                let (spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode) = match stored {
+                    Some(CustomShape::Polygon { spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode, .. }) => {
+                        (spoke_ratio, star_ratio.filter(|_| spoke_ratio.is_none()), rounded, randomized, pie, arc_mode)
                     }
-                    _ => (None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
+                    _ => (None, None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
                 };
-                Some(CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode })
+                Some(CustomShape::Polygon {
+                    radius,
+                    sides,
+                    xf,
+                    radii,
+                    kinds,
+                    radii_relative,
+                    spoke_ratio,
+                    star_ratio,
+                    rounded,
+                    randomized,
+                    pie,
+                    arc_mode,
+                })
             }
             LiveShape::Star { r1, r2, points, xf, radii, kinds, radii_relative } => {
                 let (rounded, randomized, pie, arc_mode) = match stored {
@@ -342,13 +375,15 @@ impl CustomShape {
                     kinds,
                     radii_relative,
                     spoke_ratio,
+                    star_ratio: None,
                     rounded,
                     randomized,
                     pie,
                     arc_mode,
                 })
             }
-            LiveShape::Line { .. } | LiveShape::Path { .. } => stored,
+            // A stored shape that has its own live shape was replaced by this one.
+            LiveShape::Line { .. } | LiveShape::Path { .. } => stored.filter(|s| s.to_live_shape().is_none()),
         }
     }
 
@@ -391,6 +426,7 @@ impl CustomShape {
             kinds: vec![],
             radii_relative: false,
             spoke_ratio: Some(ratio),
+            star_ratio: None,
             rounded: 0.0,
             randomized: 0.0,
             pie: (0.0, 360.0),
@@ -818,6 +854,58 @@ impl Tool for Box3dTool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn customizing_a_sheared_live_rectangle_keeps_its_document_corners() {
+        let live = LiveShape::Rectangle {
+            w: 100.0,
+            h: 80.0,
+            radii: [10.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::new([2.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+        };
+        let custom = CustomShape::from_live_shape(&live, None).unwrap();
+        assert_eq!(custom.to_path(), live.to_path());
+    }
+
+    #[test]
+    fn slicing_a_sheared_rounded_rectangle_keeps_circular_corners() {
+        use craft_geom::ParamCurve;
+
+        let rectangle = CustomShape::Rectangle {
+            w: 100.0,
+            h: 80.0,
+            radii: [10.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+            xf: Affine::new([2.0, 0.0, 1.0, 1.0, 0.0, 0.0]),
+            pie: (0.0, 180.0),
+            arc_mode: EllipseMode::Slice,
+        };
+        let path = rectangle.to_path();
+        let mut arcs = 0;
+        for sp in &path.subpaths {
+            for i in (0..sp.segment_count()).filter(|i| !sp.segment_is_line(*i)) {
+                let seg = sp.segment(i);
+                let (a, b, c) = (seg.eval(0.0), seg.eval(0.5), seg.eval(1.0));
+                let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+                let (a2, b2, c2) = (a.to_vec2().hypot2(), b.to_vec2().hypot2(), c.to_vec2().hypot2());
+                let center = Point::new(
+                    (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d,
+                    (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d,
+                );
+                // 10 pt times the mean scale of the transform.
+                let radius = 10.0 * 2f64.sqrt();
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let distance = seg.eval(t).distance(center);
+                    assert!((distance - radius).abs() < 0.01 * radius, "segment {i} at {t}: {distance} vs {radius}");
+                }
+                arcs += 1;
+            }
+        }
+        assert!(arcs > 0, "the slice retains rounded corners");
+    }
+
     fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {
         let shape = CustomShape::Polygon {
             radius: 10.0,
@@ -827,6 +915,7 @@ mod tests {
             kinds: vec![],
             radii_relative: false,
             spoke_ratio,
+            star_ratio: None,
             rounded: 0.0,
             randomized: 0.0,
             pie: (0.0, 360.0),
@@ -854,6 +943,34 @@ mod tests {
         assert_eq!(sides, 3);
         let Some(LiveShape::Star { points, .. }) = read_back(Some(0.5), 0).to_live_shape() else { panic!("a live star") };
         assert_eq!(points, 2);
+    }
+
+    /// A polygon's ratio from when it was a star is stored with it, since its live shape has no
+    /// place for it, and read back with that live shape.
+    #[test]
+    fn a_polygon_keeps_the_ratio_it_had_as_a_star() {
+        let mut shape = read_back(None, 5);
+        assert!(!shape.needs_extra_storage(), "a plain polygon needs only its live shape");
+        let CustomShape::Polygon { star_ratio, .. } = &mut shape else { panic!("a polygon") };
+        *star_ratio = Some(0.382);
+        assert!(shape.needs_extra_storage());
+        let text = serde_json::to_string(&shape).unwrap_or_default();
+        let live = shape.to_live_shape().unwrap_or_else(|| panic!("a live polygon"));
+        let back = CustomShape::from_live_shape(&live, serde_json::from_str(&text).ok());
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: None, star_ratio: Some(r), .. }) if r == 0.382), "{back:?}");
+
+        // Stored settings with both ratios are a star's, so the kept one is dropped.
+        let mut both = shape.clone();
+        let CustomShape::Polygon { spoke_ratio, .. } = &mut both else { panic!("a polygon") };
+        *spoke_ratio = Some(0.4);
+        let back = CustomShape::from_live_shape(&live, Some(both));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. }) if r == 0.4), "{back:?}");
+
+        // A star keeps only its own ratio.
+        let star = read_back(Some(0.4), 5);
+        let live = star.to_live_shape().unwrap_or_else(|| panic!("a live star"));
+        let back = CustomShape::from_live_shape(&live, Some(shape));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(_), star_ratio: None, .. })), "{back:?}");
     }
 
     /// A whole star draws every point whatever its pie angles hold, so it stays live.
