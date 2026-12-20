@@ -32,13 +32,13 @@ fn set(face: &FontFace, kind: Option<TextKind>) -> TextLayout {
 }
 
 /// A straight path from (0, 0) to (`len`, 0), or the reverse.
-fn line(len: f64, reversed: bool) -> vectorcraft_geom::PathData {
+fn line(len: f64, reversed: bool) -> craft_geom::PathData {
     let (a, b) = if reversed { (Point::new(len, 0.0), Point::ZERO) } else { (Point::ZERO, Point::new(len, 0.0)) };
-    vectorcraft_geom::PathData::from_bezpath(&kurbo::Line::new(a, b).to_path(1e-3))
+    craft_geom::PathData::from_bezpath(&kurbo::Line::new(a, b).to_path(1e-3))
 }
 
-fn circle(r: f64) -> vectorcraft_geom::PathData {
-    vectorcraft_geom::PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), r).to_path(1e-3))
+fn circle(r: f64) -> craft_geom::PathData {
+    craft_geom::PathData::from_bezpath(&kurbo::Circle::new((0.0, 0.0), r).to_path(1e-3))
 }
 
 /// The glyphs drawn (not spaces), as (glyph id, byte), in the order they are laid out.
@@ -103,16 +103,16 @@ fn arabic_on_a_circle_and_flipped_keeps_its_shaped_glyphs() {
 }
 
 /// The open curve and the circle the effects are tried on.
-fn paths() -> [vectorcraft_geom::PathData; 2] {
+fn paths() -> [craft_geom::PathData; 2] {
     let mut curve = kurbo::BezPath::new();
     curve.move_to((80.0, 160.0));
     curve.curve_to((300.0, 60.0), (500.0, 260.0), (820.0, 140.0));
-    [vectorcraft_geom::PathData::from_bezpath(&curve), circle(150.0)]
+    [craft_geom::PathData::from_bezpath(&curve), circle(150.0)]
 }
 
 /// `text` in `style` set as point type, and on `path` with `effect`, aligned as new type is (to the
 /// start of its paragraph's direction).
-fn point_and_on_path(text: &str, style: CharStyle, path: &vectorcraft_geom::PathData, effect: PathEffect) -> (TextLayout, TextLayout) {
+fn point_and_on_path(text: &str, style: CharStyle, path: &craft_geom::PathData, effect: PathEffect) -> (TextLayout, TextLayout) {
     let mut t = TextObject::point(Point::ZERO, text, style);
     t.para.justify = vectorcraft_doc::Justify::Auto;
     t.para.direction = text.chars().any(|c| ('\u{600}'..='\u{6ff}').contains(&c)).then_some(ParaDirection::RightToLeft);
@@ -172,7 +172,7 @@ fn baseline_middle(block: &(kurbo::Affine, Vec<(&PositionedGlyph, &PositionedGly
 }
 
 /// How far `p` is from `path`.
-fn off_path(path: &vectorcraft_geom::PathData, p: Point) -> f64 {
+fn off_path(path: &craft_geom::PathData, p: Point) -> f64 {
     path.to_bezpath().segments().map(|s| kurbo::ParamCurveNearest::nearest(&s, p, 1e-4).distance_sq).fold(f64::INFINITY, f64::min).sqrt()
 }
 
@@ -331,7 +331,7 @@ fn gravity_stays_finite_on_flat_and_s_shaped_paths() {
         let mut b = kurbo::BezPath::new();
         b.move_to(els[0]);
         b.curve_to(els[1], els[2], els[3]);
-        vectorcraft_geom::PathData::from_bezpath(&b)
+        craft_geom::PathData::from_bezpath(&b)
     };
     let paths = [
         ("nearly flat", curve(&[(0.0, 0.0), (300.0, 0.5), (600.0, -0.5), (900.0, 0.0)])),

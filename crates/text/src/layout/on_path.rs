@@ -903,7 +903,7 @@ mod tests {
         let at_radius = |p: Point, radius: f64| center + (p - center) * (radius / r);
         for rise in [0.0, 5.0] {
             let bend = GlyphBend { s, step: w, advance: w, rise };
-            let bent = bend_outline(&block(w, h), Affine::IDENTITY, &ap, &bend).expect("a turning path bends the outline");
+            let bent = bend_outline(&block(w, h), Affine::IDENTITY, &ap, &bend, false).expect("a turning path bends the outline");
             let points = end_points(&bent);
             let (base, top) = (r + side * rise, r + side * (rise + h));
             let corners = [at_radius(p0, base), at_radius(p1, base), at_radius(p1, top), at_radius(p0, top)];
@@ -929,11 +929,11 @@ mod tests {
     fn an_outline_on_a_straight_path_is_not_bent() {
         let line = ArcPath::new(&shapes::line(Point::new(0.0, 0.0), Point::new(300.0, 0.0)));
         let bend = GlyphBend { s: 30.0, step: 40.0, advance: 40.0, rise: 0.0 };
-        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &line, &bend).is_none());
+        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &line, &bend, false).is_none());
         let circle = ArcPath::new(&shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0)));
-        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &bend).is_some());
+        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &bend, false).is_some());
         let no_advance = GlyphBend { advance: 0.0, ..bend };
-        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &no_advance).is_none());
+        assert!(bend_outline(&block(40.0, 20.0), Affine::IDENTITY, &circle, &no_advance, false).is_none());
     }
 
     /// The longest start that fits is found among the ones tried; past the tries, a binary search
