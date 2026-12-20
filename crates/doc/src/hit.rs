@@ -148,10 +148,12 @@ pub fn set_image_paint(f: ImagePaint) {
 
 /// Converts text into its painted glyph paths for hits beyond its geometric box.
 /// Text shaping and outlining are supplied by the effects crate.
-static TEXT_OUTLINE: OnceLock<fn(&Node) -> Option<Node>> = OnceLock::new();
+pub type TextOutline = fn(&SymbolBoxes<'_>, &Node, &dyn Fn(usize) -> bool) -> Option<Node>;
+
+static TEXT_OUTLINE: OnceLock<TextOutline> = OnceLock::new();
 
 /// Register the text outliner used to test character strokes outside a symbol's box.
-pub fn set_text_outline(f: fn(&Node) -> Option<Node>) {
+pub fn set_text_outline(f: TextOutline) {
     let _ = TEXT_OUTLINE.set(f);
 }
 
@@ -2791,6 +2793,11 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             if let Some(k) = hit_stroke(n, &bp, *rule, p, opt) {
                 return Some(k);
             }
+            // Nonuniform text placement outlines a character stroke into a filled path.
+            // That temporary artwork still represents a stroke for Path Only selection.
+            if ArtOnly::on() && n.extras().outlined_text_stroke && !opt.outline && has_fill && fill_contains(&bp, *rule, p) {
+                return Some(HitKind::Stroke);
+            }
             if !opt.outline && !opt.path_only && has_fill && fill_contains(&bp, *rule, p) {
                 return Some(HitKind::Fill);
             }
@@ -2867,9 +2874,10 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                 if ArtOnly::on()
                     && !opt.outline
                     && !opt.fill_only
+                    && n.projection().is_none()
                     && let NodeKind::Text(t) = &n.kind
                     && t.char_stroke_reach() > 0.0
-                    && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(n))
+                    && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(symbols, n, &|count| ArtWalk::take(count as u64)))
                 {
                     return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
                 }

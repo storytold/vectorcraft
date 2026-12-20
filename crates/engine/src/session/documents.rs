@@ -25,7 +25,18 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
-        vectorcraft_doc::hit::set_text_outline(vectorcraft_render::effects::outline_text);
+        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve| {
+            vectorcraft_render::effects::outline_text_with_inlines(
+                symbols,
+                &symbols.document().inline_bounds(),
+                text,
+                &vectorcraft_render::effects::InstanceRowEffects::default(),
+                |count| reserve(count).then_some(()).ok_or(()),
+                |_, _| Ok(None),
+            )
+            .ok()
+            .flatten()
+        });
         // Direct Selection picks and outlines the parts of a dynamic symbol's instance where the
         // effects of the instance's fill and stroke draw them.
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);

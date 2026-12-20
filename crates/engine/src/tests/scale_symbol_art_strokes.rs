@@ -314,4 +314,12 @@ fn a_stretched_symbol_character_stroke_past_its_box_is_selectable() {
     assert_eq!(at(105.0, opt), Some(id), "on the visible character stroke past the box");
     assert_eq!(at(130.0, opt), None, "past the stroke");
     assert_eq!(at(105.0, HitOptions { outline: true, ..opt }), None, "Outline view");
+
+    // A nonuniformly placed character stroke becomes a filled outline. Path Only
+    // selection still treats the interior of that outline as a stroke.
+    run(&mut s, "object.transform", json!({"ids": [id.0], "matrix": [1, 0, 0, 0.6, 0, 20], "strokes": false}));
+    let doc = &s.doc().unwrap().doc;
+    let only = HitOptions { path_only: true, ..opt };
+    assert_eq!(hit_test(doc, Point::new(105.0, 50.0), only).map(|hit| hit.leaf), Some(id), "nonuniform stroke with Path Only");
+    assert_eq!(hit_test(doc, Point::new(130.0, 50.0), only).map(|hit| hit.leaf), None, "outside nonuniform stroke");
 }
