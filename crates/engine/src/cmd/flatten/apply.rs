@@ -2136,6 +2136,99 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         .any(|plain| sc.o.shows_transparency(&sc.doc, plain) || sc.o.draws_see_through_image(plain) || shows_transparent_tiles(&sc.doc, plain, &sc.o))
 }
 
+/// Whether the visible symbol instances in `doc` draw symbol art with transparency that `o`
+/// flattens, including instances nested in that art. Each instance is checked with its appearance
+/// overrides, stain and Repeater color applied. Unmodified symbol art is checked once per symbol.
+/// The first definition of each name is found through a shared name index. A visible effect that
+/// draws a symbol already counts as transparency of the object it is on.
+pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    if doc.symbols.is_empty() {
+        return false;
+    }
+    let mut scan = SymbolScan::new(doc, o, vectorcraft_doc::MAX_SYMBOL_NODES);
+    doc.layers.iter().any(|l| scan.draws_transparent_symbol(l))
+}
+
+/// The state of one [`symbol_art_shows_transparency`] scan.
+struct SymbolScan<'a> {
+    doc: &'a Document,
+    /// The definitions, looked up by name.
+    symbols: vectorcraft_doc::SymbolBoxes<'a>,
+    o: &'a FlattenOptions,
+    /// Results for unmodified symbol art, by symbol name.
+    as_defined: HashMap<String, bool>,
+    /// The enclosing symbols, to avoid recursive expansion and limit nesting depth.
+    path: Vec<String>,
+    /// How much more art the scan inspects on cache misses; art past it counts as possibly
+    /// transparent.
+    nodes_left: u64,
+    /// The shallowest index in `path` whose symbol the current check left out, as a recursive
+    /// instance or past the nesting limit (index 0); `usize::MAX` when it left out nothing. A
+    /// result that left out an enclosing symbol depends on the path and is not cached.
+    cut: usize,
+}
+
+impl<'a> SymbolScan<'a> {
+    fn new(doc: &'a Document, o: &'a FlattenOptions, nodes_left: u64) -> Self {
+        Self { doc, symbols: doc.symbol_boxes(), o, as_defined: HashMap::new(), path: vec![], nodes_left, cut: usize::MAX }
+    }
+
+    /// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art.
+    fn draws_transparent_symbol(&mut self, n: &Node) -> bool {
+        if !n.visible {
+            return false;
+        }
+        if self.path.len() >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            self.cut = 0;
+            return false;
+        }
+        let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind else {
+            return n.children().into_iter().flatten().any(|c| self.draws_transparent_symbol(c));
+        };
+        let Some(s) = self.symbols.symbol(name) else { return false };
+        if let Some(at) = self.path.iter().position(|p| p == name) {
+            self.cut = self.cut.min(at);
+            return false;
+        }
+        let changed =
+            !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::stain(n).is_some() || n.extras().repeater_color.is_some();
+        if !changed && let Some(&shows) = self.as_defined.get(name) {
+            return shows;
+        }
+        if self.nodes_left == 0 {
+            return true;
+        }
+        let count = s.art.count_with_masks() as u64;
+        let fits = count <= self.nodes_left;
+        self.nodes_left = self.nodes_left.saturating_sub(count);
+        if !fits {
+            return true;
+        }
+        // An instance draws the definition root regardless of its visibility.
+        let mut drawn = if changed {
+            Some(vectorcraft_render::instance_art(&s.art, n))
+        } else if !s.art.visible {
+            Some((*s.art).clone())
+        } else {
+            None
+        };
+        if let Some(art) = &mut drawn {
+            art.visible = true;
+        }
+        let art = drawn.as_ref().unwrap_or(&s.art);
+        let at = self.path.len();
+        let outer_cut = std::mem::replace(&mut self.cut, usize::MAX);
+        self.path.push(name.clone());
+        let shows = self.o.shows_transparency(self.doc, art) || self.o.draws_see_through_image(art) || self.draws_transparent_symbol(art);
+        self.path.pop();
+        if !changed && self.cut >= at {
+            self.as_defined.insert(name.clone(), shows);
+        }
+        self.cut = self.cut.min(outer_cut);
+        shows
+    }
+}
+
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
 #[cfg(test)]
@@ -2186,7 +2279,8 @@ fn flatten_expanded_with(
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
-        || placed_art_shows_transparency(doc, o);
+        || placed_art_shows_transparency(doc, o)
+        || symbol_art_shows_transparency(doc, o);
     if !needs_flatten {
         return Ok(None);
     }
@@ -2730,6 +2824,104 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    #[test]
+    fn symbol_transparency_scan_limits_modified_instances() {
+        // Each level's art is a group of four instances: five nodes.
+        for (levels, budget) in [(1, 128), (1, 4), (12, 128)] {
+            let mut d = Document::new(10.0, 10.0);
+            let leaf = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            d.symbols.push(Symbol { name: "S0".into(), art: Arc::new(leaf), dynamic: false });
+            let instance = |d: &mut Document, level| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Default::default() });
+                n.appearance.set_fill(Paint::solid(Color::BLACK));
+                n
+            };
+            for level in 1..=levels {
+                let children = (0..4).map(|_| Arc::new(instance(&mut d, level - 1))).collect();
+                let art = Node::group(d.alloc_id(), children);
+                d.symbols.push(Symbol { name: format!("S{level}"), art: Arc::new(art), dynamic: false });
+            }
+            let root = instance(&mut d, levels);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, root).unwrap();
+            let o = FlattenOptions::default();
+            // A smaller budget exercises the limit across sibling instances with little work.
+            let mut scan = SymbolScan::new(&d, &o, budget);
+            let shows = scan.draws_transparent_symbol(&d.layers[0]);
+            match (levels, budget) {
+                (1, 128) => {
+                    assert!(!shows);
+                    assert!(!symbol_art_shows_transparency(&d, &o));
+                    assert!(scan.nodes_left > 0);
+                }
+                (1, _) => {
+                    assert!(shows, "symbol art larger than the budget may be transparent");
+                    assert_eq!(scan.nodes_left, 0);
+                }
+                _ => {
+                    assert!(shows, "the remaining symbol art may be transparent");
+                    assert_eq!(scan.nodes_left, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_transparency_scan_draws_hidden_definition_root() {
+        let mut d = Document::new(10.0, 10.0);
+        let mut art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        art.visible = false;
+        art.opacity = 0.5;
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+        let id = instance.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        let o = FlattenOptions::default();
+        assert!(symbol_art_shows_transparency(&d, &o), "a hidden symbol root is drawn by its instances");
+
+        d.node_mut(id).unwrap().visible = false;
+        assert!(!symbol_art_shows_transparency(&d, &o), "a hidden instance does not draw symbol art");
+    }
+
+    #[test]
+    fn symbol_transparency_scan_does_not_cache_art_a_cycle_left_out() {
+        // "A" draws "B" and a half-opaque rectangle; "B" draws "A". The first instance of "A" makes
+        // the rectangle opaque, so its check leaves "A" out of "B"; the plain instance of "B" then
+        // draws "A" with its half-opaque rectangle.
+        let mut d = Document::new(10.0, 10.0);
+        let instance =
+            |d: &mut Document, name: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() });
+        let mut rect = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        rect.opacity = 0.5;
+        let a = Node::group(d.alloc_id(), vec![Arc::new(instance(&mut d, "B")), Arc::new(rect)]);
+        let b = Node::group(d.alloc_id(), vec![Arc::new(instance(&mut d, "A"))]);
+        d.symbols.push(Symbol { name: "A".into(), art: Arc::new(a), dynamic: true });
+        d.symbols.push(Symbol { name: "B".into(), art: Arc::new(b), dynamic: false });
+        let mut opaque = instance(&mut d, "A");
+        opaque.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![1], opacity: Some(1.0), ..Default::default() }];
+        let plain = instance(&mut d, "B");
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, opaque).unwrap();
+        d.insert(Some(layer), 1, plain).unwrap();
+        let o = FlattenOptions::default();
+        let mut scan = SymbolScan::new(&d, &o, vectorcraft_doc::MAX_SYMBOL_NODES);
+        assert!(!scan.draws_transparent_symbol(&d.layers[0].children().unwrap()[0]), "the changed instance draws opaque art");
+        assert!(symbol_art_shows_transparency(&d, &o), "the instance of B draws A's half-opaque rectangle");
+    }
 
     #[test]
     fn flatten_swatch_dependencies_respect_other_retained_sources() {
