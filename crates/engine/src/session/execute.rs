@@ -189,14 +189,13 @@ impl Session {
         // canceled preview) is laid out in the fonts now before the command reads it.
         // An ordinary batch starts with the same font-poll contract as its first step.
         // A discard preview keeps the normal poll because it brings back its previous selection.
-        let history_command = if id == "command.batch"
-            && matches!(params.get("discard"), None | Some(Value::Null | Value::Bool(false)))
-            && params["preview"].is_null()
-        {
-            params["commands"].as_array().and_then(|steps| steps.first()).and_then(|step| step["command"].as_str()).unwrap_or(id)
-        } else {
-            id
-        };
+        let history_command =
+            if id == "command.batch" && matches!(params.get("discard"), None | Some(Value::Null | Value::Bool(false))) && params["preview"].is_null()
+            {
+                params["commands"].as_array().and_then(|steps| steps.first()).and_then(|step| step["command"].as_str()).unwrap_or(id)
+            } else {
+                id
+            };
         let restoring_history = match history_command {
             "edit.undo" => cmd::can_undo(self).is_ok(),
             "edit.redo" => cmd::can_redo(self).is_ok(),
