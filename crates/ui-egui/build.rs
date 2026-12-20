@@ -22,7 +22,9 @@ use serde_json::Value;
 const MAX_CATALOG_BYTES: usize = 8 << 20;
 
 fn main() {
-    cursor_icons();
+    let kit = cursor_kit_dir();
+    cursor_icons(kit.as_deref());
+    cursor_map(kit.as_deref());
     if let Err(e) = pack_catalogs() {
         println!("cargo::error=packing the interface language catalogs: {e}");
     }
@@ -90,15 +92,64 @@ fn language_name(text: &[u8]) -> String {
         .to_owned()
 }
 
+/// The cursor kit directory `VECTORCRAFT_CURSOR_KIT` names, when the build should embed a proposed
+/// kit instead of `assets/cursors`: a folder with `cursors/*.svg` and `map.toml` (such as
+/// `target/cursor-kit`), relative paths taken from the repository root.
+fn cursor_kit_dir() -> Option<std::path::PathBuf> {
+    println!("cargo::rerun-if-env-changed=VECTORCRAFT_CURSOR_KIT");
+    let value = std::env::var_os("VECTORCRAFT_CURSOR_KIT").filter(|value| !value.is_empty())?;
+    let path = std::path::PathBuf::from(value);
+    Some(if path.is_absolute() { path } else { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path) })
+}
+
+/// The cursor map `map.toml`: `assets/cursors/map.toml`, or the kit's map under
+/// `VECTORCRAFT_CURSOR_KIT`, copied to `OUT_DIR/cursor_map.toml` for `cursors/map.rs`.
+fn cursor_map(kit: Option<&Path>) {
+    let source = match kit {
+        Some(kit) => kit.join("map.toml"),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/cursors/map.toml"),
+    };
+    println!("cargo::rerun-if-changed={}", source.display());
+    let bytes = match std::fs::read(&source) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            println!("cargo::error={}: {e}", source.display());
+            Vec::new()
+        }
+    };
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("cursor_map.toml");
+    if std::fs::read(&out).ok().as_deref() == Some(bytes.as_slice()) {
+        return;
+    }
+    if let Err(e) = std::fs::write(&out, &bytes) {
+        println!("cargo::warning=writing {}: {e}", out.display());
+    }
+}
+
+/// Drop a cursor SVG's baked white underlay. The app's painted-cursor service draws its own halo
+/// around the icon silhouette, so the underlay would otherwise be painted as ink.
+fn strip_cursor_underlay(svg: &str) -> Result<String, String> {
+    const OPEN: &str = "<g class=\"cursor-underlay\"";
+    let Some(start) = svg.find(OPEN) else { return Ok(svg.to_string()) };
+    let open_end = svg[start..].find('>').map(|at| start + at + 1).ok_or("unterminated cursor underlay")?;
+    let close = svg[open_end..].find("</g>").map(|at| open_end + at + 4).ok_or("unterminated cursor underlay group")?;
+    Ok(format!("{}{}", &svg[..start], &svg[close..]))
+}
+
 /// The app's cursor icon set (`cursors::CURSOR_ICONS`): every `*.svg` in `assets/cursors`
-/// becomes an icon named by its file stem, so dropping a polished file in registers it. The
-/// generated table holds absolute paths: it lands in `OUT_DIR`, whose spot in `target/` is not
-/// fixed.
-fn cursor_icons() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/cursors");
-    println!("cargo::rerun-if-changed={}", dir.display());
+/// becomes an icon named by its file stem, so dropping a polished file in registers it. With
+/// `VECTORCRAFT_CURSOR_KIT`, the kit's `cursors/*.svg` are used instead, their baked underlay
+/// stripped into `OUT_DIR/cursor_kit_icons` first. The generated table holds absolute paths: it
+/// lands in `OUT_DIR`, whose spot in `target/` is not fixed.
+fn cursor_icons(kit: Option<&Path>) {
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default());
+    let source = match kit {
+        Some(kit) => kit.join("cursors"),
+        None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/cursors"),
+    };
+    println!("cargo::rerun-if-changed={}", source.display());
     let mut icons: Vec<String> = Vec::new();
-    match std::fs::read_dir(&dir) {
+    match std::fs::read_dir(&source) {
         Ok(entries) => {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -108,14 +159,48 @@ fn cursor_icons() {
             }
             icons.sort();
         }
-        Err(e) => println!("cargo::warning={}: {e}; no cursor icons", dir.display()),
+        Err(e) => println!("cargo::warning={}: {e}; no cursor icons", source.display()),
     }
+    let icon_dir = match kit {
+        Some(_) => {
+            let dir = out_dir.join("cursor_kit_icons");
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                println!("cargo::error=creating {}: {e}", dir.display());
+                return;
+            }
+            for file in &icons {
+                let text = match std::fs::read_to_string(source.join(file)) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        println!("cargo::error={}: {e}", source.join(file).display());
+                        return;
+                    }
+                };
+                let stripped = match strip_cursor_underlay(&text) {
+                    Ok(stripped) => stripped,
+                    Err(e) => {
+                        println!("cargo::error={}: {e}", source.join(file).display());
+                        return;
+                    }
+                };
+                let path = dir.join(file);
+                if std::fs::read_to_string(&path).ok().as_deref() != Some(stripped.as_str())
+                    && let Err(e) = std::fs::write(&path, stripped)
+                {
+                    println!("cargo::error=writing {}: {e}", path.display());
+                    return;
+                }
+            }
+            dir
+        }
+        None => source,
+    };
     let mut src = String::from("&[\n");
     for file in &icons {
-        let _ = writeln!(src, "    ({:?}, include_bytes!({:?})),", file.trim_end_matches(".svg"), dir.join(file).display().to_string());
+        let _ = writeln!(src, "    ({:?}, include_bytes!({:?})),", file.trim_end_matches(".svg"), icon_dir.join(file).display().to_string());
     }
     src.push(']');
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("cursor_icons.rs");
+    let out = out_dir.join("cursor_icons.rs");
     if std::fs::read_to_string(&out).is_ok_and(|old| old == src) {
         return;
     }
