@@ -1453,20 +1453,25 @@ fn separate_clip_with<E>(
     let guides = members.split_off(Node::guide_run_start(&members));
     reserve(1)?;
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
-    knockout_inside(&mut m, &mut inner);
-    if !m.appearance.items.is_empty() {
-        inner.appearance.items = std::mem::take(&mut m.appearance.items);
-        inner.appearance.contents_index = m.appearance.contents_index.take();
-    }
-    if m.extras().clip_wrapper {
-        // Release Clipping Mask takes the clip group apart, as it would `n`.
-        (m.extras_mut().clip_wrapper, inner.extras_mut().clip_wrapper) = (false, true);
-    }
+    move_clip_appearance(n, &mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
     Ok(Some(m))
+}
+
+/// Move the original clip group's appearance and release behavior to the inner clip group.
+pub(crate) fn move_clip_appearance(n: &Node, m: &mut Node, inner: &mut Node) {
+    knockout_inside(m, inner);
+    if !m.appearance.items.is_empty() {
+        inner.appearance.items = std::mem::take(&mut m.appearance.items);
+        inner.appearance.contents_index = m.appearance.contents_index.take();
+    }
+    if n.extras().clip_wrapper {
+        // The empty clip case has already cleared the mark on `m`.
+        (m.extras_mut().clip_wrapper, inner.extras_mut().clip_wrapper) = (false, true);
+    }
 }
 
 /// Knockout Group for clip group `m` turned into a group around `inner`, a clip group of its

@@ -177,7 +177,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     empty.set_clipping_path(true);
     let members = std::iter::once(std::sync::Arc::new(empty)).chain(rest[..guides].iter().cloned()).collect();
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
-    crate::reshape::knockout_inside(&mut m, &mut inner);
+    crate::reshape::move_clip_appearance(n, &mut m, &mut inner);
     m.children_mut()?.insert(background, std::sync::Arc::new(inner));
     Some(m)
 }

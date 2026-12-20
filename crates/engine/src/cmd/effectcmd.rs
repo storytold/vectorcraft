@@ -1785,7 +1785,15 @@ fn expand_node_except(
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
         Some(ClipPlace::Inside) => {
-            let m = clip_expandable(&n, &|id| skip.contains(id)).then(|| effects::expanded_clip(&n)).flatten().map(|mut m| {
+            let m = (effects::clip_has_effects(&n) && clip_expandable(&n, &|id| skip.contains(id))).then(|| {
+                let mut n = n;
+                if d.parent_of(id).and_then(|parent| d.node(parent)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
+                    // Compound members clip by their shape, ignoring their own fill and stroke effects.
+                    for item in &mut n.appearance.items {
+                        item.effects_mut().clear();
+                    }
+                }
+                let mut m = effects::expanded_clip(&n).unwrap_or(n);
                 fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
                 listed.push((id, 0));
                 m

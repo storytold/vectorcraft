@@ -1850,6 +1850,49 @@ fn a_clipping_path_selected_on_its_own_expands_in_its_clip_group() {
     }
 }
 
+/// The fills and strokes of a compound path's members do not draw, so their effects are not part of
+/// the region, whether the compound path or only the member expands; the member's own effect is.
+#[test]
+fn a_compound_clipping_path_ignores_its_members_fill_and_stroke_effects_when_expanded() {
+    for whole in [false, true] {
+        for own_effect in [false, true] {
+            let mut s = session();
+            let (art, a, b) = (backdrop(&mut s), square(&mut s), small_square(&mut s, 70.0));
+            let appearance = node(&s, a).appearance;
+            run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+            let mask = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+            let g = clip(&mut s, mask, art);
+            let basic = region(&node(&s, g));
+            s.edit("Add member effects", |d, _| {
+                let member = d.node_mut(a).unwrap();
+                member.appearance = appearance;
+                for item in &mut member.appearance.items {
+                    item.effects_mut().push(vectorcraft_render::effects::new_effect(OFFSET, &json!({"offset": 10})).unwrap());
+                }
+                if own_effect {
+                    member.appearance.effects.push(vectorcraft_render::effects::new_effect(OFFSET, &json!({"offset": 3})).unwrap());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let want = region(&node(&s, g));
+            if own_effect {
+                assert!(want.1 > basic.1);
+            } else {
+                assert_same_region("item effects are ignored", want, basic);
+            }
+            let target = if whole { mask } else { a };
+            run(&mut s, "effect.expandAppearance", json!({"ids": [target.0]}));
+            let n = node(&s, g);
+            assert_same_region(&format!("whole {whole}, own effect {own_effect}"), region(&n), want);
+            assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]));
+            if !whole {
+                assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }));
+            }
+        }
+    }
+}
+
 /// The clip group's own fill paints inside the clip, and still does once a clipping type with a
 /// stroke, which is drawn outside it, expands on its own.
 #[test]
@@ -1918,6 +1961,12 @@ fn an_empty_clipping_frame_keeps_its_paint_and_hides_the_art() {
     })
     .unwrap();
     apply(&mut s, t, OFFSET);
+    let mut painted = node(&s, g);
+    painted.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    painted.appearance.contents_index = Some(0);
+    let separated = vectorcraft_render::effects::expand_clipping(&painted).unwrap();
+    assert!(separated.appearance.items.is_empty() && separated.appearance.contents_index.is_none());
+    assert_eq!(first_clip(&separated).unwrap().appearance, painted.appearance);
     let before = render(&s);
     assert_eq!((before.pixel(80, 70), before.pixel(150, 150)), ([0, 0, 0, 255], [255, 255, 255, 255]));
     run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
@@ -1925,6 +1974,12 @@ fn an_empty_clipping_frame_keeps_its_paint_and_hides_the_art() {
     let inner = first_clip(&node(&s, g)).expect("a clip group in the group of both");
     assert_eq!(inner.children().unwrap()[1].id, art);
     assert!(!expandable(&s));
+    assert!(!node(&s, g).extras().clip_wrapper && inner.extras().clip_wrapper);
+    run(&mut s, "select.set", json!({"ids": [inner.id.0]}));
+    run(&mut s, "object.clippingMask.release", json!({}));
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(inner.id).is_none());
+    assert_eq!(d.parent_of(art), Some(g));
 }
 
 /// The art in a clip group that clips another is not part of the region: its effects stay.
