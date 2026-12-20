@@ -1018,6 +1018,83 @@ fn look(s: &Session, id: u64) -> (vectorcraft_color::Paint, vectorcraft_color::P
 }
 
 #[test]
+fn a_pristine_new_document_starts_art_in_its_own_color_mode() {
+    use vectorcraft_color::{Color, Paint};
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let rgb = vectorcraft_tools::PaintDefaults::default();
+    let mut s = Session::new();
+    for mode in ["cmyk", "rgb", "cmyk"] {
+        s.execute("file.new", &json!({"colorMode": mode})).unwrap();
+        let (fill, stroke) = if mode == "cmyk" { (&white, &black) } else { (&rgb.fill, &rgb.stroke) };
+        assert_eq!((&s.paint.fill, &s.paint.stroke), (fill, stroke), "{mode}");
+        assert_eq!(s.paint.stroke_width, 1.0);
+    }
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    let id = rect["id"].as_u64().unwrap();
+    assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&white, &black));
+    assert!(s.docs[0].doc.layers[0].children().is_none_or(Vec::is_empty));
+    assert!(s.docs[1].doc.layers[0].children().is_none_or(Vec::is_empty));
+}
+
+#[test]
+fn a_new_document_keeps_even_an_explicit_choice_of_the_shipped_rgb_paints() {
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    let rgb = vectorcraft_tools::PaintDefaults::default();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "keepModel": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000", "keepModel": true})).unwrap();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&rgb.fill, &rgb.stroke));
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    assert_eq!(look(&s, rect["id"].as_u64().unwrap()), (rgb.fill, rgb.stroke, Some(1.0)));
+    s.execute("paint.default", &json!({})).unwrap();
+    let explicit = s.paint.clone();
+    s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+    assert_eq!(s.paint, explicit, "an explicit default reset is carried like the other chosen paints");
+}
+
+#[test]
+fn a_new_document_does_not_replace_the_stand_in_for_a_kept_pattern() {
+    use vectorcraft_color::Paint;
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    let white = s.paint.fill.clone();
+    s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+    assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    assert_eq!(s.paint.fill, white, "the pattern's previous paint is kept even when it equals the shipped default");
+    assert!(s.set_active(0));
+    assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+}
+
+#[test]
+fn the_normal_character_style_starts_with_process_black_unless_its_fill_was_chosen() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = new_doc(json!({"colorMode": "cmyk"}));
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let rgb_black = Paint::solid(Color::BLACK);
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Print"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, black);
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"size": 18}})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Size"})).unwrap();
+    let st = first_run(&s, &made["id"]);
+    assert_eq!((st.fill, st.size), (black.clone(), 18.0));
+    let made = s.execute("text.create", &json!({"x": 20, "y": 120, "text": "RGB", "color": "#000000", "keepModel": true})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+    s.execute("charStyle.redefine", &json!({"name": "[Normal Character Style]", "id": made["id"]})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 160, "text": "Chosen RGB"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, black);
+    s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Screen"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+}
+
+#[test]
 fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke() {
     use vectorcraft_color::Paint;
     let (mut s, _, _root) = with_profiles("default-style");
