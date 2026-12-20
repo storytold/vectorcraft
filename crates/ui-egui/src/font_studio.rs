@@ -182,7 +182,8 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
         return false;
     }
     ui.collapsing(tr("Color palettes"), |ui| {
-        let colors = vectorcraft_engine::font_export::color_layer_palette_colors(doc, &studio.sequence, studio.baseline.unwrap_or(800), features).unwrap_or(colors);
+        let colors = vectorcraft_engine::font_export::color_layer_palette_colors(doc, &studio.sequence, studio.baseline.unwrap_or(800), features)
+            .unwrap_or(colors);
         let mut reorder = None;
         egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
             for (ch, layers) in features.color_layer_rows() {

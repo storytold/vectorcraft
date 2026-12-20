@@ -1799,12 +1799,16 @@ pub fn color_layer_palette_colors(doc: &Document, sequence: &str, baseline: u16,
     let wanted = crate::font_gradients::sources(&features.layers)?;
     let mut colors: BTreeMap<_, _> = features.layer_colors().into_iter().collect();
     if !wanted.is_empty() {
-        let boards: Vec<_> = glyph_artboards(doc, sequence)?.into_iter().filter(|(ch, _)| wanted.contains(ch)).map(|(ch, index)| {
-            let rect = doc.artboards[index].rect;
-            (ch, rect, artboard_to_font(rect, baseline, 1000. / rect.height()))
-        }).collect();
+        let boards: Vec<_> = glyph_artboards(doc, sequence)?
+            .into_iter()
+            .filter(|(ch, _)| wanted.contains(ch))
+            .map(|(ch, index)| {
+                let rect = doc.artboards[index].rect;
+                (ch, rect, artboard_to_font(rect, baseline, 1000. / rect.height()))
+            })
+            .collect();
         for paint in crate::font_gradients::collect(doc, &boards, &wanted)?.values() {
-            for rgb @ [r,g,b] in crate::font_gradients::colors(paint) {
+            for rgb @ [r, g, b] in crate::font_gradients::colors(paint) {
                 colors.insert(format!("{r:02X}{g:02X}{b:02X}"), rgb);
             }
         }

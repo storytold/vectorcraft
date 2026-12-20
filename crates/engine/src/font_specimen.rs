@@ -424,7 +424,9 @@ impl Pages {
                 .ok_or("The specimen is too large to export. Use fewer sizes or a shorter sample.")?;
             let at = Affine::new([scale, 0., 0., -scale, origin.x + f64::from(*x) * scale, origin.y - f64::from(*y) * scale]);
             let mut paint = paint.clone();
-            if let Paint::Gradient(gradient) = &mut paint { gradient.transform(at); }
+            if let Paint::Gradient(gradient) = &mut paint {
+                gradient.transform(at);
+            }
             let paint = Appearance::basic(paint, Paint::None, 0.);
             children.push(Arc::new(Node::path(self.doc.alloc_id(), PathData::from_bezpath(&(at * path)), paint)));
         }
@@ -596,9 +598,13 @@ fn at_axis(features: &Features, axes: &[ttf_parser::VariationAxis], tag: ttf_par
 fn cell_glyphs(face: &ttf_parser::Face<'_>, letters: &Letters, features: &Features, ch: char) -> Result<Vec<Placed>, String> {
     let glyph = |c: char| face.glyph_index(c).ok_or_else(|| format!("The font has no glyph for this character.\n{c}"));
     match letters.plan.layers.get(&ch) {
-        Some(layers) => {
-            layers.iter().enumerate().map(|(index, &(layer, color))| Ok((glyph(layer)?, 0., 0., crate::font_gradients::proof_paint(letters, features.preview_palette, ch, index, layer, color)))).collect()
-        }
+        Some(layers) => layers
+            .iter()
+            .enumerate()
+            .map(|(index, &(layer, color))| {
+                Ok((glyph(layer)?, 0., 0., crate::font_gradients::proof_paint(letters, features.preview_palette, ch, index, layer, color)))
+            })
+            .collect(),
         None => Ok(vec![(glyph(ch)?, 0., 0., Paint::solid(Color::BLACK))]),
     }
 }

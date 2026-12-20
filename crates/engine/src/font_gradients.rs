@@ -1,6 +1,6 @@
 //! Gradient color-layer artboards, in the same design coordinate space as the font outlines.
 use crate::font_design::Letters;
-use crate::font_export::{outline_sources, outline_path};
+use crate::font_export::{outline_path, outline_sources};
 use crate::font_opentype::{Plan, rules};
 use craft_geom::{Affine, Rect, Shape};
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,11 +31,7 @@ fn simple_ancestry(doc: &Document, node: &Node) -> bool {
     node.blend == BlendMode::Normal
 }
 
-pub(crate) fn collect(
-    doc: &Document,
-    boards: &[(char, Rect, Affine)],
-    wanted: &BTreeSet<char>,
-) -> Result<BTreeMap<char, GradientPaint>, String> {
+pub(crate) fn collect(doc: &Document, boards: &[(char, Rect, Affine)], wanted: &BTreeSet<char>) -> Result<BTreeMap<char, GradientPaint>, String> {
     if wanted.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -91,9 +87,7 @@ pub(crate) fn collect(
 }
 
 pub(crate) fn colors(paint: &GradientPaint) -> impl Iterator<Item = [u8; 3]> + '_ {
-    paint.gradient.stops.iter().map(|stop| {
-        stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8)
-    })
+    paint.gradient.stops.iter().map(|stop| stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8))
 }
 
 pub(crate) fn paint_for_palette(plan: &Plan, palette: usize, gradient: &GradientPaint) -> Paint {
@@ -134,14 +128,19 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
         GradientSpread::Reflect => Extend::Reflect,
     };
     let repeats = if extend == Extend::Pad { 1 } else { source.repeat_count() };
-    let mut stops: Vec<_> = source.stops.iter().zip(colors(paint)).map(|(stop, rgb)| {
-        let offset = stop.offset / repeats as f32;
-        ColorStop {
-            offset: (offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
-            palette_index: indices[&rgb],
-            alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
-        }
-    }).collect();
+    let mut stops: Vec<_> = source
+        .stops
+        .iter()
+        .zip(colors(paint))
+        .map(|(stop, rgb)| {
+            let offset = stop.offset / repeats as f32;
+            ColorStop {
+                offset: (offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
+                palette_index: indices[&rgb],
+                alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
+            }
+        })
+        .collect();
     if extend != Extend::Pad {
         // VectorCraft repeats the full [0, 1] ramp, including its padded
         // ends. COLR repeats only the interval between the outermost stops.
@@ -167,20 +166,13 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
             let focal = [(focal.x * 1000.).round() as i16, (focal.y * 1000.).round() as i16];
             (Fill::Radial { centers: [focal, [0, 0]], radii: [0, 1000], gradient }, frame * Affine::scale(0.001))
         }
-        GradientKind::Conic => (
-            Fill::Sweep { center: [0, 0], angles: [-16384, 16384], gradient },
-            geom.conic_frame() * Affine::scale(0.001),
-        ),
+        GradientKind::Conic => (Fill::Sweep { center: [0, 0], angles: [-16384, 16384], gradient }, geom.conic_frame() * Affine::scale(0.001)),
         _ => return Err("This gradient cannot be represented by COLR.".into()),
     };
     Ok(Layer { glyph, fill, transform: Some(fixed_transform(transform)?) })
 }
 
-pub(crate) fn add_tables(
-    font: &mut write_fonts::FontBuilder<'_>,
-    letters: &Letters,
-    ids: &BTreeMap<char, u16>,
-) -> Result<(), String> {
+pub(crate) fn add_tables(font: &mut write_fonts::FontBuilder<'_>, letters: &Letters, ids: &BTreeMap<char, u16>) -> Result<(), String> {
     use craft_font_color::{Fill, Glyph, Layer};
     use write_fonts::types::Tag;
     let plan = &letters.plan;
@@ -201,12 +193,17 @@ pub(crate) fn add_tables(
             }
         }
     }
-    let palettes = (0..=plan.palettes.len()).map(|index| {
-        palette_colors.iter().map(|&rgb| {
-            let [r, g, b] = plan.palette_color(index, rgb);
-            [r, g, b, 255]
-        }).collect::<Vec<_>>()
-    }).collect::<Vec<_>>();
+    let palettes = (0..=plan.palettes.len())
+        .map(|index| {
+            palette_colors
+                .iter()
+                .map(|&rgb| {
+                    let [r, g, b] = plan.palette_color(index, rgb);
+                    [r, g, b, 255]
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
     let mut glyphs = Vec::new();
     for (base, layers) in &plan.layers {
         let mut output = Vec::new();
@@ -249,10 +246,7 @@ pub(crate) fn render_proof(
     let mut index = 0;
     for (glyph, x, y, mut paint) in positions {
         let Some((path, _)) = crate::font_specimen::glyph_outline(face, glyph) else { continue };
-        let at = Affine::new([
-            f64::from(scale), 0., 0., -f64::from(scale),
-            f64::from(12. + (x - left) * scale), f64::from(20. + (top - y) * scale),
-        ]);
+        let at = Affine::new([f64::from(scale), 0., 0., -f64::from(scale), f64::from(12. + (x - left) * scale), f64::from(20. + (top - y) * scale)]);
         if let Paint::Gradient(gradient) = &mut paint {
             gradient.transform(at);
         }
@@ -278,10 +272,8 @@ mod tests {
     #[test]
     fn repeating_gradient_keeps_padding_at_each_period_boundary() -> Result<(), String> {
         use vectorcraft_color::{Gradient, GradientStop};
-        let mut gradient = Gradient::new(GradientKind::Linear, vec![
-            GradientStop::new(0.2, Color::rgb8(255, 0, 0)),
-            GradientStop::new(0.8, Color::rgb8(0, 0, 255)),
-        ]);
+        let mut gradient =
+            Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.2, Color::rgb8(255, 0, 0)), GradientStop::new(0.8, Color::rgb8(0, 0, 255))]);
         gradient.repeats = 2;
         let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
         for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
@@ -312,10 +304,14 @@ mod tests {
             ..Default::default()
         };
         for kind in ["linear", "radial", "conic"] {
-            run(&mut session, "paint.setFill", json!({"ids": [id], "gradient": {
-                "kind": kind, "start": [1225, 475], "end": [1425, 475],
-                "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
-            }}))?;
+            run(
+                &mut session,
+                "paint.setFill",
+                json!({"ids": [id], "gradient": {
+                    "kind": kind, "start": [1225, 475], "end": [1425, 475],
+                    "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
+                }}),
+            )?;
             let doc = &session.doc().map_err(|error| error.to_string())?.doc;
             for format in ["ttf", "otf"] {
                 let mut letters = crate::font_export::collect_with_metrics(doc, "AB", 800, false, 25, &features, format)?;

@@ -1315,11 +1315,19 @@ impl Features {
         if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
             return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
         }
-        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors)).collect();
+        let colors: std::collections::BTreeSet<_> = plan
+            .layers
+            .values()
+            .flatten()
+            .map(|(_, rgb)| *rgb)
+            .chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors))
+            .collect();
         for palette in &self.palettes {
             let mut replacements = BTreeMap::new();
             for (key, &rgb) in palette {
-                let source = parse_color(key).filter(|c| colors.contains(c) || (!build && self.layers.contains("@gradient"))).ok_or("Use a color from the glyph layers in the palette.")?;
+                let source = parse_color(key)
+                    .filter(|c| colors.contains(c) || (!build && self.layers.contains("@gradient")))
+                    .ok_or("Use a color from the glyph layers in the palette.")?;
                 if replacements.insert(source, rgb).is_some() {
                     return Err("Enter each source color once per palette.".into());
                 }

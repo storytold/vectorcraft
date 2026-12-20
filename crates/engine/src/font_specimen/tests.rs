@@ -152,7 +152,8 @@ fn width_and_height_measurements_share_glyph_bounds() -> Result<(), String> {
         lookups.borrow_mut().push(glyph);
         glyph_bounds(&face, glyph)
     });
-    let placed = [(glyph, 0., 0., Paint::solid(Color::BLACK)), (space, 500., 0., Paint::solid(Color::BLACK)), (glyph, 800., 0., Paint::solid(Color::BLACK))];
+    let placed =
+        [(glyph, 0., 0., Paint::solid(Color::BLACK)), (space, 500., 0., Paint::solid(Color::BLACK)), (glyph, 800., 0., Paint::solid(Color::BLACK))];
     assert!(reach(&placed[..2], &bounds).1 < reach(&placed, &bounds).1);
     assert_eq!(reach(&placed[..1], &bounds), reach(&placed[..2], &bounds), "a trailing space adds no width");
     let unspaced = [placed[0].clone(), (glyph, 500., 0., Paint::solid(Color::BLACK))];
@@ -406,7 +407,8 @@ fn positioned_marks_fit_below_the_label_and_inside_the_page() -> Result<(), Stri
     let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     let base = face.glyph_index('A').ok_or("no base glyph")?;
     let mark = face.glyph_index('\u{301}').ok_or("no mark glyph")?;
-    let placed = [(base, 0., 0., Paint::solid(Color::BLACK)), (mark, 0., 2000., Paint::solid(Color::BLACK)), (mark, 0., -2000., Paint::solid(Color::BLACK))];
+    let placed =
+        [(base, 0., 0., Paint::solid(Color::BLACK)), (mark, 0., 2000., Paint::solid(Color::BLACK)), (mark, 0., -2000., Paint::solid(Color::BLACK))];
     let caption = Caption { label: "72 pt", heading: Some("Sizes") };
     let mut pages = Pages::new("Proof");
     pages.label(MARGIN, MARGIN + TITLE_SIZE, "Proof", TITLE_SIZE, Pages::width())?;
