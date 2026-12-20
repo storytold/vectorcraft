@@ -31,7 +31,7 @@ const STANDALONE: &str = "Choose a standalone TTF, OTF, WOFF, or WOFF2 font.";
 pub struct FontOutlineBrowse {
     name: String,
     bytes: std::sync::Arc<Vec<u8>>,
-    faces: Option<Vec<craft_font_store::FontCollectionFace>>,
+    faces: Option<std::sync::Arc<Vec<craft_font_store::FontCollectionFace>>>,
 }
 
 impl std::fmt::Debug for FontOutlineBrowse {
@@ -43,7 +43,7 @@ impl std::fmt::Debug for FontOutlineBrowse {
 /// Nominal mappings available for browsing, before outline validation at import.
 #[derive(Clone)]
 pub struct FontOutlineCoverage {
-    pub characters: Vec<char>,
+    pub characters: std::sync::Arc<Vec<char>>,
     pub partial: bool,
 }
 
@@ -75,7 +75,7 @@ impl FontOutlineBrowse {
             return Err(bad(COVERAGE_CMD, "Choose a font file of at most 32 MiB."));
         }
         let faces = bytes.starts_with(b"ttcf").then(|| craft_font_store::list_collection_faces(&bytes)).transpose().map_err(|e| bad(COVERAGE_CMD, e.to_string()))?;
-        Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces })
+        Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces: faces.map(std::sync::Arc::new) })
     }
 
     pub fn name(&self) -> &str {
@@ -83,7 +83,7 @@ impl FontOutlineBrowse {
     }
 
     pub fn faces(&self) -> Option<&[craft_font_store::FontCollectionFace]> {
-        self.faces.as_deref()
+        self.faces.as_ref().map(|faces| faces.as_slice())
     }
 
     pub fn coverage(&self, face_index: u32) -> crate::Result<FontOutlineCoverage> {
@@ -92,7 +92,7 @@ impl FontOutlineBrowse {
         }
         let coverage = craft_font_store::font_character_coverage(&self.bytes, face_index, MAX_FONT_IMPORT_BYTES)
             .map_err(|error| bad(COVERAGE_CMD, error.to_string()))?;
-        Ok(FontOutlineCoverage { characters: coverage.mappings.into_iter().map(|mapping| mapping.character).collect(), partial: coverage.coverage_partial })
+        Ok(FontOutlineCoverage { characters: std::sync::Arc::new(coverage.mappings.into_iter().map(|mapping| mapping.character).collect()), partial: coverage.coverage_partial })
     }
 
     /// Encode the captured bytes only when the user is ready to import selected outlines.
@@ -122,7 +122,7 @@ pub(crate) fn coverage_query(_: &mut crate::Session, params: &Value) -> crate::R
     }
     let index = index.unwrap_or(0);
     let coverage = browse.coverage(index)?;
-    Ok(json!({"faceIndex": index, "characters": coverage.characters.into_iter().collect::<String>(), "coveragePartial": coverage.partial}))
+    Ok(json!({"faceIndex": index, "characters": coverage.characters.iter().collect::<String>(), "coveragePartial": coverage.partial}))
 }
 
 #[derive(Default)]
@@ -451,7 +451,7 @@ mod tests {
         selected["faceIndex"] = json!(1);
         let query = session.execute(COVERAGE_CMD, &selected).map_err(|error| error.to_string())?;
         assert_eq!(query["faceIndex"], 1);
-        assert_eq!(query["characters"], second_coverage.characters.into_iter().collect::<String>());
+        assert_eq!(query["characters"], second_coverage.characters.iter().collect::<String>());
         assert_eq!(session.documents().len(), before);
         let imported = session.execute(CMD, &snapshot.import_params(1, "B").into()).map_err(|error| error.to_string())?;
         assert_eq!(imported["glyphs"], 1);

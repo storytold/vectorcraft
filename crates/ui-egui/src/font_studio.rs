@@ -526,7 +526,7 @@ impl Studio {
             app.ui.font_specimen_exports += 1;
             self.specimen_export = Some(app.ui.font_specimen_exports);
         }
-        if action == "import" {
+        if matches!(action, "import" | "browse") {
             clear_panel_error(app);
             app.ui.font_import_error = self.build(app, action).err();
             return;
