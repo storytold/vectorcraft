@@ -2030,6 +2030,9 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     s.execute("text.setFormat", &json!({"warichuScale": 70})).unwrap();
     assert!(settings(&s).iter().all(|r| r.4 == 70.0));
+    // A whole number of lines may be written with a decimal point.
+    s.execute("text.setFormat", &json!({"warichuLines": 4.0})).unwrap();
+    assert!(runs(&s).iter().all(|r| r.style.warichu_lines == 4));
 
     let before = settings(&s);
     for (cmd, p, want) in [
