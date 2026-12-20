@@ -237,8 +237,8 @@ fn rows() -> Vec<Param> {
         Param::new("mode", tl!("Color Mode"), ParamKind::choice(modes, Some("rgb".to_owned()))),
         Param::new("convert", tl!("Convert"), ParamKind::bool(false)).enabled_when_in("mode", with_model),
         Param::read_only_text("note", "", tl!("Shifts the tints of global and spot colors; other colors stay.")).visible_when("mode", GLOBAL),
-        Param::custom("channels", "Channels", channels).companions(channel_keys()),
-        Param::section("Adjust Options"),
+        Param::custom("channels", tl!("Channels"), channels).companions(channel_keys()),
+        Param::section(tl!("Adjust Options:").trim_end_matches([':', '：', ' ', '\u{a0}'])),
         Param::new("fill", tl!("Fill"), ParamKind::bool(true)),
         Param::new("stroke", tl!("Stroke"), ParamKind::bool(true)),
     ]
@@ -262,6 +262,34 @@ mod tests {
         let ctx = crate::testing::ui_context();
         app.ui_ctx = Some(ctx.clone());
         (app, ctx)
+    }
+
+    #[test]
+    fn color_balance_headings_follow_the_interface_language() {
+        use crate::i18n::{self, Lang, LangExt as _};
+        use crate::tests::panel_harness::Panel;
+
+        let previous = i18n::current();
+        for (locale, channels_heading, options_heading) in [
+            ("en", "Channels", "Adjust Options"),
+            ("sv", "Kanaler", "Justeringsalternativ"),
+            ("fr", "Canaux", "Options de réglage"),
+            ("zh-hans", "通道", "调整选项"),
+        ] {
+            i18n::set_current(Lang::from_code(locale).expect("bundled locale"));
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            open(&mut panel.app());
+            panel.frame();
+            assert!(!panel.painted(channels_heading).is_empty(), "the dialog shows {channels_heading}");
+            assert!(!panel.painted(options_heading).is_empty(), "the dialog shows {options_heading}");
+            let custom = rows().into_iter().find(|row| row.key == "channels").expect("the custom channel group");
+            assert_eq!(custom.label.as_str(), channels_heading, "the custom row has the same name as its heading");
+        }
+        i18n::set_current(previous);
     }
 
     fn set(app: &VectorcraftApp, ctx: &egui::Context, field: &str, value: Value) {

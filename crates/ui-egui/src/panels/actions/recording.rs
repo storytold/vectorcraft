@@ -131,17 +131,21 @@ pub(super) fn recording_target(app: &VectorcraftApp) -> Option<(String, Option<u
 
 /// Before the engine command `id` runs with `params`: Err when the recording in progress would keep
 /// it as a step that does not fit in its action ([`recording_room`]). A command is kept as a step
-/// when it is journaled, a batch (`command.batch`, which journals itself) too, and Find Objects
-/// when it selects what it finds. Undo and Redo are steps too, and are refused when they do not
-/// fit.
+/// when it is journaled, when it is `command.batch`, when Find Objects selects what it finds,
+/// or when a font export writes a file. Font file exports keep their own step during previews.
+/// Undo and Redo are steps too, and are refused when they do not fit.
 pub(crate) fn before_recorded_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<(), String> {
+    if app.ui.recording.is_none() {
+        return Ok(());
+    }
     let journaled = vectorcraft_engine::find_command(id).is_some_and(|c| c.journal)
         || id == "command.batch"
         || (id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true));
-    if app.ui.recording.is_none() || !journaled || app.session.active().is_some_and(|d| d.interaction.is_some()) {
-        return Ok(());
+    if vectorcraft_engine::journaled_file_query(id, params) || (journaled && app.session.active().is_none_or(|d| d.interaction.is_none())) {
+        recording_room(app, id, params)
+    } else {
+        Ok(())
     }
-    recording_room(app, id, params)
 }
 
 /// After an engine command has run with result `r`: when the steps it journaled, the values a
@@ -244,6 +248,38 @@ impl WrittenStep {
     /// that does not fit in its action ([`recording_room`]).
     pub(crate) fn new(app: &mut VectorcraftApp, id: &str, params: Value, made_at: WriteSnapshot) -> Result<Self, String> {
         Self::prepare(app, id, params, Some(made_at), false)
+    }
+
+    /// Prepares a group of file writes, checking the recording's combined step and byte limits.
+    pub(crate) fn together<const N: usize>(
+        app: &mut VectorcraftApp,
+        commands: [(&str, Value); N],
+        made_at: WriteSnapshot,
+    ) -> Result<Vec<Self>, String> {
+        let steps = commands.into_iter().map(|(id, params)| Self::new(app, id, params, made_at)).collect::<Result<Vec<_>, _>>()?;
+        let proposed: Vec<_> = steps.iter().filter(|step| step.will_record(app)).map(|step| (step.id.as_str(), &step.params)).collect();
+        if !proposed.is_empty() {
+            super::model::recording_room_for(app, &proposed)?;
+        }
+        Ok(steps)
+    }
+
+    fn will_record(&self, app: &VectorcraftApp) -> bool {
+        self.recording.is_some()
+            && self.recording == recording_id(app)
+            && !self.has_password
+            && !self.made_at.is_some_and(|snapshot| snapshot.changed(app))
+    }
+
+    /// Journals a validated group without treating its own preceding steps as intervening edits.
+    pub(crate) fn journal_together(app: &mut VectorcraftApp, steps: Vec<Self>) {
+        let unchanged: Vec<_> = steps.iter().map(|step| !step.made_at.is_some_and(|snapshot| snapshot.changed(app))).collect();
+        for (mut step, unchanged) in steps.into_iter().zip(unchanged) {
+            if unchanged && step.made_at.is_some() {
+                step.made_at = Some(WriteSnapshot::capture(app));
+            }
+            step.journal(app);
+        }
     }
 
     /// Prepares a save step from its effective options. An in-place save plays as a plain Save.

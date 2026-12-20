@@ -5,9 +5,10 @@
 //! Choosing an effect that the target already carries first asks whether to edit it or add
 //! another one. The question and the dialog share the one `effect` slot of [`EffectDialogs`].
 //!
-//! OK sends only the rows whose value differs from the values the dialog opened with
-//! ([`Open::opened`]): an edit keeps every other stored value, and a new effect takes the
-//! effect's defaults for the rest.
+//! OK sends only the rows whose value differs from [`Open::opened`], the applied effect's values
+//! for an edit and the effect's defaults for a new one: an edit keeps every other stored value, and
+//! a new effect takes the effect's defaults for the rest. A new Warp or Vector Halftone effect's
+//! dialog opens with the values of its last OK that applied, until the app quits.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -32,6 +33,20 @@ const EXISTS: &str = "effectExists";
 
 /// Where an effect's Warp rows remember the last values until the app quits.
 const WARP_KEY: SaveKey = SaveKey::new("effect.warp");
+/// Where a new Vector Halftone effect's rows remember the last values until the app quits.
+const HALFTONE_KEY: SaveKey = SaveKey::new("effect.halftone");
+
+/// Where the dialog of a new effect `id` keeps the values it was last confirmed with until the
+/// app quits: Warp's and Vector Halftone's. Other effects open from their defaults.
+fn remember_key(id: &str) -> Option<SaveKey> {
+    if super::warp_effect::is_warp(id) {
+        Some(WARP_KEY)
+    } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
+        Some(HALFTONE_KEY)
+    } else {
+        None
+    }
+}
 
 /// The record of every open effect-area dialog.
 #[derive(Default)]
@@ -161,6 +176,9 @@ fn check_target(app: &VectorcraftApp, effect: &str) -> Result<(), String> {
 /// object's effects; omitted: the active item's, else the object's) prefilled with its values,
 /// or add `effect`, first asking when that list already has it.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if p.get("aligned").is_some_and(|value| !value.is_boolean()) {
+        return Err("`aligned` must be a boolean".into());
+    }
     let id = p.get("effect").and_then(Value::as_str).unwrap_or_default();
     // An SVG filter is chosen and edited in Apply SVG Filter.
     if id == vectorcraft_effects::SVG_FILTER {
@@ -204,10 +222,38 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         None => match applied.iter().rposition(|e| e.id == id) {
             Some(k) => {
                 open.index = Some(k);
+                // `k` is a place in the list read above, the first target's, and says nothing about another target's
+                // list. Unless the caller or an active row aligned the edit already, Edit changes that effect and its
+                // match in each other target (`aligned`), and keeps a named row as it keeps the active one. A Warp of
+                // another style at `k` is no match, and Warp Options edits those together: it keeps the index and
+                // leaves out the targets that have no Warp there.
+                if open.edit_target["aligned"] != true {
+                    if super::warp_effect::is_warp(id) {
+                        keep_warps_at(app, &mut open.edit_target, k);
+                    } else {
+                        open.aligned = true;
+                        open.edit_target["aligned"] = json!(true);
+                        if open.edit_target["item"].is_u64() {
+                            open.edit_target["itemFallback"] = json!(true);
+                        }
+                    }
+                }
                 ask(app, open)
             }
             None => launch(app, open, defaults_of(id), Map::new()),
         },
+    }
+}
+
+/// Leaves in the `ids` of `target` the objects that have a Warp, of any style, at `index` of the list its `item` names.
+fn keep_warps_at(app: &VectorcraftApp, target: &mut Value, index: usize) {
+    let Some(doc) = app.session.active().map(|st| &st.doc) else { return };
+    let item = target["item"].as_u64().map(|i| i as usize);
+    if let Some(ids) = target["ids"].as_array_mut() {
+        ids.retain(|id| {
+            let node = id.as_u64().and_then(|id| doc.node(vectorcraft_doc::NodeId(id)));
+            node.and_then(|n| n.appearance.effects_at(item)?.get(index)).is_some_and(|e| super::warp_effect::is_warp(&e.id))
+        });
     }
 }
 
@@ -359,7 +405,8 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let fields = form::fields_of(&rows, &shown);
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));
-    let warp_new = fresh && super::warp_effect::is_warp(&id);
+    // A new effect's dialog opens with the values it was last confirmed with; an edit shows the applied effect's.
+    let remember = if fresh { remember_key(&id) } else { None };
     // Free Distort's Reset puts the corners back on the box, wherever they were when it opened.
     let reset_to = (id == super::free_distort::FREE_DISTORT)
         .then(|| form::fields_of(&rows, &Map::from_iter([("corners".to_string(), json!(super::free_distort::IDENTITY))])));
@@ -375,7 +422,10 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
             Some(target) => dialog.reset_to(target.clone()),
             None => dialog,
         };
-        if warp_new { dialog.remember(WARP_KEY).remember_for(Lifetime::Run) } else { dialog }
+        match &remember {
+            Some(key) => dialog.remember(key.clone()).remember_for(Lifetime::Run),
+            None => dialog,
+        }
     });
     let cancelled = Arc::clone(&open.opening);
     let confirmed = Arc::clone(&open.opening);
@@ -426,8 +476,14 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
                 let effect = params["effect"].as_str().unwrap_or(&open.cx.id).to_string();
                 app.last_effect = Some((effect, params["params"].clone()));
             }
-            if super::warp_effect::is_warp(&open.cx.id) {
-                result.remember(ctx);
+            // Only a new effect's dialog stores its values: an edit's stores nothing. Vector Halftone
+            // also keeps the values of the rows its choices hid.
+            match remember_key(&open.cx.id) {
+                Some(key) if open.index.is_none() && open.cx.id == vectorcraft_effects::addons::halftone::HALFTONE => {
+                    super::halftone::remember(ctx, &key, true, &result.fields);
+                }
+                Some(_) => result.remember(ctx),
+                None => {}
             }
             Ok(())
         }
@@ -776,6 +832,88 @@ mod tests {
         assert_eq!(fields(&app, id(&app)).text("style"), Some("gridDots"));
     }
 
+    /// A new Vector Halftone effect opens with the values its last applied OK confirmed, a hidden
+    /// row's included, and OK applies them; Cancel keeps nothing, and editing an applied effect
+    /// shows that effect's own values and keeps nothing either (#11930).
+    #[test]
+    fn a_new_halftone_effect_opens_with_the_last_applied_values() {
+        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+        let mut app = app();
+        rect(&mut app, 10);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        assert_eq!(number(&mut app, "frequency"), Some(20.0), "the first dialog opens at the default");
+        set(&mut app, "frequency", json!(33));
+        set(&mut app, "shape", json!("diamond"));
+        set(&mut app, "color", json!([1.0, 0.0, 0.0]));
+        // Dot Color from Art hides the Color row; its value is still kept.
+        set(&mut app, "fromArt", json!(true));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK applied the effect");
+
+        rect(&mut app, 80);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        let shown = fields(&app, id(&app));
+        assert_eq!((shown.number("frequency"), shown.text("shape"), shown.bool("fromArt")), (Some(33.0), Some("diamond"), Some(true)));
+        set(&mut app, "frequency", json!(50));
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog)));
+        super::super::host::pump(&mut app, &ctx);
+
+        let edited = rect(&mut app, 140);
+        app.run("effect.apply", json!({"ids": [edited], "effect": effect, "item": null, "params": {"frequency": 12}})).unwrap();
+        app.run("select.set", json!({"ids": [edited]})).unwrap();
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        let shown = fields(&app, id(&app));
+        assert_eq!((shown.number("frequency"), shown.text("shape")), (Some(12.0), Some("circle")), "an edit shows the applied effect's values");
+        set(&mut app, "frequency", json!(14));
+        ok(&mut app);
+        assert_eq!(params(&app, edited)["frequency"].as_f64(), Some(14.0), "OK applied the edit");
+
+        let last = rect(&mut app, 20);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        assert_eq!(number(&mut app, "frequency"), Some(33.0), "Cancel and an edit's OK keep the last applied values");
+        set(&mut app, "fromArt", json!(false));
+        ok(&mut app);
+        let applied = params(&app, last);
+        assert_eq!(
+            (applied["frequency"].as_f64(), applied["shape"].as_str(), applied["color"].as_str()),
+            (Some(33.0), Some("diamond"), Some("#ff0000")),
+            "OK applies the remembered values, the hidden Color included: {applied}"
+        );
+    }
+
+    /// A new Vector Halftone effect whose OK fails keeps the values of the last OK that applied,
+    /// the hidden Color included (#11930).
+    #[test]
+    fn a_failed_halftone_ok_keeps_the_last_applied_values() {
+        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+        let mut app = app();
+        rect(&mut app, 10);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        set(&mut app, "frequency", json!(33));
+        set(&mut app, "color", json!([1.0, 0.0, 0.0]));
+        set(&mut app, "fromArt", json!(true));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK applied the effect");
+
+        rect(&mut app, 80);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        set(&mut app, "frequency", json!(50));
+        app.run("select.none", json!({})).unwrap();
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_some(), "OK with nothing selected fails and the dialog stays open");
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog)));
+        super::super::host::pump(&mut app, &ctx);
+
+        let last = rect(&mut app, 140);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        assert_eq!(number(&mut app, "frequency"), Some(33.0), "the failed OK kept the last applied values");
+        set(&mut app, "fromArt", json!(false));
+        ok(&mut app);
+        assert_eq!(params(&app, last)["color"].as_str(), Some("#ff0000"), "the hidden Color is kept too");
+    }
+
     #[test]
     fn edit_and_add_new_still_open_after_an_idle_effect_prompt() {
         for (choice, editing) in [("proceed", true), ("alternate", false)] {
@@ -810,6 +948,21 @@ mod tests {
     }
 
     const CONTROL_ADD_NEW: &str = r#"ui.dialog.set {field: "choice", value: "alternate"}"#;
+
+    #[test]
+    fn effect_dialog_rejects_non_boolean_alignment_before_opening() {
+        for aligned in [json!("true"), json!(1), json!([]), json!({}), Value::Null] {
+            let mut app = app();
+            rect(&mut app, 10);
+            let before = app.session.active().unwrap().doc.clone();
+            let undo = steps(&app);
+            let error = app.run("effect.dialog", json!({"effect": "distort.roughen", "aligned": aligned})).unwrap_err();
+            assert!(error.contains("aligned"), "{error}");
+            assert!(app.effect_dialogs.effect.is_none(), "an invalid request must not open a dialog");
+            assert_eq!(app.session.active().unwrap().doc, before);
+            assert_eq!(steps(&app), undo);
+        }
+    }
 
     /// The requests docs/control-protocol.md gives for the `effectExists` question, sent as an agent sends them:
     /// confirm alone edits the applied effect, and the Add New choice opens a fresh dialog.
@@ -855,6 +1008,157 @@ mod tests {
         let (pa, pb) = (params(&app, a), params(&app, b));
         assert_eq!((pa["size"].as_f64(), pb["size"].as_f64()), (Some(20.0), Some(20.0)));
         assert_eq!((pa["detail"].as_f64(), pb["detail"].as_f64()), (Some(3.0), Some(8.0)), "each keeps its untouched value");
+    }
+
+    /// Chooses `effect` as the Effect menu does, with nothing but the effect's ID, and answers Edit to the question.
+    fn edit_from_the_menu(app: &mut VectorcraftApp, effect: &str) {
+        assert_eq!(app.run("effect.dialog", json!({"effect": effect})).unwrap(), json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(app));
+        app.dialogs().unwrap().with(|h| {
+            h.set_json_field(&ctx, question, "choice", json!("proceed")).unwrap();
+            assert!(h.confirm_by_id(&ctx, question));
+        });
+        effect_frame(app);
+    }
+
+    /// The effects of `node`: its own, or those of its fill or stroke `item`.
+    fn effects_of(app: &VectorcraftApp, node: u64, item: Option<usize>) -> Vec<vectorcraft_doc::Effect> {
+        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects_at(item).unwrap().clone()
+    }
+
+    /// Edit, answered to an effect chosen again from the Effect menu with several objects selected, changes the effect
+    /// the dialog shows, the backmost object's, and the same effect of another object, which keeps the settings the
+    /// dialog did not change. An object that has another effect at that index keeps it.
+    #[test]
+    fn edit_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        let mut app = app();
+        let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+        for (node, effect, params) in [
+            (back, "distort.roughen", json!({"size": 5, "detail": 3})),
+            (middle, "distort.zigZag", json!({"size": 7})),
+            (front, "distort.roughen", json!({"size": 6, "detail": 8})),
+        ] {
+            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": params})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
+        let (zig_zag, details) = (params(&app, middle), [back, front].map(|node| params(&app, node)["detail"].clone()));
+        edit_from_the_menu(&mut app, "distort.roughen");
+        assert_eq!(number(&mut app, "detail"), details[0].as_f64(), "the dialog shows the backmost object's Roughen");
+        set(&mut app, "size", json!(20));
+        ok(&mut app);
+        let (b, f) = (params(&app, back), params(&app, front));
+        assert_eq!((b["size"].as_f64(), f["size"].as_f64()), (Some(20.0), Some(20.0)), "both Roughens take the size");
+        assert_eq!([b["detail"].clone(), f["detail"].clone()], details, "each keeps the setting the dialog did not change");
+        assert_eq!(params(&app, middle), zig_zag, "a Zig Zag is not the Roughen the dialog showed");
+    }
+
+    /// An effect of a fill, looked for by naming the fill and no `index`, is edited like one found in the active row:
+    /// in the same fill of an object where that fill has another colour, and not where it has another effect.
+    #[test]
+    fn edit_of_an_effect_found_in_a_named_row_leaves_another_objects_other_effect_alone() {
+        let radius = |app: &VectorcraftApp, node: u64| effects_of(app, node, Some(0))[0].params["radius"].as_f64();
+        let mut app = app();
+        let [back, recoloured, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+        app.run("paint.setFill", json!({"ids": [recoloured], "color": "#336699"})).unwrap();
+        app.run("effect.apply", json!({"ids": [back], "effect": "blur.gaussian", "item": 0})).unwrap();
+        app.run("effect.apply", json!({"ids": [recoloured], "effect": "blur.gaussian", "item": 0, "params": {"radius": 8}})).unwrap();
+        app.run("effect.apply", json!({"ids": [front], "effect": "stylize.feather", "item": 0, "params": {"radius": 3}})).unwrap();
+        app.run("select.set", json!({"ids": [front, recoloured, back]})).unwrap();
+        let feather = effects_of(&app, front, Some(0));
+        assert_eq!(app.run("effect.dialog", json!({"effect": "blur.gaussian", "item": 0})).unwrap(), json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+        app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
+        effect_frame(&mut app);
+        set(&mut app, "radius", json!(12));
+        ok(&mut app);
+        assert_eq!((radius(&app, back), radius(&app, recoloured)), (Some(12.0), Some(12.0)), "the fill in another colour has the Blur too");
+        assert_eq!(effects_of(&app, front, Some(0)), feather, "a Feather is not the Gaussian Blur the dialog showed");
+    }
+
+    /// A caller that asks for `aligned` itself and names a row gets what it asked for: the row of the first selected
+    /// object and the rows equal to it. The same fill in another colour is not that row, and its effect stays.
+    #[test]
+    fn an_aligned_dialog_for_a_named_row_leaves_an_unequal_row_alone() {
+        let mut app = app();
+        let [recoloured, first] = [10, 80].map(|x| rect(&mut app, x));
+        app.run("paint.setFill", json!({"ids": [recoloured], "color": "#336699"})).unwrap();
+        app.run("effect.apply", json!({"ids": [first], "effect": "blur.gaussian", "item": 0})).unwrap();
+        app.run("effect.apply", json!({"ids": [recoloured], "effect": "blur.gaussian", "item": 0, "params": {"radius": 8}})).unwrap();
+        app.run("select.set", json!({"ids": [first, recoloured]})).unwrap();
+        let (edited, other) = (effects_of(&app, first, Some(0)), effects_of(&app, recoloured, Some(0)));
+        let asked = app.run("effect.dialog", json!({"effect": "blur.gaussian", "item": 0, "aligned": true})).unwrap();
+        assert_eq!(asked, json!({"pending": "effectExists"}));
+        let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+        app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
+        effect_frame(&mut app);
+        set(&mut app, "radius", json!(12));
+        ok(&mut app);
+        assert_ne!(effects_of(&app, first, Some(0)), edited);
+        assert_eq!(effects_of(&app, recoloured, Some(0)), other, "a fill in another colour is not the row that was named");
+    }
+
+    /// Warp Options, opened from the Effect menu or for a named row, edits the Warp each object has at the index of
+    /// the one it found, whatever its style, and not another effect that an object has there.
+    #[test]
+    fn warp_options_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        for item in [None, Some(0)] {
+            let bend = |app: &VectorcraftApp, node: u64| effects_of(app, node, item)[0].params.get("bend").cloned();
+            let mut app = app();
+            let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+            for (node, effect) in [(back, "warp.arc"), (middle, "stylize.feather"), (front, "warp.flag")] {
+                app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": item})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
+            let (feather, before) = (effects_of(&app, middle, item), bend(&app, back));
+            let mut p = json!({"effect": "warp.arc"});
+            if let Some(item) = item {
+                p["item"] = json!(item);
+            }
+            assert_eq!(app.run("effect.dialog", p).unwrap(), json!({"pending": "effectExists"}), "item {item:?}");
+            let (ctx, question) = (app.ui_ctx.clone().unwrap(), id(&app));
+            app.dialogs().unwrap().with(|h| assert!(h.confirm_by_id(&ctx, question)));
+            effect_frame(&mut app);
+            set(&mut app, "bend", json!(25));
+            ok(&mut app);
+            assert_ne!(bend(&app, back), before, "item {item:?}: the Arc is edited");
+            assert_eq!(bend(&app, front), bend(&app, back), "item {item:?}: a Flag is a Warp too");
+            assert_eq!(effects_of(&app, middle, item), feather, "item {item:?}: a Feather takes no Bend");
+        }
+    }
+
+    /// A 3D effect has a dialog of its own, which is handed the same target: Edit from the Effect menu changes the
+    /// Extrude the dialog shows and the same Extrude of another object, wherever it is in that object's list, and not
+    /// another effect that an object has at the index of the one shown.
+    #[test]
+    fn edit_of_a_3d_effect_from_the_effect_menu_leaves_another_objects_other_effect_alone() {
+        use craft::ui::dialog::StackDialog as _;
+
+        let extrude = vectorcraft_effects::EXTRUDE;
+        let angle = |app: &VectorcraftApp, node: u64, index: usize| effects_of(app, node, None)[index].params["rotationX"].as_f64();
+        let mut app = app();
+        let [back, middle, front] = [10, 80, 140].map(|x| rect(&mut app, x));
+        // The Extrude is first in the back object's list and second in the front object's.
+        for (node, effect, params) in [
+            (back, extrude, json!({"rotationX": 12})),
+            (middle, "distort.zigZag", json!({"size": 7})),
+            (front, "distort.zigZag", json!({"size": 9})),
+            (front, extrude, json!({"rotationX": 12})),
+        ] {
+            app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": params})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [front, middle, back]})).unwrap();
+        let (zig_zags, was) = ([middle, front].map(|node| effects_of(&app, node, None)[0].clone()), angle(&app, front, 1));
+        edit_from_the_menu(&mut app, extrude);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let turned = super::super::three_d::with_fields(&mut app, |d| (d.id(), d.set_json_field(&ctx, "rotationX", json!(25))));
+        let (dialog, Ok(())) = turned.expect("Edit opens the 3D dialog") else { panic!("the 3D dialog refused the angle") };
+        // The 3D dialog holds its OK until the next frame, which runs it.
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+        effect_frame(&mut app);
+        assert!(app.three_d_dialog.is_none(), "OK was not refused");
+        assert_ne!(angle(&app, front, 1), was, "the other object's Extrude is edited");
+        assert_eq!(angle(&app, front, 1), angle(&app, back, 0), "to the angle of the Extrude the dialog showed");
+        assert_eq!([middle, front].map(|node| effects_of(&app, node, None)[0].clone()), zig_zags, "a Zig Zag is not that Extrude");
     }
 
     /// Zig Zag's Ridges per segment is a plain count and Roughen's Detail a count per inch: neither row shows a

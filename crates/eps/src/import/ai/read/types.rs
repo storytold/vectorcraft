@@ -210,6 +210,8 @@ pub(super) struct Frame {
     pub(super) pending_unread_stroke: bool,
     /// The operand stack's height when it opened.
     pub(super) base: usize,
+    /// Where what it holds starts in the data.
+    pub(super) start: usize,
     /// The clipping paths' indexes among the children.
     pub(super) clips: Vec<usize>,
     /// A compound member group explicitly declares its subpaths' winding with `D`.
@@ -256,9 +258,9 @@ pub(super) struct SymbolHead {
     pub(super) dynamic: bool,
     /// The writer declares its pattern matrices to be in symbol-art coordinates (version 1).
     pub(super) pattern_space: bool,
-    /// Art the reader left out (type, a placed file, non-native art, an image it can't read or
-    /// place, a gradient it can't read): the symbol isn't kept, and its instances come in as the
-    /// page draws them, within the box of the rest.
+    /// Art the reader left out (type it can't place, a placed file, non-native art, an image it
+    /// can't read or place, a gradient it can't read): the symbol isn't kept, and its instances come
+    /// in as the page draws them, within the box of the rest.
     pub(super) left_out: bool,
     /// A gradient instance the reader can't make a paint of (a gradient the file doesn't define,
     /// or one it can't place) is the next path's fill or stroke: the art is left out when that
@@ -300,6 +302,8 @@ pub(super) struct Raster {
     /// `XI`'s operands when its samples follow as hex in comment lines (`%FF00…`) up to
     /// `%AI5_EndRaster`, the form the version 7 specification documents (§8).
     pub(super) operands: Option<Vec<V>>,
+    /// A binary `XI` or linked `XF` header was read directly, without pending hex samples.
+    pub(super) header_read: bool,
     /// The bytes of those hex digits, up to `max`.
     pub(super) samples: Vec<u8>,
     /// The bytes of samples the image reads (0 when it isn't read).

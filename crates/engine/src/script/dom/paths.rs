@@ -1237,7 +1237,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "guides")?;
     let item = this_path(h, a)?;
     let (now, clipping) = read_path(h, item, |_, n, _| match &n.kind {
-        NodeKind::Path { guide, clipping, .. } => (*guide, *clipping),
+        NodeKind::Path { guide, .. } => (*guide, n.is_clipping_path()),
         _ => (false, false),
     })?;
     if now == on {
@@ -1277,7 +1277,7 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
 
 fn path_clipping(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    read_path(h, item, |_, n, _| Data::Bool(matches!(n.kind, NodeKind::Path { clipping: true, .. })))
+    read_path(h, item, |_, n, _| Data::Bool(n.is_clipping_path()))
 }
 
 /// `setEntirePath([[x, y], ...])`: corner points with no handles in place of every point, in one

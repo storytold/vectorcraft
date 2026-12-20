@@ -109,8 +109,13 @@ mod entities;
 mod export;
 mod glyph;
 mod import;
+mod path_data;
+pub mod source;
+
+const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
 
@@ -261,6 +266,9 @@ pub enum Profile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportOptions {
+    /// Native object ids used to reconcile edits from the live SVG source panel.
+    #[serde(skip)]
+    pub editor_markers: bool,
     /// Artboard index to export (sets the viewBox); `None` = the bounds of all art. Callers pick
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
@@ -291,7 +299,16 @@ pub struct ExportOptions {
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
     pub outline_text: bool,
     /// Embed the native document (passed to [`export_full`]) in `<metadata>` so VectorCraft
-    /// reopens the SVG with nothing lost (see [`editing`]).
+    /// reopens the SVG with nothing lost (see [`editing`]). `<metadata>` then also holds the
+    /// document's units and ruler guides in a `<vectorcraft:settings>` element, which an import
+    /// of the SVG as plain art (edits outside metadata invalidate the native document's hash, or
+    /// the native document cannot be read) restores. Pixel documents with no retained guides omit
+    /// the settings when the root reopens in pixels. An artboard export omits guides on other
+    /// artboards; an all-art export restores artboard guides as canvas guides when the document
+    /// has multiple artboards. Root transforms move the settings with the root user space;
+    /// transformed guides that are diagonal or collapsed are omitted with a warning. Guides
+    /// outside the editable coordinate range are omitted; collapsed or out-of-range page bounds
+    /// are ignored.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,
@@ -317,6 +334,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            editor_markers: false,
             artboard: Some(0),
             artboard_title: false,
             styling: Styling::PresentationAttributes,
@@ -454,9 +472,36 @@ pub fn export_with_report(doc: &Document, opts: &ExportOptions) -> (String, Vec<
 /// Export a document as SVG plus the image files it links to. `native`: the document in the
 /// native format, embedded when [`ExportOptions::preserve_editing`] is on.
 pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    export_full_observing_image_sources(doc, opts, native, None)
+}
+
+pub use export::{ImageSource, ImageSourceObserver};
+
+/// A callback receiving an emitted image's key and original pixel blob.
+pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
+
+/// Export SVG with a callback for image objects whose stored pixels the writer uses.
+pub fn export_full_observing_images(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+    let Some(observe) = observe else { return export_full_observing_image_sources(doc, opts, native, None) };
+    let pixels = |_: &Document, key: &str, source: ImageSource<'_>| {
+        if let ImageSource::Pixels(blob) = source {
+            observe(key, blob);
+        }
+    };
+    export_full_observing_image_sources(doc, opts, native, Some(&pixels))
+}
+
+/// Export SVG with a callback for emitted image objects. The callback sees their external href
+/// or their stored pixels before conversion or sidecar deduplication.
+pub fn export_full_observing_image_sources(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native)
+    export::export(doc, opts, native, observe)
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.

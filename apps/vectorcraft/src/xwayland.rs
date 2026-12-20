@@ -1,4 +1,4 @@
-//! Linux: Preferences › Performance › Linux Display Server › X11 opens the window through XWayland
+//! Linux: Preferences › User Interface › Linux Display Server › X11 opens the window through XWayland
 //! on a Wayland session (#1151). Automatic and X11 (XWayland) When a Pen Is Attached do so only
 //! when a pen is attached as the app starts: winit 0.30 doesn't bind the Wayland tablet protocol, so
 //! on native Wayland the app reads the pen itself where the compositor offers that protocol

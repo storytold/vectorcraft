@@ -151,6 +151,18 @@ fn a_malformed_late_dictionary_word_keeps_earlier_words_out() {
 }
 
 #[test]
+fn a_dictionary_import_error_names_the_line_in_the_file() {
+    let mut s = Session::new();
+    let error =
+        s.execute("text.spelling.importDictionary", &json!({ "data": "\n\r\nzqvimportline\n \nnot one word\n", "preview": true })).unwrap_err();
+    assert!(error.to_string().contains("line 5 is not one valid custom word"), "blank lines are counted in the line number: {error}");
+    let words: Vec<String> = (0..10_000).map(|i| format!("zqvblankline{i:05}")).collect();
+    let spaced = words.iter().map(|word| format!("\n{word}\n")).collect::<String>();
+    let preview = run(&mut s, "text.spelling.importDictionary", json!({ "data": spaced, "preview": true }));
+    assert_eq!(preview["words"], json!(words), "the word limit counts words, not blank lines");
+}
+
+#[test]
 fn exporting_a_dictionary_draft_round_trips_without_saving_it() {
     let _guard = dictionary_lock();
     let mut s = Session::new();

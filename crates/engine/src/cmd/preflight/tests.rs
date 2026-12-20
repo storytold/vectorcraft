@@ -4,6 +4,29 @@ use serde_json::json;
 use super::CMYK_EXPORTS;
 use crate::Session;
 
+#[test]
+fn print_preflight_rechecks_prepared_art_when_plate_results_change() {
+    use std::sync::Arc;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let mut cache = super::super::print::PreviewArtCache::default();
+    let mut checks = super::PlateChecks::default();
+    let p = json!({"output": "print"});
+    let mut prepare = |checks: &super::PlateChecks| {
+        super::check_with_plates(&mut s, &p, Some(checks.clone()), Some(&mut cache)).unwrap();
+        cache.prepared_art().unwrap()
+    };
+    let before = prepare(&checks);
+    checks.changed.insert(vectorcraft_doc::NodeId(id));
+    let changed = prepare(&checks);
+    assert!(!Arc::ptr_eq(&before, &changed), "a changed fingerprint invalidates art even when file metadata is unchanged");
+    assert!(Arc::ptr_eq(&changed, &prepare(&checks)), "the same worker result can reuse prepared art");
+    checks.changed.clear();
+    assert!(!Arc::ptr_eq(&changed, &prepare(&checks)), "a restored fingerprint also invalidates art");
+}
+
 /// PDF preflight exports a CMYK document once for each revision and set of artboards, however
 /// often the panel checks again, and does not export an RGB document or for Screen output.
 #[test]

@@ -40,7 +40,9 @@ pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
 #[cfg(test)]
 use breaking::{break_line, candidates};
-pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_for_proof, layout_with, scaled};
+#[cfg(test)]
+pub(crate) use driver::layout_with_ruby_work_limit;
+pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call};
 #[cfg(test)]
@@ -106,11 +108,10 @@ fn ligature_carets(text: &str, g: &SGlyph, rtl: bool, upright: Option<f64>) -> V
                 .map(|c| c.into_iter().map(|d| d / length).collect::<Vec<f64>>())
                 .filter(|c| c.iter().all(|f| *f > 0.0 && *f < 1.0))
         } else {
-            let advance = g.face.advance(g.gid);
             g.face
-                .ligature_carets(g.gid, count)
-                .filter(|c| c.len() == count && advance > 0.0)
-                .map(|c| c.into_iter().map(|x| if rtl { 1.0 - x / advance } else { x / advance }).collect::<Vec<f64>>())
+                .ligature_carets_and_advance(g.gid, count)
+                .filter(|(c, advance)| c.len() == count && *advance > 0.0)
+                .map(|(c, advance)| c.into_iter().map(|x| if rtl { 1.0 - x / advance } else { x / advance }).collect::<Vec<f64>>())
         }
     })
 }
@@ -421,7 +422,8 @@ impl Ctx<'_> {
         let pen = left + para.first_line_indent + marker.iter().map(|g| g.adv).sum::<f64>();
         let to_indent = left - pen;
         let stop_before_indent = para.tabs.iter().any(|t| t.position > pen + EPS && t.position < left - EPS);
-        tab.adv = if to_indent > EPS && !stop_before_indent { to_indent } else { tab_advance(&para.tabs, 0.0, pen, sg.iter()).0 };
+        tab.adv =
+            if to_indent > EPS && !stop_before_indent { to_indent } else { tab_advance(&para.tabs, para.tab_interval(), 0.0, pen, sg.iter()).0 };
         if para.list.is_some_and(|l| l.align == ListAlign::Right) {
             marker.insert(0, tab);
         } else {

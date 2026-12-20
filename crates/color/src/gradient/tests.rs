@@ -1577,3 +1577,37 @@ fn spans_keep_copied_ink_links_but_not_derived_colors() {
     assert!(!empty.stops.is_empty(), "an empty source still produces a constant fallback span");
     assert!(empty.stops.iter().all(|s| s.swatch.is_none()));
 }
+
+#[test]
+fn indexed_ramps_keep_the_first_matching_span() {
+    for offsets in [
+        [0.0, 0.6, 0.3, 0.6, 0.6, 0.9, 0.8, 1.0],
+        [0.0, f32::NAN, 0.3, 0.6, 0.6, 0.9, 0.8, 1.0],
+        [0.0, f32::NEG_INFINITY, 0.3, 0.6, f32::INFINITY, 0.9, 0.8, 1.0],
+    ] {
+        let stops: Vec<_> = offsets.iter().enumerate().map(|(i, t)| (*t, [i as f32 / 8.0, 1.0])).collect();
+        let ramp = Ramp::from_stops(stops.clone());
+        for t in [-1.0, 0.0, 0.2, 0.6, 0.60001, 0.8, 0.9, 1.0, 2.0, f32::NAN] {
+            let expected = if t.partial_cmp(&stops[0].0) != Some(std::cmp::Ordering::Greater) {
+                stops[0].1
+            } else if let Some(w) = stops.windows(2).find(|w| t <= w[1].0) {
+                let ((a, ca), (b, cb)) = (w[0], w[1]);
+                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+                std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u)
+            } else {
+                stops.last().unwrap().1
+            };
+            let actual = ramp.at(t);
+            for k in 0..expected.len() {
+                assert!(actual[k] == expected[k] || (actual[k].is_nan() && expected[k].is_nan()), "at {t}, channel {k}");
+            }
+        }
+    }
+    assert_eq!(Ramp::<4>::from_stops(vec![]).at(0.5), [0.0; 4]);
+    let single = Ramp::from_stops(vec![(0.5, [0.3, 0.7])]);
+    assert_eq!(single.at(2.0), single.at(-1.0));
+    let many = Ramp::from_stops((0..16000).map(|i| (i as f32 / 15999.0, [i as f32, 1.0])).collect());
+    RAMP_COMPARISONS.with(|n| n.set(0));
+    assert!(many.at(0.999)[0] > many.at(0.5)[0]);
+    assert!(RAMP_COMPARISONS.with(std::cell::Cell::get) < 40, "span lookup is logarithmic");
+}

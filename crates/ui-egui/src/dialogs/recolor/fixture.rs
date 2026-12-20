@@ -184,6 +184,12 @@ impl Recolor {
         Recolor { fixture, app }
     }
 
+    /// Gives the fixture the app's settings host for tests that reopen a picker.
+    pub(crate) fn use_app_host(&mut self) {
+        let host = self.app.borrow().host.clone();
+        self.fixture.host(host);
+    }
+
     /// The app, for commands and the document; drop it before the next frame.
     pub(crate) fn app(&self) -> RefMut<'_, VectorcraftApp> {
         self.app.borrow_mut()

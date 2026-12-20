@@ -588,6 +588,7 @@ arrowhead	Target	Céltábla
 	Changes made since it was last saved will be lost.	A legutóbbi mentés óta végzett módosítások elvesznek.
 	Changing these settings changes how raster effects look when exported, flattened or expanded.	Ezek a beállítások azt határozzák meg, hogyan néznek ki a raszteres effektusok exportáláskor, lapításkor és kibontáskor.
 	Channel	Csatorna
+	Channels	Csatornák
 	Channel 1	1. csatorna
 	Channel 2	2. csatorna
 	Channel 3	3. csatorna

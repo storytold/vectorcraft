@@ -152,6 +152,9 @@ enum Pasted {
     Image(&'static str, Result<ImageRead, String>),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
+    /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects, with what the
+    /// paste drops.
+    Copy(Box<vectorcraft_engine::cmd::clipboard::Clipboard>, vectorcraft_engine::cmd::clipboard::Report),
 }
 
 /// Files being read for Place.
@@ -435,13 +438,13 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
         let pasted = flavour.map(|flavour| {
-            flavour.map(|f| {
-                if crate::sysclip::imports_as_image(f.mime) {
+            flavour.map(|f| match f {
+                crate::sysclip::SystemPaste::Copy(clip, report) => Pasted::Copy(clip, report),
+                crate::sysclip::SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
                     let (mime, read) = crate::sysclip::read_bitmap(f);
                     Pasted::Image(mime, read)
-                } else {
-                    Pasted::Flavour(f)
                 }
+                crate::sysclip::SystemPaste::Flavour(f) => Pasted::Flavour(f),
             })
         });
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
@@ -526,6 +529,11 @@ fn spawn_labeled(
     Ok(json!({ "background": true, "status": status }))
 }
 
+fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held())
+}
+
 /// Place the files that are ready (each frame), in the order they were started: a file read
 /// sooner than one started before it waits for that one. Not while a dialog is open, an
 /// interaction is open, or a tool is busy with a drag of its own (the place cursor's) while the
@@ -560,7 +568,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
             };
         }
-        if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+        if app.asking_dialog_open() || edit_in_progress(app) {
             let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
             if paste.is_some_and(|label| app.ui.status == label) {
                 app.status(WAITING);
@@ -571,7 +579,10 @@ pub fn poll(app: &mut VectorcraftApp) {
         let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
         // The status bar no longer says it is placing.
         clear_status(app, &p);
+        // A file placed into the document the Home screen covers shows the document again.
+        let covered = crate::menus::covered_document(app);
         p.scope.clone().run(|| finish(app, &p, r));
+        crate::menus::reveal_changed(app, covered);
         if let Some(chain) = p.chain
             && !app.placing.swatch_paste.as_ref().is_some_and(|waiting| waiting.chain == chain)
         {
@@ -586,7 +597,7 @@ pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag end
 
 /// Whether the paste read completed without a clipboard or bitmap error.
 fn pastes(r: &Result<Read, String>) -> bool {
-    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_)))))
+    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(..)))))
 }
 
 /// Clears the status bar when it still shows that `p` is being read, or that its paste waits.
@@ -798,9 +809,15 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// made since the paste started keeps the internal clipboard it made.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    // What another app copied replaces the internal clipboard; the formats of the app's last copy then
+    // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
         Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
         Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(Some(Pasted::Copy(clip, report))) => {
+            app.adopt_copy(*clip, &report);
+            Ok(())
+        }
         Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
@@ -1111,6 +1128,10 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read for Place; it can only be cancelled.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+    // A ready placement waits for the edit. Its modal would block the input that ends the edit.
+    if edit_in_progress(app) {
+        return None;
+    }
     let waiting: Vec<&Pending> = app.placing.pending.iter().filter(|p| !p.paste && !p.hidden).collect();
     let first = *waiting.first()?;
     let more = waiting.len() - 1;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{EngineError, Session};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap()
@@ -27,6 +27,42 @@ fn clip_group(s: &mut Session) -> NodeId {
     run(s, "object.clippingMask.make", json!({}));
     assert!(clipping(s, mask));
     mask
+}
+
+#[test]
+fn make_clipping_mask_with_explicit_ids_skips_locked_guides() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let art = rect(&mut s, 20.0, 20.0, 200.0, 200.0);
+    let mask = rect(&mut s, 60.0, 60.0, 100.0, 100.0);
+    let guide = rect(&mut s, 40.0, 40.0, 150.0, 150.0);
+    let other_guide = rect(&mut s, 30.0, 30.0, 160.0, 160.0);
+    let given = json!({"ids": [guide.0, art.0, other_guide.0, mask.0]});
+    run(&mut s, "select.set", json!({"ids": [guide.0, other_guide.0]}));
+    run(&mut s, "view.guides.make", json!({}));
+
+    run(&mut s, "view.guides.lock", json!({"locked": false}));
+    run(&mut s, "select.set", json!({"ids": [art.0, mask.0]}));
+    let st = s.doc().unwrap();
+    let before = (st.selection.clone(), st.active_layer, st.selections, st.history.undo.len());
+    let error = s.execute("object.clippingMask.make", &given).unwrap_err();
+    assert!(error.to_string().contains("top object"), "{error}");
+
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    for ids in [vec![], vec![guide.0, other_guide.0], vec![art.0, guide.0, other_guide.0]] {
+        let error = s.execute("object.clippingMask.make", &json!({"ids": ids})).unwrap_err();
+        assert!(matches!(error, EngineError::Disabled(_, ref why) if why == "select at least two objects"), "{error}");
+    }
+    let st = s.doc().unwrap();
+    assert_eq!((st.selection.clone(), st.active_layer, st.selections, st.history.undo.len()), before);
+    let group = NodeId(run(&mut s, "object.clippingMask.make", given)["id"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let children = d.node(group).unwrap().children().unwrap();
+    assert_eq!(children.iter().map(|n| n.id).collect::<Vec<_>>(), [mask, art]);
+    assert!(clipping(&s, mask));
+    for id in [guide, other_guide] {
+        assert!(matches!(d.node(id).unwrap().kind, NodeKind::Path { guide: true, .. }));
+    }
 }
 
 #[test]

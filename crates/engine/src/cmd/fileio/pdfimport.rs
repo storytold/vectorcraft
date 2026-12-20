@@ -13,6 +13,7 @@ use super::super::colormgmt::Grays;
 use super::super::place::document;
 use super::super::{Result, Session, bad, check_numbers, number_or, parse_range, text_param};
 use super::{err, source};
+use crate::EngineError;
 
 /// The `document.open` options besides the file. The PDF ones (pages, box, password, text,
 /// layers) and the DXF and SVG options are ignored by other formats.
@@ -42,6 +43,9 @@ pub struct LoadOptions {
     pub layers: bool,
     /// A PSD or PSB file's hidden layers come in, hidden (`hiddenLayers`; else they are left out).
     pub hidden_layers: bool,
+    /// The layer comp a PSD or PSB file's layers come in as (`layerComp`, its id or name; else as
+    /// the file stores them).
+    pub layer_comp: Option<super::PsdCompChoice>,
     /// A PSD or PSB file's slices become user slices (`importSlices`; else they are left out).
     pub import_slices: bool,
     /// How a DXF drawing comes in (the `dxf` param, see [`super::dxfimport`]).
@@ -86,6 +90,7 @@ impl Default for LoadOptions {
             text_as_default: None,
             layers: true,
             hidden_layers: false,
+            layer_comp: None,
             import_slices: true,
             dxf: Default::default(),
             svg_sizing: Default::default(),
@@ -104,8 +109,8 @@ impl LoadOptions {
     /// From command params: `pages` (`"2-3, 5"`, a page number or `"all"`), `page` (one page, when
     /// `pages` isn't given), `cropTo` (or `crop`), `password`, `colorMode` (`rgb` | `cmyk`) with `grays`,
     /// `textAs` (`text` | `outlines`), `textAsDefault` (`text` | `outlines`; set aside when `textAs`
-    /// is given), `layers` (true | false), `hiddenLayers` (true | false),
-    /// `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
+    /// is given), `layers` (true | false), `hiddenLayers` (true | false), `layerComp` (a layer comp's
+    /// id, or its name), `importSlices` (true | false), `editingData` (true | false | `always`), `embeddedFonts` (true | false),
     /// `legacyNameEncoding` (one of [`vectorcraft_eps::NameEncoding::LABELS`]), `linkPages` (true |
     /// false), `dxf` (the DXF import options) and `svgSizing` (`legacy` | `standard`).
     pub fn from_params(cmd: &str, p: &Value) -> Result<Self> {
@@ -143,6 +148,13 @@ impl LoadOptions {
         let hidden_layers = match p.get("hiddenLayers").filter(|v| !v.is_null()) {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "hiddenLayers must be true or false"))?,
+        };
+        let layer_comp = match p.get("layerComp").filter(|v| !v.is_null()) {
+            None => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(super::PsdCompChoice::Name(s.clone())),
+            Some(v) => Some(super::PsdCompChoice::Id(
+                v.as_i64().ok_or_else(|| bad(cmd, "layerComp must be a layer comp's id (a whole number) or its name"))?,
+            )),
         };
         let import_slices = match p.get("importSlices").filter(|v| !v.is_null()) {
             None => true,
@@ -186,6 +198,7 @@ impl LoadOptions {
             text_as_default,
             layers,
             hidden_layers,
+            layer_comp,
             import_slices,
             dxf,
             svg_sizing,
@@ -226,17 +239,17 @@ impl LoadOptions {
     }
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
-    /// `.ai` with Illustrator private data opens on its trim boxes by default,
-    /// with the bleed around them. An explicit crop-box request uses its crop box.
+    /// `.ai` with Illustrator private data opens on its trim boxes by default, with the bleed
+    /// around them. A PDF with the VectorCraft attachment and PDF-form editing data uses
+    /// its crop box, as does an explicit crop-box request.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
             Some(range) => Some(parse_range(range, opened.page_count()).map_err(|e| err(format!("pages: {e}")))?),
         };
-        let is_ai = !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data();
         Ok(ImportOptions {
             pages,
-            crop: if is_ai { CropTo::Trim } else { self.crop },
+            crop: self.page_crop(opened, editor_document),
             password: self.password.clone(),
             text_as: self.text_as,
             layers: self.layers,
@@ -244,6 +257,20 @@ impl LoadOptions {
             embedded_fonts: self.embedded_fonts,
             ..Default::default()
         })
+    }
+
+    /// The page box used for these import options. `editor_document` identifies a PDF-compatible
+    /// AI document. The Import PDF dialog uses the default options to pick its initial box.
+    pub fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
+        if !self.explicit_crop_box
+            && self.crop == CropTo::Crop
+            && opened.has_illustrator_data()
+            && (editor_document || !opened.has_editing_file() || opened.has_ai_private_data())
+        {
+            CropTo::Trim
+        } else {
+            self.crop
+        }
     }
 }
 
@@ -274,18 +301,27 @@ pub(super) fn import(
     editor_document: bool,
 ) -> Result<vectorcraft_pdf::ImportReport> {
     let options = o.import_options(opened, editor_document)?;
-    vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(err)
+    vectorcraft_pdf::import_opened(bytes, opened, &options).map_err(import_error)
+}
+
+/// An import error as an engine error: a cancelled import is [`EngineError::Cancelled`], so the
+/// callers that fall back to another reading of the file stop instead.
+fn import_error(e: PdfError) -> EngineError {
+    match e {
+        PdfError::Cancelled => EngineError::Cancelled,
+        e => err(e),
+    }
 }
 
 /// Page `page` (0-based) of a PDF as a document of one artboard (its `o.crop` box) and one
 /// layer of what it shows, with the same text choice as Open, and the import notes.
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
-    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(err)
+    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
-    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(err)
+    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|r| (r.document, r.warnings)).map_err(import_error)
 }
 
 /// The import options of [`page_document`].
@@ -337,7 +373,13 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         return Err(bad(C, format!("linkPages: `{file}` is over {} MB", document::MAX_FILE >> 20)));
     }
     // The file is read once: every page is read from it.
-    let opened = vectorcraft_pdf::open_pdf(bytes, None).map_err(err)?;
+    vectorcraft_doc::cancel::check()?;
+    let opened = vectorcraft_pdf::open_pdf(bytes, None);
+    vectorcraft_doc::cancel::check()?;
+    let opened = opened.map_err(import_error)?;
+    if super::load::editing_only_attachment(&opened).is_some() {
+        return Err(bad(C, format!("linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file")));
+    }
     let count = opened.page_count();
     let picked = match &o.pages {
         None => (0..count).collect(),
@@ -346,7 +388,7 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     let bounding = o.crop == CropTo::Bounding;
     // A PDF-compatible `.ai` that names no box opens on its trim boxes ([`LoadOptions::import_options`]);
     // an explicit crop-box request keeps its crop boxes.
-    let crop = if !o.explicit_crop_box && o.crop == CropTo::Crop && opened.has_illustrator_data() { CropTo::Trim } else { o.crop };
+    let crop = o.page_crop(&opened, matches!(super::extension(name).as_str(), "ai" | "ait"));
     let mut doc = Document::new(1.0, 1.0);
     let board = doc.artboards.first().cloned().ok_or_else(|| err("a new document has no artboard"))?;
     doc.artboards.clear();
@@ -361,7 +403,9 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     // Each page as read, with its bleed (top, bottom, left, right). The pages are laid out once
     // the document's bleed is known.
     let mut read_pages = Vec::with_capacity(picked.len());
-    for &index in &picked {
+    for (done, &index) in picked.iter().enumerate() {
+        // Cancel stops between pages, and each page is a step, as when the pages open as art.
+        vectorcraft_pdf::page_step(done, picked.len()).map_err(import_error)?;
         let page = index as u32 + 1;
         let file_once = document::SharedFile { bytes: &shared, hash: &hash, opened: &opened };
         // On its trim box, a page shows its bleed box, the artboard on the trim box inside it, so
@@ -370,10 +414,13 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         let page_box = if bleed.is_some() { vectorcraft_doc::PageBox::Bleed } else { document::page_box(crop) };
         let read = |bounding| document::shared_source(name, file_once, Some(path), page, bounding, page_box, C);
         // A blank page has no art's bounds: it keeps its crop box, as opening it as art does.
-        let (mut s, bounding) = match read(bounding) {
-            Err(e) if bounding && e.to_string().contains("has no art to place") => (read(false)?, false),
-            s => (s?, bounding),
-        };
+        let read_page = vectorcraft_doc::cancel::quiet(|| match read(bounding) {
+            Err(e) if bounding && e.to_string().contains("has no art to place") => read(false).map(|s| (s, false)),
+            s => s.map(|s| (s, bounding)),
+        });
+        // A page read that Cancel cut short fails as cancelled, whatever error the read gave.
+        vectorcraft_doc::cancel::check()?;
+        let (mut s, bounding) = read_page?;
         // A page that is only a placeholder (a `.ai` saved without PDF compatibility) shows the
         // file's editing data, not a page of the file.
         if s.editing_data {
@@ -392,6 +439,7 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
         }
         read_pages.push((page, s, bounding, sides));
     }
+    vectorcraft_pdf::page_step(picked.len(), picked.len()).map_err(import_error)?;
     // Each artboard is the gap from the one before plus the bleed on both sides of it: the
     // document's bleed, which export adds round every artboard, or a page's own bleed box where it
     // reaches farther. Neither page then shows or exports the other's art.

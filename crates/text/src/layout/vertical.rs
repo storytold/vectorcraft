@@ -392,7 +392,7 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }
 
-pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
+pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) -> Option<Rect> {
     let xf = out.line_xf;
     let mut ink: Vec<Option<Rect>> = vec![None; runs];
     let mut b: Option<Rect> = None;
@@ -403,6 +403,7 @@ pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
         }
     });
     out.run_ink_bounds = ink;
+    let glyph_ink = b;
     let mut add = |r: Rect| b = Some(b.map_or(r, |b| b.union(r)));
     if !out.on_path {
         for l in &out.lines {
@@ -410,6 +411,7 @@ pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
         }
     }
     out.bounds = b.unwrap_or_default();
+    glyph_ink
 }
 
 /// Space left in each cell after flowing top-aligned: (space above the first line's ascent, space

@@ -3075,3 +3075,40 @@ fn inserted_font_preserves_settings_only_for_the_same_face() {
     }
     db.remove_composite_font(composite);
 }
+
+/// Layout supplies the freshly measured glyph ink and measures the decoration bars once.
+#[test]
+fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
+    let text = point("H  ", CharStyle { underline: true, ..style(40.0) });
+    let (outlines_before, bars_before) = crate::test_fonts::ink_work_on_this_thread();
+    let (mut laid, ink) = layout_and_ink(db(), &text);
+    let (outlines_after, bars_after) = crate::test_fonts::ink_work_on_this_thread();
+    assert_eq!(outlines_after - outlines_before, 1, "the H outline is measured once");
+    assert_eq!(bars_after - bars_before, 1, "the underline is measured once");
+    let glyph = laid.ink_bounds().unwrap();
+    let bars = decorations(&laid, db(), &text);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(ink, Some(glyph.union(bars[0].1.bounding_box())));
+    assert!(ink.unwrap().x1 > glyph.x1, "the underline reaches the trailing spaces");
+
+    let dx = Vec2::new(17.0, 0.0);
+    laid.glyphs[0].outline.apply_affine(Affine::translate(dx));
+    assert_eq!(laid.ink_bounds(), Some(Affine::translate(dx).transform_rect_bbox(glyph)), "a live ink query measures the new geometry");
+
+    let mut spaces = point("  ", CharStyle { strikethrough: true, ..style(40.0) });
+    let (laid, ink) = layout_and_ink(db(), &spaces);
+    assert_eq!(laid.ink_bounds(), None);
+    assert!(ink.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0));
+    spaces.runs[0].style.strikethrough = false;
+    assert_eq!(layout_and_ink(db(), &spaces).1, None);
+}
+
+#[test]
+fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
+    let mut t = area(&LOREM.repeat(4), style(30.0), Rect::new(0.0, 0.0, 150.0, 200.0), Justify::Left);
+    t.area.fit = AreaFit::ShrinkText { min_percent: 20.0 };
+    let (laid, ink) = layout_and_ink(db(), &t);
+    assert!(laid.fit_scale < 1.0 && !laid.overflow, "the story has shrunk to fit");
+    assert!(ink.is_some(), "the fitted story draws ink");
+    assert_eq!(ink, laid.ink_bounds());
+}

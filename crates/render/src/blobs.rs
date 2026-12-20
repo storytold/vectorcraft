@@ -42,11 +42,16 @@ pub(crate) fn blob_key_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool) -
 /// pixels can't be decoded is noted in the store and not decoded again; each request for it counts
 /// a failure in [`decode_failures`].
 pub(crate) fn blob_pixmap(blob: &vectorcraft_doc::ImageBlob, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
-    blob_pixmap_with(blob, false, touch)
+    blob_pixmap_with(blob, false, touch, 0)
 }
 
 /// [`blob_pixmap`] of the image of an image object, its inks shown as [`blob_key_with`] says.
-pub(crate) fn blob_pixmap_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool, touch: bool) -> Option<(images::ImageKey, Arc<Pixmap>)> {
+pub(crate) fn blob_pixmap_with(
+    blob: &vectorcraft_doc::ImageBlob,
+    embedded: bool,
+    touch: bool,
+    threads: u16,
+) -> Option<(images::ImageKey, Arc<Pixmap>)> {
     let (key, lut, size) = blob_key_with(blob, embedded);
     let pm = match lookup(&key, touch) {
         Some(pm) => pm,
@@ -60,7 +65,7 @@ pub(crate) fn blob_pixmap_with(blob: &vectorcraft_doc::ImageBlob, embedded: bool
             // without room the image is read as other images are (which reduces it).
             let room = || blob.header_size().is_some_and(|(w, h)| paint::within_allowance(w, h.saturating_mul(2)));
             let lut = key.source.as_ref().map(|s| s.table()).or(lut);
-            let pm = match lut.filter(|_| room()).and_then(|lut| ink::cmyk_pixmap(blob, &lut)) {
+            let pm = match lut.filter(|_| room()).and_then(|lut| ink::cmyk_pixmap(blob, &lut, threads)) {
                 Some(pm) => pm,
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {
                     Ok(pm) => pm,
