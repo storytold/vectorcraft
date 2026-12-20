@@ -1572,6 +1572,29 @@ fn an_off_page_corner_keeps_its_stretched_stroke() {
     assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(2.0, 75.0)));
     assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(8.0, 75.0)));
 }
+/// A bounded dashed outline retains both visible dashes and gaps in the strip.
+#[test]
+fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
+    let d = open(&one_page("0 G 8 w [4 4] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 78.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 74.0)));
+}
+/// Keep a dense dash editable when expanding it would exceed the existing dash budget.
+#[test]
+fn an_off_page_stroke_beyond_the_dash_budget_stays_editable() {
+    let d = open(&one_page("0 G 8 w [2 2] 0 d q 2 0 0 1 0 0 cm -2 0 m -2 400000 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_none());
+    let stroke = art.appearance.stroke().expect("editable stroke");
+    assert!(stroke.dash.as_ref().is_some_and(|dash| dash.is_dashed()));
+}
 /// A stretched text glyph uses the PDF text matrix to place its outline and the CTM to stretch
 /// its character stroke. Keep the strip of the original stroke that reaches the page.
 #[test]
@@ -1593,7 +1616,12 @@ fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
     let imported = roundtrip(&d);
     assert!(
         objects(&imported).iter().any(|n| {
-            n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0) && n.path_data().is_some_and(|path| craft_geom::hit::fill_contains(&path.to_bezpath(), craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0)))
+            n.appearance.fill().is_some()
+                && n.appearance.stroke().is_none()
+                && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+                && n.path_data().is_some_and(|path| {
+                    craft_geom::hit::fill_contains(&path.to_bezpath(), craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0))
+                })
         }),
         "the visible character stroke is retained as painted art"
     );

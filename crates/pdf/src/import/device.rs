@@ -38,12 +38,14 @@ fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Af
         // transformed segment, including curve intersections with the page boundary.
         if path.segments().map(|segment| transform * segment).any(|segment| {
             !off_page(craft_geom::path::segment_bounds(segment))
-                && (page.contains(segment.start()) || page.contains(segment.end()) || edges.iter().any(|edge| !segment.intersect_line(*edge).is_empty()))
+                && (page.contains(segment.start())
+                    || page.contains(segment.end())
+                    || edges.iter().any(|edge| !segment.intersect_line(*edge).is_empty()))
         }) {
             return None;
         }
     }
-    let outline = stroke_outline(path, transform, props)?;
+    let outline = stroke_outline(path, transform, props, false)?;
     (!off_page(outline.bounding_box())).then_some(outline)
 }
 
@@ -126,7 +128,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 match stroke {
                     None => return self.draw_meshes(meshes, &bp, sp.opacity, false),
                     Some(p) => {
-                        if let Some(outline) = stroke_outline(path, transform, p) {
+                        if let Some(outline) = stroke_outline(path, transform, p, true) {
                             return self.draw_meshes(meshes, &outline, sp.opacity, true);
                         }
                     }
