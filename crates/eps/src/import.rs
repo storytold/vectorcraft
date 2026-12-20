@@ -85,7 +85,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, LayerColor, Node};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
@@ -113,23 +113,13 @@ pub use native::{
     layered_ai, layered_ai_from,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
-pub use text::family_style;
 pub(crate) use text::{document_font, postscript_face};
+pub use text::{family_style, page_widths_note};
 
 /// The page of a PostScript file without a bounding box (US Letter).
 const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
 /// Largest page side read (points).
 const MAX_SIDE: f64 = 1e5;
-
-/// The start of the warning that type was set in fonts that aren't available, before ": " and
-/// their families: PDF import's words, as type in those fonts comes in the same way.
-pub(crate) const MISSING_FONTS_NOTE: &str = "fonts that aren't available show in the fallback font until they are";
-/// The start of the warning that type in fonts that aren't available is drawn in the fonts the
-/// file carries (see `file_fonts`), before ": " and their families: PDF import's words.
-pub(crate) const CARRIED_FONTS_NOTE: &str =
-    "fonts that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the fallback font)";
-/// Most families named in that warning.
-const MAX_MISSING_FONTS: usize = 64;
 
 /// A read file.
 #[derive(Debug)]
@@ -334,49 +324,12 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
     // The PostScript reader can fall back to the page or preview when the editing data fails.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let mut r = read?;
+    r.document.limit_depth_noting(&mut r.warnings);
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
-    let (carried, missing) = missing_fonts(&r.document);
-    for (note, families) in [(CARRIED_FONTS_NOTE, carried), (MISSING_FONTS_NOTE, missing)] {
-        if !families.is_empty() {
-            r.warnings.push(format!("{note}: {}", families.join(", ")));
-        }
-    }
+    // The fonts of the document's type, whether it came from the page or from an editing copy: none
+    // for type only measured or outlined.
+    r.warnings.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&r.document).notes());
     Ok(r)
-}
-
-/// The families of the type in `d` (its layers and its symbols) that aren't available, each once
-/// in the order the type comes, at most [`MAX_MISSING_FONTS`] a list: the document's, whether its
-/// type came from the page or from an editing copy, and none for type only measured or outlined.
-/// The first list holds those of type drawn in fonts the file carries (bound to that type), the
-/// second those of type in the fallback font; a family both happen to is in both.
-fn missing_fonts(d: &Document) -> (Vec<String>, Vec<String>) {
-    let db = vectorcraft_text::FontDb::global();
-    let (mut carried, mut missing): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    let mut add = |n: &Node| {
-        let NodeKind::Text(t) = &n.kind else { return };
-        // The families and styles this type is drawn in from fonts the file carries.
-        let bound: Vec<(&str, &str)> = t
-            .file_fonts_in_use()
-            .iter()
-            .filter(|font| t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).is_some())
-            .map(|font| (font.family.as_str(), font.style.as_str()))
-            .collect();
-        for run in &t.runs {
-            let (family, style) = (run.style.font_family.as_str(), run.style.font_style.as_str());
-            if family.is_empty() {
-                continue;
-            }
-            let list = if bound.contains(&(family, style)) { &mut carried } else { &mut missing };
-            if list.len() < MAX_MISSING_FONTS && !list.iter().any(|f| f == family) && db.find_family(family).is_none() {
-                list.push(family.to_string());
-            }
-        }
-    };
-    d.walk(&mut add);
-    for s in &d.symbols {
-        s.art.walk(&mut add);
-    }
-    (carried, missing)
 }
 
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).

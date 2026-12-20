@@ -93,6 +93,9 @@ fn paint_refs(p: &Paint, f: Visit) {
 }
 
 fn appearance_refs(a: &Appearance, f: Visit) {
+    for key in a.material_texture_keys() {
+        f(Ref::Name(Res::Image, key));
+    }
     // The graphics mapped onto the faces of its 3D effects name symbols.
     for s in vectorcraft_render::effects::appearance_graphic_symbols(a) {
         f(Ref::Name(Res::Symbol, &s));
@@ -767,6 +770,7 @@ impl Relink {
         });
     }
     fn appearance(&self, a: &mut Appearance) {
+        a.map_material_texture_keys(|key| self.name(Res::Image, key));
         if !self.filters.is_empty() {
             let items = a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut());
             for e in a.effects.iter_mut().chain(items) {

@@ -1850,7 +1850,9 @@ fn simulated_character_outlines_budget_unmatched_compound_blend_members() {
     let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::NonZero });
     compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     let key = |doc: &mut Document, extra: Option<Node>| {
-        let rect = patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+        // The compound's turn falls on this group, which is not shared, so it stays unmatched.
+        let rect = Arc::new(patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0)));
+        let rect = Node::group(doc.alloc_id(), vec![rect]);
         let glyph = text(doc, true, &[]);
         let members = [rect, glyph].into_iter().chain(extra).map(Arc::new).collect();
         Arc::new(Node::group(doc.alloc_id(), members))
