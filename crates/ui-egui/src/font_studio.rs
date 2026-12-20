@@ -44,13 +44,19 @@ struct RevealAttempt {
 }
 
 /// The picked path or browser contents, and the exact collection the face list describes.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct PendingCollection {
     params: std::sync::Arc<serde_json::Map<String, serde_json::Value>>,
     faces: Vec<CollectionFace>,
     selected: Option<u32>,
     scope: vectorcraft_engine::file_access::ScopeHandle,
     automated: bool,
+}
+
+impl std::fmt::Debug for PendingCollection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingCollection").field("faces", &self.faces.len()).field("selected", &self.selected).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
