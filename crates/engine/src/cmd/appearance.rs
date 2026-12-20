@@ -2828,11 +2828,11 @@ impl Picked {
     /// The paint defaults for new art take the picked-up fill, stroke and weight.
     fn to_defaults(&self, s: &mut Session, a: &AppearanceAttrs) {
         if a.fill.color {
-            s.paint.fill = super::gradient::unplaced(&self.appearance.fill_paint());
+            s.paint.choose(true, super::gradient::unplaced(&self.appearance.fill_paint()));
             s.remember_paint(&s.paint.fill.clone());
         }
         if a.stroke.color {
-            s.paint.stroke = super::gradient::unplaced(&self.appearance.stroke_paint());
+            s.paint.choose(false, super::gradient::unplaced(&self.appearance.stroke_paint()));
         }
         if a.stroke.weight && self.appearance.stroke().is_some() {
             s.paint.stroke_width = self.appearance.stroke_width();
