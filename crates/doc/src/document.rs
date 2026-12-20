@@ -372,12 +372,20 @@ impl Document {
                 max = max.max(id);
             }
         };
-        self.visit_stored(|n, _| see(n.id.0));
+        let mut has_art_outside_layers = false;
+        self.visit_stored(|n, place| {
+            see(n.id.0);
+            has_art_outside_layers |= !place.in_layers();
+        });
         self.slices.iter().for_each(|s| see(s.id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));
-        self.renumber_stored_duplicates();
+        // The duplicate repair keeps ordinary layer IDs. With no other stored artwork
+        // there is nothing to repair, so avoid collecting and visiting every layer ID again.
+        if has_art_outside_layers {
+            self.renumber_stored_duplicates();
+        }
     }
 
     /// Find a node anywhere in the tree. With the lookup cache built, the node comes from the place the cache has for

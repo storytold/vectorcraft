@@ -131,11 +131,11 @@ pub(in super::super) fn fix_ids(d: &mut Document, n: &mut Node) {
     if n.id == NodeId(0) {
         n.id = d.alloc_id();
     }
-    if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(c));
         }
-    }
+    });
 }
 
 // ---------- Blend ----------

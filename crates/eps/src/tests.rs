@@ -2700,6 +2700,33 @@ fn ruby_is_written_with_its_type() {
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
 }
 
+/// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
+/// as outlines in a legacy `.ai` file.
+#[test]
+fn type_in_many_runs_reads_its_glyphs_as_often_as_in_one() {
+    use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun};
+    const CHARS: usize = 60;
+    let typed = |runs: usize| {
+        let st = CharStyle { size: 3.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 100.0), "n", st.clone());
+        t.runs = (0..runs).map(|_| TextRun::new("n".repeat(CHARS / runs), st.clone())).collect();
+        t.ruby = vec![RubySpan::new(0, 1, "x")];
+        doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))])
+    };
+    let reads = |d: &Document, write: &dyn Fn(&Document)| {
+        let before = vectorcraft_text::test_fonts::run_items_on_this_thread();
+        write(d);
+        vectorcraft_text::test_fonts::run_items_on_this_thread() - before
+    };
+    let eps = |d: &Document| drop(export(d, &opts(d), None, None).unwrap());
+    let legacy = |d: &Document| drop(export_legacy_ai(d, &LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() }).unwrap());
+    for (name, write) in [("EPS", &eps as &dyn Fn(&Document)), ("legacy .ai", &legacy)] {
+        let one = reads(&typed(1), write);
+        assert!(one >= 2 * (CHARS as u64 + 1), "{name}: every glyph and the ruby are read into the index and out of it: {one}");
+        assert_eq!(reads(&typed(CHARS), write), one, "{name}");
+    }
+}
+
 #[test]
 fn tiff_preview_round_trips_when_postscript_is_unreadable() {
     let d = doc_with(|d| vec![red_rect(d)]);

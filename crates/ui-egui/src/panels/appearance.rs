@@ -48,9 +48,9 @@ use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId};
 
-use super::color::indicator_paint;
+use super::color::{indicator_paint, printable_paint};
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
 use crate::dialogs::effect::{params_of_rows, take_warp_style};
@@ -1767,7 +1767,10 @@ enum Painted {
 struct DocSwatches<'a> {
     uid: u64,
     revision: u64,
-    #[memo_props(covered_by = "revision", reason = "a document version's swatches are fixed")]
+    #[memo_props(
+        covered_by = "revision",
+        reason = "a document version's swatches and color mode are fixed, and a color settings change is a new revision"
+    )]
     doc: &'a Document,
 }
 
@@ -1777,15 +1780,18 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
 }
 
 /// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
-/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Whether a swatch was picked.
+/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Each chip shows its paint as
+/// [`printable_paint`] gives it. Whether a swatch was picked.
 fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
         let fns = PresetFns::<DocSwatches<'_>, String>::new(|s, _| {
+            let cmyk = s.doc.color_mode == ColorMode::Cmyk;
             doc_swatches(s.doc)
                 .map(|(name, paint)| {
-                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, paint_preview::rect_face(paint))
+                    let face = paint_preview::rect_face(&printable_paint(cmyk, paint));
+                    PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, face)
                 })
                 .collect()
         });

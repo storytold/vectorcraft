@@ -4665,11 +4665,10 @@ fn inserted_characters_take_the_given_font() {
     assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end: a
-/// character inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A character inserted while typing keeps the typing first, as a step of its own, and goes in at
+/// the caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_a_character_while_deferred_typing_keeps_the_typing() {
+fn inserting_a_character_while_typing_keeps_the_typing() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();
     s.prefs.real_time_drawing = false;

@@ -864,15 +864,18 @@ mod tests {
     /// `n` with every id in it 0, its masks' art included.
     fn without_ids(n: &Node) -> Node {
         let mut n = n.clone();
+        n.resolve_blend_matches();
         n.id = NodeId(0);
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
             m.art = Arc::new(without_ids(&m.art));
         }
-        if let Some(children) = n.children_mut() {
-            for c in children.iter_mut() {
-                *c = Arc::new(without_ids(c));
+        n.remap_blend_child_ids(|n| {
+            if let Some(children) = n.children_mut() {
+                for c in children.iter_mut() {
+                    *c = Arc::new(without_ids(c));
+                }
             }
-        }
+        });
         n
     }
 
