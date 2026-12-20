@@ -1462,6 +1462,10 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
+        // A large canvas scale given after the first layer: the symbols' instances are already made.
+        if self.scales_symbol_type() {
+            return Err("its large canvas scale comes after symbols that hold type".into());
+        }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         super::on_path::apply(&mut self.doc, &self.on_path);
@@ -1477,7 +1481,7 @@ impl<'a> Reader<'a> {
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
-        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size) {
+        if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -1668,6 +1672,7 @@ impl<'a> Reader<'a> {
             unread: self.unread,
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
+            slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
             restyled: self.restyled,
             placeholders: self.placeholders,

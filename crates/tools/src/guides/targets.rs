@@ -1,10 +1,15 @@
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::ops::Range;
+use std::sync::OnceLock;
+
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
     Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, HitOptions, Line, Node, NodeId, NodeKind, OrientedBox, Overlay,
     ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Anchor,
     Center,
@@ -29,8 +34,49 @@ impl Kind {
     }
 }
 
+/// Which entries of the [`Targets`] lists of the same names come from guide objects (paths made into
+/// guides).
+#[derive(Clone)]
+pub(super) struct GuideObjects {
+    points: Copies<PointKey>,
+    xs: Copies<LineKey>,
+    ys: Copies<LineKey>,
+    segments: Copies<[[u64; 2]; 4]>,
+}
+
+/// By the key of an entry, which of the entries with that key are meant: 0 for the first, in
+/// ascending order. Art and a guide object may give entries alike, and sorting a list by what its
+/// keys hold keeps the order of those.
+type Copies<K> = HashMap<K, Vec<usize>>;
+type PointKey = ([u64; 2], Kind);
+type LineKey = (u64, [u64; 2], Kind);
+
+/// Targets gathered for a gesture, with filtered copies made when guides are locked or hidden.
+pub(crate) struct ShownTargets {
+    pub(super) all: Targets,
+    without_hidden: [OnceLock<Targets>; 2],
+}
+
+impl ShownTargets {
+    pub(crate) fn new(all: Targets) -> Self {
+        Self { all, without_hidden: Default::default() }
+    }
+
+    pub(crate) fn of(&self, cx: &ToolContext) -> &Targets {
+        if !self.all.holds_hidden_guides(cx) {
+            return &self.all;
+        }
+        let [locked, hidden] = &self.without_hidden;
+        if cx.guides_visible { locked } else { hidden }.get_or_init(|| {
+            let mut t = self.all.clone();
+            t.forget_hidden_guides(cx);
+            t
+        })
+    }
+}
+
 /// Snap targets gathered from the document (excluding the objects being edited).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Targets {
     pub(super) points: Vec<(Point, Kind)>,
     pub(super) xs: Vec<(f64, Point, Kind)>,
@@ -51,6 +97,12 @@ pub struct Targets {
     /// The bounds of the objects a moved selection spaces itself evenly with (Spacing Guides):
     /// gathered only for moves ([`Self::for_move`]).
     pub(super) boxes: Vec<Rect>,
+    /// What [`Self::boxes`] becomes once the guides are hidden: none when no guide object is among
+    /// them.
+    pub(super) boxes_without_guides: Option<Vec<Rect>>,
+    /// What [`Self::forget_hidden_guides`] takes out once the guides are hidden: none when no guide
+    /// object gave a target.
+    pub(super) guide_objects: Option<Box<GuideObjects>>,
     /// Line Extension: the lines a single dragged anchor keeps to, along the straight segments
     /// it ends, as the end that stays put and the unit direction towards the dragged one
     /// ([`Self::for_anchor_drag`]).
@@ -94,6 +146,56 @@ fn within<T>(sorted: &[T], key: impl Fn(&T) -> f64, v: f64, tol: f64) -> &[T] {
     let lo = sorted.partition_point(|e| key(e) < v - tol);
     let hi = sorted.partition_point(|e| key(e) <= v + tol);
     sorted.get(lo..hi).unwrap_or_default()
+}
+
+/// The entries of `all` at `ranges` (ascending), as [`Copies`].
+fn copies<T, K: Eq + Hash>(all: &[T], ranges: impl Iterator<Item = Range<usize>> + Clone, key: impl Fn(&T) -> K) -> Copies<K> {
+    let mut out: Copies<K> = ranges.clone().flatten().map(|i| (key(&all[i]), vec![])).collect();
+    let mut seen: HashMap<K, usize> = HashMap::new();
+    let mut meant = ranges.flatten().peekable();
+    for (i, e) in all.iter().enumerate() {
+        let meant = meant.next_if_eq(&i).is_some();
+        if let Some(which) = out.get_mut(&key(e)) {
+            let nth = seen.entry(key(e)).or_default();
+            if meant {
+                which.push(*nth);
+            }
+            *nth += 1;
+        }
+    }
+    out
+}
+
+/// Take the entries `gone` means out of `all`. The rest keep their order.
+fn take_out<T, K: Eq + Hash>(all: &mut Vec<T>, gone: &Copies<K>, key: impl Fn(&T) -> K) {
+    let mut seen: HashMap<K, usize> = HashMap::new();
+    all.retain(|e| {
+        let Some(which) = gone.get(&key(e)) else { return true };
+        let nth = seen.entry(key(e)).or_default();
+        *nth += 1;
+        which.binary_search(&(*nth - 1)).is_err()
+    });
+}
+
+/// The exact coordinates of `p`.
+fn point_bits(p: Point) -> [u64; 2] {
+    [p.x.to_bits(), p.y.to_bits()]
+}
+
+/// The key of an entry of [`Targets::points`].
+fn point_key(&(p, kind): &(Point, Kind)) -> PointKey {
+    (point_bits(p), kind)
+}
+
+/// The key of an entry of [`Targets::xs`] or [`Targets::ys`].
+fn line_key(&(v, p, kind): &(f64, Point, Kind)) -> LineKey {
+    (v.to_bits(), point_bits(p), kind)
+}
+
+/// The key of an entry of [`Targets::segments`].
+fn segment_key((_, seg): &(Rect, PathSeg)) -> [[u64; 2]; 4] {
+    let c = seg.to_cubic();
+    [c.p0, c.p1, c.p2, c.p3].map(point_bits)
 }
 
 /// Whether any part of a line lies inside or on the viewport, including crossing lines.
@@ -266,24 +368,103 @@ fn resize_moves_min_edge(handle: Handle, x: bool) -> Option<bool> {
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
 /// visible object on a layer as a whole (a group too), and inside a group holding some of the
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
-pub(super) fn object_boxes(doc: &Document, moving: &[NodeId]) -> Vec<Rect> {
-    fn push(nodes: &[Arc<Node>], moving: &HashSet<NodeId>, holders: &HashSet<NodeId>, out: &mut Vec<Rect>) {
+/// With `skip_guides`, guide objects are left out, and an object that holds some is measured without
+/// them ([`ArtWithoutGuides`]).
+pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool) -> Vec<Rect> {
+    fn push(nodes: &[Arc<Node>], moving: &HashSet<NodeId>, holders: &HashSet<NodeId>, mut art: Option<&mut ArtWithoutGuides>, out: &mut Vec<Rect>) {
         for n in nodes.iter().filter(|n| n.visible && !moving.contains(&n.id)) {
+            if art.is_some() && n.is_guide() {
+                continue;
+            }
             if out.len() >= BUDGET {
                 return;
             }
             match n.children() {
                 Some(ch) if n.is_layer() || holders.contains(&n.id) => {
-                    push(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), moving, holders, out)
+                    push(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), moving, holders, art.as_deref_mut(), out)
                 }
-                _ => out.extend(n.geometric_bounds()),
+                _ => match art.as_deref_mut().and_then(|art| art.of(n)) {
+                    Some(art) => out.extend(art.geometric_bounds()),
+                    None => out.extend(n.geometric_bounds()),
+                },
             }
         }
     }
     let holders: HashSet<NodeId> = moving.iter().filter_map(|id| doc.ancestry(*id)).flatten().collect();
     let mut out = vec![];
-    push(&doc.layers, &moving.iter().copied().collect(), &holders, &mut out);
+    let mut art = skip_guides.then(|| ArtWithoutGuides::new(doc));
+    push(&doc.layers, &moving.iter().copied().collect(), &holders, art.as_mut(), &mut out);
     out
+}
+
+/// Whether `nodes` hold a guide at any depth, invisible ones too: an invisible member counts in the
+/// bounds of its group.
+fn holds_guide(nodes: &[Arc<Node>]) -> bool {
+    nodes.iter().any(|n| n.is_guide() || n.children().is_some_and(|ch| holds_guide(ch)))
+}
+
+/// Takes the guide objects out of objects of `doc` ([`Node::without_guides`]), for measuring the art
+/// around them. A blend, envelope or repeat that holds a guide object still draws its other art as
+/// the guide shapes it, such as a blend's steps toward a key made into a guide, so it is replaced by
+/// the art it draws, while the art drawn so far stays within [`BUDGET`] objects. Distort Appearance
+/// is left out: [`Node::geometric_bounds`] counts no strokes or effects of an envelope's contents.
+pub(crate) struct ArtWithoutGuides<'a> {
+    doc: &'a Document,
+    /// The generated objects left to make.
+    left: usize,
+}
+
+impl<'a> ArtWithoutGuides<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, left: BUDGET }
+    }
+
+    /// `n` without the guide objects in it. `None` when `n` holds none to leave out, or only in
+    /// blends, envelopes and repeats that draw more than the budget has left.
+    pub(crate) fn of(&mut self, n: &Node) -> Option<Node> {
+        if !holds_guide(n.children()?) {
+            return None;
+        }
+        match self.drawn_out(n) {
+            Some(art) => Some(art.without_guides().unwrap_or(art)),
+            None => n.without_guides(),
+        }
+    }
+
+    /// `n` with the blends, envelopes and repeats in it that hold guides replaced by the art they
+    /// draw. `None` when there are none, or the budget is spent.
+    fn drawn_out(&mut self, n: &Node) -> Option<Node> {
+        let mut out = if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+            let outline = |n: &Node| vectorcraft_effects::outline_object(Some(self.doc), n);
+            let hooks = vectorcraft_doc::live::Hooks { outline: Some(&outline), symbols: Some(self.doc), ..Default::default() };
+            Some(vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.left)?.0)
+        } else {
+            None
+        };
+        let members = out.as_ref().unwrap_or(n).children()?;
+        let drawn: Vec<(usize, Node)> = members
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.children().is_some_and(|ch| holds_guide(ch)))
+            .filter_map(|(i, c)| Some((i, self.drawn_out(c)?)))
+            .collect();
+        if !drawn.is_empty() {
+            let members = out.get_or_insert_with(|| n.clone()).children_mut()?;
+            for (i, art) in drawn {
+                if let Some(c) = members.get_mut(i) {
+                    *c = Arc::new(art);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// [`object_boxes`] with the guide objects, and what is left of them
+/// while the guides are hidden ([`Targets::boxes_without_guides`]).
+fn spacing_boxes(cx: &ToolContext, moving: &[NodeId]) -> (Vec<Rect>, Option<Vec<Rect>>) {
+    let without = holds_guide(&cx.doc.layers).then(|| object_boxes(cx.doc, moving, true));
+    (object_boxes(cx.doc, moving, false), without)
 }
 
 /// The corners of glyph `g`'s bounding box in text space, clockwise from its top left as drawn:
@@ -328,7 +509,7 @@ impl Targets {
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
         let mut t = Self::collect_inner(cx.doc, exclude, None, None, gather, cx.hit_options()).styled(cx);
         if cx.spacing_guides {
-            t.boxes = object_boxes(cx.doc, &cx.selection.objects);
+            (t.boxes, t.boxes_without_guides) = spacing_boxes(cx, &cx.selection.objects);
         }
         t.last_location = cx.snap_to_last_location && !cx.snaps_to_pixel(crate::PixelOp::Moving) && !exclude.is_empty();
         t
@@ -353,9 +534,11 @@ impl Targets {
     /// Capture spacing targets before a new shape produces any previews. Existing selected art
     /// is eligible because it stays in place during the drawing gesture.
     pub(crate) fn for_drawing_spacing(cx: &ToolContext) -> Self {
-        let mut boxes = object_boxes(cx.doc, &[]);
-        boxes.retain(|r| r.is_finite() && r.width().is_finite() && r.height().is_finite());
-        Self { boxes, ..Self::default() }.styled(cx)
+        let (mut boxes, mut boxes_without_guides) = spacing_boxes(cx, &[]);
+        for b in std::iter::once(&mut boxes).chain(&mut boxes_without_guides) {
+            b.retain(|r| r.is_finite() && r.width().is_finite() && r.height().is_finite());
+        }
+        Self { boxes, boxes_without_guides, ..Self::default() }.styled(cx)
     }
 
     /// Targets for scaling the selection: the other art, styled as `cx` asks, and with Smart Guides ›
@@ -739,11 +922,16 @@ impl Targets {
                 add_rect(&mut t, doc.setup.bleed_rect(ab.rect), Kind::Bleed);
             }
         }
-        let (mut budget, mut segment_budget) = (BUDGET, BUDGET);
+        // The anchors and segments left to gather, of the art and of the guide objects: each has its
+        // own budget, so guides that are hidden use up none of the art's.
+        let (mut art_budgets, mut guide_budgets) = ((BUDGET, BUDGET), (BUDGET, BUDGET));
+        // Where the targets of each guide object lie in the points, xs, ys and segments.
+        let mut from_guides: Vec<[Range<usize>; 4]> = vec![];
         // Topmost first, so when the budgets run out the objects in front, the newest, keep
         // their anchors, edges and centre (#8531).
         walk_but_topmost_first(&doc.layers, &exclude.iter().copied().collect(), &mut |n| {
-            if budget == 0 || n.is_container() || !n.visible {
+            let (budget, segment_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
+            if *budget == 0 || n.is_container() || !n.visible {
                 return;
             }
             let Some(b) = n.geometric_bounds() else { return };
@@ -753,6 +941,7 @@ impl Targets {
             {
                 return;
             }
+            let before = [t.points.len(), t.xs.len(), t.ys.len(), t.segments.len()];
             if let NodeKind::Path { path, .. } = &n.kind {
                 for (_, _, a) in path.anchors() {
                     if gather == Gather::Drawing {
@@ -760,14 +949,14 @@ impl Targets {
                     } else {
                         t.points.push((a.p, Kind::Anchor));
                     }
-                    budget = budget.saturating_sub(1);
+                    *budget = budget.saturating_sub(1);
                 }
-                if gather != Gather::Bounds && segment_budget != 0 {
+                if gather != Gather::Bounds && *segment_budget != 0 {
                     let clips = matches!(gather, Gather::AngleEdges | Gather::Drawing)
                         .then(|| vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options));
                     for sp in &path.subpaths {
                         let start = t.segments.len();
-                        t.push_segments(sp, |_| false, &mut segment_budget);
+                        t.push_segments(sp, |_| false, segment_budget);
                         if let Some(clips) = &clips {
                             t.angle_segments.extend(
                                 t.segments[start..]
@@ -783,7 +972,20 @@ impl Targets {
                 }
             }
             add_rect(&mut t, b, Kind::Edge);
+            if n.is_guide() {
+                let [points, xs, ys, segments] = before;
+                from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len()]);
+            }
         });
+        if !from_guides.is_empty() {
+            let list = |k: usize| from_guides.iter().map(move |r| r[k].clone());
+            t.guide_objects = Some(Box::new(GuideObjects {
+                points: copies(&t.points, list(0), point_key),
+                xs: copies(&t.xs, list(1), line_key),
+                ys: copies(&t.ys, list(2), line_key),
+                segments: copies(&t.segments, list(3), segment_key),
+            }));
+        }
         t.index()
     }
 
@@ -807,6 +1009,7 @@ impl Targets {
         self.rulers.clear();
         self.ruler_lines.clear();
         self.boxes.clear();
+        self.boxes_without_guides = None;
         self.extensions.clear();
         self.angled.clear();
         self
@@ -843,6 +1046,33 @@ impl Targets {
     pub(crate) fn forget_rulers(&mut self) {
         self.rulers.clear();
         self.ruler_lines.clear();
+    }
+
+    /// Whether [`Self::forget_hidden_guides`] has anything to take out.
+    fn holds_hidden_guides(&self, cx: &ToolContext) -> bool {
+        let rulers = !self.rulers.is_empty() || !self.ruler_lines.is_empty();
+        (rulers && !cx.guides) || (!cx.guides_visible && (self.guide_objects.is_some() || self.boxes_without_guides.is_some()))
+    }
+
+    /// These targets without the guides `cx` does not show: the ruler guides once the guides are
+    /// hidden or locked, and the guide objects (paths made into guides) once they are hidden. The
+    /// anchors and segments of a guide object being reshaped or drawn stay.
+    pub(crate) fn forget_hidden_guides(&mut self, cx: &ToolContext) {
+        if !cx.guides {
+            self.forget_rulers();
+        }
+        if cx.guides_visible {
+            return;
+        }
+        if let Some(boxes) = self.boxes_without_guides.take() {
+            self.boxes = boxes;
+        }
+        if let Some(g) = self.guide_objects.take() {
+            take_out(&mut self.points, &g.points, point_key);
+            take_out(&mut self.xs, &g.xs, line_key);
+            take_out(&mut self.ys, &g.ys, line_key);
+            take_out(&mut self.segments, &g.segments, segment_key);
+        }
     }
 
     /// The point of an angled ruler guide ([`Self::ruler_lines`]) nearest `p`, within `tol` of it,

@@ -506,29 +506,12 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
     let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
-    // As a PNG export: linked images and placed documents drawn from their files, not the
-    // previews saved for them.
-    let (full, linked) = super::place::document::full_documents(doc);
-    let _reads = full.use_prepared_placed_reads();
-    let failed = vectorcraft_render::decode_failures();
-    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
+    // As a PNG export draws it (linked images and placed documents from their files, not the
+    // previews saved for them), with the notes it gives.
+    let (rendered, warnings) =
+        super::rasterfx::with_png_export_warnings(doc, region, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
-    // As a PNG export says, in its order: type on the artboard that doesn't fit its frame, an image
-    // the renderer couldn't decode (missing from the render), type in a missing font or style (drawn
-    // in another one), and linked files drawn from their previews.
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
-    if let Some(w) = super::rasterfx::undecoded_warning(failed) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::fonts::substitution_warning(&full) {
-        warnings.push(w);
-    }
-    warnings.extend(linked);
     let rendered = rendered.to_straight();
     let flat = |px: &[u8; 4]| {
         let a = u32::from(px[3]);
@@ -810,34 +793,52 @@ impl Unrecorded {
             plane: g.plane,
         }
     }
+
+    /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
+    /// and a part it changed is as in `back`.
+    pub(crate) fn moved(&self, step: &Self, back: &Self) -> Self {
+        fn pick<T: Clone + PartialEq>(back: &T, step: &T, now: &T) -> T {
+            if back == step { now.clone() } else { back.clone() }
+        }
+        Unrecorded {
+            grid: pick(&back.grid, &step.grid, &self.grid),
+            export_settings: pick(&back.export_settings, &step.export_settings, &self.export_settings),
+            brush: pick(&back.brush, &step.brush, &self.brush),
+            symbol: pick(&back.symbol, &step.symbol, &self.symbol),
+            options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &self.options[i])),
+            plane: pick(&back.plane, &step.plane, &self.plane),
+        }
+    }
+
+    /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
+    /// the state that comes with `d`.
+    pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
+            self.brush = back.brush.clone();
+        }
+        if self.symbol != back.symbol && self.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
+            self.symbol = back.symbol.clone();
+        }
+        self
+    }
 }
 
 /// Undo and redo bring back `d`; `step` is that state as the document on the step's other side had
 /// it. A part the step did not change (`d` has it as `step` does) stays as it is in `now`, the
 /// document before the undo or redo, since it changed after the step without an undo step. A part
-/// the step changed comes back with `d`. A current brush or symbol that `d` does not hold also
-/// comes back with `d`. The point Automatic Plane Positioning holds comes back with `d`, and is let go when the
-/// active plane kept is not the one it holds.
-fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
-    fn pick<T: Clone + PartialEq>(back: &T, step: &T, now: &T) -> T {
-        if back == step { now.clone() } else { back.clone() }
-    }
+/// the step changed comes back with `d`. Returns that state as `d` had it.
+fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) -> Unrecorded {
     let back = Unrecorded::of(d);
-    let cur = Unrecorded::of(now);
-    let mut want = Unrecorded {
-        grid: pick(&back.grid, &step.grid, &cur.grid),
-        export_settings: pick(&back.export_settings, &step.export_settings, &cur.export_settings),
-        brush: pick(&back.brush, &step.brush, &cur.brush),
-        symbol: pick(&back.symbol, &step.symbol, &cur.symbol),
-        options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &cur.options[i])),
-        plane: pick(&back.plane, &step.plane, &cur.plane),
-    };
-    if want.brush != back.brush && want.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
-        want.brush = back.brush.clone();
-    }
-    if want.symbol != back.symbol && want.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
-        want.symbol = back.symbol.clone();
-    }
+    put_unrecorded(Unrecorded::of(now).moved(step, &back), d);
+    back
+}
+
+/// Give `d` the state `want`. A current brush or symbol that `d` does not hold stays as `d` has it.
+/// So does the point Automatic Plane Positioning holds, which is let go when the active plane of
+/// `want` is not the one it holds.
+pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
+    let back = Unrecorded::of(d);
+    let want = want.held_by(d, &back);
     if want == back {
         return;
     }
@@ -876,13 +877,25 @@ fn follow_transform_again(
     if !group_step && st.undo_group.is_some() {
         let live = follow.then(|| st.live_transform_again());
         if let Some(group) = &mut st.undo_group {
-            if let Some(live) = live {
-                group.transform_again.0 = live;
-            }
-            group.transform_again.1 = st.history_transform_again.clone();
+            group.transform_again.moved(live, st.history_transform_again.clone());
         }
     }
     now
+}
+
+/// Keep what Undo (or Redo, without `undone`) of a step outside the open undo group leaves while a
+/// scope that joined the group is open ([`crate::UndoGroup::moved_states`]). The step goes from `step`
+/// to `back`, as [`keep_unrecorded`] takes and returns them.
+fn note_moved_state(st: &mut crate::DocState, undone: bool, group_step: bool, step: &Unrecorded, back: &Unrecorded) {
+    if !group_step
+        && let Some(group) = &mut st.undo_group
+        && !group.joined_scopes.is_empty()
+    {
+        for scope in &mut group.joined_scopes {
+            scope.kept = scope.kept.moved(step, back).held_by(&st.doc, back);
+        }
+        group.moved_states.push(crate::interaction::MovedState { undone, selection: st.selection.clone() });
+    }
 }
 
 /// The `transformAgainFollowsHistory` param of `edit.undo` and `edit.redo`: General › Transform
@@ -940,7 +953,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
-    keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
@@ -976,6 +989,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    note_moved_state(st, true, group_step, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -1013,7 +1027,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
-    keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
@@ -1051,6 +1065,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    note_moved_state(st, false, e.group_redo, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -1059,6 +1074,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((_, after)) = paints {
         s.paint = after;
     }
+    s.settle_new_art_patterns(true);
     if let Some(marks) = restored {
         let after = s.paint.clone();
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);

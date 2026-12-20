@@ -20,11 +20,12 @@ fn pointer(s: &mut Session, kind: PointerKind, x: f64, y: f64) {
 }
 
 /// A new 400 × 400 pt document with Real-time Drawing `real_time`, holding one 20 × 20 pt rectangle
-/// (returned), nothing selected, and the Rectangle tool chosen.
+/// (returned), nothing selected, and the Rectangle tool chosen. Its creation date is fixed, so the documents of two
+/// sessions made in different seconds compare equal.
 fn session(real_time: bool) -> (Session, NodeId) {
     let mut s = Session::new();
     s.prefs.real_time_drawing = real_time;
-    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400, "created": 1_577_836_800})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     let other = s.doc().unwrap().selection.objects[0];
     s.execute("select.none", &json!({})).unwrap();
@@ -950,6 +951,25 @@ fn a_save_during_a_live_preview_writes_and_replays_without_the_preview() {
     }
 }
 
+#[test]
+fn a_save_during_a_live_preview_keeps_the_previewed_pattern_in_new_art() {
+    let dir = vectorcraft_testkit::TempDir::new("live-preview-pattern-save");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, _) = session(true);
+    s.begin_interaction("Pattern").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    s.preview("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+    let fill = s.paint.fill.clone();
+    assert!(matches!(&fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+
+    s.execute("file.saveAs", &json!({"path": path, "modified": null, "pdfCompatible": false, "preview": false})).unwrap();
+    assert!(s.in_interaction());
+    assert_eq!(s.paint.fill, fill);
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(written.pattern("Polka Dots").is_none());
+}
+
 /// Saving during an unmarked preview writes the confirmed art and keeps both tentative moves on show.
 /// Cancel restores the saved snapshot, and a replay writes the same bytes and restores the same document.
 #[test]
@@ -1363,6 +1383,217 @@ fn a_click_without_an_edit_does_not_suspend_the_next_dialog_during_typing() {
     s.tool_text("!", view()).unwrap();
     assert!(crate::cmd::typing_in_progress(&s));
     assert!(!s.dialog_preview_suspended(), "the next dialog can keep the typing before it previews");
+}
+
+/// An edit of the text at the Type tool's caret, made while a dialog's preview shows and with no press before it.
+type TextEdit = fn(&mut Session);
+
+/// Every edit the Type tool makes of its text while a dialog previews reads the text without the preview: the text it
+/// leaves is the text the same edit leaves with no dialog open, and one Undo takes back the edit alone.
+#[test]
+fn text_edits_during_a_dialog_preview_take_none_of_its_formatting() {
+    let edits: [(&str, bool, TextEdit); 9] = [
+        ("typed text", true, |s| drop(s.tool_text("ab", view()).unwrap())),
+        ("typed text in two inputs", true, |s| {
+            s.tool_typed_text("a", view()).unwrap();
+            s.tool_typed_text("b", view()).unwrap();
+        }),
+        ("marked text", true, |s| drop(s.tool_preedit("ab", None, view()).unwrap())),
+        ("an IME deletion", true, |s| drop(s.tool_ime_delete_surrounding(1, 1, vectorcraft_tools::SurroundingUnit::Chars, view()).unwrap())),
+        ("Enter", true, |s| drop(s.tool_key(ToolKey::Enter, Mods::default(), view()).unwrap())),
+        ("Backspace", true, |s| drop(s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap())),
+        ("Delete", true, |s| drop(s.tool_key(ToolKey::Delete, Mods::default(), view()).unwrap())),
+        ("Tab, a list level down", false, |s| drop(s.tool_key(ToolKey::Tab, Mods::default(), view()).unwrap())),
+        ("Alt+Right, a kerning step", false, |s| drop(s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap())),
+    ];
+    for real_time in [true, false] {
+        for (name, types, edit) in &edits {
+            let case = format!("{name}, real time {real_time}");
+            let run = |previews: bool| {
+                let (mut s, _) = session(real_time);
+                let text = json!({"x": 100, "y": 200, "text": "One\nTwo\nThree", "size": 12});
+                let id = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+                s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet"})).unwrap();
+                s.select_tool("type", view()).unwrap();
+                s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+                let before = s.doc().unwrap().doc.clone();
+                let steps = s.doc().unwrap().history.undo.len();
+                if previews {
+                    s.begin_interaction("Format").unwrap();
+                    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+                    let format = json!({"ids": [id], "leftIndent": 40, "listLevel": 3, "warichuLines": 4, "tracking": 100, "kerning": 50});
+                    s.preview("text.setFormat", &format).unwrap();
+                    assert_ne!(s.doc().unwrap().doc, before, "{case}: the preview shows");
+                }
+                edit(&mut s);
+                if previews {
+                    assert_eq!(s.dialog_preview_suspended(), *types, "{case}: the dialog waits for typing alone");
+                }
+                if s.in_interaction() {
+                    s.keep_typing().unwrap();
+                }
+                assert!(!s.dialog_preview_suspended(), "{case}");
+                let edited = s.doc().unwrap().doc.clone();
+                assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{case}: the edit is one step");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc().unwrap().doc, before, "{case}: Undo takes back the edit alone");
+                edited
+            };
+            assert_eq!(run(true), run(false), "{case}");
+        }
+    }
+}
+
+/// Keys and typed or IME text that leave the text as it is, as the keys that move the caret do, leave a dialog's
+/// preview on show.
+#[test]
+fn input_that_edits_no_text_leaves_a_dialog_preview_on_show() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "One\nTwo", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet"})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "listLevel": 3})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+
+    for key in [ToolKey::Left, ToolKey::Up, ToolKey::End] {
+        s.tool_key(key, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    }
+    for (key, caret) in [(ToolKey::Backspace, 0), (ToolKey::Delete, 7)] {
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": caret, "caret": caret}));
+        s.tool_key(key, Mods::default(), view()).unwrap();
+    }
+    s.tool_preedit("", None, view()).unwrap();
+    s.tool_ime_delete_surrounding(0, 1, vectorcraft_tools::SurroundingUnit::Chars, view()).unwrap();
+    s.tool_text("", view()).unwrap();
+    // Without the preview the paragraph is at the first list level already.
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+    s.tool_key(ToolKey::Tab, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview));
+    assert!(!s.dialog_preview_suspended());
+}
+
+/// Typed, pasted and IME text, Enter and Tab that put back the selected characters edit no text: the caret goes after
+/// them, a dialog's preview stays on show and no undo step is made. The next input that changes the text is a step of
+/// its own, made without the preview.
+#[test]
+fn input_that_retypes_the_selection_leaves_a_dialog_preview_on_show() {
+    let inputs: [(&str, (usize, usize), TextEdit); 6] = [
+        ("typed text", (0, 2), |s| drop(s.tool_typed_text("On", view()).unwrap())),
+        ("plain pasted text", (0, 2), |s| drop(s.tool_text("On", view()).unwrap())),
+        ("type pasted with its formatting", (0, 2), |s| {
+            let id = NodeId(s.tool_options()["editing"].as_u64().unwrap());
+            let d = &s.doc().unwrap().interaction.as_ref().unwrap().doc;
+            let vectorcraft_doc::NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+            let copied = json!({"runs": [{"text": "On", "style": t.runs[0].style}]});
+            s.set_tool_option("copy", &copied);
+            s.tool_text("On", view()).unwrap();
+        }),
+        ("marked and then committed text", (0, 2), |s| {
+            s.tool_preedit("On", None, view()).unwrap();
+            assert!(s.tool_composing(), "the text is marked");
+            s.tool_typed_text("On", view()).unwrap();
+        }),
+        ("Enter", (3, 4), |s| drop(s.tool_key(ToolKey::Enter, Mods::default(), view()).unwrap())),
+        ("Tab", (5, 6), |s| drop(s.tool_key(ToolKey::Tab, Mods::default(), view()).unwrap())),
+    ];
+    for real_time in [true, false] {
+        for (name, (start, end), input) in &inputs {
+            let case = format!("{name}, real time {real_time}");
+            let (mut s, _) = session(real_time);
+            let text = json!({"x": 100, "y": 200, "text": "One\nT\two", "size": 12});
+            let id = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+            s.select_tool("type", view()).unwrap();
+            s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            s.begin_interaction("Format").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "tracking": 100})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            assert_ne!(shown, before, "{case}: the preview shows");
+
+            input(&mut s);
+            assert_eq!(s.doc().unwrap().doc, shown, "{case}: the preview stays on show");
+            assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview), "{case}");
+            assert!(!s.dialog_preview_suspended(), "{case}");
+            let options = s.tool_options();
+            assert_eq!((&options["caret"], &options["anchor"]), (&json!(end), &json!(end)), "{case}: the caret follows the characters");
+
+            s.tool_text("x", view()).unwrap();
+            assert!(s.dialog_preview_suspended(), "{case}: the next edit takes the preview off");
+            s.keep_typing().unwrap();
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{case}: the edit is the only step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{case}: Undo takes back the edit alone");
+        }
+    }
+}
+
+/// Type reading "XYOne" in which an IME marks the selected "On" as it is, so that no typing has begun. The "XY" is an
+/// undo step of its own.
+fn unchanged_text_marked() -> (Session, u64) {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "One", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+    s.tool_text("XY", view()).unwrap();
+    s.keep_typing().unwrap();
+    s.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    s.tool_preedit("On", None, view()).unwrap();
+    assert!(s.tool_composing() && !s.in_interaction(), "the text is marked with no typing begun");
+    (s, id)
+}
+
+/// The plain text of the type `id`.
+fn plain_text(s: &Session, id: u64) -> String {
+    let vectorcraft_doc::NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+    t.plain_text()
+}
+
+/// Undo ends the marking of text an IME left unchanged, so the IME's commit goes in at the caret and replaces no
+/// other characters.
+#[test]
+fn undo_ends_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain_text(&s, id), "One");
+    assert!(!s.tool_composing());
+    s.tool_typed_text("Q", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "QOne");
+}
+
+/// A batch that fails after its Undo step is rolled back, and the text an IME left unchanged is marked again, so the
+/// IME's commit replaces it.
+#[test]
+fn a_failed_batch_with_undo_keeps_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    let steps = json!({"commands": [{"command": "edit.undo"}, {"command": "no.suchCommand"}]});
+    s.execute("command.batch", &steps).unwrap_err();
+    assert_eq!(plain_text(&s, id), "XYOne");
+    assert!(s.tool_composing());
+    s.tool_typed_text("ON", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "XYONe");
+}
+
+/// A command that changes the text ends the marking of text an IME left unchanged, and one that changes the formatting
+/// alone keeps it.
+#[test]
+fn an_outside_edit_ends_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndent": 40})).unwrap();
+    assert!(s.tool_composing());
+    s.tool_typed_text("ON", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "XYONe", "the commit replaces the marked text");
+
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 2, "insert": ""})).unwrap();
+    assert!(!s.tool_composing());
+    s.tool_typed_text("Q", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "OneQ", "the commit replaces no other characters");
 }
 
 /// A headless Place release after a failed dialog preview keeps the placement as its own undo step.
@@ -2323,6 +2554,34 @@ fn a_fill_chosen_during_a_bucket_drag_stays() {
         }
         s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 150.0).with_mods(cmd), view()).unwrap();
         assert_eq!(s.paint.fill, green, "{at}");
+    }
+}
+
+#[test]
+fn the_stand_in_fill_chosen_during_a_bucket_drag_stays_after_redo() {
+    for real_time in [true, false] {
+        let (mut s, _, _) = two_squares(real_time);
+        s.execute("select.none", &json!({})).unwrap();
+        s.select_tool("livePaintBucket", view()).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+        let white = s.paint.fill.clone();
+        s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+        assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.paint.fill, white);
+
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        for (kind, x, y) in [(PointerKind::Down, 120.0, 120.0), (PointerKind::Drag, 140.0, 130.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(cmd), view()).unwrap();
+        }
+        assert!(s.in_interaction());
+        assert_eq!(s.paint.fill, white);
+        s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": []})).unwrap();
+        s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 140.0, 130.0).with_mods(cmd), view()).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.pattern("Polka Dots").is_some());
+        assert_eq!(s.paint.fill, white, "real time {real_time}");
     }
 }
 

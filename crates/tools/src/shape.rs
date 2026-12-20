@@ -43,7 +43,7 @@ use vectorcraft_doc::OrientedBox;
 use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{DrawSnap, Leave, PointSnap, TangentLine, Targets, square};
+use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
 use crate::pie::{self, PieDrag};
 use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
 use crate::sidewidget::{self, SideDrag};
@@ -126,7 +126,7 @@ pub struct ShapeTool {
     pub fill_line: bool,
     snap: DrawSnap,
     /// The artwork's boxes at the press, before the new shape is previewed.
-    spacing_targets: Option<Box<Targets>>,
+    spacing_targets: Option<Box<ShownTargets>>,
     /// The correction to the last pointer corner, kept while Space repositions the shape.
     spacing_offset: Vec2,
     /// Snap to Tangent for a line from one curve to another: both ends on a common tangent.
@@ -767,7 +767,7 @@ impl Tool for ShapeTool {
                     self.tangent_line.press(cx, ev.pos, held);
                 }
                 if matches!(self.id, "rectangle" | "ellipse") && cx.smart_guides && cx.spacing_guides && cx.drawing_spacing_guides {
-                    self.spacing_targets = Some(Box::new(Targets::for_drawing_spacing(cx)));
+                    self.spacing_targets = Some(Box::new(ShownTargets::new(Targets::for_drawing_spacing(cx))));
                 }
                 self.start = Some(p);
                 self.last = ev.pos;
@@ -841,7 +841,7 @@ impl Tool for ShapeTool {
                         && craft_geom::constrain_axes(cx.constrain_angle).is_none()
                         && let Some(targets) = &self.spacing_targets
                     {
-                        self.snap.space_corner(cx, targets, s, ev.pos) - ev.pos
+                        self.snap.space_corner(cx, targets.of(cx), s, ev.pos) - ev.pos
                     } else {
                         Vec2::ZERO
                     };

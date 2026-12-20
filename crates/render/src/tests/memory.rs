@@ -2872,6 +2872,57 @@ fn text_runs_draw_their_own_glyphs_from_the_shared_outlines() {
     assert!(g.run(7).elements().is_empty());
 }
 
+/// Drawing type finds each run's outlines and color glyphs without going through those of every
+/// other run: type of four times the runs reads about four times the items, where going through
+/// them all for each run would read 16 times as many. Color glyphs draw the same in many runs as
+/// in one.
+#[test]
+fn type_in_many_runs_is_drawn_without_searching_every_item_for_each() {
+    use vectorcraft_doc::text::{CharStyle, TextObject, TextRun};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font, colr_family, colr_font};
+    let _adding = crate::tests_fontchange::adding_fonts();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(colr_font(false).unwrap());
+    db.add_font(colour_bitmap_font(false).unwrap());
+    let plain = CharStyle { size: 6.0, ..Default::default() };
+    let stroked = CharStyle { stroke: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), stroke_width: 0.5, ..plain.clone() };
+    let colr = CharStyle { font_family: colr_family(false).into(), ..plain.clone() };
+    let bitmap = CharStyle { font_family: colour_bitmap_family(false).into(), ..plain.clone() };
+    let draw = |text: &str, style: &CharStyle, chars: usize, runs: usize, opts: &RenderOptions| {
+        let mut t = TextObject::point(craft_geom::Point::new(5.0, 20.0), "", style.clone());
+        // Stroked type also has its paints grouped, which looks up each run's outlines.
+        t.anti_alias = if style.has_stroke() { TypeAntiAlias::Crisp } else { TypeAntiAlias::Sharp };
+        t.runs = (0..runs).map(|_| TextRun::new(text.repeat(chars / runs), style.clone())).collect();
+        let mut d = Document::new(400.0, 40.0);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let before = text_geom::run_item_reads();
+        let pixels = Renderer::new().render(&d, 400, 40, Affine::IDENTITY, opts).pixels;
+        (text_geom::run_item_reads() - before, pixels)
+    };
+    let screen = RenderOptions::default();
+    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let plate = RenderOptions { proof: Some(cyan), color_single_plate: true, ..Default::default() };
+    let emoji = COLOUR_CHAR.to_string();
+    for (name, text, style, opts) in [
+        ("filled", "n", &plain, &screen),
+        ("stroked", "n", &stroked, &screen),
+        ("COLR glyphs", &emoji, &colr, &screen),
+        ("COLR glyphs on a plate", &emoji, &colr, &plate),
+        ("bitmap glyphs", &emoji, &bitmap, &screen),
+    ] {
+        let (few, drawn) = draw(text, style, 64, 64, opts);
+        let (many, _) = draw(text, style, 256, 256, opts);
+        assert!(few >= 64, "{name}: each run's items are looked up: {few}");
+        assert!(many < 8 * few, "{name}: {few} reads in 64 runs, {many} in 256");
+        if text == emoji {
+            let blank = draw(" ", style, 64, 1, opts).1;
+            assert!(drawn != blank, "{name}: the glyphs draw");
+            assert!(drawn == draw(text, style, 64, 1, opts).1, "{name}: the same in 64 runs as in one");
+        }
+    }
+}
+
 /// A compound path is drawn from the path the renderer keeps for it, as a plain path is: the next
 /// frame draws the same path, and draws what a new renderer draws.
 /// Once the compound path changes (each frame of a drag makes a new one), the entries of the old

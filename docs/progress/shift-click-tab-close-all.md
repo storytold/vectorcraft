@@ -1,0 +1,1 @@
+A Shift-click on a document tab's close button runs File › Close All, on a floating document's tab too. Modified documents are asked about one at a time; Cancel stops there and keeps the documents not answered yet open. A middle click closes only its own document, also with Shift held (#12887).

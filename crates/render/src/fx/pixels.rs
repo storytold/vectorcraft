@@ -270,9 +270,34 @@ impl Renderer {
         // result is separated into the plane.
         let ink = f.ink;
         let separated = bitmap_plane(ink, &chain);
-        let screen_colors = Frame { ink: separated.map_or(ink, Ink::screen), ..*f };
+        // Separations Preview prepares vector paints in the visible plates. A Bitmap must draw its
+        // original source instead, and show the finished image through the same tables as Rasterize.
+        let plate = f.plates.filter(|p| {
+            separated.is_none()
+                && p.separation_proof().is_some()
+                && chain.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
+        });
+        let source_opts = plate.map(|_| crate::RenderOptions { proof: None, overprint_preview: true, ..f.opts.clone() });
+        let source_symbols = plate.and(f.bitmap_source);
+        let screen_colors = Frame {
+            ink: if plate.is_some() { ink.screen() } else { separated.map_or(ink, Ink::screen) },
+            opts: source_opts.as_ref().unwrap_or(f.opts),
+            doc: source_symbols.map(crate::SymbolBoxes::document).unwrap_or(f.doc),
+            brush_plate: if let Some(symbols) = source_symbols {
+                symbols.document().brush_plate.as_ref().filter(|plate| !plate.is_postscript())
+            } else {
+                f.brush_plate
+            },
+            symbols: source_symbols.unwrap_or(f.symbols),
+            plates: if plate.is_some() { None } else { f.plates },
+            unseparated: if plate.is_some() { None } else { f.unseparated },
+            bitmap_source: if plate.is_some() { None } else { f.bitmap_source },
+            unseparated_art: if plate.is_some() { None } else { f.unseparated_art },
+            ..*f
+        };
         let f = &screen_colors;
-        let mut paint = |r: &mut Self, ctx: &mut RenderContext, frame: &Frame| r.paint_content(ctx, frame, separated, &mut *paint);
+        let source_ink = if plate.is_some() && f.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { Some(Ink::Cmy) } else { separated };
+        let mut paint = |r: &mut Self, ctx: &mut RenderContext, frame: &Frame| r.paint_content(ctx, frame, source_ink, &mut *paint);
         let paint = &mut paint;
         // Where the result can paint: each effect spreads what the ones before it painted.
         let reach = chain.iter().fold(content.reach, |r, fx| {
@@ -377,7 +402,11 @@ impl Renderer {
             let interlaced = chain
                 .iter()
                 .any(|fx| matches!(fx, RasterFx::Pixel(PixelFx::DeInterlace { .. } | PixelFx::ColorHalftone { .. }) | RasterFx::Rasterize(_)));
-            self.raster_inputs(f, content.node, reads).with((std::mem::discriminant(&channels), interlaced.then_some(ppi.to_bits())))
+            self.raster_inputs(f, content.node, reads).with((
+                std::mem::discriminant(&channels),
+                interlaced.then_some(ppi.to_bits()),
+                plate.map(|p| p.generation),
+            ))
         });
         let interacting = f.opts.interacting;
         let exact_pans = self.exact_pixel_pans(f);
@@ -485,6 +514,9 @@ impl Renderer {
         });
         self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw));
         separate_bitmap(separated, pm.data_as_u8_slice_mut());
+        if let Some(plate) = plate {
+            plate.show_rgb_pixels(&mut pm);
+        }
         let image = std::sync::Arc::new(pm);
         // A raster kept for this view alone at a lower resolution than the view's is resampled to the
         // view's pixels once: each frame that draws it then copies it pixel for pixel, where sampling

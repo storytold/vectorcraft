@@ -185,6 +185,8 @@ fn outline_view_cuts_the_path_drawn_by_a_live_effect() {
         output: view,
         plates: None,
         unseparated: None,
+        bitmap_source: None,
+        mask_source: None,
         unseparated_art: None,
         neutral_editor_marks: false,
         editor_reference: 255,
