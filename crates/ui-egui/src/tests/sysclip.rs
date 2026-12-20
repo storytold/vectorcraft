@@ -628,6 +628,7 @@ fn a_known_dropped_requirement_shows_its_label() {
     use vectorcraft_engine::cmd::clipboard::Feature;
     assert_eq!(feature_label(&Feature::Other("vectorcraft_effects".into())), "Effects");
     assert_eq!(feature_label(&Feature::Other("vectorcraft_contour_gradient".into())), "Contour gradients");
+    assert_eq!(feature_label(&Feature::Other("vectorcraft_arrowhead_subpath".into())), "Arrowhead subpaths");
 }
 
 /// A feature the payload names but this version doesn't know shows its name, without control

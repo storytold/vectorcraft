@@ -949,10 +949,10 @@ fn device_settings_are_accepted_and_change_nothing() {
 }
 
 /// Check that `body` draws one square, blue: it sets blue when what it checks holds, else red.
-/// `warnings` without the note naming fonts that aren't available: which those are depends on the
+/// `warnings` without the notes naming fonts that aren't available: which those are depends on the
 /// fonts installed where the tests run, not on the program.
 pub(super) fn program_warnings(warnings: &[String]) -> Vec<&String> {
-    warnings.iter().filter(|w| !w.starts_with(super::MISSING_FONTS_NOTE) && !w.starts_with(super::CARRIED_FONTS_NOTE)).collect()
+    warnings.iter().filter(|w| !vectorcraft_text::UnavailableFonts::is_note(w)).collect()
 }
 
 fn blue(body: &str) {
@@ -1471,7 +1471,7 @@ fn shading_functions_in_shared_arrays_stop_at_the_limits() {
 fn fonts_only_measured_or_outlined_are_not_named_as_missing() {
     let r = read("/Nowhere-Bold 12 selectfont (Hi) stringwidth pop pop newpath 10 10 moveto (Hi) true charpath fill 10 10 80 80 rectfill");
     assert!(!objects(&r.document).iter().any(|n| matches!(n.kind, NodeKind::Text(_))));
-    assert!(!r.warnings.iter().any(|w| w.starts_with(super::MISSING_FONTS_NOTE)), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| vectorcraft_text::UnavailableFonts::is_note(w)), "{:?}", r.warnings);
 }
 
 #[test]

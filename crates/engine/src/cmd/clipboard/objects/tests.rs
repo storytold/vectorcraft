@@ -215,6 +215,25 @@ fn an_effect_pastes_as_its_fallback() {
     assert!((b.x0 - 5.0).abs() < 0.5 && (b.y1 - 45.0).abs() < 0.5, "{b:?}");
 }
 
+/// An end arrowhead on a subpath other than the last, which the format cannot place, pastes as its
+/// fallback and the report names it.
+#[test]
+fn an_end_arrowhead_on_a_named_subpath_pastes_as_its_fallback() {
+    let mut lines = line((0.0, 0.0), (100.0, 0.0));
+    lines.subpaths.extend(line((0.0, 50.0), (100.0, 50.0)).subpaths);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), 2.0);
+    stroke.end_arrow = Some(Arrowhead::Triangle);
+    let feature = Feature::Other("vectorcraft_arrowhead_subpath".into());
+    let dropped = |stroke: &StrokeLayer| {
+        let n = path(1, lines.clone(), vec![AppearanceItem::Stroke(stroke.clone())]);
+        round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() }).1.dropped().contains(&feature)
+    };
+    for (named, lost) in [(None, false), (Some(0), true), (Some(1), false), (Some(usize::MAX), false)] {
+        stroke.end_arrow_subpath = named;
+        assert_eq!(dropped(&stroke), lost, "{named:?}");
+    }
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]
@@ -520,6 +539,32 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     let [CoPaint::Solid(s)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
     assert_eq!(s.colour.space, ColourSpace::Gray);
     assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
+}
+
+/// A gray stop among RGB ones is written in the RGB space the objects were copied in, whatever
+/// the active space is when the copy is written. Objects from outside a document are in sRGB.
+#[test]
+fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let cmyk = cms::working_settings().cmyk;
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let gray = Color::gray(0.4);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let blend = gradient(GradientKind::Linear, geom, vec![GradientStop::new(0.0, Color::rgb(0.5, 0.3, 0.4)), GradientStop::new(1.0, gray)]);
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+    let in_srgb = gray.to_rgb();
+    let in_p3 = cms::for_document(Some(cms::DISPLAY_P3), None).srgb_to_rgb(in_srgb);
+    for (source, want) in [(None, in_srgb), (Some(cms::SRGB), in_srgb), (Some(cms::DISPLAY_P3), in_p3)] {
+        let clip = Clipboard { nodes: vec![n.clone()], source_profiles: source.map(|rgb| [rgb.into(), cmyk.clone()]), ..Clipboard::default() };
+        let out = cms::with_active(Arc::clone(&wide), || to_objects(&clip));
+        let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+        let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        let colour = &g.stops[1].colour;
+        assert_eq!((colour.space, colour.components.len()), (ColourSpace::Rgb, 3), "from {source:?}");
+        for (got, want) in colour.components.iter().zip(want) {
+            assert!((got - f64::from(want)).abs() < 1e-3, "from {source:?}: {:?}, not {want}", colour.components);
+        }
+    }
 }
 
 /// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,

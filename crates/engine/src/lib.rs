@@ -15,6 +15,7 @@ pub mod font_collection;
 mod font_components;
 mod font_design;
 pub mod font_export;
+mod font_feature_io;
 mod font_formats;
 mod font_import;
 mod font_metadata;

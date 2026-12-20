@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, Dash, LineCap, Node};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Dash, LineCap, Node};
 
 use crate::*;
 
@@ -142,6 +142,33 @@ fn a_graphic_style_clicked_with_nothing_selected_styles_the_next_object() {
     let q = run(&mut s, "appearance.newArt", json!({}));
     assert_eq!((q["appearance"]["items"].as_array().unwrap().len(), q["graphicStyle"].clone()), (6, Value::Null));
     assert!(s.execute("graphicStyle.apply", &json!({"name": name, "ids": []})).is_err(), "explicit ids that match nothing");
+}
+
+/// A style added (Alt-click) with nothing selected goes on top of the fill and stroke new art has.
+#[test]
+fn a_style_added_to_new_art_keeps_the_paints_under_it_and_its_own() {
+    let mut s = session();
+    painted(&mut s, 0.0, "#ff8800", "#0000ff", 3.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Orange"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 7}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Orange", "add": true}));
+    let id = rect(&mut s, 120.0);
+    let ap = &node(&s, id).appearance;
+    let paints = |fill: bool| ap.items.iter().filter(|it| it.is_fill() == fill).map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+    assert_eq!(paints(true), [solid("#00ff00"), solid("#ff8800")]);
+    assert_eq!(paints(false), [solid("#ff0000"), solid("#0000ff")]);
+    let widths: Vec<f64> = ap.items.iter().filter_map(|it| if let AppearanceItem::Stroke(st) = it { Some(st.width) } else { None }).collect();
+    assert_eq!(widths, [7.0, 3.0]);
+
+    // An `add` that is not true or false is refused, not read as false.
+    run(&mut s, "select.none", json!({}));
+    let before = run(&mut s, "appearance.newArt", json!({}));
+    assert!(s.execute("graphicStyle.apply", &json!({"name": "Orange", "add": "true"})).is_err());
+    assert_eq!(run(&mut s, "appearance.newArt", json!({})), before);
 }
 
 /// A rectangle with this fill, stroke and weight, selected.
@@ -700,6 +727,391 @@ fn new_art_and_type_from_a_style_redefined_after_it_was_picked_keep_the_picked_l
         assert_eq!((n.extras().graphic_style, n.isolate, n.opacity), (None, false, 0.5), "{cmd}: the picked transparency, unlinked");
         assert_eq!((n.appearance.effects.len(), n.appearance.fill_paint()), (1, picked.fill_paint()), "{cmd}: the picked look");
     }
+}
+
+/// Add library pattern `name` with nothing selected, and paint new art's `apply` with it when given.
+fn add_pattern(s: &mut Session, name: &str, apply: Option<&str>) {
+    let mut p = json!({"library": "geometric-patterns", "names": [name]});
+    if let Some(apply) = apply {
+        p["apply"] = json!(apply);
+    }
+    run(s, "swatch.library.add", p);
+}
+
+/// The fill and stroke paint of a rectangle drawn now, which leaves no undo step and no selection.
+fn drawn(s: &mut Session) -> (Paint, Paint) {
+    let id = rect(s, 200.0);
+    let n = node(s, id);
+    run(s, "edit.undo", json!({}));
+    run(s, "select.none", json!({}));
+    (n.appearance.fill_paint(), n.appearance.stroke_paint())
+}
+
+fn is_pattern(p: &Paint, name: &str) -> bool {
+    matches!(p, Paint::Pattern { pattern, .. } if pattern == name)
+}
+
+#[test]
+fn undo_of_an_applied_library_pattern_gives_new_art_its_paints_before_it() {
+    let mut s = session();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    let before = drawn(&mut s);
+    for apply in ["fill", "stroke"] {
+        add_pattern(&mut s, "Polka Dots", Some(apply));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone()), before, "{apply}: the proxies after Undo");
+        assert_eq!(drawn(&mut s), before, "{apply}: art drawn after Undo");
+    }
+}
+
+#[test]
+fn redo_gives_new_art_the_pattern_back_unless_a_paint_was_chosen_since() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    run(&mut s, "paint.setStroke", json!({"color": "#ffffff"}));
+    let source = rect(&mut s, 20.0);
+    run(&mut s, "select.none", json!({}));
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(is_pattern(&drawn(&mut s).0, "Polka Dots"));
+    // The fill chosen after Undo is the one that already stood in for the pattern.
+    for (cmd, p) in [
+        ("paint.setFill", json!({"color": "#ffffff"})),
+        ("appearance.setNewArt", json!({"fill": {"color": "#ffffff"}})),
+        ("appearance.copyFrom", json!({"source": source.0, "defaultsOnly": true})),
+        ("paint.swap", json!({"defaultsOnly": true})),
+    ] {
+        add_pattern(&mut s, "Polka Dots", Some("fill"));
+        while s.doc().unwrap().doc.pattern("Polka Dots").is_some() {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, cmd, p);
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc().unwrap().doc.pattern("Polka Dots").is_some());
+        assert_eq!(s.paint.fill, white, "{cmd}");
+    }
+}
+
+#[test]
+fn redo_keeps_the_stand_in_fill_taken_from_a_selection() {
+    for (basic, inherited) in [(true, false), (false, false), (false, true)] {
+        let mut s = session();
+        let white = s.paint.fill.clone();
+        let source = rect(&mut s, 20.0);
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": basic}));
+        if inherited {
+            run(&mut s, "select.set", json!({"ids": [source.0]}));
+            run(&mut s, "select.none", json!({}));
+        }
+        add_pattern(&mut s, "Polka Dots", Some("fill"));
+        assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.paint.fill, white);
+        run(&mut s, "select.set", json!({"ids": [source.0]}));
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc().unwrap().doc.pattern("Polka Dots").is_some());
+        assert_eq!(s.paint.fill, white, "basic appearance {basic}, already inherited {inherited}");
+    }
+}
+
+#[test]
+fn undo_steps_back_through_the_patterns_new_art_had_and_redo_steps_forward() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    let names: Vec<String> = run(&mut s, "swatch.library.get", json!({"library": "geometric-patterns"}))["swatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+        .map(|w| w["name"].as_str().unwrap().to_string())
+        .collect();
+    let (first, second) = (names[0].as_str(), names[1].as_str());
+    add_pattern(&mut s, first, Some("fill"));
+    add_pattern(&mut s, second, Some("fill"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(is_pattern(&s.paint.fill, first));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.fill, white);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(is_pattern(&s.paint.fill, first));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(is_pattern(&s.paint.fill, second));
+}
+
+#[test]
+fn a_pattern_added_again_without_applying_it_does_not_repaint_new_art() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    run(&mut s, "edit.undo", json!({}));
+    add_pattern(&mut s, "Polka Dots", None);
+    assert_eq!(s.paint.fill, white);
+    // Nor does stepping over that edit.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(drawn(&mut s).0, white);
+}
+
+#[test]
+fn new_art_in_a_document_without_its_pattern_takes_the_paint_before_it() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let red = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s).0, red);
+    // A pattern of that name added there does not repaint new art there.
+    add_pattern(&mut s, "Polka Dots", None);
+    assert_eq!(s.paint.fill, red);
+    s.set_active(0);
+    assert!(is_pattern(&drawn(&mut s).0, "Polka Dots"), "back in the pattern's document");
+    // A fill chosen in the other document stays.
+    s.set_active(1);
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    let green = s.paint.fill.clone();
+    s.set_active(0);
+    assert_eq!(drawn(&mut s).0, green);
+}
+
+#[test]
+fn a_pasted_look_keeps_the_stand_in_fill_when_switching_back() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    let white = s.paint.fill.clone();
+    rect(&mut s, 20.0);
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "select.none", json!({}));
+    // Pasting takes a different look even though the stand-in fill is white.
+    run(&mut s, "stroke.set", json!({"weight": 3}));
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, white);
+    run(&mut s, "edit.paste", json!({}));
+    s.set_active(0);
+    assert!(s.doc().unwrap().selection.is_empty());
+    assert_eq!(s.paint.fill, white);
+}
+
+#[test]
+fn switching_documents_keeps_the_earlier_patterns_for_undo() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    add_pattern(&mut s, "Fine Dots", Some("fill"));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, white);
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Fine Dots"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.fill, white);
+}
+
+#[test]
+fn switching_between_documents_that_lack_the_latest_pattern_chooses_the_stand_in_again() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(2);
+    add_pattern(&mut s, "Polka Dots", None);
+    s.set_active(0);
+    let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    add_pattern(&mut s, "Fine Dots", Some("fill"));
+    s.set_active(1);
+    assert_eq!(s.paint.fill, white);
+    s.set_active(2);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Fine Dots"));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+}
+
+#[test]
+fn choosing_an_earlier_pattern_keeps_the_later_pattern_as_a_stand_in() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(1);
+    add_pattern(&mut s, "Fine Dots", None);
+    s.set_active(0);
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    add_pattern(&mut s, "Fine Dots", Some("fill"));
+    run(&mut s, "paint.setFill", json!({"swatch": "Polka Dots"}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    s.set_active(1);
+    assert!(is_pattern(&s.paint.fill, "Fine Dots"));
+}
+
+#[test]
+fn switching_back_restores_a_pattern_after_undo_of_its_stand_in_in_another_document() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(1);
+    add_pattern(&mut s, "Polka Dots", None);
+    s.set_active(0);
+    let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    add_pattern(&mut s, "Fine Dots", Some("fill"));
+    s.set_active(1);
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.fill, white);
+    s.set_active(0);
+    assert!(is_pattern(&s.paint.fill, "Fine Dots"));
+}
+
+#[test]
+fn a_batch_step_after_undo_draws_without_the_undone_pattern() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    let r = run(
+        &mut s,
+        "command.batch",
+        json!({"commands": [
+            {"command": "edit.undo"},
+            {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}},
+        ]}),
+    );
+    let id = NodeId(r["results"][1]["id"].as_u64().unwrap_or_else(|| panic!("{r}")));
+    assert_eq!(node(&s, id).appearance.fill_paint(), white);
+}
+
+#[test]
+fn a_canceled_undo_group_takes_its_pattern_from_new_art() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    s.begin_undo_group();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+    s.end_undo_group(true);
+    assert_eq!(drawn(&mut s).0, white);
+}
+
+#[test]
+fn a_picked_styles_rows_take_no_pattern_the_document_lost() {
+    let mut s = session();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let red = s.paint.fill.clone();
+    s.edit("Style", |d, _| {
+        let dots = vectorcraft_doc::pattern::pattern_paint("Dots");
+        d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Dots", vec![]));
+        let rows = [dots.clone(), Paint::solid(vectorcraft_color::Color::BLACK), dots];
+        let items = rows.into_iter().map(|p| vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(p))).collect();
+        d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Dotted", Appearance { items, ..Default::default() }));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "graphicStyle.apply", json!({"name": "Dotted"}));
+    let picked = s.paint.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_ne!(s.paint, picked);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.paint, picked, "Redo puts every row back");
+    run(&mut s, "edit.undo", json!({}));
+    let want = vec![Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), red];
+    let paints = |n: &Node| n.appearance.items.iter().filter(|i| i.is_fill()).map(|i| i.paint().clone()).collect::<Vec<_>>();
+    let id = rect(&mut s, 20.0);
+    assert_eq!(paints(&node(&s, id)), want, "the top fill is the one before the style");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(paints(&new_type(&mut s, json!({"x": 20, "y": 20, "text": "k"}))), want, "new type");
+}
+
+#[test]
+fn redo_restores_patterned_rows_and_keeps_the_edited_stroke_cap() {
+    for patterned_stroke in [true, false] {
+        let mut s = session();
+        s.edit("Style", |d, _| {
+            let dots = vectorcraft_doc::pattern::pattern_paint("Dots");
+            d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Dots", vec![]));
+            let mut items = vec![
+                vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(dots.clone())),
+                vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(dots.clone())),
+            ];
+            if patterned_stroke {
+                items.push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(dots, 1.0)));
+            }
+            d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Dotted", Appearance { items, ..Default::default() }));
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "graphicStyle.apply", json!({"name": "Dotted"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.new_art().items.iter().all(|i| !is_pattern(i.paint(), "Dots")));
+        run(&mut s, "stroke.set", json!({"cap": "round"}));
+        run(&mut s, "edit.redo", json!({}));
+        let id = rect(&mut s, 20.0);
+        let ap = node(&s, id).appearance;
+        assert_eq!(ap.items.len(), 3);
+        assert!(ap.items.iter().filter(|i| i.is_fill()).all(|i| is_pattern(i.paint(), "Dots")));
+        assert_eq!(is_pattern(&ap.stroke_paint(), "Dots"), patterned_stroke);
+        if !patterned_stroke {
+            assert!(ap.stroke_paint().is_none());
+        }
+        assert_eq!(ap.stroke().unwrap().cap, LineCap::Round);
+    }
+}
+
+#[test]
+fn redo_keeps_the_style_picked_after_undo_of_a_pattern() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    run(&mut s, "edit.undo", json!({}));
+    // Its fill is the one that already stood in for the pattern.
+    run(&mut s, "graphicStyle.apply", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(drawn(&mut s).0, white);
+}
+
+#[test]
+fn a_failed_batch_or_a_canceled_preview_keeps_the_pattern_for_redo() {
+    let mut s = session();
+    let white = s.paint.fill.clone();
+    let blue = json!({"command": "paint.setFill", "params": {"color": "#0000ff"}});
+    let fails = json!({"commands": [blue, {"command": "pattern.delete", "params": {"name": "Missing"}}]});
+    add_pattern(&mut s, "Polka Dots", Some("fill"));
+    // New art still has the paint from before the pattern to go back to.
+    assert!(s.execute("command.batch", &fails).is_err());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.paint.fill, white);
+    assert!(s.execute("command.batch", &fails).is_err());
+    s.begin_interaction("Fill").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, white);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(is_pattern(&s.paint.fill, "Polka Dots"));
+}
+
+#[test]
+fn a_look_inherited_from_the_selection_leaves_its_pattern_in_its_document() {
+    let mut s = session();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
+    let white = s.paint.fill.clone();
+    let id = rect(&mut s, 20.0);
+    run(&mut s, "swatch.library.add", json!({"library": "geometric-patterns", "names": ["Polka Dots"]}));
+    run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+    run(&mut s, "paint.setFill", json!({"ids": [id.0], "swatch": "Polka Dots", "defaultsOnly": false}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    assert!(is_pattern(&s.new_art().fill_paint(), "Polka Dots"));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s).0, white);
 }
 
 #[test]

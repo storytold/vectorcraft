@@ -403,6 +403,8 @@ impl Session {
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
+            // A frontend can set the paints between commands.
+            self.settle_new_art_patterns(false);
             self.batch_stash = None;
             self.batch_step_prefix = None;
             self.batch_steps = None;
