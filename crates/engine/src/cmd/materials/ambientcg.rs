@@ -97,6 +97,9 @@ pub fn prepare_download(material: &Material, selected: &Download, cancel: &Atomi
 
 fn download(s: &mut Session, p: &Value) -> Result<Value> {
     consent(p)?;
+    if s.replaying() {
+        return Err(bad(C, "Recorded ambientCG downloads require new consent. Download the material again or import its local archive."));
+    }
     s.doc()?;
     let id = name(p, "assetId")?;
     let requested = name(p, "variant")?;
