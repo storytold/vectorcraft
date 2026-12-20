@@ -395,6 +395,19 @@ fn a_gradient_in_spot_inks_folds_a_mask_into_its_stops_only_where_it_has_them() 
     let names: Vec<_> = g.gradient.stops.iter().map(|s| (s.offset, s.swatch.as_deref())).collect();
     assert_eq!(names, [(0.0, Some("Harbor")), (0.5, Some("Harbor")), (0.5, Some("Berry")), (1.0, Some("Berry"))]);
     assert!(g.gradient.stops[0].opacity > 0.99 && g.gradient.stops[3].opacity < 0.01, "{:?}", g.gradient.stops);
+    // A hard change of the mask stays one, at a hard change of the ink and at a single stop.
+    let step = OpacityMask::new(
+        painted([(0.0, 0.0), (0.5, 0.2), (0.5, 0.8), (1.0, 1.0)].map(|(t, black)| GradientStop::new(t, Color::gray(black))).to_vec()),
+        true,
+    );
+    let one = painted(vec![ink(0.0, "Harbor", cyan), ink(0.5, "Harbor", cyan), ink(1.0, "Berry", magenta)]);
+    for content in [&inks, &one] {
+        let folded = fold_stop_opacity(content, &step).unwrap();
+        let [AppearanceItem::Fill(f)] = folded.appearance.items.as_slice() else { panic!("{folded:?}") };
+        let Paint::Gradient(g) = &f.paint else { panic!("{f:?}") };
+        let [_, before, after, _] = g.gradient.stops.as_slice() else { panic!("{:?}", g.gradient.stops) };
+        assert!(before.swatch.is_some() && after.swatch.is_some() && before.opacity > 0.7 && after.opacity < 0.3, "{before:?} {after:?}");
+    }
     // A mask with a stop of its own stays a mask, unless the gradient is in no spot ink.
     assert!(fold_stop_opacity(&inks, &mask(&[0.0, 0.3, 1.0])).is_none());
     let plain = painted(vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
@@ -441,13 +454,23 @@ fn a_gradient_between_two_spot_inks_keeps_both_inks() {
 /// [`harbor_berry`], with the shading's own function a calculator function (`program`, from a point
 /// to the two tints) that `entries` refers to as the second extra object.
 fn harbor_berry_by_function(entries: &str, program: &str, tint: &str) -> ImportReport {
+    harbor_berry_by_function_drawn(1, entries, program, tint)
+}
+
+/// [`harbor_berry_by_function`], drawn `times` times, each a point further right.
+fn harbor_berry_by_function_drawn(times: usize, entries: &str, program: &str, tint: &str) -> ImportReport {
     let f = first_extra(1);
     let domain = entries.split_once("/Domain [").unwrap().1.split_once(']').unwrap().0;
     let calculator = |domain: &str, range: &str, program: &str| {
         format!("<< /FunctionType 4 /Domain [{domain}] /Range [{range}] /Length {} >>\nstream\n{program}\nendstream", program.len())
     };
-    let resources = format!("/Shading << /Sh0 << {entries} /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {f} 0 R] >> >>");
-    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+    let shading = |i: usize| {
+        let entries = entries.replace("100 0 0 100 0 0", &format!("100 0 0 100 {i} 0"));
+        format!("/Sh{i} << {entries} /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {f} 0 R] >> ")
+    };
+    let resources = format!("/Shading << {}>>", (0..times).map(shading).collect::<String>());
+    let content: String = (0..times).map(|i| format!("q 0 0 100 100 re W n /Sh{i} sh Q ")).collect();
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &content) };
     let extra = [calculator("0 1 0 1", "0 1 0 1 0 1 0 1", tint), calculator(domain, "0 1 0 1", program)];
     import_with_report(&pdf_with(&[page], &[&extra[0], &extra[1]], None), &ImportOptions::default()).unwrap()
 }
@@ -534,6 +557,19 @@ fn a_function_based_shading_with_too_many_invisible_ink_changes_keeps_its_color_
     assert!(has_gradient(&r.document, GradientKind::Linear));
     assert_eq!(gradient_stops(&r.document).len(), 2);
     assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn reading_ink_tints_leaves_enough_evaluations_to_read_the_color() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Berry changes 2000 times, unseen: of seven such shadings the last has too few evaluations left
+    // for the tints, and enough for its color.
+    let program = "{ pop dup 1000 mul dup truncate sub 0.5 lt { 0 } { 1 } ifelse }";
+    let r = harbor_berry_by_function_drawn(7, &entries, program, "{ pop 0 0 0 }");
+    let mut gradients = 0;
+    r.document.walk(|n: &Node| gradients += n.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
+    assert_eq!(gradients, 7, "{:?}", r.warnings);
 }
 
 #[test]
