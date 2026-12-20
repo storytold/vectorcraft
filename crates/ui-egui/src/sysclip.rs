@@ -268,6 +268,7 @@ pub(crate) fn feature_label(feature: &Feature) -> String {
             Some(Requirement::DashCorners) => tl!("Dash corner alignment"),
             Some(Requirement::ArrowheadShape) => tl!("Arrowhead shapes"),
             Some(Requirement::ArrowheadTip) => tl!("Arrowhead tip alignment"),
+            Some(Requirement::ArrowheadSubpath) => tl!("Arrowhead subpaths"),
             Some(Requirement::LiveObject) => tl!("Live objects"),
             Some(Requirement::Text) => tl!("Text"),
             Some(Requirement::VerticalText) => tl!("Vertical text"),

@@ -1222,10 +1222,17 @@ fn painter(doc: &Document, id: NodeId) -> Option<&crate::Node> {
     }
 }
 
+/// The arrowheads that each stroke of a compound path draws on one of its members
+/// ([`MemberPlace::heads_on`]), `None` for a path that is its own painter.
+type MemberHeads = Option<Vec<(bool, Option<usize>)>>;
+
 /// What the strokes a path paints with depend on, besides its own shape: the node they come from
-/// ([`painter`]), its appearance, and which arrowheads they draw on the path ([`heads_on`]).
-fn stroked_by(doc: &Document, id: NodeId) -> Option<(NodeId, &crate::Appearance, (bool, bool))> {
-    painter(doc, id).map(|p| (p.id, &*p.appearance, heads_on(p, id)))
+/// ([`painter`]), its appearance, and which arrowheads they draw on the path.
+fn stroked_by(doc: &Document, id: NodeId) -> Option<(NodeId, &crate::Appearance, MemberHeads)> {
+    painter(doc, id).map(|p| {
+        let heads = MemberPlace::of(p, id).map(|place| p.appearance.painted_strokes().map(|s| place.heads_on(s)).collect());
+        (p.id, &*p.appearance, heads)
+    })
 }
 
 /// The box a path paints, its strokes included, measured along its own shape as
@@ -1244,29 +1251,53 @@ fn painted_box(doc: &Document, id: NodeId) -> Option<craft_geom::Rect> {
     // A lone anchor is drawn only as the dot of a round or projecting cap on a closed subpath.
     let dots = a.painted_strokes().any(|s| matches!(s.cap, crate::LineCap::Round | crate::LineCap::Square));
     let b = path.drawn_bounds(dots).or_else(|| n.geometric_bounds())?;
-    let (start, end) = heads_on(painter, id);
+    let place = MemberPlace::of(painter, id);
     let mut shape = None;
     Some(a.stroked_bounds_by(b, |s| {
         let bp = shape.get_or_insert_with(|| n.stroke_path().unwrap_or_default());
-        if (s.start_arrow.is_some() && !start) || (s.end_arrow.is_some() && !end) {
-            let mut s = s.clone();
-            s.start_arrow = s.start_arrow.filter(|_| start);
-            s.end_arrow = s.end_arrow.filter(|_| end);
-            s.bounds_on(bp, b)
-        } else {
-            s.bounds_on(bp, b)
+        match &place {
+            Some(place) if s.start_arrow.is_some() || s.end_arrow.is_some() => {
+                let (start, end) = place.heads_on(s);
+                let mut s = s.clone();
+                s.start_arrow = s.start_arrow.filter(|_| start);
+                s.end_arrow = s.end_arrow.filter(|_| end.is_some());
+                s.end_arrow_subpath = end;
+                s.bounds_on(bp, b)
+            }
+            _ => s.bounds_on(bp, b),
         }
     }))
 }
 
-/// Whether the start and the end arrowheads of `painter`'s strokes can be drawn on its member
-/// `id`. A compound path's strokes put the start head on its first subpath and the end head on its
-/// last, so a member gets the start head only when it holds the first subpath with anchors and
-/// the end head only when it holds the last one. A path that is its own painter gets both.
-fn heads_on(painter: &crate::Node, id: NodeId) -> (bool, bool) {
-    let Some(members) = painter.children().filter(|_| painter.id != id) else { return (true, true) };
-    let drawn = |c: &&std::sync::Arc<crate::Node>| c.path_data().is_some_and(|p| p.subpaths.iter().any(|sp| !sp.anchors.is_empty()));
-    (members.iter().find(drawn).is_some_and(|c| c.id == id), members.iter().rfind(drawn).is_some_and(|c| c.id == id))
+/// Where the subpaths of a compound path's member are among all of the compound path's, and how
+/// many those are, counted as arrowheads are placed ([`crate::arrow::has_line`]).
+struct MemberPlace {
+    own: std::ops::Range<usize>,
+    count: usize,
+}
+
+impl MemberPlace {
+    /// The place of `painter`'s member `id`, `None` for a path that is its own painter.
+    fn of(painter: &crate::Node, id: NodeId) -> Option<Self> {
+        let members = painter.children().filter(|_| painter.id != id)?;
+        let (mut own, mut count) = (0..0, 0);
+        for c in members {
+            let drawn = c.path_data().map_or(0, |p| p.subpaths.iter().filter(|sp| crate::arrow::has_line(sp)).count());
+            if c.id == id {
+                own = count..count + drawn;
+            }
+            count += drawn;
+        }
+        Some(Self { own, count })
+    }
+
+    /// Whether stroke `s` of the compound path puts its start head on the member, and the member's
+    /// subpath its end head is on. The start head is on the compound path's first subpath and the
+    /// end head on its last or on the stroke's `end_arrow_subpath`.
+    fn heads_on(&self, s: &crate::StrokeLayer) -> (bool, Option<usize>) {
+        let end = s.end_arrow_index(self.count);
+        (self.own.contains(&0), self.own.contains(&end).then(|| end - self.own.start))
+    }
 }
 
 /// How far a path's outline reaches along the unit direction `u`: the lowest and the highest

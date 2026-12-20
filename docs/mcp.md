@@ -1940,9 +1940,10 @@ An `appearance.setActiveItem` call made outside a drag's preview keeps its selec
 `inspect_document` reports it as `paint.appearanceItem`. `paint.setFill` and `paint.setStroke` also take `opacity`
 (0 to 100, a percentage as in `transparency.set`), which sets the opacity of the fill or stroke row they paint, with
 or without a new paint, as one undo step. An opacity that no target takes is an error and also leaves the paint
-undone. A `swatch` that is not a name does not make the request an opacity alone: it is an error without a paint of
-its own. A color for a grayscale or 1-bit image's drawing color creates no fill row, so an opacity given with it goes
-to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
+undone. A `swatch` that is not a string, such as `5`, is an error (`` `swatch` must be a string ``), also next to a
+`none`, a `color`, a `gradient` or an `opacity`; null names no swatch. `appearance.setItem`, `livePaint.fill`,
+`livePaint.strokeEdge`, `swatch.new`, `swatch.edit`'s `paint` and `library.add` refuse such a `swatch` too. A color
+for a grayscale or 1-bit image's drawing color creates no fill row, so an opacity given with it goes to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
 appearance after any command, its opacity included (the compound's, when that object is in a compound path or
 compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
 of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
@@ -3941,6 +3942,15 @@ and `amount` in `color.harmony`; `angle` in `paint.editGradient` and in the `gra
 `paint.freeform.splitLine`; `tolerance` and `gap` in `shapeBuilder.merge`; `gap` in `shapeBuilder.regions` and `shapeBuilder.copyRegion`; and
 `width` and `tolerance` in `livePaint.strokeEdge`. An explicit null is refused; omit the key to keep its default. A gradient stop that names a
 swatch refuses a `tint` that is not a number with `` stop 0: `tint` must be a number ``.
+The `gradient` of a command that takes a paint refuses a `kind`, a `swatch` or a freeform `mode` that is not a string,
+and `paint.editGradient` a `kind`, `mode` or `strokeMode`, with `` `kind` must be a string ``, naming the key; both refuse
+such a `swatch` in their `stops` list with `` stop 0: `swatch` must be a string ``. They change nothing. The freeform error
+starts with `freeform: `. In the `gradient` and its `stops`, a null `swatch` names no swatch; an explicit null for the other
+keys is refused, except in a saved step, where it reads as the key left out. A `gradient` and its `angle` are checked only
+when the command uses that gradient. A `none` of true is used before a `swatch` name, the `swatch` name before the
+`gradient`, and the `gradient` before a `color`. `swatch.new` uses `colors` and a `pattern` name before all four, and
+`swatch.edit` a `pattern` name in its `paint`. These keys get no error in a `gradient` given along with one that is used
+before it.
 `shape.flare` takes the rings' end point as both `x2` and `y2` or neither: given only one of them, with the other left
 out or null, it answers `` missing number `y2` `` (or `` missing number `x2` ``), draws nothing and adds no undo step.
 With neither, `pathLength` and `direction` place the end point.
@@ -6763,7 +6773,8 @@ object loses its paint; a group's members lose their paint, while the group keep
 where all of its visible members overlap: two members that do not overlap clip everything away. Compound
 holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
 made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
-and PDF. Hit testing follows the common region between visible group members. Text is measured by its frame in
+and PDF. A text clipping path on a perspective plane follows its projected glyphs, including its geometry effects.
+Hit testing follows the common region between visible group members. Text is measured by its frame in
 outline view and when no evaluated clipping region is needed.
 
 `object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
@@ -10718,6 +10729,8 @@ the presets go back to what they were before the batch.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The Adjustment dialog previews edits before applying them in one step.
+For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
+`fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
@@ -21847,7 +21860,8 @@ the other key turns to match unless its end was picked too or its stroke prevent
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
 paired contours, which pairs the ends with the
 smaller sum of squared distances. Automatic turning leaves the original direction unchanged when a key with both
-arrowheads has fewer contours and its heads cannot both remain at the ends of the flattened contour order.
+arrowheads has fewer contours and its heads cannot both remain at the ends of the flattened contour order, or when
+the end heads of a key's strokes are on different contours (a picked end that turns such a key puts them on one contour).
 These safeguards apply only to the key that would turn automatically, even when the other key has a picked end.
 Automatic turning also keeps a key's original direction when its exact dashes cannot share the computed offset
 after reversal, including when floating-point rounding makes those offsets disagree. Equal contour lengths and
@@ -21856,9 +21870,10 @@ corners allow turning too. An explicitly picked end still sets its key's directi
 A turned key's contours all reverse. A step takes its arrowheads from the first key until
 halfway through the color transition and from the second after it, except that a front key's stroke with a color
 or gradient against a stroke with no paint brings its own arrowheads to every step, and lists its contours so that each head stays
-on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
+on the contour of that key it was drawn on: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
-When both heads belong to a key's only contour, the start head stays on it.
+When both heads belong to one contour of the key, the step lists that contour first and its strokes keep the end
+head on it instead of on the last contour.
 When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
@@ -23254,8 +23269,10 @@ Swatch choice lists the document's global and spot swatches.
 
 ### SVG Source
 
-Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or the `d` attribute of
-an ordinary path that shows its native geometry update the canvas after a brief pause. Restoring the draft to
+Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
+an ordinary path that shows its native geometry update the canvas after a brief pause. Opacity is the transparency
+of the whole object or group. Enter a number from 0 to 1 or a percentage from 0% to 100%, or remove the
+attribute to restore full opacity. The marked element must show the object's native opacity. Restoring the draft to
 the original source cancels its pending edit and clears its error. Saving applies a pending valid draft first.
 If the draft cannot be applied, the save warns that it used the last valid artwork.
 During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns
@@ -23300,6 +23317,11 @@ The command refuses a draft or Action if propagation would overwrite an explicit
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.
 For drafts and Actions, it checks outlines after geometry updates, including pixel alignment, Objects on Path placement, and connector routing.
 Independent path edits in matching groups can also be applied together.
+Opacity edits retain the submitted native value even when the projected SVG rounds it to three decimal places.
+Changing only the spelling of the displayed number (such as `0.375` to `37.5%`) preserves the existing native
+precision. To set exactly that displayed number, first apply an opacity that displays as a different number,
+then enter the desired value.
+An Action replay checks the exact recorded opacity of edited objects and existing objects changed by Global Edit.
 
 ### Smart Connectors
 

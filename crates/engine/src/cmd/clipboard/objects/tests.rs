@@ -215,6 +215,25 @@ fn an_effect_pastes_as_its_fallback() {
     assert!((b.x0 - 5.0).abs() < 0.5 && (b.y1 - 45.0).abs() < 0.5, "{b:?}");
 }
 
+/// An end arrowhead on a subpath other than the last, which the format cannot place, pastes as its
+/// fallback and the report names it.
+#[test]
+fn an_end_arrowhead_on_a_named_subpath_pastes_as_its_fallback() {
+    let mut lines = line((0.0, 0.0), (100.0, 0.0));
+    lines.subpaths.extend(line((0.0, 50.0), (100.0, 50.0)).subpaths);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), 2.0);
+    stroke.end_arrow = Some(Arrowhead::Triangle);
+    let feature = Feature::Other("vectorcraft_arrowhead_subpath".into());
+    let dropped = |stroke: &StrokeLayer| {
+        let n = path(1, lines.clone(), vec![AppearanceItem::Stroke(stroke.clone())]);
+        round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() }).1.dropped().contains(&feature)
+    };
+    for (named, lost) in [(None, false), (Some(0), true), (Some(1), false), (Some(usize::MAX), false)] {
+        stroke.end_arrow_subpath = named;
+        assert_eq!(dropped(&stroke), lost, "{named:?}");
+    }
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]

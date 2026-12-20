@@ -131,10 +131,11 @@ impl Appearance {
         self.items.iter_mut().rev().find_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None })
     }
     /// This appearance for other art: the pen pressure, tilt, bearing, rotation and wheel its
-    /// strokes were drawn with stay with them.
+    /// strokes were drawn with, and the subpath their end arrowhead is on, stay with them.
     pub fn without_pressure(mut self) -> Self {
         for it in &mut self.items {
             if let AppearanceItem::Stroke(s) = it {
+                s.end_arrow_subpath = None;
                 s.pressure = None;
                 s.tilt = None;
                 s.bearing = None;
