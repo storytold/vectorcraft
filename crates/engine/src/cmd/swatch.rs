@@ -994,6 +994,40 @@ fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Re
     Ok(plan)
 }
 
+/// A mixed spot/process stop's display color and ink identity, independent of geometry and opacity.
+type MixedStopKey<'a> = (&'a str, u32, [u32; 4], ColorKey);
+
+fn mixed_stop_key<'a>(stop: &'a GradientStop, color: &Color) -> Option<MixedStopKey<'a>> {
+    let plates = stop.plates?;
+    Some((stop.swatch.as_deref()?, float_key(stop.tint)?, [float_key(plates[0])?, float_key(plates[1])?, float_key(plates[2])?, float_key(plates[3])?], color_key(color)?))
+}
+
+/// An existing imported mixed-ink stop carries its composite display color as well as the inks.
+/// A replacement with that exact color and ink identity should keep it when only its placement or
+/// opacity changed, even when the normal swatch resolver supplied the spot tint's display color.
+fn preserve_mixed_stop_colors(new: &mut Gradient, old: &Gradient, params: &Value) {
+    let previous: HashSet<_> = old.stops.iter().filter_map(|stop| mixed_stop_key(stop, &stop.color)).collect();
+    if previous.is_empty() {
+        return;
+    }
+    let Some(stops) = params.pointer("/gradient/stops").and_then(Value::as_array) else { return };
+    // As `parse_stops` does, order the already validated input by its normalized offset, keeping
+    // the order of coincident stops. A stop with no explicit color is intentionally resolved normally.
+    let Some(mut input) = stops.iter().map(|stop| Some((stop.get("offset")?.as_f64()?.clamp(0.0, 1.0) as f32, stop))).collect::<Option<Vec<_>>>() else { return };
+    if input.len() != new.stops.len() {
+        return;
+    }
+    input.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (stop, (offset, provided)) in new.stops.iter_mut().zip(input) {
+        if stop.offset == offset
+            && let Some(color) = provided.get("color").and_then(color_value)
+            && mixed_stop_key(stop, &color).is_some_and(|key| previous.contains(&key))
+        {
+            stop.color = color;
+        }
+    }
+}
+
 fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.edit";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
@@ -1030,9 +1064,11 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(Paint::solid(own.unwrap_or(color)))
             }
             // Stored as `swatch.new` stores it.
-            (Some(new @ Paint::Gradient(_)), Paint::Gradient(_)) | (Some(new @ Paint::Pattern { .. }), Paint::Pattern { .. }) => {
-                Some(stored_paint(new, v))
+            (Some(Paint::Gradient(mut new)), Paint::Gradient(old)) => {
+                preserve_mixed_stop_colors(&mut new.gradient, &old.gradient, v);
+                Some(stored_paint(Paint::Gradient(new), v))
             }
+            (Some(new @ Paint::Pattern { .. }), Paint::Pattern { .. }) => Some(stored_paint(new, v)),
             _ => return Err(bad(C, format!("`{name}` takes a paint of its own kind (colour, gradient or pattern)"))),
         },
         None => None,

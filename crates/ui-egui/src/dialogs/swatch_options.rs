@@ -368,7 +368,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             // The preview keeps the opening document's profiles, as `colour_rows` does.
             let (gradient, profiles) = (g.clone(), cms::active());
             fields.set("gradient", FieldValue::Json(Value::Null));
-            let colors: Vec<_> = d.into_iter().flat_map(|doc| doc.swatches_iter()).filter_map(GradientSwatchColor::new).collect();
+            let colors = cms::with_active(profiles.clone(), || d.map_or_else(Vec::new, GradientSwatchColor::choices));
             let state = Mutex::new(GradientDraftUi::default());
             let editor = Param::custom("gradient", tl!("Gradient").to_owned(), move |ui, fields, _| {
                 let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -415,14 +415,23 @@ struct GradientSwatchColor {
 }
 
 impl GradientSwatchColor {
-    fn new(swatch: &vectorcraft_color::Swatch) -> Option<Self> {
-        if swatch.is_reserved() {
-            return None;
-        }
-        let color = swatch.paint.color()?;
-        let link = swatch.tint_of().map(|(name, tint)| (name.to_owned(), tint))
-            .or_else(|| (swatch.global || swatch.spot).then(|| (swatch.name.clone(), 1.0)));
-        Some(Self { name: swatch.name.clone(), color, link })
+    fn choices(doc: &vectorcraft_doc::Document) -> Vec<Self> {
+        // Resolve the same base colors as Document::tint_paint, once per global swatch. Tint choices
+        // can then use their base without scanning the document's palette for each choice.
+        let bases: std::collections::HashMap<_, _> = doc.swatches_iter().filter_map(|swatch| match swatch.paint {
+            Paint::Solid { color, swatch: None, .. } if swatch.global => Some((swatch.name.as_str(), doc.linked_color(color, swatch.spot))),
+            _ => None,
+        }).collect();
+        doc.swatches_iter().filter_map(|swatch| {
+            if swatch.is_reserved() {
+                return None;
+            }
+            let stored = swatch.paint.color()?;
+            let link = swatch.tint_of().map(|(name, tint)| (name.to_owned(), tint))
+                .or_else(|| swatch.global.then(|| (swatch.name.clone(), 1.0)));
+            let color = link.as_ref().and_then(|(name, tint)| bases.get(name.as_str()).map(|base| base.tinted(*tint))).unwrap_or(stored);
+            Some(Self { name: swatch.name.clone(), color, link })
+        }).collect()
     }
 }
 
@@ -967,6 +976,22 @@ mod tests {
     /// Colour management with Display P3 as the working RGB space.
     fn display_p3() -> Arc<cms::Cms> {
         Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap())
+    }
+
+    #[test]
+    fn gradient_swatch_choices_resolve_spot_colors_in_the_document_mode() {
+        let (_, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Lab ink", "color": {"model": "lab", "l": 60.0, "a": 45.0, "b": -15.0}, "spot": true})).unwrap();
+        app.run("swatch.spotOptions", json!({"useLab": false})).unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        let spot = doc.swatch("Lab ink").unwrap();
+        assert_eq!(spot.paint.color().unwrap().model(), Model::Lab);
+        let choices = GradientSwatchColor::choices(doc);
+        let choice = choices.iter().find(|choice| choice.name == "Lab ink").unwrap();
+        let linked = doc.tint_paint("Lab ink", 1.0).unwrap().color().unwrap();
+        assert_eq!(choice.color, linked);
+        assert_eq!(choice.color.model(), Model::Cmyk);
+        assert_eq!(choice.link.as_ref(), Some(&("Lab ink".to_string(), 1.0)));
     }
 
     /// The gradient picker converts screen colors through the opening CMYK space and shows typed ink values in that space.
