@@ -2941,8 +2941,16 @@ until the document is saved; a recovered document keeps that choice. When a PDF 
 text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
 the shapes of the fonts it embeds, and names the Import PDF Text As preference (field `pdfOutlines`). A PDF that carries an
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
-edge, font and leading) come back as one area type object, left aligned or justified, where laying it out breaks the
-lines where the file does; a stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
+edge, right edge or center, a font, size and leading) come back as one area type object, left aligned, right aligned,
+centered or justified, where laying it out breaks the lines where the file does. Lines that don't end in a space and
+share an edge or center, a font, size and an even leading of at most twice the size, all filled, all stroked or all
+both, come back as one point type object, each line ended by a Return and aligned on what they share; so do centered
+and right-aligned lines ending in spaces that a frame would not break at. A last line set closer to the line after it
+goes with that one. Invisible lines that don't end in a space, lines filled or stroked with a gradient or pattern, and
+overlapping lines that are stroked, see-through or blended stay a line per object. Joined point type
+takes at most 512 runs of one style, at least one per line: past that, lines that don't end in a space are more than one
+object, and lines that do stay a line per object. Both limits, twice the size and 512 runs, are VectorCraft's own. Lines
+that use more than 64 embedded fonts together also stay a line per object. A stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
 apart by gaps wider than a space keep their places. Strokes stay live strokes (width, cap, join, miter limit, dash and paint), and
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
