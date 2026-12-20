@@ -92,6 +92,9 @@ pub fn numeric_slider(item: &Value) -> Result<Option<NumericSlider>> {
             Some(if integer { step.round().max(1.0) } else { step })
         }
     };
+    if step.is_some_and(|step| !((max - min) / step).is_finite()) {
+        return Err(bad("step is too small for the range"));
+    }
     Ok(Some(NumericSlider { range: min..=max, step, integer }))
 }
 
@@ -400,6 +403,7 @@ mod tests {
             ("min", json!(11)),
             ("step", json!(0)),
             ("step", json!(-1)),
+            ("step", json!(1e-310)),
             ("step", json!("fast")),
         ] {
             let mut invalid = item.clone();

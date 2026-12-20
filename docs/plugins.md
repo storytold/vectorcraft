@@ -400,7 +400,7 @@ existing panel transaction path. Number-only rows keep their previous behavior.
 An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
 UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
 slider's bounds stay within −2^53 to 2^53 and must contain at least two whole numbers; its step is rounded to at
-least one. A supplied `step` must be finite and positive. The host validates the slider descriptions among the same
+least one. A supplied `step` must be finite and positive, and the span divided by it must be finite. The host validates the slider descriptions among the same
 500 items and 6 nesting levels it takes, folded groups included, before accepting the answer's commands or state.
 Malformed slider output fails the event and leaves the previous valid view in place. This adds no permissions or
 command authority. The host-drawn layout follows [1425sd's design proposal in #8278](https://github.com/storytold/vectorcraft/pull/8278).
