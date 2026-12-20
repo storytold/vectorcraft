@@ -707,10 +707,12 @@ fn encode_carrying_at(
         d.layers = layers;
         d
     });
+    // The pages write the objects within 1 pt of their area.
+    let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
     let (written, band) = super::export::with_band_warning_over(
         doc,
         written.as_ref().unwrap_or(doc),
-        &regions,
+        &shown,
         if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
         || write_pages(cmd, doc, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),

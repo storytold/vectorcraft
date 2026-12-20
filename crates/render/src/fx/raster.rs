@@ -109,10 +109,12 @@ pub fn band_fallbacks_given() -> u64 {
 }
 
 /// Records that the images whose encoded bytes are `images` hold `count` more Rasterize band
-/// fallbacks. Does nothing outside [`with_band_fallback_images`].
+/// fallbacks. Does nothing outside [`with_band_fallback_images`] or when `count` is 0.
 pub fn give_band_fallbacks<'a>(count: u64, images: impl IntoIterator<Item = &'a std::sync::Arc<Vec<u8>>>) {
     BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
-        if let Some(scope) = scope {
+        if let Some(scope) = scope
+            && count > 0
+        {
             scope.given = scope.given.wrapping_add(count);
             for bytes in images {
                 scope.images.entry(std::sync::Arc::as_ptr(bytes)).or_insert_with(|| std::sync::Arc::downgrade(bytes));
