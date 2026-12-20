@@ -14724,17 +14724,32 @@ discontinuous point among them, Incoming and Outgoing edit its two halves and bo
 Malformed or out-of-range `indices`, or more than one of `index`, `indices` and `t`, are errors that open no dialog. OK
 and Delete on existing points are refused when those points changed since the dialog opened (their place, their widths,
 or which of them pair as a discontinuous point) or another document is active.
-A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1).
+A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1),
+except on a closed path that starts smoothly (below).
 On a stroke whose subpaths are all closed, a point alone at `t` 0 and one alone at `t` 1 sit at one place, the seam.
-While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1, or
-an `adjustAdjoining` change to either sets the widths of both, and `stroke.widthPoint.remove` of either sets both
-back to the stroke's weight. The Width tool shows them as one point, which keeps its place, and does not show them
-while both have the stroke's weight.
+While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1
+(unless the seam is smooth), or an `adjustAdjoining` change to either sets the widths of both, and
+`stroke.widthPoint.remove` of either sets both back to the stroke's weight. When a deletion leaves only these two, at
+the stroke's weight, the stroke is uniform again. The Width tool shows them as one point,
+which keeps its place, and does not show them while both have the stroke's weight or the seam is smooth.
+On a stroke whose subpaths are all closed and start at smooth anchors, the first width point also adds a point at
+the stroke's weight half a turn away (`(t + 0.5) mod 1`, scaled with the new point if `adjustAdjoining` is true),
+and the seam is smooth: both seam points take the width that the curve through the other points has at the start,
+and the width and its slope run on across the start. Later edits, copies and deletions keep the seam smooth.
+A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjustAdjoining` takes the nearest point
+on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
+uniform stroke. A point next to both halves of a discontinuous point changes once.
+A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
+the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Adding a width
+point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose ends were set
+before does not automatically smooth the seam. A profile whose ends already lie on the closed curve through its
+other points is read as smooth on any path, except that editing one whose points all have the same widths keeps the
+seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
-adjusts its neighboring matched seam once. The command and Width Point Edit reject an adjustment that produces a
-non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes matched or unmatched while
-the dialog is open.
+adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
+adjustment that produces a non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes
+matched or unmatched while the dialog is open.
 `document.inspect` reports a path's `strokeOptions.widthPoints` (`[t, left, right]`, factors of half the weight; null
 for a uniform stroke) and `strokeOptions.profileStart` (`0..1`, where the width profile starts on closed subpaths; `0`
 when uniform). `stroke.widthPoint.remove {id, index | indices}` deletes points; `stroke.widthProfile.set {ids,
