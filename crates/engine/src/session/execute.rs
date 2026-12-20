@@ -187,9 +187,10 @@ impl Session {
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
-        self.poll_fonts();
+        let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
+        let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
@@ -200,6 +201,11 @@ impl Session {
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
         });
         self.restoring_selection = was_restoring;
+        if r.is_err()
+            && let Some(poll) = history_font_poll
+        {
+            self.restore_font_selection_after_failed_history_poll(poll);
+        }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -207,10 +213,48 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
-        match r {
+        let mut r = match r {
             Err(e) if restoration => cmd::fileio::skipped_restoration(&e).ok_or(e),
             r => r,
+        };
+        // A top-level command may have noticed a change to the available fonts before the
+        // window's next poll. Report the lost range to automation too, in replies to actual edits
+        // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
+        // so even an object reply to a read must keep its exact schema.
+        if self.depth == 0
+            && let Some(uid) = self.active().map(|st| st.uid)
+            && self.font_reflow_selection_lost.contains(&uid)
+            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+                || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
+            && let Ok(Value::Object(fields)) = &mut r
+        {
+            let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
+            let reported = match fields.get_mut("warning") {
+                Some(Value::String(existing)) => {
+                    if !existing.contains(warning) {
+                        if !existing.is_empty() {
+                            existing.push_str("; ");
+                        }
+                        existing.push_str(warning);
+                    }
+                    true
+                }
+                None | Some(Value::Null) => {
+                    fields.insert("warning".into(), Value::String(warning.into()));
+                    true
+                }
+                _ => false,
+            };
+            if reported {
+                if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
+                    && !details.iter().any(|detail| detail.as_str() == Some(warning))
+                {
+                    details.push(Value::String(warning.into()));
+                }
+                self.font_reflow_selection_lost.remove(&uid);
+            }
         }
+        r
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
@@ -316,6 +360,10 @@ impl Session {
         run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
+        // Coordinates the command checks without the document are checked against the active
+        // document's limit (an infinite canvas reaches further); a command with no document open
+        // uses a standard canvas's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         // A key the command's params description doesn't name is a parameter error (#1442), before
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again

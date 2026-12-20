@@ -15,11 +15,12 @@ use crate::i18n::LangExt as _;
 /// Selection), eased from the view before. The keyboard's own path: it does not wait for a tool edit to finish.
 pub(crate) fn zoom_view(app: &mut VectorcraftApp, up: bool, ease: bool) -> Result<Value, String> {
     let print = app.print_ppi();
+    let canvas = app.canvas_of(None);
     let focus = if app.session.prefs.zoom_to_selection { app.selection_box().map(|b| b.center()) } else { None };
     let before = app.view().copied();
     let result = match app.view_mut() {
         Some(v) => {
-            v.zoom = next_zoom(v.zoom, up, print);
+            v.zoom = next_zoom(v.zoom, up, print, canvas);
             v.fit_zoom = None;
             if let Some(c) = focus {
                 v.center = c;
@@ -401,7 +402,8 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         // A saved view: its zoom, centre and rotation, in the current window.
         id if saved_view_slot(id).is_some() => {
-            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved(sv).map(|to| (sv.name.clone(), to)));
+            let canvas = app.canvas_of(None);
+            let saved = saved_view(app, id).and_then(|sv| crate::state::View::saved(sv, canvas).map(|to| (sv.name.clone(), to)));
             match (saved, app.view_mut()) {
                 (Some((name, to)), Some(v)) => {
                     (v.center, v.zoom, v.rotation) = (to.center, to.zoom, to.rotation);
@@ -536,9 +538,10 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("`zoom` must be a percentage above 0".into()));
             }
             let z = crate::state::zoom_from_display_percent(zoom.unwrap_or(100.0), print);
+            let canvas = app.canvas_of(None);
             match app.view_mut() {
                 Some(v) => {
-                    v.zoom = z.clamp(0.0313, 640.0);
+                    v.zoom = canvas.clamp_zoom(z);
                     // A percentage, not a fit: the first reading of the display keeps it.
                     v.fit_zoom = None;
                     v.fitted = true;

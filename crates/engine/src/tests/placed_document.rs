@@ -1110,7 +1110,7 @@ fn native_included_links_keep_missing_placed_documents_editable() {
                     let out = s.execute(command, &json!({"format": format, "includeLinked": include_linked, "compress": false})).unwrap();
                     let bytes = decode(&out);
                     let native = vectorcraft_format::load(&bytes).unwrap();
-                    assert_eq!(file_json(&bytes)["version"], vectorcraft_format::VERSION);
+                    assert_eq!(file_json(&bytes)["version"], vectorcraft_format::LIVE_STAR_SINCE);
                     assert!(
                         matches!(&native.node(id).unwrap().kind, NodeKind::PlacedDocument(p) if **p == original),
                         "{command}/{format}/{missing}/{include_linked}: discarded the editable link"
@@ -3923,7 +3923,7 @@ fn native_save_catalog_defaults_keep_placed_documents_editable() {
             "source missing: {missing}; saved: {:?}; expected: {written:?}",
             native.node(id)
         );
-        assert_eq!(file_json(&bytes)["version"], vectorcraft_format::VERSION);
+        assert_eq!(file_json(&bytes)["version"], vectorcraft_format::LIVE_STAR_SINCE);
         assert_eq!(placed(&s, id), original, "saving does not rewrite the live link");
         let mut reopened = Session::new();
         open(&mut reopened, &saved);

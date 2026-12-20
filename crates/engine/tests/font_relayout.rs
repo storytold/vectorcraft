@@ -923,18 +923,29 @@ fn a_command_reads_type_measured_in_the_fonts_now() {
 /// Undo, its caret is within the frame's text as it flowed.
 #[test]
 fn the_type_tool_follows_threaded_type_flowed_again() {
+    threaded_type_follows_font_change_during_history("edit.undo", "Relayout Caret Sans", false);
+}
+
+#[test]
+fn the_type_tool_follows_threaded_type_flowed_again_during_redo() {
+    threaded_type_follows_font_change_during_history("edit.redo", "Relayout Redo Caret Sans", false);
+}
+
+fn threaded_type_follows_font_change_during_history(command: &str, family: &str, batch: bool) {
     let _serial = serial();
-    const FAMILY: &str = "Relayout Caret Sans";
     let v = ViewInfo::default();
     let mut s = Session::new();
     s.prefs.placeholder_text = false;
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": family, "size": 12, "area": {"width": 150, "height": 60}});
     let a = id_of(&s.execute("text.create", &p).unwrap());
     let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
     s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap();
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    if command == "edit.redo" {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
     s.select_tool("type", v).unwrap();
     // The caret at the end of the middle frame's text, as a click there and End put it.
     let end = text(&s, b).plain_text().len();
@@ -943,11 +954,16 @@ fn the_type_tool_follows_threaded_type_flowed_again() {
     assert_eq!(o["editing"], json!(b), "the Type tool edits the middle frame: {o}");
     let mut other = Session::new();
     other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    install(&mut other, FAMILY);
-    s.execute("edit.undo", &json!({})).unwrap();
+    install(&mut other, family);
+    if batch {
+        s.execute("command.batch", &json!({"commands": [{"command": command, "params": {}}]})).unwrap();
+    } else {
+        s.execute(command, &json!({})).unwrap();
+    }
     let held = text(&s, b).plain_text().len();
     assert!(held < end, "the wider face leaves less in the frame");
     let o = s.tool_options();
+    assert_eq!(o["editing"], json!(b), "history keeps the middle frame: {o}");
     let caret = o["caret"].as_u64().unwrap_or_else(|| panic!("{o}"));
     assert!(caret as usize <= held, "caret {caret} past the frame's {held} bytes");
 }
@@ -1167,31 +1183,103 @@ fn inline_graphics_follow_the_symbol_being_edited() {
 /// Type tool's caret ends within the frame's text as it flowed.
 #[test]
 fn the_type_tool_follows_type_flowed_again_after_a_batch_undo() {
+    threaded_type_follows_font_change_during_history("edit.undo", "Relayout Batch Undo Sans", true);
+}
+
+#[test]
+fn the_type_tool_follows_type_flowed_again_after_a_batch_redo() {
+    threaded_type_follows_font_change_during_history("edit.redo", "Relayout Batch Redo Sans", true);
+}
+
+/// An ordinary first batch step observes measured type and retains the same story range.
+#[test]
+fn an_ordinary_batch_read_follows_the_font_reflow_range() {
     let _serial = serial();
-    const FAMILY: &str = "Relayout Batch Undo Sans";
-    let v = ViewInfo::default();
+    const FAMILY: &str = "Relayout Batch Range Sans";
     let mut s = Session::new();
-    s.prefs.placeholder_text = false;
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
+    let p = json!({"x": 10, "y": 10, "text": story, "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
     let a = id_of(&s.execute("text.create", &p).unwrap());
     let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
-    s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap();
+    let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
-    s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
-    s.select_tool("type", v).unwrap();
-    let end = text(&s, b).plain_text().len();
-    s.set_tool_option("textSelection", &json!({"editing": b, "start": end, "end": end}));
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let middle = text(&s, b).plain_text();
+    let selected = middle.split_whitespace().last().unwrap();
+    let start = middle.rfind(selected).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": start + selected.len()}));
     assert_eq!(s.tool_options()["editing"], json!(b));
     let mut other = Session::new();
     other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     install(&mut other, FAMILY);
-    s.execute("command.batch", &json!({"commands": [{"command": "edit.undo", "params": {}}]})).unwrap();
-    let held = text(&s, b).plain_text().len();
-    assert!(held < end, "the wider face leaves less in the frame");
-    let o = s.tool_options();
-    let caret = o["caret"].as_u64().unwrap_or_else(|| panic!("{o}"));
-    assert!(caret as usize <= held, "caret {caret} past the frame's {held} bytes");
+    let result = s.execute("command.batch", &json!({"commands": [{"command": "text.getRange", "params": {"id": c}}]})).unwrap();
+    let after = text(&s, c).plain_text();
+    assert_eq!(result["results"][0]["text"], after);
+    let options = s.tool_options();
+    assert_eq!(options["editing"], json!(c), "the selected word moved into the last frame");
+    let start = options["start"].as_u64().unwrap() as usize;
+    let end = options["end"].as_u64().unwrap() as usize;
+    assert_eq!(&after[start..end], selected);
+    assert_eq!([a, b, c].map(|id| text(&s, id).plain_text()).concat(), story);
+}
+
+#[test]
+fn a_failed_history_first_batch_restores_the_font_reflow_range() {
+    check_failed_history_first_batch("Relayout Failed History Batch Sans", false);
+}
+
+#[test]
+fn a_failed_history_first_batch_warns_when_the_font_reflow_range_is_locked() {
+    check_failed_history_first_batch("Relayout Failed History Locked Sans", true);
+}
+
+fn check_failed_history_first_batch(family: &str, locked: bool) {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
+    let p = json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
+    if locked {
+        s.execute("object.lock", &json!({"ids": [c]})).unwrap();
+    }
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let middle = text(&s, b).plain_text();
+    let selected = middle.split_whitespace().last().unwrap();
+    let start = middle.rfind(selected).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": start + selected.len()}));
+    assert_eq!(s.tool_options()["editing"], json!(b));
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, family);
+    let error = s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "edit.undo", "params": {}},
+            {"command": "select.set", "params": {"ids": [999999]}}
+        ]}),
+    );
+    assert!(error.is_err(), "the later step must fail: {error:?}");
+    assert_eq!(s.doc().unwrap().uid, uid);
+    assert_eq!([a, b, c].map(|id| text(&s, id).plain_text()).concat(), story);
+    let options = s.tool_options();
+    if locked {
+        assert_eq!(options["editing"], Value::Null);
+        assert!(s.doc().unwrap().selection.is_empty());
+        assert_eq!(s.poll_fonts_with_warning().1, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
+    } else {
+        assert_eq!(options["editing"], json!(c), "the original selected word moved into the last frame");
+        let start = options["start"].as_u64().unwrap() as usize;
+        let end = options["end"].as_u64().unwrap() as usize;
+        assert_eq!(&text(&s, c).plain_text()[start..end], selected);
+        assert_eq!(s.poll_fonts_with_warning().1, None);
+    }
 }
 
 /// Select All in threaded type selects the whole story; type flowing again in the fonts now leaves
