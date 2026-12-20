@@ -2557,6 +2557,55 @@ fn the_rotate_field_shows_the_boxs_angle_in_another_document_at_the_same_revisio
     assert!((shown - 45.0).abs() < 1e-6, "the field shows the second document's box at 45°, not 77: {shown}");
 }
 
+/// Picking a unit changes only W/H. A subsequent bare number sizes this selection in that unit, respecting the link.
+#[test]
+fn temporary_size_unit_follows_the_selection_in_the_panel_and_control_bar() {
+    use craft::ui::contract::Role;
+    for (name, draw) in size_drawers() {
+        let mut app = new_app();
+        set_pref(&mut app, "constrainProportions", true);
+        app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 144, "height": 72})).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(1600.0, 500.0));
+        let xy = (p.value("X position"), p.value("Y position"));
+        let revision = p.app().session.active().unwrap().revision;
+        let depth = undo_depth(&p.app());
+        p.secondary_click_role("Width", Role::SPIN_BUTTON);
+        p.click("Inches");
+        assert_eq!((p.value("Width"), p.value("Height")), (Some(Unit::Inches.format(144.0)), Some(Unit::Inches.format(72.0))), "{name}");
+        assert_eq!((p.value("X position"), p.value("Y position")), xy);
+        assert_eq!(p.app().session.general_unit(), Unit::Points);
+        assert_eq!(p.app().session.active().unwrap().revision, revision);
+        assert_eq!(undo_depth(&p.app()), depth);
+
+        p.type_into("Height", "1.5");
+        let size = p.app().selection_box().unwrap().rect.size();
+        assert!((size.width - 216.0).abs() < 1e-6 && (size.height - 108.0).abs() < 1e-6, "{name}: {size:?}");
+        assert_eq!(p.value("Width"), Some(Unit::Inches.format(216.0)));
+        p.app().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 144, "height": 72})).unwrap();
+        p.frame();
+        assert_eq!(p.value("Width"), Some(pt(144.0)), "{name}: the new selection uses General");
+    }
+}
+
+#[test]
+fn artboard_height_offers_temporary_units_from_the_keyboard() {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+    use egui::{Key, Modifiers};
+    let mut app = new_app();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    let mut p = panel(app);
+    p.access_role("Height", Role::SPIN_BUTTON, AccessActionKind::Focus);
+    p.key(Key::F10, Modifiers::SHIFT);
+    p.click("Millimeters");
+    assert_eq!(p.value("Height").as_deref(), Some("105.8333 mm"));
+    assert_eq!(p.app().session.active().unwrap().doc.artboards[0].rect.height(), 300.0);
+    p.secondary_click_role("Width", Role::SPIN_BUTTON);
+    p.click("Points");
+    assert_eq!(p.value("Height"), Some(pt(300.0)));
+}
+
 /// #11356: X, Y, W and H show a length with the document unit's decimals, three in points and four in millimeters, in
 /// the panel, the Control bar and the Artboard tool's fields; a typed change of 0.001 mm resizes the selection.
 #[test]
