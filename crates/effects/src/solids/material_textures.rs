@@ -55,10 +55,11 @@ fn size(w: u32, h: u32) -> (u32, u32) {
     ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
 }
 
-/// Read source samples in linear light without allocating a second full-size image.
-struct LinearColorView<'a, I> {
+/// Read bounded linear or data samples without allocating a second full-size image.
+struct MapSamplesView<'a, I> {
     image: &'a I,
     srgb: bool,
+    premultiply: bool,
     transpose: bool,
 }
 
@@ -66,7 +67,7 @@ fn finite_unit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
-impl<I> GenericImageView for LinearColorView<'_, I>
+impl<I> GenericImageView for MapSamplesView<'_, I>
 where
     I: GenericImageView,
     <I::Pixel as Pixel>::Subpixel: Into<f32>,
@@ -88,11 +89,15 @@ where
         if self.srgb {
             pixel[..3].iter_mut().for_each(|v| *v = srgb_to_linear(*v));
         }
+        if self.premultiply {
+            let alpha = pixel[3];
+            pixel[..3].iter_mut().for_each(|v| *v *= alpha);
+        }
         image::Rgba(pixel)
     }
 }
 
-fn resized_color<I: GenericImageView>(image: &I, w: u32, h: u32, srgb: bool) -> image::Rgba32FImage
+fn resized_map<I: GenericImageView>(image: &I, w: u32, h: u32, srgb: bool, premultiply: bool) -> image::Rgba32FImage
 where
     <I::Pixel as Pixel>::Subpixel: Into<f32>,
 {
@@ -100,33 +105,46 @@ where
     // For a wide source, present the shorter axis as its width to bound that allocation.
     let transpose = image.width() > image.height() && image.dimensions() != (w, h);
     let (rw, rh) = if transpose { (h, w) } else { (w, h) };
-    let pixels = image::imageops::resize(&LinearColorView { image, srgb, transpose }, rw, rh, image::imageops::FilterType::Triangle);
+    let mut pixels = image::imageops::resize(&MapSamplesView { image, srgb, premultiply, transpose }, rw, rh, image::imageops::FilterType::Triangle);
+    if premultiply {
+        for pixel in pixels.pixels_mut() {
+            let alpha = pixel.0[3];
+            if alpha > 0.0 {
+                pixel.0[..3].iter_mut().for_each(|v| *v /= alpha);
+            }
+        }
+    }
     if transpose { image::Rgba32FImage::from_fn(w, h, |x, y| *pixels.get_pixel(y, x)) } else { pixels }
 }
 
-fn color_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool) -> image::Rgba32FImage {
+fn sampled_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool, premultiply: bool) -> image::Rgba32FImage {
     use image::DynamicImage as D;
     // DynamicImage's GenericImageView exposes 8-bit channels. Keep the original source
     // precision by passing its typed buffer to the filter.
     match image {
-        D::ImageLuma8(buf) => resized_color(buf, w, h, srgb),
-        D::ImageLumaA8(buf) => resized_color(buf, w, h, srgb),
-        D::ImageRgb8(buf) => resized_color(buf, w, h, srgb),
-        D::ImageRgba8(buf) => resized_color(buf, w, h, srgb),
-        D::ImageLuma16(buf) => resized_color(buf, w, h, srgb),
-        D::ImageLumaA16(buf) => resized_color(buf, w, h, srgb),
-        D::ImageRgb16(buf) => resized_color(buf, w, h, srgb),
-        D::ImageRgba16(buf) => resized_color(buf, w, h, srgb),
-        D::ImageRgb32F(buf) => resized_color(buf, w, h, srgb),
-        D::ImageRgba32F(buf) => resized_color(buf, w, h, srgb),
-        _ => resized_color(image, w, h, srgb),
+        D::ImageLuma8(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageLumaA8(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageRgb8(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageRgba8(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageLuma16(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageLumaA16(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageRgb16(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageRgba16(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageRgb32F(buf) => resized_map(buf, w, h, srgb, premultiply),
+        D::ImageRgba32F(buf) => resized_map(buf, w, h, srgb, premultiply),
+        _ => resized_map(image, w, h, srgb, premultiply),
     }
 }
 
-fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, _alpha: MaterialAlpha) -> image::Rgba32FImage {
+fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, alpha: MaterialAlpha) -> image::Rgba32FImage {
     let (w, h) = size(image.width(), image.height());
-    if matches!(role, Role::BaseColor | Role::Emissive) {
-        color_map(&image, w, h, !linear)
+    let color = matches!(role, Role::BaseColor | Role::Emissive);
+    let float_data = matches!(&image, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
+    if color || float_data {
+        // Only base color on an alpha-consuming surface is filtered as premultiplied color.
+        // Keep the straight RGB of opaque and emissive textures, and of an unchanged image.
+        let premultiply = role == Role::BaseColor && alpha != MaterialAlpha::Opaque && (w, h) != image.dimensions();
+        sampled_map(&image, w, h, color && !linear, premultiply)
     } else {
         image.resize_exact(w, h, image::imageops::FilterType::Triangle).into_rgba32f()
     }
@@ -138,6 +156,8 @@ fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result
     let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_MAP_BYTES).map_err(err)?.ok_or(INVALID)?;
     let color = matches!(role, Role::BaseColor | Role::Emissive);
     let image = if color && !reference.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
+    // Filter color in linear light, sanitize float data before filtering, and keep the
+    // original image unchanged for export.
     let image = render_texture_map(image, role, reference.linear, surface.alpha);
     let (w, h) = image.dimensions();
     let kind = if color || role == Role::Normal { Kind::Color } else { Kind::Gray };
@@ -166,18 +186,8 @@ fn height_normal(height: &Image, surface: &SurfaceMaterial) -> Result<Image, Str
         return Err(INVALID.into());
     }
 
-    let coordinate = |i: i64, extent: u32, periodic: bool| {
-        let extent = i64::from(extent);
-        if periodic { i.rem_euclid(extent) } else { i.clamp(0, extent - 1) }
-    };
     Image::try_generate(height.width(), height.height(), Kind::Color, &limits(), |x, y| {
-        let heights = [-1, 0, 1].map(|dy| {
-            let y = coordinate(i64::from(y) + dy, height.height(), repeat[1]);
-            [-1, 0, 1].map(|dx| {
-                let x = coordinate(i64::from(x) + dx, height.width(), repeat[0]);
-                height.get_gray(x, y, false)
-            })
-        });
+        let heights = surface.height_neighborhood([x, y], [height.width(), height.height()], |x, y| height.get_gray(x, y, false));
         let [r, g, b] = encode_normal(normal_from_neighborhood(heights, surface.height_scale), NormalConvention::OpenGl);
         [r, g, b, 1.0]
     })
@@ -473,7 +483,7 @@ mod tests {
                 image::Rgba(if i.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
             });
             let (rw, rh) = size(w, h);
-            let resized = color_map(&image::DynamicImage::ImageRgba32F(source), rw, rh, true);
+            let resized = sampled_map(&image::DynamicImage::ImageRgba32F(source), rw, rh, true, false);
             let value = resized.get_pixel(rw / 2, rh / 2).0;
             let expected = [0.5, srgb_to_linear(0.5) / 2.0, 0.5, 0.5];
             assert!(value.iter().zip(expected).all(|(actual, expected)| (*actual - expected).abs() < 0.00001), "{value:?}");

@@ -122,8 +122,7 @@ fn gltf_height_conversion_respects_each_surface_wrap_axis() {
         let actual = normal.to_rgba8().get_pixel(0, 0).0;
         let [gx, gy] = wrap.map(|mode| if mode == "repeat" { 63.0 / 255.0 } else { 31.5 / 255.0 });
         let length = (gx * gx + gy * gy + 1.0_f32).sqrt();
-        let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0]
-            .map(|v| (v * 255.0).round() as u8);
+        let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0].map(|v| (v * 255.0).round() as u8);
         assert_eq!(actual, expected, "exported normal sample for {wrap:?}");
     }
 }

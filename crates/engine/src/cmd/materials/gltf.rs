@@ -128,9 +128,20 @@ impl Export<'_> {
         let gray =
             craft_texture::Image::try_generate(w, h, craft_texture::Kind::Gray, &limits, |x, y| [f32::from(height.get_pixel(x, y).0[0]) / 255.0; 4])
                 .map_err(failure)?;
-        let mut options = craft_texture::normal::HeightNormalOptions::default();
-        options.strength = self.preset.surface.height_scale;
-        let normal = craft_texture::normal::try_height_to_normal(&gray, &options, &limits).map_err(failure)?;
+        use craft_texture::normal::{HeightNormalOptions, NormalConvention, encode_normal, normal_from_neighborhood, try_height_to_normal};
+        let surface = &self.preset.surface;
+        let normal = if surface.wrap.contains(&MaterialWrap::Repeat) {
+            craft_texture::Image::try_generate(w, h, craft_texture::Kind::Color, &limits, |x, y| {
+                let heights = surface.height_neighborhood([x, y], [w, h], |x, y| gray.get_gray(x, y, false));
+                let [r, g, b] = encode_normal(normal_from_neighborhood(heights, surface.height_scale), NormalConvention::OpenGl);
+                [r, g, b, 1.0]
+            })
+            .map_err(failure)?
+        } else {
+            let mut options = HeightNormalOptions::default();
+            options.strength = surface.height_scale;
+            try_height_to_normal(&gray, &options, &limits).map_err(failure)?
+        };
         let image = RgbaImage::from_fn(w, h, |x, y| {
             image::Rgba(normal.get(i64::from(x), i64::from(y), false).map(|p| (p.clamp(0.0, 1.0) * 255.0).round() as u8))
         });

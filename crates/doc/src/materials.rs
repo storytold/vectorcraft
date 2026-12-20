@@ -103,6 +103,18 @@ impl SurfaceMaterial {
         [cos * u - sin * v + self.offset[0], sin * u + cos * v + self.offset[1]]
     }
 
+    /// Samples the nonempty height map's 3×3 neighborhood for tangent-space normals, using
+    /// periodic neighbors on each Repeat axis and the nearest edge sample on Clamp or Mirror.
+    pub fn height_neighborhood(&self, [x, y]: [u32; 2], [width, height]: [u32; 2], sample: impl Fn(i64, i64) -> f32) -> [[f32; 3]; 3] {
+        let coordinate = |i: i64, extent: u32, wrap: MaterialWrap| {
+            let extent = i64::from(extent);
+            if wrap == MaterialWrap::Repeat { i.rem_euclid(extent) } else { i.clamp(0, extent - 1) }
+        };
+        let xs = [-1, 0, 1].map(|dx| coordinate(i64::from(x) + dx, width, self.wrap[0]));
+        let ys = [-1, 0, 1].map(|dy| coordinate(i64::from(y) + dy, height, self.wrap[1]));
+        ys.map(|y| xs.map(|x| sample(x, y)))
+    }
+
     /// The limits apply to loaded documents as well as newly edited or imported materials.
     pub fn valid(&self) -> bool {
         let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
