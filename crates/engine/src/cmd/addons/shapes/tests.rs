@@ -764,6 +764,44 @@ fn a_pixel_aligned_stored_shape_keeps_its_settings() {
     }
 }
 
+/// A shape that a snap moved keeps its settings where the pixel-aligned property is not its own: in
+/// a compound path, which snaps its paths, and once the property is turned off. It also keeps them
+/// when it is scaled up, which scales the move of the snap too.
+#[test]
+fn a_snapped_stored_shape_keeps_its_settings_without_the_property() {
+    let off_grid = json!({"dx": 20.4, "dy": 7.7});
+    // A rounded polygon has no straight side along the grid, so a snap leaves it alone.
+    for (command, params, change) in stored_shapes().into_iter().filter(|(_, p, _)| p.get("rounded").is_none()) {
+        let mut s = new_session();
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+        let aligned = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned;
+
+        // In a compound path: the backmost path, which keeps its direction.
+        let child = id_of(&mut s, command, params.clone());
+        let front = id_of(&mut s, "path.create", json!({"d": "M90,90 L110,90 L110,110 Z"}));
+        let compound = id_of(&mut s, "object.compoundPath.make", json!({"ids": [child.0, front.0]}));
+        assert_eq!((aligned(&s, compound), aligned(&s, child)), (true, false), "{command}");
+        s.execute("object.move", &json!({"ids": [compound.0], "dx": off_grid["dx"], "dy": off_grid["dy"]})).unwrap();
+        let before = path_of(&s, child);
+        assert_eq!(configure(&mut s, child, &change), 1, "{command}: in a compound path");
+        assert_ne!(path_of(&s, child), before, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        // An anchor edit still ends the settings.
+        let p = before.subpaths[0].anchors[1].p;
+        s.execute("path.moveAnchor", &json!({"id": child.0, "anchor": 1, "x": p.x - 30.0, "y": p.y - 20.0})).unwrap();
+        assert_eq!(configure(&mut s, child, &change), 0, "{command}: edited in a compound path");
+
+        // With the property turned off again.
+        let id = id_of(&mut s, command, params.clone());
+        s.execute("object.move", &json!({"ids": [id.0], "dx": off_grid["dx"], "dy": off_grid["dy"]})).unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [id.0], "on": false})).unwrap();
+        assert_eq!(configure(&mut s, id, &change), 1, "{command}: not aligned any more");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": 1000, "sy": 1000})).unwrap();
+        assert_eq!(configure(&mut s, id, &change), 1, "{command}: scaled up");
+    }
+}
+
 /// A direct-selected anchor of a pixel-aligned shape that a snap takes back to where it was is no
 /// edit: the shape keeps its settings, and nothing is recorded.
 #[test]

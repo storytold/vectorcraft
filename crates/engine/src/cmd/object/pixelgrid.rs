@@ -642,10 +642,17 @@ fn round_strokes(n: &mut Node) -> (bool, bool) {
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
 /// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
-/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). A shape with stored
+/// settings keeps them ([`CustomShape::outline_snapped`]). Returns whether it changed.
 fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
-    let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
+    let Some(shape) = live.as_deref_mut() else {
+        let changed = snap_segments(path, half);
+        if changed {
+            CustomShape::outline_snapped(n);
+        }
+        return changed;
+    };
     if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
         let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
@@ -655,6 +662,7 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
             vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
+        CustomShape::outline_snapped(n);
         return true;
     }
     let mut snapped = path.clone();

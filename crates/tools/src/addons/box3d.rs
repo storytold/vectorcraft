@@ -39,10 +39,28 @@ fn default_pie() -> (f64, f64) {
     (0.0, 360.0)
 }
 
-/// How far (pt) a point of a pixel-aligned object's outline may be from where its stored shape puts
-/// it. One snap moves a segment at most half a point each way; the rest allows for another snap
-/// after the object was scaled or its stroke weight changed.
+/// How far (pt) a point of an outline that a snap to the pixel grid moved may be from where its
+/// stored shape puts it. One snap moves a segment at most half a point each way; the rest allows for
+/// another snap after the object was scaled or its stroke weight changed.
 const SNAP_TOLERANCE: f64 = 1.0;
+
+/// [`SNAP_TOLERANCE`] for an outline that `m` draws: an object scaled up after a snap has the move
+/// of the snap scaled with it.
+fn snap_tolerance(m: Affine) -> f64 {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    SNAP_TOLERANCE * a.hypot(b).max(c.hypot(d)).max(1.0)
+}
+
+/// The `vc-shape-tools` entry of a path: the shape, and whether a snap to the pixel grid moved the
+/// outline it drew. The note stays when the path is not pixel-aligned itself any more, as in a
+/// pixel-aligned compound path or with the property turned off.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    shape: CustomShape,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapped: bool,
+}
 
 fn is_identity(xf: &Affine) -> bool {
     *xf == Affine::IDENTITY
@@ -397,8 +415,7 @@ impl CustomShape {
 
     /// This stored shape where `outline` draws it: `outline` is the shape's own outline, moved,
     /// turned, scaled, skewed or mirrored ([`fit_affine`]). `None` when an anchor or handle was
-    /// edited. `snapped` allows for the moves of a pixel-aligned object's segments onto the pixel
-    /// grid.
+    /// edited. `snapped` allows for the moves of the outline's segments onto the pixel grid.
     fn placed_on(&self, outline: &PathData, snapped: bool) -> Option<Self> {
         let drawn = self.to_path();
         if same_outline(&drawn, outline, Affine::IDENTITY, same_tolerance(outline)) {
@@ -417,7 +434,42 @@ impl CustomShape {
         }
         // A move alone first, so that snapping leaves the shape's own angles as they are.
         let shift = Affine::translate(centroid(&to) - centroid(&from));
-        [shift, fit].into_iter().find(|m| same_outline(&drawn, outline, *m, SNAP_TOLERANCE)).map(|m| self.moved(&drawn, m))
+        [shift, fit].into_iter().find(|m| same_outline(&drawn, outline, *m, snap_tolerance(*m))).map(|m| self.moved(&drawn, m))
+    }
+
+    /// The outline of `n` that its stored shape drew: its path, or the one its Live Corners are cut
+    /// from. `None` when `n` is not a path or has another live shape, which is read instead.
+    fn drawn_outline(n: &Node) -> Option<&PathData> {
+        match &n.kind {
+            NodeKind::Path { path, live: None, .. } => Some(path),
+            NodeKind::Path { live: Some(live), .. } => match live.as_ref() {
+                LiveShape::Path { base, .. } => Some(base),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Note that a snap to the pixel grid moved segments of `n`, so that its stored shape is read
+    /// from the snapped outline too ([`CustomShape::read`]). A snap that leaves the outline as the
+    /// shape draws it is not noted.
+    pub fn outline_snapped(n: &mut Node) {
+        let Some(stored) = Self::stored(n).filter(|s| !s.snapped) else { return };
+        if Self::drawn_outline(n).is_none_or(|outline| stored.shape.placed_on(outline, false).is_some()) {
+            return;
+        }
+        if let Ok(text) = serde_json::to_string(&Stored { snapped: true, ..stored }) {
+            n.edit_attrs(|a| {
+                if let Some(e) = a.data.iter_mut().find(|(k, _)| k == KEY) {
+                    e.1 = text;
+                }
+            });
+        }
+    }
+
+    /// The stored shape of `n`, when its `vc-shape-tools` entry holds one.
+    fn stored(n: &Node) -> Option<Stored> {
+        Self::entry(n).filter(|text| text.len() <= MAX_STORED).and_then(|text| serde_json::from_str(text).ok())
     }
 
     /// The text of `n`'s `vc-shape-tools` entry.
@@ -431,9 +483,10 @@ impl CustomShape {
     /// and it gives the shape where that outline is now.
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
-        let stored = Self::entry(n).filter(|text| text.len() <= MAX_STORED).and_then(|text| serde_json::from_str::<CustomShape>(text).ok());
-        let snapped = n.extras().pixel_aligned;
-        match (stored, live.as_deref()) {
+        let stored = Self::stored(n);
+        // An earlier version stored no note of a snap, so a pixel-aligned object is read as snapped.
+        let snapped = n.extras().pixel_aligned || stored.as_ref().is_some_and(|s| s.snapped);
+        match (stored.map(|s| s.shape), live.as_deref()) {
             // A stored shape that has a live shape was written with it, so without one the path
             // was expanded or edited and is not a shape any more, even when it still looks like a star.
             (Some(s), None) if s.to_live_shape().is_some() => None,
@@ -1261,7 +1314,7 @@ mod tests {
         *radius = -f64::MAX;
         *radii = vec![-1.2345678901234567e-300; 2000];
         *kinds = vec![CornerKind::InvertedRound; 2000];
-        let len = serde_json::to_string(&star).map(|s| s.len()).unwrap_or(usize::MAX);
+        let len = serde_json::to_string(&Stored { shape: star, snapped: true }).map(|s| s.len()).unwrap_or(usize::MAX);
         assert!(len <= MAX_STORED, "{len}");
     }
 }
