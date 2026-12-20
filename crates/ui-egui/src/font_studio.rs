@@ -2723,38 +2723,33 @@ mod tests {
     }
 
     #[test]
-    fn glyph_coverage_can_filter_artboards_with_custom_metrics() {
-        use egui_kittest::{Harness, kittest::Queryable};
-
-        let mut doc = Document::new(275., 275.);
-        doc.artboards[0].name = "A".into();
-        let mut other = doc.artboards[0].clone();
-        other.name = "B".into();
-        other.id = doc.next_artboard_id();
-        other.rect = Rect::new(300., 0., 575., 275.);
-        doc.artboards.push(other);
-        let mut studio = Studio::default();
-        studio.features.glyph_metrics.insert('B', GlyphMetrics { advance: 500, left_bearing: 20 });
-        let mut harness = Harness::builder().with_size(egui::vec2(640., 1000.)).build_ui(|ui| {
-            coverage_ui(ui, &mut studio, &doc, crate::i18n::Lang::EN);
-        });
-        harness.get_by_label("Glyph coverage").click();
-        harness.run();
-        harness.get_by_label("A  U+0041 Go to glyph artboard");
-        harness.get_by_label("B  U+0042 Go to glyph artboard");
-        harness.get_by_label("Filter glyph artboards").focus();
-        harness.run();
-        assert!(harness.get_by_label("Filter glyph artboards").is_focused());
-        harness.key_press(egui::Key::Enter);
-        harness.run();
-        for _ in 0..5 {
-            harness.key_press(egui::Key::ArrowDown);
-            harness.run();
+    fn glyph_coverage_can_filter_artboards_with_custom_metrics() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(300., 0., 575., 275.)]);
+        app.run("artboard.rename", serde_json::json!({"index": 1, "name": "B"}))?;
+        for x in [40, 340] {
+            app.run("shape.rectangle", serde_json::json!({"x": x, "y": 40, "width": 100, "height": 150}))?;
         }
-        harness.key_press(egui::Key::Enter);
-        harness.run();
-        assert!(harness.query_by_label("A  U+0041 Go to glyph artboard").is_none());
-        harness.get_by_label("B  U+0042 Go to glyph artboard");
+        app.run(
+            "document.setFontSettings",
+            serde_json::json!({"family": "Glyph Filters", "features": {"glyphMetrics": {"B": {"advance": 500, "leftBearing": 20}}}}),
+        )?;
+        app.run("type.createFont", serde_json::json!({}))?;
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.));
+        panel.click("Glyph coverage");
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.shows("A  U+0041 Go to glyph artboard"));
+        assert!(panel.shows("B  U+0042 Go to glyph artboard"));
+        panel.click("Filter glyph artboards");
+        panel.frame();
+        panel.click("Custom metrics");
+        panel.frame();
+        assert!(!panel.shows("A  U+0041 Go to glyph artboard"));
+        assert!(panel.shows("B  U+0042 Go to glyph artboard"));
+        Ok(())
     }
 
     #[test]
