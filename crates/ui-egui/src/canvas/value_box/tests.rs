@@ -1490,6 +1490,39 @@ fn paste_fired_with_an_unrelated_layer_open_leaves_the_value_box_alone() {
         assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3", "{layer}");
     }
 }
+/// A command from the bar must leave the value box alone while a separate popup remains beneath the bar.
+#[test]
+fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
+    use craft::ui::contract::Bind;
+    use craft::ui::popover::Popover;
+
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    click_edit_menu(&mut app, &ctx);
+    assert!(craft::ui::menu::bar::is_open(&ctx));
+    crate::testing::part_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 850.))), ..Default::default() },
+        |app, ui| {
+            app.tick(ui.ctx());
+            Popover::new("Independent options", Bind::given(true)).at_point(pos2(500., 300.)).show(ui, |ui, _| {
+                ui.label("Other popup");
+            });
+            app.ui(ui);
+        },
+    );
+    let popups = craft::ui::runtime::overlay::open_popups(&ctx);
+    let menu = popups.iter().find(|(id, _, _)| craft::ui::menu::bar::owns_popup(&ctx, *id)).expect("Edit menu remains open").0;
+    assert!(popups.iter().any(|(id, _, _)| !craft::ui::menu::bar::owns_popup(&ctx, *id)));
+    craft::ui::runtime::overlay::raise(&ctx, menu);
+    assert_eq!(craft::ui::runtime::overlay::top(&ctx), Some(menu));
+    let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+    assert!(!paste_command(&mut app, &ctx, &fired));
+    assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3");
+}
+
 /// An automation client's `ui.menu.invoke` of Paste and Paste Without Formatting with no params types in the open box
 /// as the menu items do; with params, and from `engine.execute`, they paste objects.
 #[test]
