@@ -473,3 +473,151 @@ fn configure_records_no_undo_step_when_nothing_changes() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     assert!(matches!(shape_of(&s, poly), CustomShape::Polygon { sides: 6, .. }));
 }
+
+/// The star's ratio, or `None` for a polygon.
+fn spoke_of(s: &Session, id: NodeId) -> Option<f64> {
+    let CustomShape::Polygon { spoke_ratio, .. } = shape_of(s, id) else { panic!("a polygon or star") };
+    spoke_ratio
+}
+
+fn star_with_ratio(s: &mut Session, ratio: f64) -> NodeId {
+    id_of(s, "shape.star", json!({"cx": 100.0, "cy": 100.0, "radius1": 50.0, "radius2": 50.0 * ratio, "points": 5}))
+}
+
+#[test]
+fn a_star_made_a_polygon_takes_its_own_ratio_back() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    let other = star_with_ratio(&mut s, 0.7);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0, other.0], "isStar": false})).unwrap();
+    assert_eq!(spoke_of(&s, star), None);
+    let n = s.doc().unwrap().doc.node(star).unwrap();
+    assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Polygon { sides: 5, .. })));
+
+    // Made a polygon a second time, it is unchanged and still keeps its ratio.
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // Each star gets its own ratio back, not the default.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0, other.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.382).abs() < 1e-9, "{:?}", spoke_of(&s, star));
+    assert!((spoke_of(&s, other).unwrap() - 0.7).abs() < 1e-9, "{:?}", spoke_of(&s, other));
+    let n = s.doc().unwrap().doc.node(star).unwrap();
+    assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Star { points: 5, .. })));
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { star_ratio: None, .. }), "a star keeps no second ratio");
+
+    // A ratio given with the switch wins over the kept one.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true, "spokeRatio": 0.25})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.25).abs() < 1e-9);
+
+    // A polygon that was never a star takes the default ratio.
+    let poly = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 50.0, "cy": 50.0, "radius": 40.0, "sides": 5}));
+    s.execute("addon.shapes.configure", &json!({"ids": [poly.0], "isStar": true})).unwrap();
+    assert_eq!(spoke_of(&s, poly), Some(0.5));
+}
+
+/// A file can hold any number as a polygon's kept ratio. One outside a star's range is not used.
+#[test]
+fn a_kept_ratio_outside_a_stars_range_gives_the_default() {
+    let mut s = new_session();
+    let poly = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 50.0, "cy": 50.0, "radius": 40.0, "sides": 5}));
+    for (kept, want) in [(5.0, 0.5), (-1.0, 0.5), (0.3, 0.3)] {
+        let mut shape = shape_of(&s, poly);
+        let CustomShape::Polygon { star_ratio, .. } = &mut shape else { panic!("a polygon") };
+        *star_ratio = Some(kept);
+        assert!(super::apply_shape_params(&mut shape, &json!({"isStar": true}), false));
+        assert!(matches!(shape, CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. } if r == want), "{kept}: {shape:?}");
+    }
+}
+
+/// An expanded polygon is a plain path: the ratio it kept as a star is not used to draw it again.
+#[test]
+fn an_expanded_polygon_that_was_a_star_is_a_plain_path() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [star.0]})).unwrap();
+    s.execute("object.expandShape", &json!({})).unwrap();
+    let node = s.doc().unwrap().doc.node(star).unwrap();
+    assert!(CustomShape::read(node).is_none());
+    let stored = node.extras().attrs.as_deref().is_some_and(|a| a.data.iter().any(|(k, _)| k == vectorcraft_tools::addons::box3d::KEY));
+    assert!(!stored, "the stored shape settings go with the live shape");
+}
+
+/// Moving an anchor makes a polygon a plain path, and its stored settings do not redraw it.
+#[test]
+fn a_polygon_that_was_a_star_stays_as_edited_by_its_anchors() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id": star.0, "anchor": 0, "x": 100.0, "y": 20.0})).unwrap();
+    let path = path_of(&s, star);
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), path);
+
+    // Live Corners on the edited path do not bring the polygon back either.
+    s.execute("object.setLiveShape", &json!({"id": star.0, "radius": 4})).unwrap();
+    let rounded = path_of(&s, star);
+    assert_ne!(rounded, path, "the corners are rounded");
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), rounded);
+}
+
+/// A star with stored settings stays as edited too, also when its outline still looks like a star.
+#[test]
+fn a_star_with_stored_settings_stays_as_edited_by_its_anchors() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    // An angle kept for a later arc mode is stored beside the live star.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "startAngle": 45})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id": star.0, "anchor": 0, "x": 100.0, "y": 49.0})).unwrap();
+    let path = path_of(&s, star);
+    assert!(CustomShape::detect_star_from_path(&path).is_some(), "the edited outline still looks like a star");
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "spokeRatio": 0.6})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), path);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// `spokeRatio` is applied after `isStar`, so the two together always give a star with that ratio.
+#[test]
+fn a_ratio_given_with_is_star_false_leaves_a_star() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false, "spokeRatio": 0.7})).unwrap();
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. } if (r - 0.7).abs() < 1e-9));
+
+    // The former ratio is not kept: made a polygon and a star again, it has the new one.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.7).abs() < 1e-9);
+}
+
+#[test]
+fn reset_keeps_a_stars_ratio() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "rounded": 0.5, "randomized": 0.3})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "reset": true})).unwrap();
+    let CustomShape::Polygon { sides, spoke_ratio, rounded, randomized, .. } = shape_of(&s, star) else { panic!("a star") };
+    assert_eq!((sides, rounded, randomized), (5, 0.0, 0.0));
+    assert!((spoke_ratio.unwrap() - 0.382).abs() < 1e-9, "{spoke_ratio:?}");
+
+    // With nothing left to clear, Reset changes nothing and records no undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "reset": true})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // A polygon that was a star keeps that ratio through Reset too.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "reset": true})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.382).abs() < 1e-9);
+}

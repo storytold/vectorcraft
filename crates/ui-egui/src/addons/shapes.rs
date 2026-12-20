@@ -392,6 +392,16 @@ fn draw_rectangle_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, 
     }
 }
 
+/// Whether a selected polygon keeps a ratio from when it was a star.
+fn selection_was_star(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        st.selection
+            .objects
+            .iter()
+            .any(|&id| st.doc.node(id).and_then(CustomShape::read).is_some_and(|cs| matches!(cs, CustomShape::Polygon { star_ratio: Some(_), .. })))
+    })
+}
+
 fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, active_shape: &str, selected_custom: Option<CustomShape>) {
     let mut is_star = if active_shape == "star" { true } else { opts["polyIsStar"].as_bool().unwrap_or(false) };
     let mut count = if is_star { opts["points"].as_u64().unwrap_or(5) } else { opts["sides"].as_u64().unwrap_or(6) } as u32;
@@ -415,6 +425,8 @@ fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, ac
     let tools = ToolIcons::of(&app.session.prefs);
     let kinds: [Choice; 2] = [("polygon", "Polygon", icon_for_shape("polygon", tools)), ("star", "Star", icon_for_shape("star", tools))];
     match choice(ui, "Shape", if is_star { "star" } else { "polygon" }, &kinds) {
+        // Polygons that were stars take their own ratios back, and the others the default.
+        Some("star") if selection_was_star(app) => apply_shape(app, &[("polyIsStar", json!(true))], json!({ "isStar": true })),
         Some("star") => apply_shape(app, &[("polyIsStar", json!(true))], json!({ "isStar": true, "spokeRatio": spoke })),
         Some(_) => apply_shape(app, &[("polyIsStar", json!(false))], json!({ "isStar": false })),
         None => {}
@@ -717,6 +729,61 @@ mod cancel_tests {
                 assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
             }
         }
+    }
+
+    fn spoke(panel: &Panel, node: vectorcraft_doc::NodeId) -> Option<f64> {
+        let app = panel.app();
+        let shape = CustomShape::read(app.session.active().unwrap().doc.node(node).unwrap());
+        let Some(CustomShape::Polygon { spoke_ratio, .. }) = shape else { panic!("the fixture is a polygon or star") };
+        spoke_ratio
+    }
+
+    /// A selected star switched to Polygon and back to Star on the Control bar keeps its ratio, and
+    /// Reset keeps it too, while the tool's own Ratio setting stays as it was.
+    #[test]
+    fn a_star_keeps_its_ratio_through_polygon_and_reset() {
+        let mut app = application();
+        let node =
+            app.run("shape.star", json!({"cx": 200, "cy": 200, "radius1": 100, "radius2": 38.2, "points": 5})).unwrap()["id"].as_u64().unwrap();
+        let node = vectorcraft_doc::NodeId(node);
+        app.run("tool.select", json!({"tool": "star"})).unwrap();
+        app.run("tool.setOption", json!({"key": "starRatio", "value": 0.5})).unwrap();
+        app.run("select.set", json!({"ids": [node.0]})).unwrap();
+        let mut panel = Panel::new(app, window);
+        panel.room(vec2(2200.0, 1000.0));
+        panel.frame();
+        panel.frame();
+        panel.click_role("Polygon", Role::RADIO_BUTTON);
+        panel.frame();
+        assert_eq!(spoke(&panel, node), None, "the star is a polygon");
+        panel.click_role("Star", Role::RADIO_BUTTON);
+        panel.frame();
+        let back = spoke(&panel, node).unwrap();
+        assert!((back - 0.382).abs() < 1e-9, "the star takes its own ratio back, not the tool's 0.5: {back}");
+
+        panel.app().run("addon.shapes.configure", json!({"ids": [node.0], "rounded": 0.4})).unwrap();
+        panel.frame();
+        panel.click("Reset");
+        panel.frame();
+        let after = spoke(&panel, node).unwrap();
+        assert!((after - 0.382).abs() < 1e-9, "Reset keeps the ratio: {after}");
+        let Some(CustomShape::Polygon { rounded, .. }) = CustomShape::read(panel.app().session.active().unwrap().doc.node(node).unwrap()) else {
+            panic!("a star")
+        };
+        assert_eq!(rounded, 0.0, "Reset clears Round");
+        assert_eq!(panel.app().session.tool_options()["starRatio"], json!(0.5));
+
+        // With a plain polygon selected first, the former star still takes its own ratio back.
+        let plain = panel.app().run("addon.shapes.polygon", json!({"cx": 450, "cy": 200, "radius": 60, "sides": 5})).unwrap()["id"].as_u64().unwrap();
+        panel.app().run("addon.shapes.configure", json!({"ids": [node.0], "isStar": false})).unwrap();
+        panel.app().run("select.set", json!({"ids": [plain, node.0]})).unwrap();
+        panel.frame();
+        panel.frame();
+        panel.click_role("Star", Role::RADIO_BUTTON);
+        panel.frame();
+        let back = spoke(&panel, node).unwrap();
+        assert!((back - 0.382).abs() < 1e-9, "the former star's own ratio: {back}");
+        assert_eq!(spoke(&panel, vectorcraft_doc::NodeId(plain)), Some(0.5), "the plain polygon is a star with the default ratio");
     }
 }
 

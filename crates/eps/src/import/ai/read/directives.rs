@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use super::super::brush;
 use super::art::{four, sane, two};
+use super::containers::drop_commented_copies;
 use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
 use super::types::{
@@ -285,6 +286,12 @@ impl<'a> Reader<'a> {
                 *scale = n;
             }
         }
+    }
+
+    /// The scale [`Self::finish`] draws symbols' art at: a Large Canvas copy's, except in data
+    /// VectorCraft wrote.
+    pub(super) fn symbol_scale(&self) -> Option<f64> {
+        self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size)
     }
 
     /// `%AI3_Note:` (or `%%Note:`) sets the note of the paths that follow, an empty one clearing it,
@@ -599,9 +606,10 @@ impl<'a> Reader<'a> {
     /// own into a symbol of the document, its art in the symbol's space (y down), named as the file
     /// names it unless another symbol has that name. A definition inside another one or inside a
     /// pattern's isn't read, nor is one after the first layer (the symbols were checked there, see
-    /// [`Reader::check_symbols`]). One it can't read whole (an operator it doesn't know, type, unbalanced
-    /// groups, art it leaves out) isn't kept: its instances come in as the page draws them, within
-    /// its art's box when that can be measured.
+    /// [`Reader::check_symbols`]). Type in its art is kept as empty text slots, which the import
+    /// fills from the file's text document. One it can't read whole (an operator it doesn't know,
+    /// unbalanced groups, art it leaves out) isn't kept: its instances come in as the page draws
+    /// them, within its art's box when that can be measured.
     fn define_symbol(&mut self, section: &[u8]) {
         if self.symbol.is_some()
             || self.pattern.is_some()
@@ -652,10 +660,21 @@ impl<'a> Reader<'a> {
         let (registration, dynamic) = (head.registration, head.dynamic);
         let measured = read.is_ok() && !open && sub.unsupported.is_empty() && sub.unknown.is_empty() && sub.frames.len() == 1;
         let Some(frame) = sub.frames.pop().filter(|_| measured) else { return };
-        let mut kids = frame.children;
+        // Of type written twice, the copy on `%_` lines goes, as it does on the layers.
+        let mut kids: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
+        drop_commented_copies(&mut kids, &sub.hidden_ids);
+        let mut kids: Vec<Node> = kids.into_iter().map(Arc::unwrap_or_clone).collect();
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
+        // Only the import of a file's layers fills the text slots of a symbol's type: a reader of the
+        // definitions alone (a file read as its PDF part, a symbol library) leaves such a symbol out.
+        // Scaling symbols for a large canvas leaves their text slots unscaled, so those symbols
+        // are left out too. The import also leaves out symbols whose type clips its group or is
+        // in an opacity mask, where it doesn't fill the slots.
         let whole = !head.left_out
+            && !((self.defs_only || self.symbol_scale().is_some()) && kids.iter().any(|n| holds_text_slot(n, 0)))
+            && sub.type_clips.is_empty()
+            && !kids.iter().any(|n| masks_with_text_slot(n, 0))
             && !sub.images_incomplete
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
@@ -683,18 +702,7 @@ impl<'a> Reader<'a> {
         let read_art = art;
         let mut art = self.doc.reid(&read_art);
         self.reid_masks(&mut art, 0);
-        // The objects of the art linked to graphic styles, by their ids in the document.
-        if !sub.style_links.is_empty() {
-            let mut ids = HashMap::new();
-            pair_ids(&read_art, &art, &mut ids, 0);
-            for (id, style) in &sub.style_links {
-                if let Some(new) = ids.get(id)
-                    && self.style_links.len() < MAX_NODES
-                {
-                    self.style_links.push((*new, style.clone()));
-                }
-            }
-        }
+        self.remap_symbol_slots_and_styles(&read_art, &art, &mut sub);
         let named = self.unique_symbol_name(if name.is_empty() { "Symbol" } else { &name });
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         if let Some(reg) = registration.and_then(symbol_registration) {
@@ -712,6 +720,45 @@ impl<'a> Reader<'a> {
         for w in &sub.warnings {
             self.warn(w);
         }
+    }
+
+    /// Takes out the symbols read whose art holds type that a large canvas scale leaves unscaled
+    /// ([`Self::define_symbol`]), when the file gives that scale after their definitions. Their art's
+    /// boxes are kept, as of the other symbols left out.
+    pub(super) fn leave_out_scaled_type(&mut self) {
+        if !self.scales_symbol_type() {
+            return;
+        }
+        let boxes = self.doc.symbol_boxes();
+        let left: HashMap<String, Option<Rect>> = (self.doc.symbols.iter().filter(|s| holds_text_slot(&s.art, 0)))
+            .map(|s| (s.name.clone(), s.art.visual_bounds_with(&boxes).filter(|b| sane(*b) && b.area() > 0.0)))
+            .collect();
+        drop(boxes);
+        self.doc.symbols.retain(|s| !left.contains_key(&s.name));
+        for named in left.keys() {
+            self.doc.set_symbol_registration(named, SymbolRegistration::CENTER);
+        }
+        let gone = self.symbol_names.extract_if(|_, named| left.contains_key(named));
+        self.symbol_bounds.extend(gone.filter_map(|(file, named)| Some((file, (*left.get(&named)?)?))));
+    }
+
+    /// Does a symbol read hold type while the symbols' art is to be scaled ([`Self::symbol_scale`])?
+    pub(super) fn scales_symbol_type(&self) -> bool {
+        self.symbol_scale().is_some() && self.doc.symbols.iter().any(|s| holds_text_slot(&s.art, 0))
+    }
+
+    /// Keeps a symbol's text slot names and frames and its graphic style links under their ids in the
+    /// document.
+    fn remap_symbol_slots_and_styles(&mut self, read_art: &Node, art: &Node, sub: &mut Reader<'_>) {
+        if sub.style_links.is_empty() && sub.slot_names.is_empty() && sub.slot_frames.is_empty() {
+            return;
+        }
+        let mut ids = HashMap::new();
+        pair_ids(read_art, art, &mut ids, 0);
+        self.slot_names.extend(sub.slot_names.drain().filter_map(|(id, name)| Some((*ids.get(&id)?, name))));
+        self.slot_frames.extend(sub.slot_frames.drain().filter_map(|(id, path)| Some((*ids.get(&id)?, path))));
+        let room = MAX_NODES.saturating_sub(self.style_links.len());
+        self.style_links.extend(sub.style_links.drain(..).filter_map(|(id, style)| Some((*ids.get(&id)?, style))).take(room));
     }
 
     /// `base`, or the first free "`base` N" (N from 2) when a symbol read has that name, as
@@ -1109,6 +1156,24 @@ fn paints_pattern(n: &Node, depth: usize) -> bool {
         super::AppearanceItem::Stroke(s) => pattern(&s.paint),
     }) || n.extras().mask.as_ref().is_some_and(|m| paints_pattern(&m.art, depth + 1))
         || n.children().into_iter().flatten().any(|c| paints_pattern(c, depth + 1))
+}
+
+/// Whether `n` or an object in it is a text object's slot ([`super::document::slot_of`]).
+fn holds_text_slot(n: &Node, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    super::document::slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_text_slot(c, depth + 1))
+}
+
+/// Whether the opacity mask of `n` or of an object in it holds a text object's slot: the import
+/// fills the slots of a symbol's art, not of its masks.
+fn masks_with_text_slot(n: &Node, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    n.extras().mask.as_ref().is_some_and(|m| holds_text_slot(&m.art, depth + 1) || masks_with_text_slot(&m.art, depth + 1))
+        || n.children().into_iter().flatten().any(|c| masks_with_text_slot(c, depth + 1))
 }
 
 /// Each id of `old` and its descendants → the id of the object in its place in `new`, a copy of
