@@ -34,9 +34,7 @@ use std::sync::Arc;
 use craft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
-use vectorcraft_color::{
-    Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint,
-};
+use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 
 use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile,
@@ -330,7 +328,8 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&S
         if a.is_positioned() || b.is_positioned() {
             return lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t);
         }
-        if free(a) && free(b)
+        if free(a)
+            && free(b)
             && !a.gradient.stops.iter().chain(&b.gradient.stops).any(|s| s.swatch.is_some() || s.plates.is_some())
             && let Some(g) = lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t)
         {
@@ -2917,9 +2916,9 @@ fn paint_like(point: &mut Appearance, shape: &Appearance, boxes: Option<(Rect, R
 
 /// Whether a fill or stroke of `ap` needs the steps' boxes ([`needs_boxes`]).
 fn appearance_needs_boxes(ap: &Appearance) -> bool {
-    ap.items.iter().any(|item| {
-        needs_boxes(item.paint()) || matches!(item, AppearanceItem::Stroke(s) if s.plate_source.as_deref().is_some_and(needs_boxes))
-    })
+    ap.items
+        .iter()
+        .any(|item| needs_boxes(item.paint()) || matches!(item, AppearanceItem::Stroke(s) if s.plate_source.as_deref().is_some_and(needs_boxes)))
 }
 
 fn center_of(n: &Node) -> Point {
@@ -3205,8 +3204,7 @@ impl Lerp {
                 match (&mut n.kind, &a.kind, &b.kind) {
                     (NodeKind::Text(o), NodeKind::Text(x), NodeKind::Text(y)) => {
                         // Point type has no frame to measure, and a step of another size no layout.
-                        let local =
-                            (self.boxes.is_some() && matches!(o.kind, crate::text::TextKind::Point)).then(|| text_step_box(o, x, y, t));
+                        let local = (self.boxes.is_some() && matches!(o.kind, crate::text::TextKind::Point)).then(|| text_step_box(o, x, y, t));
                         lerp_text(o, x, y, t, tc);
                         made = Some(self.appearance_on(t, tc, || local.map(|b| o.xf.transform_rect_bbox(b)).or_else(|| o.bounds())));
                     }
@@ -3388,9 +3386,10 @@ fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
         || x.vertical != y.vertical
         || x.para != y.para
         || x.paras != y.paras
-        || x.runs.iter().zip(&y.runs).any(|(a, b)| {
-            a.text != b.text || a.style.font_family != b.style.font_family || a.style.font_style != b.style.font_style
-        })
+        || x.runs
+            .iter()
+            .zip(&y.runs)
+            .any(|(a, b)| a.text != b.text || a.style.font_family != b.style.font_family || a.style.font_style != b.style.font_style)
     {
         return false;
     }
@@ -3490,12 +3489,13 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             || s.fill_plate_source.as_deref().is_some_and(needs_boxes)
             || s.stroke_plate_source.as_deref().is_some_and(needs_boxes)
     };
-    let boxes = x
-        .runs
-        .iter()
-        .chain(&y.runs)
-        .any(|r| painted(&r.style))
-        .then(|| StepBoxes { a: x.local_bounds(), b: y.local_bounds(), step: text_step_box(o, x, y, t), t, in_box: (true, true) });
+    let boxes = x.runs.iter().chain(&y.runs).any(|r| painted(&r.style)).then(|| StepBoxes {
+        a: x.local_bounds(),
+        b: y.local_bounds(),
+        step: text_step_box(o, x, y, t),
+        t,
+        in_box: (true, true),
+    });
     // The nearer key's type path fills and strokes are copied; their gradients move with the path.
     let frame = |o: &TextObject| o.type_path_outline().and_then(|p| p.bounds());
     let from = if o.type_path_paint.as_deref().is_some_and(appearance_needs_boxes) { frame(o) } else { None };
@@ -8667,10 +8667,7 @@ mod tests {
     }
 
     fn red_to_blue(kind: GradientKind) -> GradientPaint {
-        GradientPaint::new(Gradient::new(
-            kind,
-            vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(1.0, Color::rgb8(0, 0, 255))],
-        ))
+        GradientPaint::new(Gradient::new(kind, vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(1.0, Color::rgb8(0, 0, 255))]))
     }
 
     fn gradient_fill(g: GradientPaint) -> Paint {
