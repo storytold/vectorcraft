@@ -1766,7 +1766,7 @@ the active Appearance row in each editable object's stack. When both a group and
 row edit uses the group's stack.
 When a targeted layer's own row is active, the proxies and annotator show that row, which the edits change.
 Without an active row, a selected compound member shows the gradient that draws it, and a selected plain
-group, layer or Live Paint group shows no handles of its own gradient.
+group, layer, blend or Live Paint group shows no handles of its own gradient.
 
 The vector and freeform annotators read the selected type path's gradient. The Gradient tool's freeform point and
 line edits use the paint shown by the annotator. A frame edit requires a freeform gradient on the frame and leaves
@@ -1983,9 +1983,10 @@ for a grayscale or 1-bit image's drawing color creates no fill row, so an opacit
 appearance after any command, its opacity included (the compound's, when that object is in a compound path or
 compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
 of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
-keeps and never draws. A selected group with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
+keeps and never draws. With a blend selected, the paint and stroke commands change its key objects, as they change the objects in a
+group, and its steps follow. A selected group or blend with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
 `stroke.weightDown` and `stroke.setAdvanced` (without `brush`) on that row, which the Stroke panel shows; with
-`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. A stroke option of the wrong
+`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group or blend. A stroke option of the wrong
 type, such as `"cap": false` or `"flipProfile": 42`, is refused with an error that names it, in `stroke.set`,
 `stroke.setAdvanced` and the `strokeOptions` of `text.setRangeStyle`, and nothing changes; `null` is a value only for
 `dash`, `startArrow`, `endArrow` and the `brush` of `stroke.setAdvanced`. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
@@ -2256,9 +2257,16 @@ designs, pattern tiles, graphic styles and the art of brushes). A replacement co
 `paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it;
 `swatch.delete {names, unlink?}` deletes
 swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked).
-`swatch.new {color?, mode?, spot?, global?, group?}` saves a colour (into a colour group with `group`), gradient
+`swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
-the swatch its gradient came from, and a pattern swatch holds the pattern untransformed); `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
+the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
+own `color`, `colors`, `swatch` (with `tint`), `gradient` or `pattern`, or from a `paint` like the one `swatch.edit`
+takes; giving both is an error, as is a `paint` that gives no paint, and with neither it saves the current fill (at
+`tint`, when that fill links to a global or spot swatch). A current fill of None is an error. `paint: {swatch, tint}`,
+where `swatch` names a global or spot swatch (a process color takes no tint), saves a tint swatch below 100% in
+`swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`. Both refuse `paint`
+next to another param that names a paint, and a `tint` in a `paint` that names no swatch. In both
+commands a `keepModel` inside `paint` goes before the command's own; `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
 art's colours (by default as global swatches the art links to).
 `swatch.move {names, to?, group?}` reorders swatches or moves them into or out of a colour group (as dragging
 them in the Swatches panel does); give colour group names instead to reorder the groups. Dropping a swatch on art
@@ -6885,7 +6893,9 @@ A null `id` is an error too.
 A click with the Selection tool on a selected top-level object, while two or more objects are selected or ruler guides are selected with it, runs `select.key {id}`, and a click on the key object again runs `select.key {}`.
 On a single selected object with no ruler guide selected, or on a group selected with only its own members, `select.key` sets no key.
 With a key object (or a key guide), `object.align` moves the other selected ruler guides too: a vertical guide goes to the key's left edge, centre or right edge, a horizontal one to its top, centre or bottom (#2143).
-Aligning to the selection or the artboard leaves guides where they are.
+Aligning to the artboard moves the selected guides to its edges or center too.
+Aligning to the selection leaves guides selected with objects where they are. With only guides selected, it aligns the vertical guides to the leftmost one, the rightmost one or the center between them, and the horizontal guides to the topmost one, the bottommost one or the center between them.
+With anchor points selected (Direct Selection), `object.align` aligns the points, and the selected guides stay where they are with every `to`.
 `select.key {guide}` makes a selected ruler guide (its `guide.list` index) the key instead, while one or more objects are selected (#2143).
 `object.align` then lines the objects up on the guide and the guide stays put: a vertical guide sets where their left edges, centres or right edges go and vertical alignment leaves them where they are, a horizontal guide the other way round.
 Selected anchor points align to it the same way. `object.distribute {spacing}` and `object.distributeSpacing {spacing}` space the objects from it (see [Align to Artboard](#align-to-artboard)).
@@ -10033,7 +10043,9 @@ fills and strokes above it paint over the members (characters), those below unde
 `contents` to say where the row ends up in the same undo step; `document.node` shows the slot as
 `appearance.contents_index`. The `appearance.*`, `effect.*` and `graphicStyle.apply` commands edit the selected
 objects themselves (a group's own stack; layers through `ids`) or, with `target: "contents"`, the objects inside the
-groups and layers. A directly selected or named compound member keeps its own stack for a Contents edit.
+groups, layers and blends. A Contents edit of a directly selected or named compound member changes the objects inside
+it when it is a plain group or a blend, and its own stack when it is any other object, such as a path or a compound
+shape; the enclosing compound's stack stays as it is.
 In a Live Paint group the Contents targets are its faces and edges. Hidden source paths are skipped.
 `appearance.addFill` adds a fill to the faces only, and `appearance.addStroke` adds a stroke to the edges only. On a
 selected group left with only its hidden source paths, either command changes nothing. A
@@ -10815,7 +10827,12 @@ refused, as the `clipboard.import*` commands are. When a `command.batch` fails, 
 the presets go back to what they were before the batch.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
-the layout fills the reshaped boundary. The Adjustment dialog previews edits before applying them in one step.
+the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
+objects together. A Repeater that does not fit is written without the distortion and without geometry effects or color
+adjustments of its own, and the reply's `warnings` says so. A legacy `.ai` file (`aiVersion`) holds every distorted
+Repeater that way, and other files hold those in the art of linked placed documents that way, with the same warning.
+Outside placed documents, the art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
+The Adjustment dialog previews edits before applying them in one step.
 For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
@@ -11225,8 +11242,14 @@ and those of a path's, group's or layer's upper fill or stroke over the art it p
 glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
-members are expanded too. A symbol instance whose topmost fill or topmost stroke is visible, has an opacity above 0
-and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
+members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
+geometry effects are baked into that region (on type, fill and stroke effects reshape only their paint). What it paints
+becomes art beside it, with its raster effects, the fill under the clipped art and the stroke over it. A clipping path
+that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
+that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
+effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
+shape the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
+fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke
 draws on the filled or stroked shapes of the art, and expanding makes it an image as for other objects: a shadow or
@@ -11866,6 +11889,28 @@ is not a whole number of 0 or more, such as 1.5, -1 or "1" ("`subpath` must be a
 an `anchor` or `segment` in the same way. The document does not change and no undo step is recorded.
 `path.moveAnchor` to the point the anchor is at, and `path.setHandle` to the point the handle is at on an anchor that
 keeps its kind, leave the document as it is and record no undo step.
+
+A blend with Align to Path draws its key objects turned along its spine, so a point of such a key is drawn away from
+where it is stored. Points and offsets are in stored coordinates unless `drawn` is `true`; then they are where the
+canvas shows the object. The key keeps the turn it had before the edit, and its other points stay where they are drawn
+unless the edit also changes the direction of the spine at the key. One call moves points of objects turned differently
+by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
+`path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
+`path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
+`text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
+no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+`object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
+the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
+joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
+nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
+`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
+the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
+its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+`object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
+
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
 the Anchor Point, Add Anchor Point and Delete Anchor Point tools, the Pen with Alt and the Pen's Auto Add/Delete work
@@ -13932,7 +13977,9 @@ image also moves that outline. Each Transform copy is measured with the effects 
 layer clips the effects of its own fills and strokes as well as those of its members. Objects at 0% opacity retain
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
 with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
-reach. Raster effects in a symbol's art and in a repeat's source art are not measured. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
+when the instance is scaled. Raster effects in the source art of a repeat, blend or envelope, and on the fills and
+strokes of an area type's frame, are not measured, also in a symbol's art. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
@@ -13940,8 +13987,12 @@ a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur dis
 the distance from the shadow's edge where blurring occurs. The members of a clipping group with effects of its own
 are cut to the filled area of the clipping path, or to its box when comparing them takes more than 1,048,576 edges
 of the path. In one object, the art of at
-most 4,096 symbol instances is measured with its geometry or 3D effects, and the other instances are measured
-without them. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
+most 4,096 symbol instances is measured with its geometry, 3D or raster effects, and the other instances are measured
+without them. Instances of a symbol that have the same scale, angle and shear count once for its shadows, glows and blurs,
+and not at all when another object of the selection was measured with one like them before.
+An instance counts separately when it or the art has geometry or 3D effects, when the art has a Rasterize or an SVG
+filter, when the instance has paint overrides, scaled art strokes or a perspective projection, or when it or an
+instance in the art has raster effects on its fill or stroke. `object.setBounds` with `width: 100` gives that type a glyph box 100 pt
 wide.
 
 ```json
@@ -14033,8 +14084,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for newly drawn art still selected on a locked artboard. If none of the opening picks survive, the drawing
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
+- `widthToolStartArrow` (Selection & Anchor Display › Show a Start Arrow with the Width Tool, off by default): when on,
+  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
+  width profile, and dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle
+  is not drawn and takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a
+  width point where the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart`
+  works, either way. If the preference is turned off during a drag of the triangle, the triangle stays until the release
+  and the drag finishes.
 - `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
-  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's starting-point triangle, or pressing
+  (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's start arrow, or pressing
   Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from
   the Width tool selects that path in the same undo step when it is not already covered by the selection (including via
   an ancestor group). Unchanged or canceled actions leave the selection alone. The underlying width commands
@@ -14083,7 +14141,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair.
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
-  guide that near, showing none of the Smart Guides labels or lines.
+  guide that near. A dragged selection, a drawn point and a dragged reference point show none of the Smart Guides labels
+  or lines. A clicked reference point also lands on an object's center, and hovering shows what a click lands on.
 - `moveLockedWithArtboard`: `artboard.move {moveArt: true}`, the Artboard tool and `artboard.rearrange` move locked and
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
@@ -14469,7 +14528,11 @@ Guides change where a snapped point lands:
   pointer. The outline also needs View › Smart Guides on.
 - `snappingTolerance` (0–40 px, 4 by default): how near an anchor, edge, centre or artboard edge pulls a drawn point,
   a dragged selection, a bounding-box handle, a ruler guide or an artboard. With Smart Guides off, Snap to Point uses
-  `snapToPointTolerance` instead. It is also how near a dragged pie widget's point on the outline must come to a 5°
+  `snapToPointTolerance` instead. The reference point of the Rotate, Reflect, Scale and Shear tools, clicked or dragged,
+  lands on an anchor, a center, a path or a ruler guide that near. A clicked one takes the anchors, centers and paths of
+  the selection and of the object under the pointer, also when that object is locked. Ruler guides count while they are shown and Lock Guides
+  is off (`view.guides.lock`), also one locked on its own or by its layer, guide objects while the guides are shown, and art on
+  template layers while those are shown. It is also how near a dragged pie widget's point on the outline must come to a 5°
   tick's to snap to it.
 - `constructionGuides` (on by default) and `constructionAngles` (`90° & 45° Angles` by default; also `90° Angles`,
   `45° Angles`, `60° Angles`, `30° Angles`, `90° & 45° & 30° Angles`): a point drawn near a line at one of those
@@ -14734,17 +14797,36 @@ discontinuous point among them, Incoming and Outgoing edit its two halves and bo
 Malformed or out-of-range `indices`, or more than one of `index`, `indices` and `t`, are errors that open no dialog. OK
 and Delete on existing points are refused when those points changed since the dialog opened (their place, their widths,
 or which of them pair as a discontinuous point) or another document is active.
-A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1).
+A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1),
+except on a closed path that starts smoothly (below).
 On a stroke whose subpaths are all closed, a point alone at `t` 0 and one alone at `t` 1 sit at one place, the seam.
-While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1, or
-an `adjustAdjoining` change to either sets the widths of both, and `stroke.widthPoint.remove` of either sets both
-back to the stroke's weight. The Width tool shows them as one point, which keeps its place, and does not show them
-while both have the stroke's weight.
+While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1
+(unless the seam is smooth), or an `adjustAdjoining` change to either sets the widths of both, and
+`stroke.widthPoint.remove` of either sets both back to the stroke's weight. When a deletion leaves only these two, at
+the stroke's weight, the stroke is uniform again. The Width tool shows them as one point,
+which keeps its place, and does not show them while both have the stroke's weight or the seam is smooth.
+On a stroke whose subpaths are all closed and start at smooth anchors, the first width point also adds a point at
+the stroke's weight half a turn away (`(t + 0.5) mod 1`, kept 0.0001 from the start, so `t` 0.5 adds it at 0.0001;
+scaled with the new point if `adjustAdjoining` is true), and the seam is smooth: both seam points take the width that
+the curve through the other points has at the start, and the width and its slope run on across the start. Later
+edits, copies and deletions keep the seam smooth.
+A point set or moved within 0.0001 of the start is placed 0.0001 from it, unless another point is already at that
+`t`. `adjustAdjoining` takes the nearest point on each side round the loop past the start, and deleting points until
+every one left has the stroke's weight leaves a uniform stroke. A point next to both halves of a discontinuous point
+changes once.
+A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
+the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. An `index` edit that
+also moves a seam point to another `t` moves that point alone: the other keeps its place, and the two are no longer
+a seam. If they had the same widths, the other keeps its widths too, also with `adjustAdjoining`.
+Adding a width point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose
+ends were set before does not automatically smooth the seam. A profile whose ends already lie on the
+closed curve through its other points is read as smooth on any path, except that editing one whose points all have
+the same widths keeps the seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
-adjusts its neighboring matched seam once. The command and Width Point Edit reject an adjustment that produces a
-non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes matched or unmatched while
-the dialog is open.
+adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an
+adjustment that produces a non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes
+matched or unmatched while the dialog is open.
 `document.inspect` reports a path's `strokeOptions.widthPoints` (`[t, left, right]`, factors of half the weight; null
 for a uniform stroke) and `strokeOptions.profileStart` (`0..1`, where the width profile starts on closed subpaths; `0`
 when uniform). `stroke.widthPoint.remove {id, index | indices}` deletes points; `stroke.widthProfile.set {ids,
@@ -14759,14 +14841,15 @@ profile, which runs along every subpath (the Width tool shows each subpath's poi
 stroked path or compound path, an Alt+Shift-click
 (`mods: {alt: true, shift: true}`) on a stroked path where no width point sits adds a width point there with the
 stroke's current width in one undo step without opening Width Point Edit. On any path or compound path that has at least
-one closed subpath and a variable width profile, dragging a closed subpath's starting-point triangle (hold `Shift` to
-snap to path anchors and eighths; or call `stroke.widthProfile.setStart {id, start}`) shifts where the profile starts
-along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing its
-existing value succeeds without adding an undo step); open subpaths on the same path or compound path ignore
-`profileStart` and always run from `0`. Width-point `t` coordinates on closed subpaths are measured relative to the
-shifted profile (`(pathFraction - start) mod 1`), so after `start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places
-the width point at path fraction `0.35` (and targeting path fraction `0.1` requires `t: 0.85`). A path or compound path
-with no closed subpaths shows no start triangle and rejects `stroke.widthProfile.setStart`.
+one closed subpath and a variable width profile, `stroke.widthProfile.setStart {id, start}` shifts where the profile
+starts along every closed subpath (`0..1`), adding an undo step only when the normalized `start` value changes (passing
+its existing value succeeds without adding an undo step). With the `widthToolStartArrow` preference on, dragging a
+closed subpath's start arrow with the Width tool does the same (hold `Shift` to snap to path anchors and eighths). Open
+subpaths on the same path or compound path ignore `profileStart` and always run from `0`. Width-point `t` coordinates
+on closed subpaths are measured relative to the shifted profile (`(pathFraction - start) mod 1`), so after
+`start: 0.25`, `stroke.widthPoint.set` with `t: 0.1` places the width point at path fraction `0.35` (and targeting path
+fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpaths shows no start arrow and rejects
+`stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
@@ -18874,6 +18957,10 @@ geometry effects applied too. Its inline graphics become symbol instances drawn 
 them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
 type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
+Type without glyphs or frame paint is removed, except type that clips a group or layer. Clipping type without glyphs
+becomes an empty clipping path and goes on hiding the art. What clipping type paints becomes separate outlines: its fills
+under the clipped art, its strokes over the clip group and its frame under the clip group. The frame is a path, or a
+group of that path with the type's effects when the type has any. The outlines that clip paint nothing.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
@@ -21515,7 +21602,11 @@ click when the pointer went no farther during the drag.
 With `pickColorFrom` `swatches`, the run takes the current fill as its stroke. The tool sends `openFilledAsClosed`,
 `pickColorFrom`, the gap length (`gap`, 0 with Gap Detection off) and, for such a click, `splitStroke: true` with
 `shapeBuilder.merge`, which takes them all as params, and `shapeBuilder.regions` takes `openFilledAsClosed` and `gap`.
-`shapeBuilder.merge` with `splitStroke` returns the run's id as `split`.
+`shapeBuilder.merge` with `splitStroke` returns the run's id as `split`. A closed path that crosses itself is cut along
+its own outline, so each area its lines enclose is a region, and a merge keeps its lines outside the merged regions.
+When the selected paths have more than 65,536 segments together, a path's own crossings do not divide its filled area.
+What is left of a path whose outline winds round its areas in more than 256 different ways keeps its filled area, but
+not its own lines between the areas past that many. The reply then has a `warning`.
 
 ```json
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"shapeBuilder","values":{"selection":"straightLine","pickColorFrom":"swatches"}}}}
@@ -21918,7 +22009,19 @@ gradient against a front key's stroke with no paint is not drawn on the steps, s
 removes it. When the keys' fills and strokes do not line up row by row, only each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from
 the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
-steps. A pattern fill or stroke against no paint switches halfway through the color transition too. When one of two
+steps. A pattern fill or stroke against no paint switches halfway through the color transition too. Gradients of
+one kind, and a solid color against a gradient, interpolate their colors with the color transition and their placement
+with the step's shape. A gradient placed on a key (with the Gradient tool, or by reflecting or rotating the key) keeps
+its offset from the key's center on the step, its angle turns the shorter way round and its length lies between
+the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Two
+freeform gradients with the same number of points interpolate each point's place, color, opacity and spread, and a
+solid color against a freeform gradient is sampled at its points, as is a linear, radial, conic or diamond gradient
+against a freeform one when neither gradient has linked stops or plates, so every step is freeform. When exactly one gradient is
+freeform, the pair switches halfway if either has a stop linked to a swatch or carrying plates, preserving their inks. Other pairs of gradient kinds,
+a contour gradient or one along or across a stroke against a freeform one, and freeform gradients with different
+numbers of points when either key has its own points also switch halfway through the color transition. The copied
+gradient moves onto the step. Freeform gradients whose points were never edited keep laying them out on each
+step when their numbers differ or a stop is linked to a swatch, their colors interpolating. These gradient rules are VectorCraft's own. When one of two
 path keys is a single point, the point takes the other key's fills and strokes first (see below), whichever key is
 in front. Where both keys paint a stroke, the point keeps its own, and the two strokes blend as those of any other
 pair of keys do (a pattern still switches halfway through the color transition); a point with no painted stroke shows the other key's stroke on every step. A filled point adds no fill to
@@ -22323,7 +22426,7 @@ The first drag chooses the nearer row or column and keeps that choice until rele
 or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
 point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
 
-`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt}` exposes the same operation.
+`object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt, drawn?: bool}` exposes the same operation.
 It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
 `tolerance` in both directions (default 0.1 pt, range 0.001–1 pt). This is an approximation for general curves,
 not exact reconstruction. The crossing line changes as its intersection moves. Point colors and opacity stay
@@ -23236,8 +23339,9 @@ The ranges are VectorCraft's own:
 |---|---|---|
 | `width`, `height` | `rectangle`, `ellipse`, `box3d` | pt, 0 or more |
 | `radius` | `polygon`, `spiral` | pt, 0 or more |
-| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); `configure` fits a larger radius to half each rectangle's shorter side |
-| `radii` | `rectangle`, `configure` | four numbers, 0 or more: `[tl, tr, br, bl]` |
+| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); in `configure` a document length, also for a sheared rectangle or one with relative radii, and a larger one is fitted to what leaves the neighboring corners as much room, half the shorter side at a right angle (a corner keeps a radius it already has) |
+| `corners` | `configure` | the corners that `radius` sets, as a list of 0 (tl), 1 (tr), 2 (br) and 3 (bl) (all four); the others keep their radius, or become square with `reset: true`, which clears every radius first; an error without `radius` or with `radii` |
+| `radii` | `rectangle`, `configure` | four numbers, each as `radius`: `[tl, tr, br, bl]` |
 | `radius1` | `star` | pt, 0 or more |
 | `radius2` | `star` | 0.01 to 1 times `radius1` (half of it) |
 | `sides`, `points` | `polygon`, `star`, `configure` (`sides`) | a whole number from 3 to 1000 (6 sides, 5 points) |

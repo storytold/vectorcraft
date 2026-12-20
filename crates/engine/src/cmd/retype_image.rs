@@ -12,6 +12,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, ImageObject, Node, NodeId};
 use vectorcraft_trace as tr;
 
+use super::super::colormgmt::ImageSampleSpace;
 use super::super::{EngineError, Result, bad};
 use super::Piece;
 
@@ -74,7 +75,7 @@ pub(super) fn letters(
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
     // An image over the tracer's size is traced scaled down; the shapes are scaled back.
-    let raster = tr::Raster::decode_to_fit(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    let (raster, profile, layout) = tr::Raster::decode_to_fit_with_profile(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
     let params = tr::TraceParams {
         mode: tr::Mode::BlackAndWhite,
         threshold,
@@ -110,7 +111,10 @@ pub(super) fn letters(
     let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
     appearance.set_fill(match colorize {
         Some(paint) => paint.clone(),
-        None => Paint::solid(ink_color(&raster, threshold, &letters)?),
+        None => {
+            let space = ImageSampleSpace::resolve(profile.as_deref(), !layout.is_gray());
+            Paint::solid(profiled_ink_color(&raster, threshold, &letters, space)?)
+        }
     });
     let parent = d.parent_of(n.id);
     let mut out = vec![];
@@ -138,7 +142,12 @@ pub(super) fn letters(
 /// The mean color of the retained letters' opaque ink, preferring samples darker than half
 /// `threshold` to exclude pale edges. Discarded noise and omitted rows supply no samples.
 /// Black when the retained paths contain no ink sample.
+#[cfg(test)]
 pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath]) -> Result<Color> {
+    profiled_ink_color(raster, threshold, letters, ImageSampleSpace::Display)
+}
+
+fn profiled_ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath], space: ImageSampleSpace) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
     for path in letters {
@@ -180,7 +189,7 @@ pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath])
         return Ok(Color::rgb8(0, 0, 0));
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
-    Ok(Color::rgb8(mean(r), mean(g), mean(b)))
+    Ok(space.color([mean(r), mean(g), mean(b)].map(|v| f32::from(v) / 255.0)))
 }
 
 /// Edges ordered by their first scan row, with only crossing edges kept active.
