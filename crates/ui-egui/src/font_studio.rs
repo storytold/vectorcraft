@@ -2204,6 +2204,51 @@ mod tests {
     }
 
     #[test]
+    fn palette_collection_error_keeps_gradient_replacements() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        use std::collections::BTreeMap;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
+        let id = app.run("shape.rectangle", serde_json::json!({"x":425,"y":25,"width":200,"height":200}))?["id"].clone();
+        app.run("paint.setStroke", serde_json::json!({"ids":[id],"none":true}))?;
+        app.run("paint.setFill", serde_json::json!({"ids":[id],"gradient":{
+            "kind":"linear","start":[425,125],"end":[625,125],
+            "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
+        }}))?;
+        let doc = app.session.active().ok_or("Expected font drawing")?.doc.clone();
+        app.ui.font_studio = Some(Studio {
+            sequence: "A".into(),
+            features: Features {
+                layers: "A=B@gradient".into(),
+                palettes: vec![BTreeMap::from([("FF0000".into(), [0, 255, 0]), ("123456".into(), [1, 2, 3])])],
+                preview_palette: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut() {
+                edit_palettes(ui, studio, &doc, crate::i18n::Lang::EN);
+            }
+        });
+        panel.room(egui::vec2(800., 1000.));
+        panel.click("Color palettes");
+        panel.frame();
+        assert!(panel.shows("Enter one character for each artboard, in artboard order."));
+        assert!(!panel.shows("Remove unused replacement #FF0000"));
+        assert!(!panel.shows("Remove unused replacement #123456"));
+        panel.app().ui.font_studio.as_mut().ok_or("Expected font studio")?.sequence = "AB".into();
+        panel.frame();
+        assert!(!panel.shows("Enter one character for each artboard, in artboard order."));
+        assert!(!panel.shows("Remove unused replacement #FF0000"));
+        assert!(panel.shows("Remove unused replacement #123456"));
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Expected font studio")?;
+        assert_eq!(studio.features.palettes[0]["FF0000"], [0, 255, 0]);
+        Ok(())
+    }
+
+    #[test]
     fn feature_file_picker_updates_only_the_original_unchanged_draft_and_exports_it() {
         let mut app = app_with_artboards(&[Rect::new(350., 0., 625., 275.)]);
         let uid = app.session.active().unwrap().uid;

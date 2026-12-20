@@ -284,10 +284,71 @@ mod tests {
             let craft_font_color::Fill::Linear { gradient, .. } = result.fill else { return Err("Expected linear gradient".into()) };
             assert_eq!(
                 gradient.stops.iter().map(|stop| (stop.offset, stop.palette_index)).collect::<Vec<_>>(),
-                [(0, 0), (1638, 0), (6554, 1), (8192, 1)]
+                [(0, 0), (3277, 0), (13107, 1), (16384, 1)]
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn linear_gradient_uses_geometry_for_non_power_of_two_repeat_periods() -> Result<(), String> {
+        use craft_geom::Point;
+        use vectorcraft_color::{Gradient, GradientStop};
+        let mut gradient =
+            Gradient::new(GradientKind::Linear, vec![GradientStop::new(0., Color::rgb8(255, 0, 0)), GradientStop::new(1., Color::rgb8(0, 0, 255))]);
+        let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
+        for repeats in [2, 7, 100] {
+            gradient.repeats = repeats;
+            for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+                gradient.spread = spread;
+                let mut paint = GradientPaint::new(gradient.clone());
+                paint.pin(Rect::new(0., 0., 1000., 1000.));
+                let geom = paint.geom.ok_or("Expected placed gradient")?;
+                let result = layer(&paint, 1, &indices)?;
+                let craft_font_color::Fill::Linear { points, gradient } = result.fill else { return Err("Expected linear gradient".into()) };
+                assert_eq!(gradient.stops.iter().map(|stop| stop.offset).collect::<Vec<_>>(), [0, 16384]);
+                let matrix = Affine::new(result.transform.ok_or("Expected gradient transform")?.map(|v| f64::from(v) / 65536.));
+                let point = |p: [i16; 2]| matrix * Point::new(f64::from(p[0]), f64::from(p[1]));
+                let actual = point(points[1]) - point(points[0]);
+                let expected = (geom.end - geom.start) / f64::from(repeats);
+                assert!((actual.x - expected.x).hypot(actual.y - expected.y) < 0.01, "{repeats}: {actual:?} vs {expected:?}");
+                let cycles = expected.x.hypot(expected.y) * f64::from(repeats - 1) / actual.x.hypot(actual.y);
+                assert!((cycles - f64::from(repeats - 1)).abs() < 0.02, "{repeats}: final period starts at cycle {cycles}");
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct ExportedPaints<'a>(Vec<ttf_parser::colr::Paint<'a>>);
+
+    impl<'a> ttf_parser::colr::Painter<'a> for ExportedPaints<'a> {
+        fn outline_glyph(&mut self, _: ttf_parser::GlyphId) {}
+        fn paint(&mut self, paint: ttf_parser::colr::Paint<'a>) {
+            self.0.push(paint);
+        }
+        fn push_clip(&mut self) {}
+        fn push_clip_box(&mut self, _: ttf_parser::colr::ClipBox) {}
+        fn pop_clip(&mut self) {}
+        fn push_layer(&mut self, _: ttf_parser::colr::CompositeMode) {}
+        fn pop_layer(&mut self) {}
+        fn push_transform(&mut self, _: ttf_parser::Transform) {}
+        fn pop_transform(&mut self) {}
+    }
+
+    fn exported_stops(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId, kind: &str, palette: u16) -> Result<Vec<(f32, [u8; 4])>, String> {
+        use ttf_parser::colr::{GradientExtend, Paint};
+        let mut paints = ExportedPaints::default();
+        face.paint_color_glyph(glyph, palette, ttf_parser::RgbaColor::new(0, 0, 0, 255), &mut paints).ok_or("Could not read exported color glyph")?;
+        assert_eq!(paints.0.len(), 1, "{kind}: exported layer paints");
+        let (extend, stops) = match (kind, &paints.0[0]) {
+            ("linear", Paint::LinearGradient(gradient)) => (gradient.extend, gradient.stops(palette, &[])),
+            ("radial", Paint::RadialGradient(gradient)) => (gradient.extend, gradient.stops(palette, &[])),
+            ("conic", Paint::SweepGradient(gradient)) => (gradient.extend, gradient.stops(palette, &[])),
+            _ => return Err(format!("Unexpected exported {kind} paint")),
+        };
+        assert_eq!(extend, GradientExtend::Pad);
+        Ok(stops.map(|stop| (stop.stop_offset, [stop.color.red, stop.color.green, stop.color.blue, stop.color.alpha])).collect())
     }
     #[test]
     fn authored_gradient_layers_export_and_preview_their_colors() -> Result<(), String> {
@@ -320,6 +381,8 @@ mod tests {
                 let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
                 let glyph = face.glyph_index('A').ok_or("Missing A")?;
                 assert!(face.is_color_glyph(glyph), "{kind} {format}");
+                assert_eq!(exported_stops(&face, glyph, kind, 0)?, [(0., [255, 0, 0, 255]), (1., [0, 0, 255, 255])], "{kind} {format} original CPAL");
+                assert_eq!(exported_stops(&face, glyph, kind, 1)?, [(0., [0, 255, 0, 255]), (1., [0, 0, 255, 255])], "{kind} {format} alternate CPAL");
                 let image = crate::font_export::proof(&bytes, "A", &letters, &features)?;
                 let pixels = image.data().as_chunks::<4>().0;
                 let red = pixels.iter().filter(|pixel| i16::from(pixel[0]) - i16::from(pixel[2]) > 50).count();
