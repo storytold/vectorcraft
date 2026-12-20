@@ -467,6 +467,18 @@ fn a_periodic_function_based_shading_of_one_color_runs_along_its_ink_axis() {
 }
 
 #[test]
+fn a_function_based_shading_with_too_many_invisible_ink_changes_keeps_its_color_gradient() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Ocean rises along x while invisible Berry alternates 4096 times.
+    let r = ocean_berry_by_function(&entries, "{ pop dup 2048 mul dup truncate sub 0.5 lt { 0 } { 1 } ifelse }", "{ pop 0 0 0 }");
+    assert!(has_gradient(&r.document, GradientKind::Linear));
+    assert!(gradient_stops(&r.document).iter().any(|s| s.swatch.as_deref() == Some("Ocean") && (s.tint - 1.0).abs() <= Q));
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+    assert!(r.document.swatch("Berry").is_some_and(|s| s.spot));
+}
+
+#[test]
 fn a_function_based_shading_with_inks_changing_across_its_color_axis_warns() {
     let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);

@@ -789,8 +789,9 @@ fn ray_in_domain(a: f32, [x0, x1, y0, y1]: [f32; 4]) -> Option<(f32, f32)> {
 /// The stops of a function-based shading's function `function` read along `point` (0..1 to a
 /// point of the domain): sampled at [`FUNCTION_SAMPLES`] even steps, each hard color change two
 /// stops at one offset, and the samples between stops left out as [`stop_samples`] does. The
-/// flag says whether ink tints are lost between stops. `None` when there would be more than
-/// [`MAX_FUNCTION_STOPS`] stops, or `budget` runs out (leaving
+/// flag says whether ink tints are lost between stops. If the stops exceed the limit in a space
+/// with readable inks, read the axis again using only color. `None` when there would still be
+/// more than [`MAX_FUNCTION_STOPS`] stops, or `budget` runs out (leaving
 /// [`AVERAGE_EVALUATIONS`]).
 fn function_stops(
     sp: &ShadingPattern,
@@ -806,12 +807,59 @@ fn function_stops(
         function_value(function, x, y, budget, AVERAGE_EVALUATIONS)
     };
     let cs = &sp.shading.color_space;
-    let space = colors.find_space(cs, value(0.0)?.len(), inks);
-    let sample = |s: f32| -> Option<Sample> {
-        let v = value(s)?;
-        let [r, g, b, _] = cs.to_rgba(&v, 1.0, false).components();
-        Some(Sample { offset: s, read: s, rgb: [r, g, b], tints: colors.ink_tints(space, &v) })
-    };
+    let first = value(0.0)?;
+    let space = colors.find_space(cs, first.len(), inks);
+    let seen = std::cell::RefCell::new(colors.ink_tints(space, &first));
+    let readable_inks = !seen.borrow().is_empty();
+    let mut lost_tints = false;
+    loop {
+        let sample = |s: f32| -> Option<Sample> {
+            let v = value(s)?;
+            let [r, g, b, _] = cs.to_rgba(&v, 1.0, false).components();
+            let mut tints = colors.ink_tints(space, &v);
+            // Keep inks seen even at samples that do not become stops.
+            for (seen, tint) in seen.borrow_mut().iter_mut().zip(&tints) {
+                *seen = seen.max(*tint);
+            }
+            if lost_tints {
+                tints.clear();
+            }
+            Some(Sample { offset: s, read: s, rgb: [r, g, b], tints })
+        };
+        let (pieces, too_many) = function_pieces(&sample)?;
+        let (kept, exact) = if too_many {
+            (Vec::new(), false)
+        } else {
+            stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints))
+        };
+        colors.mark_inks(space, &seen.borrow());
+        if readable_inks && budget.left.get() <= AVERAGE_EVALUATIONS {
+            return None;
+        }
+        if too_many || kept.len() > MAX_FUNCTION_STOPS {
+            if !readable_inks || lost_tints {
+                return None;
+            }
+            // Read the axis again using only color to decide which samples become stops.
+            lost_tints = true;
+            continue;
+        }
+        colors.count(space);
+        let stop = |s: &Sample| {
+            let [r, g, b] = s.rgb.map(round3);
+            let comps = s.stop_components(&value);
+            if lost_tints && comps.is_none() {
+                return None;
+            }
+            Some(shading_stop(colors, space, comps.as_deref(), s.offset, Color::rgb(r, g, b)))
+        };
+        return Some((kept.iter().map(stop).collect::<Option<_>>()?, lost_tints || !exact));
+    }
+}
+
+/// Read the pieces of an axis, stopping early if hard changes alone exceed the stop limit.
+/// The flag reports whether that limit was exceeded.
+fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>) -> Option<(Vec<Vec<Sample>>, bool)> {
     // Pieces of the axis between hard color changes.
     let mut last = sample(0.0)?;
     let mut pieces: Vec<Vec<Sample>> = vec![vec![last.clone()]];
@@ -841,23 +889,10 @@ fn function_stops(
         pieces.last_mut()?.push(s.clone());
         last = s;
         if stops > MAX_FUNCTION_STOPS {
-            return None;
+            return Some((pieces, true));
         }
     }
-    let (kept, exact) = stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints));
-    if kept.len() > MAX_FUNCTION_STOPS {
-        return None;
-    }
-    colors.count(space);
-    // An ink that paints only at samples dropped is still a spot swatch.
-    for s in pieces.iter().flatten() {
-        colors.mark_inks(space, &s.tints);
-    }
-    let stop = |s: &Sample| {
-        let [r, g, b] = s.rgb.map(round3);
-        shading_stop(colors, space, s.stop_components(&value).as_deref(), s.offset, Color::rgb(r, g, b))
-    };
-    Some((kept.iter().map(stop).collect(), !exact))
+    Some((pieces, false))
 }
 
 /// The colour a function-based shading averages to over its domain, for one that has no gradient

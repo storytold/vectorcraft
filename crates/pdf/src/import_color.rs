@@ -259,7 +259,8 @@ pub(crate) struct Colors<'p> {
     /// A DeviceN colour mixed several inks (imported as RGB).
     pub mixed: bool,
     /// The ink tints of a gradient change between its stops in a way no stop there holds, though
-    /// its color doesn't show it.
+    /// its color doesn't show it, or the tints of a function-based shading change across the
+    /// gradient's geometry.
     pub lost_tints: bool,
     /// RGB colours in an `ICCBased` space keep their numbers instead of going through the profile:
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
