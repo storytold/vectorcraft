@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -168,6 +169,15 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> bool {
     for id in ids {
         if let Some(n) = doc.node_mut(id) {
             snapped |= keep_pixel_aligned(n, Scaling::default());
+        }
+    }
+    // An anchor edit that left a path as it was, or that the snap took back, is no edit of its
+    // stored shape.
+    let mut unedited = vec![];
+    unedited_shapes(&before.layers, &doc.layers, &mut unedited);
+    for id in unedited {
+        if let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) {
+            CustomShape::restore_unchanged(was, n);
         }
     }
     snapped | refresh_symbols(before, doc)
@@ -477,6 +487,19 @@ fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<Node
             out.push(a.id);
         } else if let Some(children) = a.children() {
             changed_aligned(b.and_then(|b| b.children()).map_or(&[], Vec::as_slice), children, out);
+        }
+    }
+}
+
+/// The paths of `after` noted as edited whose outline is the one of their counterparts in `before`
+/// ([`CustomShape::left_unchanged`]).
+fn unedited_shapes(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
+    // Only a node with a counterpart can be one, so a new object is not walked.
+    for (a, b) in changed_nodes(before, after).filter_map(|(_, a, b)| Some((a, b?))) {
+        if CustomShape::left_unchanged(b, a) {
+            out.push(a.id);
+        } else if let (Some(was), Some(children)) = (b.children(), a.children()) {
+            unedited_shapes(was, children, out);
         }
     }
 }

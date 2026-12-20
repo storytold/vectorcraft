@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::{Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
 use super::draw2::usize_opt;
@@ -176,6 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 pub(super) fn path_mut(d: &mut vectorcraft_doc::Document, id: NodeId) -> Result<&mut PathData> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    CustomShape::anchors_edited(n);
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None; // editing anchors expands a live shape
@@ -197,7 +199,8 @@ fn transform_live_corner_anchors(
     xf: craft_geom::Affine,
     interpolate: bool,
 ) -> Option<()> {
-    let NodeKind::Path { path, live, .. } = &mut d.node_mut(id)?.kind else { return None };
+    let n = d.node_mut(id)?;
+    let NodeKind::Path { path, live, .. } = &mut n.kind else { return None };
     let c = xf.as_coeffs();
     vectorcraft_doc::edit_corner_anchors(path, live, anchors, |base, set| {
         if interpolate && c[..4] == [1.0, 0.0, 0.0, 1.0] {
@@ -209,7 +212,9 @@ fn transform_live_corner_anchors(
                 }
             }
         }
-    })
+    })?;
+    CustomShape::anchors_edited(n);
+    Some(())
 }
 
 /// For each anchor of path `id` as drawn (per subpath), the anchor of its uncut outline it comes
@@ -307,6 +312,12 @@ fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl F
         {
             after.clone_from(live);
             after_path.clone_from(path);
+        }
+    }
+    // A live shape put back above has its stored settings again.
+    for &id in st.selection.anchors.keys() {
+        if let (Some(was), Some(n)) = (st.doc.node(id), doc.node_mut(id)) {
+            CustomShape::restore_unchanged(was, n);
         }
     }
     Ok(doc == *st.doc)

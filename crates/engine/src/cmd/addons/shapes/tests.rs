@@ -585,6 +585,252 @@ fn a_star_with_stored_settings_stays_as_edited_by_its_anchors() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// Shapes that have no live shape, so only their stored settings draw them again, each with a
+/// change to one of those settings.
+fn stored_shapes() -> Vec<(&'static str, serde_json::Value, serde_json::Value)> {
+    vec![
+        ("addon.shapes.box3d", json!({"x": 40, "y": 60, "width": 120, "height": 90}), json!({"angleX": 50})),
+        ("addon.shapes.spiral", json!({"cx": 100, "cy": 100, "radius": 60}), json!({"turns": 5})),
+        ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "rounded": 0.4}), json!({"rounded": 0.2})),
+        ("addon.shapes.star", json!({"cx": 100, "cy": 100, "radius1": 60, "randomized": 0.1}), json!({"randomized": 0.2})),
+        (
+            "addon.shapes.polygon",
+            json!({"cx": 100, "cy": 100, "radius": 60, "startAngle": 0, "endAngle": 250, "arcMode": "chord"}),
+            json!({"endAngle": 200}),
+        ),
+        (
+            "addon.shapes.ellipse",
+            json!({"x": 40, "y": 60, "width": 120, "height": 90, "startAngle": 0, "endAngle": 250, "arcMode": "arc"}),
+            json!({"endAngle": 200}),
+        ),
+        (
+            "addon.shapes.rectangle",
+            json!({"x": 40, "y": 60, "width": 120, "height": 90, "radius": 12, "startAngle": 0, "endAngle": 250, "arcMode": "pie"}),
+            json!({"endAngle": 200}),
+        ),
+    ]
+}
+
+fn configure(s: &mut Session, id: NodeId, change: &serde_json::Value) -> serde_json::Value {
+    let mut p = change.clone();
+    p["ids"] = json!([id.0]);
+    s.execute("addon.shapes.configure", &p).unwrap_or_else(|e| panic!("{p}: {e}"))["updated"].clone()
+}
+
+fn assert_same_outline(a: &PathData, b: &PathData, what: &str) {
+    let shape = |p: &PathData| p.subpaths.iter().map(|sp| (sp.closed, sp.anchors.len())).collect::<Vec<_>>();
+    assert_eq!(shape(a), shape(b), "{what}");
+    for ((si, ai, x), (_, _, y)) in a.anchors().zip(b.anchors()) {
+        let far = x.p.distance(y.p).max(x.h_in.distance(y.h_in)).max(x.h_out.distance(y.h_out));
+        assert!(far < 1e-6, "{what}: anchor {ai} of subpath {si} is {far} pt off");
+    }
+}
+
+/// An edited anchor or handle makes a shape that only its stored settings draw a plain path.
+#[test]
+fn a_stored_shape_stays_as_edited_by_its_anchors() {
+    for (command, params, change) in stored_shapes() {
+        for (edit, p) in [
+            ("path.moveAnchor", json!({"anchor": 1, "x": 130.0, "y": 20.0})),
+            ("path.moveAnchor", json!({"anchor": 1})),
+            ("path.insertAnchor", json!({"segment": 0, "t": 0.5})),
+        ] {
+            let mut s = new_session();
+            let id = id_of(&mut s, command, params.clone());
+            let mut p = p.clone();
+            if p.get("anchor").is_some() && p.get("x").is_none() {
+                // A move too small to show.
+                let at = path_of(&s, id).subpaths[0].anchors[1].p;
+                (p["x"], p["y"]) = (json!(at.x + 0.0005), json!(at.y));
+            }
+            let drawn = path_of(&s, id);
+            p["id"] = json!(id.0);
+            s.execute(edit, &p).unwrap_or_else(|e| panic!("{command} {edit}: {e}"));
+            let path = path_of(&s, id);
+            assert_ne!(path, drawn, "{command} {edit}");
+            let undo = s.doc().unwrap().history.undo.len();
+            assert_eq!(configure(&mut s, id, &change), 0, "{command} {edit}");
+            assert_eq!(path_of(&s, id), path, "{command} {edit}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command} {edit}");
+        }
+    }
+}
+
+/// Any one anchor of a triangle moves it as a skew of the whole triangle would, and an end of a
+/// straight line as a turn of the whole line would, and both stay as edited. Turned and scaled as
+/// a whole, the triangle keeps its settings.
+#[test]
+fn a_stored_triangle_or_line_stays_as_edited_by_one_anchor() {
+    let triangle = json!({"cx": 100, "cy": 100, "radius": 60, "sides": 3, "randomized": 0.2});
+    // The arc keeps part of the rectangle's top side only.
+    let line = json!({"x": 40, "y": 60, "width": 120, "height": 90, "startAngle": 10, "endAngle": 60, "arcMode": "arc"});
+    for (command, params, change) in
+        [("addon.shapes.polygon", &triangle, json!({"randomized": 0.1})), ("addon.shapes.rectangle", &line, json!({"endAngle": 200}))]
+    {
+        let mut s = new_session();
+        let id = id_of(&mut s, command, params.clone());
+        s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 0, "x": 70.0, "y": 20.0})).unwrap();
+        let path = path_of(&s, id);
+        assert_eq!(configure(&mut s, id, &change), 0, "{command}");
+        assert_eq!(path_of(&s, id), path, "{command}");
+    }
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.polygon", triangle);
+    let matrix = Affine::rotate(0.7) * Affine::scale_non_uniform(1.5, 0.8);
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": matrix.as_coeffs()})).unwrap();
+    assert_eq!(configure(&mut s, id, &json!({"randomized": 0.1})), 1);
+    // A turned line does not show the size the rectangle has across it.
+    let id = id_of(&mut s, "addon.shapes.rectangle", line);
+    s.execute("object.transform", &json!({"ids": [id.0], "matrix": matrix.as_coeffs()})).unwrap();
+    assert_eq!(configure(&mut s, id, &json!({"endAngle": 200})), 0);
+}
+
+/// Moving, turning, scaling, mirroring and skewing a shape keeps its stored settings, and a change
+/// to one of them draws the shape where it is now.
+#[test]
+fn a_stored_shape_keeps_its_settings_through_transforms() {
+    for (command, params, change) in stored_shapes() {
+        let mut s = new_session();
+        // The same change on a shape that stays where it was drawn.
+        let still = id_of(&mut s, command, params.clone());
+        configure(&mut s, still, &change);
+        let changed = path_of(&s, still);
+
+        let turned = Affine::translate((31.0, -17.0)) * Affine::rotate(0.7);
+        for matrix in [turned * Affine::scale(1.5), turned * Affine::scale_non_uniform(1.5, 0.6)] {
+            let moved = id_of(&mut s, command, params.clone());
+            s.execute("object.transform", &json!({"ids": [moved.0], "matrix": matrix.as_coeffs()})).unwrap();
+            assert_eq!(configure(&mut s, moved, &change), 1, "{command}");
+            assert_same_outline(&path_of(&s, moved), &changed.transformed(matrix), command);
+        }
+
+        for (edit, p) in [
+            ("object.move", json!({"dx": 25, "dy": -10})),
+            ("object.rotate", json!({"angle": 40})),
+            ("object.scale", json!({"sx": 150, "sy": 60})),
+            ("object.reflect", json!({"axis": "vertical"})),
+            ("object.shear", json!({"angle": 20})),
+        ] {
+            let id = id_of(&mut s, command, params.clone());
+            let mut p = p.clone();
+            p["ids"] = json!([id.0]);
+            s.execute(edit, &p).unwrap_or_else(|e| panic!("{command} {edit}: {e}"));
+            assert_eq!(configure(&mut s, id, &change), 1, "{command} {edit}");
+        }
+    }
+}
+
+/// Live Corners cut on a shape with stored settings keep its outline, so an edit of that outline
+/// also ends the settings.
+#[test]
+fn a_stored_shape_with_live_corners_stays_as_edited() {
+    for edited in [false, true] {
+        let mut s = new_session();
+        let id = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "randomized": 0.2}));
+        s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 4})).unwrap();
+        assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().live_shape(), Some(LiveShape::Path { .. })));
+        if edited {
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+            s.execute("path.moveAnchors", &json!({"dx": 9, "dy": -7})).unwrap();
+            assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().live_shape(), Some(LiveShape::Path { .. })));
+        }
+        let path = path_of(&s, id);
+        assert_eq!(configure(&mut s, id, &json!({"randomized": 0.1})), u32::from(!edited));
+        assert_eq!(path_of(&s, id) == path, edited);
+    }
+}
+
+/// Snapping a pixel-aligned shape to the pixel grid is not an anchor edit.
+#[test]
+fn a_pixel_aligned_stored_shape_keeps_its_settings() {
+    for (command, params, change) in stored_shapes() {
+        let mut s = new_session();
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+        let id = id_of(&mut s, command, params.clone());
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+        s.execute("object.move", &json!({"ids": [id.0], "dx": 20.4, "dy": 7.7})).unwrap();
+        let before = path_of(&s, id).bounds().unwrap();
+        assert_eq!(configure(&mut s, id, &change), 1, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 1, "x": before.x0 - 30.0, "y": before.y0 - 20.0})).unwrap();
+        assert_eq!(configure(&mut s, id, &change), 0, "{command}: edited");
+        s.execute("edit.undo", &json!({})).unwrap();
+        // Also an edit no larger than a snap, which the outline alone does not tell from one.
+        let p = path_of(&s, id).subpaths[0].anchors[1].p;
+        s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 1, "x": p.x + 0.6, "y": p.y + 0.6})).unwrap();
+        let path = path_of(&s, id);
+        assert_eq!(configure(&mut s, id, &change), 0, "{command}: edited by less than a point");
+        assert_eq!(path_of(&s, id), path, "{command}");
+    }
+}
+
+/// A direct-selected anchor of a pixel-aligned shape that a snap takes back to where it was is no
+/// edit: the shape keeps its settings, and nothing is recorded.
+#[test]
+fn an_anchor_move_that_snaps_back_keeps_the_settings() {
+    let mut s = new_session();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    let shape = json!({"x": 40, "y": 60, "width": 120, "height": 90, "startAngle": 0, "endAngle": 270, "arcMode": "pie"});
+    let id = id_of(&mut s, "addon.shapes.rectangle", shape);
+    let path = path_of(&s, id);
+    let anchors = &path.subpaths[0].anchors;
+    let after = |i: usize| (i + 1) % anchors.len();
+    let side = (0..anchors.len()).find(|&i| anchors[i].p.y == anchors[after(i)].p.y).expect("a horizontal side");
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, side], [0, after(side)]]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 0.2})).unwrap();
+    assert_eq!((path_of(&s, id), s.doc().unwrap().history.undo.len()), (path.clone(), undo));
+    assert_eq!(configure(&mut s, id, &json!({"endAngle": 180})), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    // Also beside an object that does move.
+    let other = id_of(&mut s, "path.create", json!({"d": "M300,300 L350,320 L340,380"}));
+    s.execute("object.setPixelAligned", &json!({"ids": [other.0], "on": false})).unwrap();
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, side], [0, after(side)]]})).unwrap();
+    s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    let before = path_of(&s, other);
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 0.2})).unwrap();
+    assert_eq!(path_of(&s, id), path);
+    assert_ne!(path_of(&s, other), before);
+    assert_eq!(configure(&mut s, id, &json!({"endAngle": 180})), 1);
+}
+
+/// An anchor command that leaves every anchor and handle as it was is no edit: corner points made
+/// corner points keep the shape's settings.
+#[test]
+fn an_anchor_command_that_changes_nothing_keeps_the_settings() {
+    let mut s = new_session();
+    let id = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60, "randomized": 0.2}));
+    let path = path_of(&s, id);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    s.execute("path.convertAnchors", &json!({"to": "corner"})).unwrap();
+    assert_eq!(path_of(&s, id), path);
+    assert_eq!(configure(&mut s, id, &json!({"randomized": 0.1})), 1);
+}
+
+/// Global Edit gives the other shapes the outline of the edited one with its stored settings: a
+/// changed setting goes with the outline it drew, and an edited anchor ends the settings of all.
+#[test]
+fn global_edit_gives_the_settings_with_the_outline() {
+    let mut s = new_session();
+    let shape = |cx: i32| json!({"cx": cx, "cy": 100, "radius": 60, "sides": 3, "randomized": 0.2});
+    let a = id_of(&mut s, "addon.shapes.polygon", shape(100));
+    let b = id_of(&mut s, "addon.shapes.polygon", shape(300));
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.globalEdit", &json!({"size": true})).unwrap();
+    let before = path_of(&s, b);
+    assert_eq!(configure(&mut s, a, &json!({"randomized": 0.1})), 1);
+    assert_ne!(path_of(&s, b), before);
+    assert!(matches!(shape_of(&s, b), CustomShape::Polygon { randomized, .. } if (randomized - 0.1).abs() < 1e-9));
+
+    let p = path_of(&s, a).subpaths[0].anchors[1].p;
+    s.execute("path.moveAnchor", &json!({"id": a.0, "anchor": 1, "x": p.x + 12.0, "y": p.y - 5.0})).unwrap();
+    let edited = path_of(&s, b);
+    assert_same_outline(&edited, &path_of(&s, a).transformed(Affine::translate((200.0, 0.0))), "the other triangle");
+    assert_eq!(configure(&mut s, b, &json!({"randomized": 0.3})), 0);
+    assert_eq!(path_of(&s, b), edited);
+}
+
 /// `spokeRatio` is applied after `isStar`, so the two together always give a star with that ratio.
 #[test]
 fn a_ratio_given_with_is_star_false_leaves_a_star() {

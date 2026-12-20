@@ -4,6 +4,7 @@ use super::{
 };
 use crate::DocState;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 // ---------- helpers ----------
 
@@ -299,6 +300,7 @@ pub(in super::super) fn usize_opt(p: &Value, key: &str, cmd: &str) -> Result<Opt
 
 pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    CustomShape::anchors_edited(n);
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;

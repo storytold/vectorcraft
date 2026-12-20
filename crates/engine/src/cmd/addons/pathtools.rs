@@ -32,6 +32,7 @@ use craft_geom::{PathData, Point, SubPath};
 use craft_pathops::addons::{self as po, pathtools as pt};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind, Selection};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::draw2::{replace_with_pieces, usize_opt};
 use super::super::pathops::Beside;
@@ -249,7 +250,9 @@ fn paths_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 
 /// Put `np` in path `id`'s place; its live shape goes (its anchors are edited).
 fn set_path(d: &mut Document, id: NodeId, np: PathData) {
-    if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+    let Some(n) = d.node_mut(id) else { return };
+    CustomShape::anchors_edited(n);
+    if let NodeKind::Path { path, live, .. } = &mut n.kind {
         *path = np;
         *live = None;
     }
