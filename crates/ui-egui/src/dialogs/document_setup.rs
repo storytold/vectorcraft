@@ -450,7 +450,7 @@ fn fold_picked(fields: &mut DialogFields, setup: &DocSetup) {
             let map = json_map(fields);
             let shown = grid_colors(&map, setup).get(i).map(box_color).map(|s| [s.r, s.g, s.b]);
             if pending_grid_pair(&map).is_none() || shown != Some([r, g, b]) {
-                set_grid_entry(fields, setup, i, &Color::rgb(r, g, b));
+                set_grid_entry(fields, setup, i, &Color::from_display_rgb([r, g, b]));
             }
         }
     }
@@ -1427,6 +1427,56 @@ mod tests {
             assert_eq!(super::json_map(&fields(&app))["gridColors"], entries, "{grid}");
             assert!(press_ok(&mut app, &ctx));
             assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before, "{grid}");
+        }
+    }
+
+    #[test]
+    fn grid_picker_preserves_display_rgb_in_working_space() {
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                for (index, other) in [(0, "lab 55 60 40"), (1, "cmyk 0 50 100 0")] {
+                    let (mut app, ctx) = new_app();
+                    app.run("edit.assignProfile", json!({"rgb": profile})).unwrap();
+                    let mut pair = [other; 2];
+                    pair[index] = "#cccccc";
+                    app.run("document.setup", json!({"gridColors": pair})).unwrap();
+                    let before = app.session.active().unwrap().doc.setup.grid_colors;
+                    let steps = undo_steps(&app);
+                    assert_eq!(cms::active_settings().rgb, profile);
+                    if profile == cms::PROPHOTO_RGB {
+                        let misread = Color::rgb8(200, 60, 40).to_rgb();
+                        assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+                    }
+                    app.run("file.documentSetup", json!({})).unwrap();
+                    set(&app, &ctx, "tab", json!("Transparency"));
+                    settle(&app, &ctx);
+                    let unchanged = super::box_color(&before[1 - index]);
+                    app.dialogs().unwrap().with(|h| h.answer_color(id(), super::GRID_KEYS[1 - index], unchanged));
+                    settle(&app, &ctx);
+                    assert!(press_ok(&mut app, &ctx));
+                    assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before);
+                    assert_eq!(undo_steps(&app), steps);
+
+                    app.run("file.documentSetup", json!({})).unwrap();
+                    set(&app, &ctx, "tab", json!("Transparency"));
+                    settle(&app, &ctx);
+                    answer(&app, &ctx, index, "#c83c28");
+                    assert_eq!(undo_steps(&app), steps);
+                    assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before);
+                    assert!(press_ok(&mut app, &ctx));
+                    let after = app.session.active().unwrap().doc.setup.grid_colors;
+                    assert_eq!(after[1 - index], before[1 - index]);
+                    assert!(matches!(after[index], Color::Rgb { .. }));
+                    assert_eq!(undo_steps(&app), steps + 1);
+                    let shown = after[index].to_rgb();
+                    assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                    app.run("edit.undo", json!({})).unwrap();
+                    assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before);
+                    assert_eq!(undo_steps(&app), steps);
+                }
+            });
         }
     }
 
