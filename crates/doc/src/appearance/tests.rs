@@ -21,8 +21,8 @@ fn basic_appearance() {
 
 #[test]
 fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
+    use craft_geom::{Point, Rect};
     use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
-    use vectorcraft_geom::{Point, Rect};
     let placed = |x: f64| {
         let mut g = GradientPaint::new(Gradient::default());
         g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
@@ -216,6 +216,24 @@ fn strokes_without_pressure_round_trip_unchanged() {
     assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation, st.wheel), (None, None, None, None, None));
 }
 
+/// The subpath of a stroke's end arrowhead is saved only when it is named, and stays behind when
+/// the stroke moves to other art. An index past the path's subpaths means the last one.
+#[test]
+fn a_strokes_end_arrow_subpath_round_trips_and_stays_with_its_path() {
+    let plain = StrokeLayer::new(Paint::None, 2.0);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("end_arrow_subpath").is_none(), "{json}");
+    assert_eq!(serde_json::from_value::<StrokeLayer>(json).unwrap(), plain);
+    let named = StrokeLayer { end_arrow_subpath: Some(1), ..plain.clone() };
+    let back: StrokeLayer = serde_json::from_value(serde_json::to_value(&named).unwrap()).unwrap();
+    assert_eq!(back, named);
+    assert_eq!([0, 1, 2, 3].map(|n| named.end_arrow_index(n)), [0, 0, 1, 1]);
+    assert_eq!([0, 1, 3].map(|n| plain.end_arrow_index(n)), [0, 0, 2]);
+    let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
+    *ap.stroke_mut().unwrap() = named;
+    assert_eq!(ap.without_pressure().stroke().unwrap().end_arrow_subpath, None);
+}
+
 /// The Lens profile's widths at its middle, a quarter of the way along and past its end.
 #[test]
 fn profile_interp() {
@@ -371,7 +389,7 @@ fn arrowhead_names_are_stable_and_every_one_is_listed_once() {
 
 /// A custom head: a triangle from its tip back 3 units, 2 units right and 1 left of its line.
 fn custom_head() -> Arrowhead {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
     Arrowhead::Custom(std::sync::Arc::new(CustomArrowhead::new("Wedge".into(), path)))
 }
@@ -412,18 +430,18 @@ fn custom_arrowheads_carry_their_art_and_measure_it() {
 fn custom_arrowheads_out_of_bounds_draw_nothing() {
     let Arrowhead::Custom(c) = custom_head() else { panic!("custom") };
     let mut path = c.path.clone();
-    path.subpaths[0].anchors[1] = vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(1e9, 0.0));
+    path.subpaths[0].anchors[1] = craft_geom::Anchor::corner(craft_geom::Point::new(1e9, 0.0));
     // A file can hold what `new` drops: reading it drops it too.
     let json = serde_json::to_value(CustomArrowhead { name: "Wedge".into(), path, stop: None }).unwrap();
     let far: CustomArrowhead = serde_json::from_value(json).unwrap();
     assert_eq!((far.name.as_str(), far.path.subpaths.len()), ("Wedge", 0));
     assert_eq!((far.reach(), far.half_width(), far.stop()), (0.0, 0.0, 0.0));
-    let anchors = vec![vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(1.0, 0.0)); CustomArrowhead::MAX_ANCHORS + 1];
-    let many = CustomArrowhead::new("Many".into(), vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::new(anchors, true)));
+    let anchors = vec![craft_geom::Anchor::corner(craft_geom::Point::new(1.0, 0.0)); CustomArrowhead::MAX_ANCHORS + 1];
+    let many = CustomArrowhead::new("Many".into(), craft_geom::PathData::single(craft_geom::SubPath::new(anchors, true)));
     assert!(many.path.subpaths.is_empty(), "too many anchors");
     // Empty subpaths add no anchors, and still count.
     let mut hollow = c.path.clone();
-    hollow.subpaths.extend(std::iter::repeat_n(vectorcraft_geom::SubPath::new(vec![], false), CustomArrowhead::MAX_ANCHORS));
+    hollow.subpaths.extend(std::iter::repeat_n(craft_geom::SubPath::new(vec![], false), CustomArrowhead::MAX_ANCHORS));
     assert!(!CustomArrowhead::fits(&hollow), "too many subpaths");
     let json = serde_json::to_value(CustomArrowhead { name: "Hollow".into(), path: hollow, stop: None }).unwrap();
     let hollow: CustomArrowhead = serde_json::from_value(json).unwrap();
@@ -567,4 +585,21 @@ fn aligned_rows_never_cross() {
     assert_eq!(align(&[1, 2], &[2, 1], |a, b| a == b).iter().filter(|m| m.is_some()).count(), 1);
     assert_eq!(align(&[1, 2, 3], &[9, 1, 3], |a, b| a == b), vec![Some(1), None, Some(2)]);
     assert_eq!(align::<i32>(&[], &[1], |a, b| a == b), Vec::<Option<usize>>::new());
+}
+
+#[test]
+fn profile_start_normalizes_on_deserialize_and_omits_default_on_save() {
+    for (raw, want, omit) in [(None, 0.0, true), (Some(1.0), 0.0, true), (Some(1.25), 0.25, false), (Some(-0.25), 0.75, false)] {
+        let mut val = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        if let Some(v) = raw {
+            val["profile_start"] = serde_json::json!(v);
+        }
+        let st: StrokeLayer = serde_json::from_value(val).unwrap();
+        assert!((st.profile_start - want).abs() < 1e-12, "raw={raw:?}: got {}", st.profile_start);
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved.get("profile_start").is_none(), omit, "saved={saved}");
+        if !omit {
+            assert!((saved["profile_start"].as_f64().unwrap() - want).abs() < 1e-12);
+        }
+    }
 }

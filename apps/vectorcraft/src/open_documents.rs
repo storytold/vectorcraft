@@ -23,8 +23,20 @@ use objc2::sel;
 use objc2_app_kit::{NSApplication, NSApplicationWillFinishLaunchingNotification};
 use objc2_foundation::{NSArray, NSNotification, NSNotificationCenter, NSURL};
 
-/// Paths that arrived and haven't been opened yet.
-static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Finder requests queued for the UI or retained during graphics startup.
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    paths: Vec::new(),
+    #[cfg(feature = "wgpu")]
+    startup: Some(Vec::new()),
+});
+
+/// Finder requests queued for the UI or retained until graphics startup succeeds.
+struct Pending {
+    paths: Vec<String>,
+    #[cfg(feature = "wgpu")]
+    startup: Option<Vec<String>>,
+}
+
 /// The UI to wake when files arrive (unset until the window exists; the first frame opens them).
 static UI: OnceLock<egui::Context> = OnceLock::new();
 
@@ -52,7 +64,32 @@ pub fn set_ui(ctx: &egui::Context) {
 
 /// The paths that arrived since the last call.
 pub fn take() -> Vec<String> {
-    std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
+    let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let paths = std::mem::take(&mut pending.paths);
+    #[cfg(feature = "wgpu")]
+    if let Some(startup) = &mut pending.startup {
+        startup.extend(paths.iter().cloned());
+    }
+    paths
+}
+
+/// The paths taken during startup and those still queued, without duplicates, left available here.
+#[cfg(feature = "wgpu")]
+pub fn restart_paths() -> Vec<String> {
+    let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    super::gpu::open_handoff_paths(pending.startup.as_deref().unwrap_or_default(), &pending.paths)
+}
+
+/// Stop retaining paths taken by the UI once graphics startup succeeds.
+#[cfg(feature = "wgpu")]
+pub fn presented() {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner).startup = None;
+}
+
+/// Queue `paths` as if they had arrived from Finder.
+#[cfg(feature = "wgpu")]
+pub fn queue(paths: Vec<String>) {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner).paths.extend(paths);
 }
 
 /// `application:openURLs:` on the application delegate's class.
@@ -80,7 +117,7 @@ fn add_open_urls_method() {
 extern "C-unwind" fn open_urls(_delegate: &AnyObject, _cmd: Sel, _app: &AnyObject, urls: &NSArray<NSURL>) {
     // Only file URLs: macOS 27 turns an https URL's path into a file path too (#433).
     let paths = urls.iter().filter(|u| u.isFileURL()).filter_map(|u| u.to_file_path()).map(|p| p.to_string_lossy().into_owned());
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner).extend(paths);
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner).paths.extend(paths);
     if let Some(ctx) = UI.get() {
         ctx.request_repaint();
     }
@@ -94,6 +131,7 @@ mod tests {
     use super::*;
 
     /// Files queue until the UI takes them; URLs that aren't files are left out.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn opened_files_wait_for_the_ui() {
         let web = NSURL::URLWithString(&NSString::from_str("https://example.com/a.svg")).unwrap();

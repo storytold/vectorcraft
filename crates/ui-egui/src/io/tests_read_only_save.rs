@@ -310,6 +310,31 @@ fn readonly_changed_format_asks_for_its_options_before_writing() {
     assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.svg"]);
 }
 
+/// The retry's save panel in the document portal, with PDF picked and `Poster.svg` kept: the panel
+/// opens again for `Poster.pdf`, and its answer asks for the PDF options before writing.
+#[test]
+fn readonly_changed_format_in_the_document_portal_asks_for_its_options_before_writing() {
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    let (mut app, files) = app("svg", ErrorKind::PermissionDenied);
+    let before = state(&app);
+    let picker = scripted(&mut app);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "fileDialog");
+    let pdf = picker.requests()[0].filters.iter().position(|f| f.extensions.iter().any(|e| e == "pdf"));
+    assert!(pdf.is_some(), "the retry's save panel offers PDF");
+    picker.answer_saved(&format!("{portal}/Poster.svg"), pdf);
+    poll(&mut app);
+    assert!(fields_of(&app, "pdf-export").is_none(), "no options before the name is granted");
+    assert_eq!(picker.requests().len(), 2, "the save panel opens again");
+    assert_eq!(picker.requests()[1].file_name.as_deref(), Some("Poster.pdf"));
+    picker.answer_saved(&format!("{portal}/Poster.pdf"), None);
+    poll(&mut app);
+    assert!(fields_of(&app, "pdf-export").is_some(), "the picked format's Save dialog");
+    let job = app.save_pdf.as_ref().and_then(|open| open.job.as_ref());
+    assert_eq!(job.and_then(|job| job.path.clone()), Some(format!("{portal}/Poster.pdf")));
+    assert_eq!(state(&app), before);
+    assert_eq!(files.lock().unwrap().attempts, ["/locked/Poster.svg"]);
+}
+
 /// Typed saves keep the sidecar preflight both before the refused write and at the retry's
 /// destination. Confirming the ordinary Save still permits its one read-only fallback.
 #[test]

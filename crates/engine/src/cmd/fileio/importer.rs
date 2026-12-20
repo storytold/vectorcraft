@@ -4,7 +4,8 @@
 //! A file opens with an importer when `importer` names one (its format id, `plugin.<id>`), which
 //! must list the file's extension, or when no built-in format reads the file, by its content or by
 //! its extension, and an importer lists its extension (the one whose id sorts first, when several
-//! do). A built-in format that can't read a damaged file reports its own error: the file is not
+//! do). FreeHand yields to an eligible importer when only the extension matches.
+//! A built-in format that can't read a damaged file reports its own error: the file is not
 //! handed to an importer instead. File › Place uses an importer by the same rules, among the
 //! importers whose manifests set `place` ([`named_for_place`], [`for_place`]).
 //!
@@ -17,11 +18,12 @@
 //! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
 //! around the art of a new document, and File › Place leaves them out.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::Value;
 use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor, MAX_COORD, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
 
@@ -54,17 +56,33 @@ fn check_extension(cmd: &str, m: &Manifest, name: &str) -> Result<()> {
 
 /// The importer that opens the file `name` holding `bytes` with `document.open`'s params `p`: the
 /// one `importer` names, which must list the file's extension; else, when no built-in format reads
-/// the file, the first installed importer that lists its extension; else `None`.
+/// the file and it is no text, RTF or Word file by its extension, the first installed importer
+/// that lists its extension; else `None`.
 pub(super) fn pick(name: &str, bytes: &[u8], p: &Value) -> Result<Option<Arc<Plugin>>> {
     if let Some(id) = named(p, C)? {
         let plugin = import::named(id).map_err(|e| bad(C, e.to_string()))?;
         check_extension(C, plugin.manifest(), name)?;
         return Ok(Some(plugin));
     }
-    if detect(name, bytes).is_some() {
+    if built_in(detect(name, bytes), bytes) || super::TEXT_DOCUMENT_EXTS.contains(&extension(name).as_str()) {
         return Ok(None);
     }
     Ok(import::for_extension(&extension(name)).into_iter().next())
+}
+
+/// An extension alone is a weak FreeHand match. Decide before decoding so a damaged
+/// file with a signature never gets handed to a plug-in after a reader error.
+pub(crate) fn built_in(format: Option<&Format>, bytes: &[u8]) -> bool {
+    format.is_some_and(|f| super::reads(f) && (f.id != "freehand" || vectorcraft_freehand::is_freehand(bytes)))
+}
+
+/// Whether an installed importer can handle an extension-only FreeHand match.
+pub(super) fn handles_extension(name: &str, mode: Mode) -> bool {
+    let ext = extension(name);
+    match mode {
+        Mode::Import => !import::for_extension(&ext).is_empty(),
+        Mode::Place => !import::placing(&ext).is_empty(),
+    }
 }
 
 /// The importer `file.place`'s params `p` name (`importer`) for the file `name`, which must set
@@ -91,13 +109,13 @@ pub(crate) fn for_place(name: &str) -> Option<Arc<Plugin>> {
 }
 
 /// Whether an importer may read a file of extension `ext` for `mode` when none is named: no
-/// built-in format reads the extension (for Place, as text, RTF or Word either) and an importer
-/// that reads for `mode` lists it.
+/// built-in format reads the extension (nor as text, RTF or Word) and an importer that reads for
+/// `mode` lists it.
 fn importer_reads(ext: &str, mode: Mode) -> bool {
     super::readable_format(ext).is_none()
         && match mode {
-            Mode::Import => !import::for_extension(ext).is_empty(),
-            Mode::Place => !super::PLACE_EXTS.contains(&ext) && !import::placing(ext).is_empty(),
+            Mode::Import => !super::TEXT_DOCUMENT_EXTS.contains(&ext) && !import::for_extension(ext).is_empty(),
+            Mode::Place => !super::place_exts().contains(&ext) && !import::placing(ext).is_empty(),
         }
 }
 
@@ -134,17 +152,22 @@ fn check_data_for(p: &Value, mode: Mode, cmd: &str) -> Result<()> {
     };
     let name = str_param(p, "name").unwrap_or("Untitled");
     let explicit = named(p, cmd)?.is_some();
-    if (!explicit && !importer_reads(&extension(name), mode)) || vectorcraft_format::base64_decoded_len(b64) <= import::MAX_INPUT_BYTES as u64 {
-        return Ok(());
-    }
-    if !explicit {
+    // Check the importer ceiling before the larger FreeHand probe decodes any
+    // data. Only a built-in signature can override an automatic importer's limit.
+    if (explicit || importer_reads(&extension(name), mode)) && vectorcraft_format::base64_decoded_len(b64) > import::MAX_INPUT_BYTES as u64 {
+        if explicit {
+            return Err(too_large(name, mode));
+        }
         let start: Vec<u8> = b64.bytes().filter(|b| !b.is_ascii_whitespace()).take(SNIFF_BYTES / 3 * 4).collect();
         let head = std::str::from_utf8(&start).ok().and_then(vectorcraft_format::base64_decode);
-        if head.is_some_and(|head| detect(name, &head).is_some()) {
-            return Ok(());
+        if !head.is_some_and(|head| detect(name, &head).is_some_and(super::formats::reads)) {
+            return Err(too_large(name, mode));
         }
     }
-    Err(too_large(name, mode))
+    if !explicit {
+        super::access::check_document_data_for(name, b64, super::freehand_input_limit(), Some(mode))?;
+    }
+    Ok(())
 }
 
 /// The file at `path` for `document.open`'s params `p`. A file that only an importer reads (one
@@ -165,14 +188,14 @@ fn read_path_for(path: &str, p: &Value, mode: Mode, cmd: &str) -> Result<Vec<u8>
         return read_for_importer(path, mode);
     }
     if !importer_reads(&extension(path), mode) {
-        return super::read_file(path);
+        return super::access::read_file_with(path, true, Some(mode));
     }
     let head = super::read_file_head(path, SNIFF_BYTES)?;
     if head.len() < SNIFF_BYTES {
         return Ok(head);
     }
-    if detect(path, &head).is_some() {
-        return super::read_file(path);
+    if detect(path, &head).is_some_and(super::formats::reads) {
+        return super::read_document_file(path);
     }
     read_for_importer(path, mode)
 }
@@ -202,15 +225,46 @@ fn read_path_for(path: &str, _: &Value, _: Mode, _: &str) -> Result<Vec<u8>> {
 /// The file `file.place`'s params `p` name, as [`super::source`] reads it for command `cmd`, except
 /// that a file an importer would place (one `importer` names, or an extension no built-in format
 /// reads that an importer which places its files lists) is read, or decoded, only when it is at
-/// most [`import::MAX_INPUT_BYTES`] long.
-pub(crate) fn place_source<'a>(p: &'a Value, cmd: &str) -> Result<Source<'a>> {
+/// most [`import::MAX_INPUT_BYTES`] long. `given`: the bytes of the file `path` names, read already,
+/// which are borrowed instead of reading the path again (by the same size rule).
+pub(crate) fn place_source<'a, 'b>(p: &'a Value, cmd: &str, given: Option<&'b [u8]>) -> Result<PlaceSource<'a, 'b>> {
     match str_param(p, "path") {
-        Some(path) => Ok(Source { name: path, bytes: read_path_for(path, p, Mode::Place, cmd)?, path: Some(path) }),
+        Some(path) => {
+            let bytes: Cow<'b, [u8]> = match given {
+                Some(bytes) => {
+                    // The roots in force now still apply to the path, though it is not read again.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    super::may_read(path)?;
+                    let explicit = named(p, cmd)?.is_some();
+                    if bytes.len() > import::MAX_INPUT_BYTES {
+                        let format = detect(path, bytes.get(..SNIFF_BYTES).unwrap_or(bytes));
+                        let plugin_only = format.is_none() && importer_reads(&extension(path), Mode::Place);
+                        let extension_only = format.is_some_and(|f| f.id == "freehand")
+                            && handles_extension(path, Mode::Place)
+                            && !built_in(detect(path, bytes), bytes);
+                        if explicit || plugin_only || extension_only {
+                            return Err(too_large(path, Mode::Place));
+                        }
+                    }
+                    Cow::Borrowed(bytes)
+                }
+                None => Cow::Owned(read_path_for(path, p, Mode::Place, cmd)?),
+            };
+            Ok(PlaceSource { name: path, bytes, path: Some(path) })
+        }
         None => {
             check_data_for(p, Mode::Place, cmd)?;
-            super::source(p, cmd)
+            let Source { name, bytes, path } = super::source(p, cmd)?;
+            Ok(PlaceSource { name, bytes: Cow::Owned(bytes), path })
         }
     }
+}
+
+/// The file [`place_source`] gives: as [`Source`], its bytes borrowed when they were given.
+pub(crate) struct PlaceSource<'a, 'b> {
+    pub name: &'a str,
+    pub bytes: Cow<'b, [u8]>,
+    pub path: Option<&'a str>,
 }
 
 /// What [`read`] gives: the importer's format, the new document, its objects' ids, the artboards
@@ -269,7 +323,21 @@ pub(super) fn load(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value) -> Resu
         set_artboards(&mut doc, artboards);
     }
     doc.title = file_name(name);
-    Ok(Loaded { doc, format, warnings, restored: false, converted: false, preview_only: false, editing_data: false, native_pdf_compatible: None })
+    Ok(Loaded {
+        doc,
+        format,
+        warnings,
+        restored: false,
+        converted: false,
+        preview_only: false,
+        editing_data: false,
+        editor_copy: false,
+        text_as: vectorcraft_pdf::TextAs::default(),
+        native_pdf_compatible: None,
+        native_has_preview: false,
+        svg_physical_size: false,
+        native_editable_eps: false,
+    })
 }
 
 /// Puts `objects`, what an importer at plug-in API level 4 returned, into `doc`, a new document of

@@ -88,8 +88,11 @@ pub(super) fn transform(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
 /// Zig Zag and Roughen.
 pub(super) fn distort(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let roughen = cx.id == "distort.roughen";
-    // PLAN: production suffixes Detail with "/in"; `Param::unit` takes a `UnitKind` and none stands for it
-    let second = if roughen { count_range("detail", lbl!("Detail:"), 10.0) } else { count_range("ridges", lbl!("Ridges per segment:"), 4.0) };
+    let second = if roughen {
+        count_range("detail", lbl!("Detail:"), 10.0).unit(UnitKind::PerInch)
+    } else {
+        count_range("ridges", lbl!("Ridges per segment:"), 4.0)
+    };
     let points: Vec<(String, Label)> = choices(&cx.id, "points")
         .unwrap_or_default()
         .iter()
@@ -182,10 +185,12 @@ pub(super) fn scribble(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 /// Drop Shadow: the generic rows with step arrows, then the Color/Darkness choice and its two fields.
 pub(super) fn drop_shadow(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let shades = SHADES.iter().map(|(label, value)| ((*value).to_owned(), data_label(label))).collect();
-    let rows = generic(cx, fields)
-        .into_iter()
-        .filter(|p| !matches!(p.key.as_str(), "shade" | "color" | "darkness"))
-        .map(|p| if matches!(p.key.as_str(), "opacity" | "x" | "y" | "blur") { p.step_arrows(StepArrows::Leading) } else { p });
+    let rows = generic(cx, fields).into_iter().filter_map(|p| match p.key.as_str() {
+        "shade" | "color" | "darkness" => None,
+        "opacity" => Some(p.bounds(Some(0.0), Some(100.0)).unit(UnitKind::Percent).step_arrows(StepArrows::Leading)),
+        "x" | "y" | "blur" => Some(p.step_arrows(StepArrows::Leading)),
+        _ => Some(p),
+    });
     rows.chain([
         Param::new("shade", Label::Empty, ParamKind::radio(shades, None)),
         Param::new("color", lbl!("Color"), ParamKind::color(None)).enabled_when("shade", "color").under_option("color"),
@@ -241,7 +246,7 @@ pub(super) fn textured(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     })
     .companions([TEXTURE_IMAGE]);
     let own = ["texture", "texturePath", TEXTURE_IMAGE];
-    [picker, Param::new("texturePath", lbl!("Load Texture…"), ParamKind::text("")).browse(PathKind::open_file(&exts))]
+    [picker, Param::new("texturePath", lbl!("Texture File"), ParamKind::text("")).browse(PathKind::open_file(&exts))]
         .into_iter()
         .chain(generic(cx, fields).into_iter().filter(|p| !own.contains(&p.key.as_str())))
         .collect()
@@ -301,7 +306,7 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         let c = [fields.number("centerX").unwrap_or(0.5).clamp(0.0, 1.0), fields.number("centerY").unwrap_or(0.5).clamp(0.0, 1.0)];
         let zoom = fields.text("method").is_some_and(|m| m.eq_ignore_ascii_case("zoom"));
         let mut next = c;
-        let (mut running, mut committed) = (false, false);
+        let (mut running, mut committed) = ([false; 2], [false; 2]);
         let unit: RangeInclusive<f64> = 0.0..=1.0;
         let row = Row::new().show(ui, |ui, _| {
             let picker = PointPicker::new(Bind::given([Mixed::Same(c[0]), Mixed::Same(c[1])]), unit.clone(), unit.clone())
@@ -309,8 +314,8 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                 .id_salt("point")
                 .backdrop(move |cx: &ContentPainterCx, rect: Rect| blur_pattern(cx, rect, c, zoom))
                 .show(ui);
-            running |= runs(picker.events.last());
-            committed |= picker.events.committed().is_some();
+            running.fill(runs(picker.events.last()));
+            committed.fill(picker.events.committed().is_some());
             if let Some([Mixed::Same(x), Mixed::Same(y)]) = picker.events.landed().cloned() {
                 next = [x, y];
             }
@@ -322,8 +327,8 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
                         .commit_decimals(1)
                         .id_salt(axis)
                         .show(ui);
-                    running |= runs(shown.edit.events.last());
-                    committed |= shown.edit.events.committed().is_some();
+                    running[axis] |= runs(shown.edit.events.last());
+                    committed[axis] |= shown.edit.events.committed().is_some();
                     if let Some(v) = shown.edit.events.landed().cloned().flatten() {
                         next[axis] = v / 100.0;
                     }
@@ -332,11 +337,12 @@ pub(super) fn radial_blur(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
         });
         // Only a committed value is rounded. While a drag or typing runs, the rows hold the exact value it proposes (the
         // control takes a rounded value for a change made outside it and ends the gesture), and a cancel puts back the
-        // exact value from before.
-        let settle = |v: f64| if committed && !running { center_round(v.clamp(0.0, 1.0)) } else { v.clamp(0.0, 1.0) };
-        if next != c || committed {
-            fields.set("centerX", settle(next[0]));
-            fields.set("centerY", settle(next[1]));
+        // exact value from before. A number field commits only its own coordinate; the point picker commits both.
+        for (axis, key) in ["centerX", "centerY"].into_iter().enumerate() {
+            if next[axis] != c[axis] || committed[axis] {
+                let v = next[axis].clamp(0.0, 1.0);
+                fields.set(key, if committed[axis] && !running[axis] { center_round(v) } else { v });
+            }
         }
         row.output
     })
@@ -352,6 +358,7 @@ mod tests {
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use craft::ui::dialog::DialogId;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
     use egui::{Key, Modifiers, Ui};
     use serde_json::{Value, json};
     use vectorcraft_doc::NodeId;
@@ -499,6 +506,57 @@ mod tests {
         assert!(still_open(&panel, dialog));
         assert_eq!(center(&json_fields(&panel.app(), dialog)), original, "the cancel restores the stored center exactly");
         assert_eq!(center(&live(&panel, id, RADIAL_BLUR)), original);
+    }
+
+    #[test]
+    fn editing_one_radial_blur_center_axis_keeps_the_other_exact() {
+        let initial = [0.234567891, 0.123456789];
+        for (axis, label, action) in [
+            (0, "Horizontal", "unchanged"),
+            (0, "Horizontal", "cancel"),
+            (1, "Vertical", "cancel"),
+            (0, "Horizontal", "apply"),
+            (1, "Vertical", "apply"),
+        ] {
+            let mut app = crate::testing::windowed(crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let id = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+            app.run("effect.apply", json!({"effect": RADIAL_BLUR, "params": {"amount": 20, "centerX": initial[0], "centerY": initial[1]}})).unwrap();
+            let original = app.session.active().unwrap().doc.clone();
+            let undo = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(900.0, 800.0));
+            panel.app().run("effect.dialog", json!({"effect": RADIAL_BLUR, "index": 0})).unwrap();
+            panel.frame();
+            let dialog = panel.app().effect_dialogs.effect.as_ref().unwrap().id;
+            assert!(panel.app().dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().unwrap().is_previewing()));
+            assert_eq!(center(&json_fields(&panel.app(), dialog)), (json!(initial[0]), json!(initial[1])));
+            let mut expected = initial;
+            if action != "unchanged" {
+                panel.click_role(label, Role::SPIN_BUTTON);
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text("37.8");
+                panel.key(Key::Tab, Modifiers::NONE);
+                expected[axis] = 0.378;
+                let expected_center = (json!(expected[0]), json!(expected[1]));
+                let draft = json_fields(&panel.app(), dialog);
+                assert_eq!(draft[["centerX", "centerY"][axis]], json!(expected[axis]), "{label}: the typed percentage reaches the edited axis");
+                assert_eq!(center(&draft), expected_center, "{label}: only the edited axis changes");
+                assert_eq!(center(&live(&panel, id, RADIAL_BLUR)), expected_center, "{label}: the live preview keeps the other axis exact");
+            }
+            panel.click(if action == "cancel" { "Cancel" } else { "OK" });
+            panel.frame();
+            panel.frame();
+            assert!(!still_open(&panel, dialog));
+            if action == "apply" {
+                assert_eq!(center(&live(&panel, id, RADIAL_BLUR)), (json!(expected[0]), json!(expected[1])));
+                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+                panel.app().run("edit.undo", json!({})).unwrap();
+            } else {
+                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+            }
+            assert_eq!(panel.app().session.active().unwrap().doc, original);
+        }
     }
 
     #[test]

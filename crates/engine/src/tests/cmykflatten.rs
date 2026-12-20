@@ -1,9 +1,9 @@
 //! Flatten Transparency in CMYK documents composites inks, as the canvas shows them (M3.90).
 
+use craft_geom::{Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect, Shape};
 use vectorcraft_render::Renderer;
 
 use crate::*;

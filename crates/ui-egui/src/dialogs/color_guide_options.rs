@@ -54,7 +54,7 @@ pub fn open(app: &mut VectorcraftApp) {
         })
         .response
     });
-    let dialog = hosted(&ctx, KIND, tl!("Color Guide Options"), fields, vec![steps, variations], false);
+    let dialog = hosted(&ctx, KIND, tl!("Color Guide Options"), fields, vec![steps, variations], false, None);
     let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         app.ui.color_guide = options(app.ui.color_guide, &answer.fields);
         Ok(())

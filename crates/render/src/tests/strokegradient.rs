@@ -1,9 +1,9 @@
 //! Gradients along and across strokes: positions along the path and across the stroke, no seams
 //! between the slices, translucent stops painted once.
 
+use craft_geom::PathData;
 use vectorcraft_color::{Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, StrokeGradientMode, StrokeLayer};
-use vectorcraft_geom::PathData;
 
 use crate::*;
 
@@ -71,6 +71,26 @@ fn across_runs_from_the_left_edge_to_the_right() {
     // Within (the default) the gradient lies on the page: left to right here.
     let within = render(&line((20.0, 100.0), (180.0, 100.0)), Gradient::default(), StrokeGradientMode::Within, true);
     assert!(grey(&within, 40.0, 91.0) > grey(&within, 160.0, 91.0) + 0.5);
+}
+
+/// At the corner a closed path starts at, an across gradient keeps its colors from the sides to the
+/// miter's diagonal, and an along gradient starts on one side of the diagonal and ends on the other.
+#[test]
+fn a_gradient_meets_itself_on_the_diagonal_of_a_corner() {
+    let mut square = line((60.0, 60.0), (140.0, 60.0));
+    square.line_to((140.0, 140.0));
+    square.line_to((60.0, 140.0));
+    square.close_path();
+    // Outside the corner at (60, 60), the left edge, which is white.
+    let across = render(&square, Gradient::default(), StrokeGradientMode::Across, true);
+    let beside = grey(&across, 80.0, 52.0);
+    for (x, y) in [(58.0, 52.0), (54.0, 52.0), (52.0, 54.0), (52.0, 58.0)] {
+        assert!((grey(&across, x, y) - beside).abs() < 0.02, "({x}, {y}): {} vs {beside} beside the corner", grey(&across, x, y));
+    }
+    let along = render(&square, Gradient::default(), StrokeGradientMode::Along, true);
+    for (x, y, want) in [(58.0, 52.0, 1.0), (55.0, 52.0, 1.0), (52.0, 55.0, 0.0), (52.0, 58.0, 0.0)] {
+        assert!((grey(&along, x, y) - want).abs() < 0.02, "({x}, {y}): {} vs {want}", grey(&along, x, y));
+    }
 }
 
 #[test]

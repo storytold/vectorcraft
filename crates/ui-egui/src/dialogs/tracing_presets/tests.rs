@@ -72,16 +72,6 @@ fn frame_texts(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
 
 /// The texts the dialogs paint with where each is drawn and its font, once they have faded in.
 fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::Rect, Option<egui::FontId>)> {
-    fn walk(s: &egui::Shape, out: &mut Vec<(String, egui::Rect, Option<egui::FontId>)>) {
-        match s {
-            egui::Shape::Text(t) => {
-                let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
-                out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), font));
-            }
-            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
-            _ => {}
-        }
-    }
     let dialogs = app.dialogs().expect("a window");
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1200.0));
     let mut texts = vec![];
@@ -89,8 +79,13 @@ fn frame_runs(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(String, egui::R
         let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
         let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
         out.textures_delta.clear();
-        texts.clear();
-        out.shapes.iter().for_each(|c| walk(&c.shape, &mut texts));
+        texts = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| {
+                let font = t.galley.job.sections.first().map(|section| section.format.font_id.clone());
+                (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2()), font)
+            })
+            .collect();
     }
     texts
 }
@@ -296,6 +291,33 @@ fn import_asks_before_replacing_saved_presets() {
     pass(&mut app, &ctx);
     assert!(asking(&app));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Replace imports only the presets the question listed: a preset the first import added, then
+/// changed or deleted while the question was open, stays as it is.
+#[test]
+fn replace_touches_only_the_presets_the_question_lists() {
+    let (mut app, ctx) = windowed(Default::default());
+    app.run("imageTrace.presets.save", json!({"name": "Poster", "params": {"noise": 40}})).unwrap();
+    app.run("ui.tracingPresetsDialog", json!({})).unwrap();
+    pass(&mut app, &ctx);
+    let contents = br#"{"format": "vctracepresets", "version": 1, "presets": [{"name": "Poster", "params": {"noise": 7}}, {"name": "Ink", "params": {"noise": 8}}, {"name": "Fresh", "params": {}}]}"#;
+    open_file(&mut app, contents).unwrap();
+    pass(&mut app, &ctx);
+    assert_eq!(saved_names(&app), ["Poster", "Ink", "Fresh"]);
+    // While the question is open, Ink changes and Fresh is deleted.
+    app.run("imageTrace.presets.save", json!({"name": "Ink", "params": {"noise": 50}})).unwrap();
+    app.run("imageTrace.presets.delete", json!({"name": "Fresh"})).unwrap();
+    let replace = dialog_id(REPLACE_KIND);
+    app.dialogs().unwrap().with(|h| {
+        h.set_json_field(&ctx, replace, "choice", json!("proceed")).unwrap();
+        assert!(h.confirm_by_id(&ctx, replace));
+    });
+    pass(&mut app, &ctx);
+    assert_eq!(app.session.trace_preset("Poster").unwrap().params.noise, 7, "the listed preset is replaced");
+    assert_eq!(app.session.trace_preset("Ink").unwrap().params.noise, 50, "Ink keeps the change made while the question was open");
+    assert_eq!(saved_names(&app), ["Poster", "Ink"], "Fresh stays deleted");
+    assert_eq!(selected(&app).as_deref(), Some("Poster"));
 }
 
 #[test]

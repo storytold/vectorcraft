@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Knockout, Node, OpacityMask};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_pdf::{PdfOptions, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
@@ -159,6 +159,7 @@ mod quartz {
     }
 
     /// Quartz places RGB and CMYK radial centres, edges and masks with their translated art.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn quartz_keeps_off_centre_radials_in_transparency_and_layer_forms() {
         for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
@@ -179,6 +180,7 @@ mod quartz {
     }
 
     /// Quartz retains the linear ramp's direction inside forms on a translated artboard.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn quartz_keeps_linear_gradient_directions_in_forms() {
         for form in FORMS.into_iter().filter(|f| !matches!(f, Form::Mask | Form::Knockout)) {
@@ -190,6 +192,7 @@ mod quartz {
     }
 
     /// A gradient's stop-opacity mask remains aligned with its colour through nested forms.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn quartz_keeps_gradient_stop_opacity_aligned_inside_nested_forms() {
         let (mut d, opts) = fixture(Form::Nested, GradientKind::Radial, ColorMode::Rgb, Point::ORIGIN);

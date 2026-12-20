@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Rect, Shape, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, Shape, shapes};
 
 use crate::{bake_document, clip_outline};
 
@@ -122,7 +122,7 @@ fn a_compound_paths_member_keeps_its_effect() {
         let outer = Node::path(NodeId(3), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default());
         let mut hole = Node::path(NodeId(4), shapes::rectangle(Rect::new(75.0, 75.0, 125.0, 125.0)), Appearance::default());
         hole.appearance.effects = effects;
-        Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: vectorcraft_geom::FillRule::EvenOdd })
+        Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: craft_geom::FillRule::EvenOdd })
     };
     let moved = ring(vec![fx("distort.transform", json!({"moveH": 20}))]);
     let mut d = Document::new(400.0, 400.0);
@@ -187,8 +187,7 @@ fn a_clip_group_with_a_fill_or_stroke_of_its_own_clips_as_the_canvas_does() {
         let outer = Node::path(NodeId(3), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default());
         let mut hole = Node::path(NodeId(4), shapes::rectangle(Rect::new(75.0, 75.0, 125.0, 125.0)), Appearance::default());
         hole.appearance.effects = hole_fx;
-        let mut c =
-            Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: vectorcraft_geom::FillRule::EvenOdd });
+        let mut c = Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: craft_geom::FillRule::EvenOdd });
         c.appearance.effects = own;
         c
     };
@@ -232,7 +231,7 @@ fn nested_effects_apply_before_the_clip_groups() {
     let b = evaluated(Node::group(NodeId(2), vec![Arc::new(moved())]));
     assert!(close(b, want), "group: {b:?}");
     // A compound path of the member, with a Transform of its own moving it 10 pt down.
-    let mut compound = Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(moved())], rule: vectorcraft_geom::FillRule::NonZero });
+    let mut compound = Node::new(NodeId(2), NodeKind::Compound { children: vec![Arc::new(moved())], rule: craft_geom::FillRule::NonZero });
     compound.appearance.effects.push(fx("distort.transform", json!({"moveV": 10})));
     let b = evaluated(compound);
     assert!(close(b, Rect::new(100.0, 50.0, 220.0, 170.0)), "compound: {b:?}");
@@ -246,7 +245,7 @@ fn clipping_type_keeps_its_effect_where_other_type_stays_type() {
     use vectorcraft_doc::text::{CharStyle, TextObject};
     let text = |id: u64, effects: Vec<Effect>| {
         let style = CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-        let mut t = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", style))));
+        let mut t = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style))));
         t.appearance.effects = effects;
         t
     };
@@ -343,7 +342,7 @@ fn a_fills_geometry_effect_shapes_the_clip_as_an_export_does() {
     member.appearance = children[0].appearance.clone();
     let other = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
     let compound =
-        Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(member), Arc::new(other)], rule: vectorcraft_geom::FillRule::NonZero });
+        Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(member), Arc::new(other)], rule: craft_geom::FillRule::NonZero });
     assert_eq!(bounds(&compound), Rect::new(0.0, 0.0, 150.0, 150.0));
 }
 
@@ -447,7 +446,7 @@ fn a_painted_clipping_paths_fill_and_stroke_effects_apply_before_the_effects_aro
     let NodeKind::Group { children, .. } = &canvas.kind else { panic!("not the pieces: {canvas:?}") };
     let mut split = canvas.as_ref().clone();
     let mut compound = children[0].as_ref().clone();
-    compound.kind = NodeKind::Compound { children: vec![children[0].clone(), children[0].clone()], rule: vectorcraft_geom::FillRule::NonZero };
+    compound.kind = NodeKind::Compound { children: vec![children[0].clone(), children[0].clone()], rule: craft_geom::FillRule::NonZero };
     let copies = Node::group(NodeId(9), vec![children[1].clone(), children[1].clone()]);
     if let Some(ch) = split.children_mut() {
         ch[0] = Arc::new(compound);
@@ -464,7 +463,7 @@ fn a_painted_clipping_paths_stroke_keeps_the_width_its_transform_scales_it_to() 
     // A compound clipping path with a 2 pt stroke whose Transform scales strokes to 200 % without
     // transforming the object: the export paints the stroke at 4 pt.
     let square = Node::path(NodeId(4), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default());
-    let mut clip = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(square)], rule: vectorcraft_geom::FillRule::NonZero });
+    let mut clip = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(square)], rule: craft_geom::FillRule::NonZero });
     clip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 2.0).into();
     let scale = json!({"scaleH": 200, "scaleV": 200, "objects": false, "strokes": true});
     for item in &mut clip.appearance.items {
@@ -570,7 +569,7 @@ fn painted_type(id: u64, fill: bool, stroke: bool) -> Node {
         stroke_width: 2.0,
         ..Default::default()
     };
-    Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", style))))
+    Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style))))
 }
 
 /// Does `n` or an object in it have a blue fill (`fill`) or a green stroke?
@@ -608,6 +607,37 @@ fn painted_clip(n: &Node) -> Option<Painted> {
 
 fn near_rect(a: Rect, b: Rect) -> bool {
     (a.x0 - b.x0).abs() < 0.5 && (a.y0 - b.y0).abs() < 0.5 && (a.x1 - b.x1).abs() < 0.5 && (a.y1 - b.y1).abs() < 0.5
+}
+
+#[test]
+fn perspective_type_clips_where_its_glyphs_paint() {
+    for effects in [vec![], vec![fx("distort.transform", json!({"moveH": 30}))]] {
+        let mut text = painted_type(3, true, false);
+        text.appearance.effects = effects;
+        let flat = bounds(&text);
+        assert!(flat.width() > 0.0 && flat.height() > 0.0, "the test text has glyph contours");
+        let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+        attachment.projection = Some([1.0, 0.2, 40.0, 0.1, 1.0, 12.0, 0.002, 0.001, 1.0]);
+        text.extras_mut().perspective = Some(Box::new(attachment));
+        let painted = crate::reshape::reshape(None, &text, None).unwrap().geometric_bounds().unwrap();
+        assert!(!near_rect(painted, flat), "the projection must visibly move the glyphs");
+        let live = bounds(&text);
+        assert!(near_rect(live, painted), "clipped area {live:?}, painted glyphs {painted:?}");
+        let outlined = crate::reshape::clipping_text_outline(&text).unwrap();
+        assert!(near_rect(bounds(&outlined), painted), "the outlined clipping path must keep the visible projection");
+        let nested = Node::group(NodeId(4), vec![Arc::new(text.clone())]);
+        assert!(near_rect(bounds(&nested), painted), "nested clipping text must project once");
+
+        let mut editing = text.clone();
+        editing.extras_mut().perspective.as_mut().unwrap().editing = true;
+        assert!(near_rect(bounds(&editing), flat), "editing text displays and clips by the flat glyphs");
+
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(2, text)).unwrap();
+        let exported = bounds(&baked_clip(&doc));
+        assert!(near_rect(exported, painted), "exported clip {exported:?}, painted glyphs {painted:?}");
+    }
 }
 
 #[test]

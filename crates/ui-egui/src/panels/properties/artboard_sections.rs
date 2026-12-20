@@ -47,7 +47,7 @@ pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
                 Row::new().show(ui, |ui, _| {
                     // The field shows the name as it is (names are never translated). A blank name is refused:
                     // the field shows the old one again.
-                    let out = TextField::new(tl!("Name"), Bind::given(ab.name.clone())).show(ui);
+                    let out = TextField::new(tl!("Name"), Bind::given(ab.name.clone())).edit_target(artboards::name_target(app, i, ab.id)).show(ui);
                     if let Some(text) = out.events.committed() {
                         let name = text.trim();
                         if !name.is_empty() && name != ab.name {

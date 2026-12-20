@@ -53,12 +53,24 @@ fn browser_picks_load_and_replace_action_sets_without_a_file_reader() {
     }
 }
 
+/// Each built-in action plays on a selection it applies to (text for Outline Text, two
+/// overlapping rectangles otherwise) and edits the drawing, so its commands and their
+/// parameters are ones the engine accepts.
 #[test]
-fn defaults_are_valid_commands() {
-    for a in default_sets().actions {
-        for step in a.steps {
-            assert!(vectorcraft_engine::find_command(&step.command).is_some(), "{}", step.command);
-        }
+fn built_in_actions_play_and_edit_the_drawing() {
+    for (idx, a) in default_sets().actions.iter().enumerate() {
+        let mut app = new_app();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let ids: Vec<Value> = if a.steps.iter().any(|s| s.command.starts_with("type.")) {
+            vec![app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab"})).unwrap()["id"].clone()]
+        } else {
+            [10, 30].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap()["id"].clone()).collect()
+        };
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        app.ui.actions = default_list();
+        let before = undo_steps(&app);
+        play(&mut app, 0, idx).unwrap_or_else(|e| panic!("{}: {e}", a.name));
+        assert!(undo_steps(&app) > before, "{} edits the drawing", a.name);
     }
 }
 
@@ -82,6 +94,32 @@ fn the_built_in_reflect_follows_the_turned_box() {
     push_set(&mut app, "Old", vec![action("Reflect", &[("object.reflect", json!({"axis": "vertical"}))])]);
     play(&mut app, 0, 0).unwrap();
     assert!((angle(&app) + 30.0).abs() < 1e-6, "{}", angle(&app));
+}
+
+/// A set file saved by an older version, whose step gives an optional switch as null, still plays:
+/// the null reads as the key left out. Run live, the same params are refused.
+#[test]
+fn a_saved_step_with_a_null_still_plays() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let id =
+        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let params = json!({"dx": 5, "dy": 0, "copy": null});
+    let x = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+    let before = x(&app);
+    assert!(app.run("object.move", params.clone()).is_err(), "a live null is refused");
+    assert_eq!(x(&app), before, "the refused move changes nothing");
+    let file = json!({
+        "format": "vcactions", "version": 1, "name": "Old",
+        "actions": [{"name": "Move", "steps": [{"command": "object.move", "params": params}]}]
+    })
+    .to_string();
+    let (_, actions) = files::read_set(&file, "Old").unwrap();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Old", actions);
+    play(&mut app, 0, 0).unwrap();
+    assert!((x(&app) - before - 5.0).abs() < 1e-9, "the saved step moved the object");
 }
 
 #[test]
@@ -254,7 +292,7 @@ fn replace_actions_refuses_bad_params_bad_files_and_a_running_action() {
 
     let text = set_file(&app, 1);
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    app.run(START_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({"set": 1, "action": 0})).unwrap();
     assert_eq!(app.run(REPLACE_SET, json!({ "data": text })).unwrap_err(), "an action is already recording");
     assert_eq!(saved_sets(&app), before, "a recording keeps its set");
     app.run(STOP_RECORDING, json!({})).unwrap();
@@ -291,8 +329,40 @@ fn save_actions_and_load_actions_round_trip_a_set() {
     // Action names are unique in the list, so the loaded actions take free names; the steps are the same.
     let steps = |set: usize| set_actions(&app, set).into_iter().map(|a| a.steps).collect::<Vec<_>>();
     assert_eq!(steps(3), steps(1), "the same actions and steps");
+    assert_eq!(action_names(&app, 3), ["Nudge 2", "Nudge Again 2"]);
     let r = app.run(LOAD_SET, json!({"data": text})).unwrap();
     assert_eq!(r, json!({"set": 4, "name": "Mine 3", "actions": 2}));
+    assert_eq!(action_names(&app, 4), ["Nudge 3", "Nudge Again 3"]);
+}
+
+/// A recording into an action of a set loaded twice goes into that action, and the action it was
+/// loaded beside keeps its steps.
+#[test]
+fn a_recording_goes_into_the_action_of_the_set_loaded_twice() {
+    let mut app = app_with_sets();
+    let text = set_file(&app, 1);
+    app.run(LOAD_SET, json!({"data": text})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run(START_RECORDING, json!({"set": 3, "action": 0})).unwrap();
+    app.run("object.move", json!({"dx": 8, "dy": 0})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert_eq!(step_names(&app, 3, 0), ["object.move 1", "object.move 8"], "the recorded step is in the loaded action");
+    assert_eq!(step_names(&app, 1, 0), ["object.move 1"], "the action of the first set stays");
+}
+
+/// Load Actions… and Replace Actions… number the action names a file repeats, and every name that
+/// is free in the file and the list stays.
+#[test]
+fn load_and_replace_number_the_action_names_a_file_repeats() {
+    let mut app = app_with_sets();
+    let actions = ["A", "A", "A 2", "Nudge", "A"].map(|name| json!({"name": name, "steps": []}));
+    let data = json!({"format": "vcactions", "version": 1, "name": "Again", "actions": actions}).to_string();
+    app.run(LOAD_SET, json!({"data": data})).unwrap();
+    assert_eq!(action_names(&app, 3), ["A", "A 3", "A 2", "Nudge 2", "A 4"]);
+    app.run(REPLACE_SET, json!({"data": data})).unwrap();
+    assert_eq!(action_names(&app, 0), ["A", "A 3", "A 2", "Nudge", "A 4"], "the replaced sets hold no name");
+    assert_eq!(app.run(REPLACE_SET, json!({"data": data})).unwrap()["changed"], false, "the same file again changes nothing");
 }
 
 /// `ui.actionSet.save` saves the set at `set`, else the current one, and `ui.actionSet.load` of

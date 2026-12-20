@@ -2,14 +2,28 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::Affine;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 use vectorcraft_format::{SaveOptions, base64_decode, base64_encode, load, load_file, pdf_content, preview, save, save_with, sniff};
-use vectorcraft_geom::Affine;
 use vectorcraft_testkit::fixtures;
 use vectorcraft_testkit::invariants::{check_document, check_native_roundtrip, check_native_roundtrip_exact, doc_json, json_approx_eq};
 use vectorcraft_testkit::strategies::arb_ops;
+
+/// `v` (a document's JSON) with every live star's `live` taken off its path.
+fn without_live_stars(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star") {
+                o.remove("live");
+            }
+            o.values_mut().for_each(without_live_stars);
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_live_stars),
+        _ => {}
+    }
+}
 
 fn rich_doc() -> Document {
     (*fixtures::rich_session().doc().unwrap().doc).clone()
@@ -88,7 +102,7 @@ proptest! {
     #[test]
     fn area_type_rows_and_columns_read_as_1_to_100(rows in prop_oneof![0u64..=200, any::<u64>()], columns in prop_oneof![0u64..=200, any::<u64>()]) {
         use vectorcraft_doc::{AreaOptions, TextKind, TextObject};
-        use vectorcraft_geom::{Point, Rect, shapes};
+        use craft_geom::{Point, Rect, shapes};
         let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         let mut t = TextObject::point(Point::ZERO, "Rows and columns", Default::default());
         t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 120.0)) };
@@ -117,9 +131,13 @@ proptest! {
         }
         let d = s.doc().unwrap().doc.clone();
         let want = doc_json(&load(&save(&d, false)).unwrap());
+        // Older versions get live stars as plain paths.
+        let mut older = want.clone();
+        without_live_stars(&mut older);
         for o in [SaveOptions { compress: true, ..SaveOptions::default() }, SaveOptions { version: 2, ..SaveOptions::default() }, SaveOptions { version: 1, pretty: true, ..SaveOptions::default() }] {
             let back = load(&save_with(&d, &o).unwrap()).unwrap();
-            prop_assert!(json_approx_eq(&doc_json(&back), &want, 1e-12), "{:?} differs", o);
+            let want = if o.version < vectorcraft_format::LIVE_STAR_SINCE { &older } else { &want };
+            prop_assert!(json_approx_eq(&doc_json(&back), want, 1e-12), "{:?} differs", o);
         }
     }
 
@@ -287,8 +305,8 @@ fn saved_selections_from_a_file_are_tidied() {
 /// and a zoom the canvas can show.
 #[test]
 fn saved_views_round_trip_and_from_a_file_are_tidied() {
+    use craft_geom::Point;
     use vectorcraft_doc::SavedView;
-    use vectorcraft_geom::Point;
     let mut d = rich_doc();
     let mut v: Value = serde_json::from_slice(&save(&d, false)).unwrap();
     assert!(v["document"].get("views").is_none(), "nothing written when there are none");

@@ -21,16 +21,17 @@ use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::Text;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::style::TypeRole;
 use craft::ui::text::NumberField;
+use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::newdoc::{ArtboardLayout, rearrange_grid};
-use vectorcraft_geom::{BezPath, Point};
 use vectorcraft_tools::Overlay;
 
 use super::layer_options::check;
@@ -110,7 +111,7 @@ impl RearrangeValues {
 }
 
 /// The length unit a document unit shows as.
-fn length_kind(unit: Unit) -> UnitKind {
+pub(super) fn length_kind(unit: Unit) -> UnitKind {
     match unit {
         Unit::Picas => UnitKind::Picas,
         Unit::Inches => UnitKind::Inches,
@@ -228,20 +229,23 @@ fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, artboards: usize, selected: 
     Field::new(count).id_salt("columns").enabled(v.is_grid()).show(ui, |ui, _| {
         let most = artboards.max(1) as f64;
         let field = NumberField::new(count, Bind::given(Some(v.columns))).range(1.0..=most).step(1.0).show(ui);
-        if let Some(Some(columns)) = field.edit.value().copied() {
+        if let Some(Some(columns)) = field.edit.events.landed().copied() {
             v.columns = columns.round().clamp(1.0, most);
         }
     });
     Field::new(tl!("Spacing:")).id_salt("spacing").show(ui, |ui, _| {
         let field = NumberField::length(tl!("Spacing:"), Bind::given(Some(v.spacing)), lengths).show(ui);
-        if let Some(Some(spacing)) = field.edit.value().copied() {
+        if let Some(Some(spacing)) = field.edit.events.landed().copied() {
             v.spacing = spacing;
         }
     });
     Field::new(tl!("Options:")).id_salt("options").show(ui, |ui, _| {
-        if let Some(on) = check(ui, tl!("Move Artwork with Artboard"), v.move_artwork, true) {
-            v.move_artwork = on;
-        }
+        // A check box directly in a field takes the field's name: in a row it keeps its own.
+        Row::new().show(ui, |ui, _| {
+            if let Some(on) = check(ui, tl!("Move Artwork with Artboard"), v.move_artwork, true) {
+                v.move_artwork = on;
+            }
+        });
     });
     let label = if selected { tl!("Selected Artboards: {n}") } else { tl!("Artboards: {n}") };
     Text::new(crate::i18n::fmt(label, &[("n", &artboards.to_string())])).role(TypeRole::Caption).show(ui);
@@ -263,7 +267,8 @@ impl StackDialog for RearrangeArtboardsDialog {
         let selected = self.selected.is_some();
         let title = if selected { tl!("Rearrange") } else { tl!("Rearrange All Artboards") };
         let shown = FormDialog::new(title, Bind::bound(&mut self.values)).opened(Bind::bound(&mut self.open)).show(ui, |ui, _, v| {
-            body(ui, v, artboards, selected, lengths);
+            // The labels share one column, so the controls start at one x.
+            FieldGroup::new(title).show(ui, |ui, _| body(ui, v, artboards, selected, lengths));
             true
         });
         match (shown.accepted, shown.closed) {
@@ -732,5 +737,50 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, [Point::new(500.0, 300.0), Point::new(610.0, 300.0)]);
+    }
+
+    /// The labels share one column, so every control starts at one x whatever the length of its own label.
+    #[test]
+    fn the_controls_start_at_one_left_edge() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open_from_menu(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let columns = panel.rect_role("Columns:", Role::SPIN_BUTTON);
+        for (name, role) in [("Spacing:", Role::SPIN_BUTTON), ("Move Artwork with Artboard", Role::CHECK_BOX)] {
+            let rect = panel.rect_role(name, role);
+            assert!((rect.left() - columns.left()).abs() <= 0.5, "{name} starts at {rect:?}, Columns: at {columns:?}");
+        }
+    }
+
+    /// Leaving Columns or Spacing on text that is not a number cancels the typing, and the field goes back to the value
+    /// it had before it.
+    #[test]
+    fn a_canceled_columns_or_spacing_edit_restores_the_value_before_it() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        for (name, key) in [("Columns:", "columns"), ("Spacing:", "spacing")] {
+            let mut panel = Panel::new(app(4), crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            open_from_menu(&mut panel.app());
+            set(&panel.app(), &[("layout", json!("gridByRow"))]).unwrap();
+            panel.frame();
+            let before = fields(&panel.app());
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("3");
+            assert_ne!(fields(&panel.app())[key], before[key], "typing into {name} proposes a value");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().any_dialog_open(), "leaving {name} keeps the dialog open");
+            assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores its value");
+        }
     }
 }

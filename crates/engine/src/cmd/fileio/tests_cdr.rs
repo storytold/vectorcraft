@@ -30,7 +30,7 @@ fn every_version_opens_as_editable_art() {
         let r = open_bytes(&mut s, "drawing.cdr", &synth::sample_file(version, version >= 700), None).unwrap();
         assert_eq!(r["format"], "cdr", "{version}");
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(w.iter().any(|w| w.contains("text, bitmaps")), "{version}: {w:?}");
+        assert!(w.iter().any(|w| w.contains("CDR blends, contours")), "{version}: {w:?}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.artboards.len(), 1);
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
@@ -88,7 +88,9 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.iter().any(|w| w.contains("text, bitmaps")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            assert!(w.iter().any(|w| w.contains("CDR blends, contours")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            // The reader opens PowerClip frames from version 4 on.
+            assert_eq!(w.iter().any(|w| w.contains("PowerClip")), version >= 400, "{version}: {w:?}");
         }
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0), "{version}");
@@ -125,7 +127,7 @@ fn versions_1_and_2_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.len() == 1 && w[0].contains("text, bitmaps"), "{w:?}");
+            assert!(w.len() == 1 && w[0].contains("CDR blends, contours"), "{w:?}");
         }
         assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
         let doc = &s.doc().unwrap().doc;
@@ -535,6 +537,235 @@ fn containers_open_as_clipping_groups() {
     assert!(children[1..].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
 }
 
+/// A container whose clipped group holds only objects the reader leaves out (text here), or
+/// whose group holds a container of that same group, opens as a plain shape, and the warnings
+/// say that such frames opened empty.
+#[test]
+fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
+    let v = V(1100);
+    let rect = |w: f64, extra: Vec<(u32, Vec<u8>)>| {
+        let mut args = vec![(30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, None)
+    };
+    let open = |clipped: Vec<synth::Node>| {
+        let doc = list(b"doc ", vec![synth::clpt(vec![(5, clipped)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect(40.0, vec![synth::container(5)])])]);
+        super::cdr::import(&synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page])).unwrap()
+    };
+    let frames = "PowerClip frames whose contents were left out opened empty";
+    let (doc, warnings) = open(vec![synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None)]);
+    let p = paths(&doc);
+    let [frame] = p.as_slice() else { panic!("{p:?}") };
+    assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
+    assert!(warnings.iter().any(|w| w.contains("CDR blends, contours")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+    // The inner container names the group already being read, so it is left out at the limit.
+    let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
+    assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+}
+
+/// Artistic text of a version 8 or 13 drawing opens as point type and paragraph text as area type
+/// in its frame, in the font, size and color its style gives, and the warnings do not say that
+/// text was left out.
+#[test]
+fn text_opens_as_point_and_area_type() {
+    use synth::{TxPara, TxText};
+    for version in [800, 1300] {
+        let v = V(version);
+        let settings = vec![
+            synth::mcfg(v, 612.0, 792.0),
+            list(b"fntt", vec![synth::font_record(v, 2, 0, "Serif A")]),
+            list(b"filt", vec![chunk(b"fild", v.fill(7, &synth::color(5, [0, 0, 255, 0])))]),
+            synth::stlt_text(
+                v,
+                &[(0x40, 7)],
+                &[synth::FontRow { id: 0x10, font: 2, charset: 0, size: 18.0, style: 0x40 }],
+                &[(0x20, 2)],
+                &[synth::TextStyle { id: 0x30, parent: 0, fill: 0x40, font: 0x10, align: 0x20 }],
+            ),
+        ];
+        let style = (200, 0x30u32.to_le_bytes().to_vec());
+        let artistic = TxText { frame: 9, artistic: true, on_path: false, frame_34: false, paras: vec![TxPara::plain(0x30, "Hi")] };
+        let point = synth::text_object(v, 4, std::slice::from_ref(&style), Some([1.0, 0.0, 0.0, 1.0, 10.0, -20.0]), &artistic);
+        let flowed = TxText { frame: 10, artistic: false, on_path: false, frame_34: false, paras: vec![TxPara::plain(0x30, "one")] };
+        let area = synth::text_object(v, 6, &[style, synth::frame_arg(v, 200.0, 100.0)], None, &flowed);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![point, area])]);
+        let bytes = synth::file_of(version, vec![list(b"doc ", settings), page]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("left out")), "{version}: {warnings:?}");
+        let texts: Vec<vectorcraft_doc::TextObject> =
+            paths(&doc).into_iter().filter_map(|n| if let NodeKind::Text(t) = n.kind { Some(*t) } else { None }).collect();
+        // Bottom to top: the paragraph text, then the artistic text in front of it.
+        let [flowed, artistic] = texts.as_slice() else { panic!("{version}: {texts:?}") };
+        assert_eq!((artistic.plain_text(), flowed.plain_text()), ("Hi".to_string(), "one".to_string()), "{version}");
+        assert_eq!(artistic.kind, vectorcraft_doc::TextKind::Point, "{version}");
+        // 10 pt right of and 20 pt below the centre of the 612 × 792 page.
+        let start = artistic.xf * kurbo::Point::ZERO;
+        assert!((start.x - 316.0).abs() < 0.01 && (start.y - 416.0).abs() < 0.01, "{version}: {start:?}");
+        let frame = flowed.area_frame().and_then(|f| f.bounds()).unwrap_or_else(|| panic!("{version}: {:?}", flowed.kind));
+        assert!((frame.width() - 200.0).abs() < 0.01 && (frame.height() - 100.0).abs() < 0.01, "{version}: {frame:?}");
+        let style = &artistic.runs[0].style;
+        assert_eq!((style.font_family.as_str(), (style.size * 100.0).round() / 100.0), ("Serif A", 18.0), "{version}");
+        assert_eq!(artistic.para.justify, vectorcraft_doc::Justify::Center, "{version}");
+        let vectorcraft_color::Paint::Solid { color, .. } = &style.fill else { panic!("{version}: {:?}", style.fill) };
+        let [r, _, b] = color.to_rgb();
+        assert!(r > 0.99 && b < 0.01, "{version}: {color:?}");
+    }
+}
+
+/// A drawing of version 13 holding the `bmpt` list `bitmaps` and one layer of `objects`.
+fn bitmap_drawing(bitmaps: Vec<synth::Node>, objects: Vec<synth::Node>) -> Vec<u8> {
+    let v = V(1300);
+    let body = vec![
+        chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()),
+        list(b"bmpt", bitmaps),
+        synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", objects)]),
+    ];
+    synth::riff(1300, &body)
+}
+
+/// A 3 × 2 bitmap of color `model` whose top row is `top` and bottom row `bottom`.
+fn bitmap(model: u32, bpp: u32, top: Vec<u8>, bottom: Vec<u8>) -> synth::Bitmap {
+    synth::Bitmap { model, bpp, width: 3, height: 2, palette: vec![], rows: vec![top, bottom] }
+}
+
+/// The images of `doc`, bottom to top.
+fn images(doc: &vectorcraft_doc::Document) -> Vec<vectorcraft_doc::ImageObject> {
+    paths(doc).into_iter().filter_map(|n| if let NodeKind::Image(im) = n.kind { Some(*im) } else { None }).collect()
+}
+
+/// The pixels of image `im` of `doc` as RGBA.
+fn rgba(doc: &vectorcraft_doc::Document, im: &vectorcraft_doc::ImageObject) -> image::RgbaImage {
+    let blob = doc.images.get(&im.key).expect("the image is stored");
+    image::load_from_memory(&blob.bytes).expect("a PNG").to_rgba8()
+}
+
+/// A bitmap opens as an image over the box its object gives it, above the objects listed after it,
+/// with its gray levels; the warnings do not say that objects were left out.
+#[test]
+fn bitmaps_open_as_images_in_their_boxes() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0, 128, 255], vec![1, 2, 3]);
+    let rect = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0))], None);
+    let bytes = bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![synth::bitmap_object(v, 1, (0.0, 20.0), (30.0, 0.0), None), rect]);
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
+    let art = paths(&doc);
+    assert!(matches!(art.last().map(|n| &n.kind), Some(NodeKind::Image(_))), "the bitmap is in front: {art:?}");
+    let [im] = images(&doc).try_into().unwrap_or_else(|i| panic!("{i:?}"));
+    assert_eq!((im.width, im.height), (3, 2));
+    let corners = [(0.0, 0.0), (3.0, 2.0)].map(|(x, y)| im.xf * kurbo::Point::new(x, y));
+    let size = corners[1] - corners[0];
+    // The file stores the box's coordinates rounded to its own units.
+    assert!((size.x - 30.0).abs() < 1e-3 && (size.y - 20.0).abs() < 1e-3, "the first pixel's corner is the box's top left: {corners:?}");
+    let px = rgba(&doc, &im);
+    let levels: Vec<u8> = px.pixels().map(|p| p[0]).collect();
+    assert_eq!(levels, [0, 128, 255, 1, 2, 3]);
+    assert!(px.pixels().all(|p| p[3] == 255));
+}
+
+/// A 1-bit bitmap's black pixels show in its object's outline color, and its white pixels are
+/// clear when the object has no fill.
+#[test]
+fn a_1_bit_bitmap_shows_its_outline_color_on_a_clear_ground() {
+    let v = V(1300);
+    let mono = bitmap(6, 1, vec![0b1010_0000], vec![0b0110_0000]);
+    let paints = list(
+        b"doc ",
+        vec![chunk(b"outl", v.outline(3, synth::Pen { line_type: 2, width: 0.5, cap: 0, join: 0 }, &synth::color(5, [0, 0, 255, 0]), &[]))],
+    );
+    let id = |n: u32| n.to_le_bytes().to_vec();
+    let object = synth::bitmap_object_with(v, 1, (0.0, 2.0), (3.0, 0.0), None, &[(20, id(0)), (10, id(3))]);
+    let (doc, _) = super::cdr::import(&bitmap_drawing(vec![paints, synth::bmp(v, 1, &mono, None)], vec![object])).unwrap();
+    let [im] = images(&doc).try_into().unwrap_or_else(|i| panic!("{i:?}"));
+    let px = rgba(&doc, &im);
+    let shown: Vec<bool> = px.pixels().map(|p| p[3] == 255).collect();
+    // Bits 1 0 1 over 0 1 1: the 0 bits are the foreground.
+    assert_eq!(shown, [false, true, false, true, false, false]);
+    assert!(px.pixels().all(|p| p[3] == 0 || p[3] == 255));
+    let ink: Vec<[u8; 3]> = px.pixels().filter(|p| p[3] == 255).map(|p| [p[0], p[1], p[2]]).collect();
+    assert_eq!(ink.len(), 2);
+    assert!(ink.iter().all(|c| *c == ink[0] && *c != [255; 3] && *c != [0; 3]), "{ink:?}");
+}
+
+/// Objects that show the same bitmap share one stored image; a CMYK bitmap keeps its inks.
+#[test]
+fn a_bitmap_shown_twice_is_stored_once_and_cmyk_keeps_its_inks() {
+    let v = V(1300);
+    let cmyk = bitmap(3, 32, (1..=12).collect(), (13..=24).collect());
+    let object = |x: f64| synth::bitmap_object(v, 1, (x, 2.0), (x + 3.0, 0.0), None);
+    let (doc, _) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &cmyk, None)], vec![object(0.0), object(10.0)])).unwrap();
+    let ims = images(&doc);
+    assert_eq!(ims.len(), 2);
+    assert_eq!(ims[0].key, ims[1].key);
+    assert_eq!(doc.images.len(), 1);
+    let inks = doc.images.get(&ims[0].key).and_then(|b| b.cmyk()).expect("CMYK inks");
+    assert_eq!(inks.data, (1..=24).collect::<Vec<u8>>());
+}
+
+/// A container that clips only a bitmap opens as a clipping group holding the image, and the
+/// warnings do not say that its contents were left out.
+#[test]
+fn a_container_that_clips_a_bitmap_holds_the_image() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let clipped = synth::clpt(vec![(0x77, vec![synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), None)])]);
+    let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+    let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container])).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
+    let kids = doc.layers[0].children().unwrap();
+    let [group] = kids.as_slice() else { panic!("{kids:?}") };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{:?}", group.kind) };
+    assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
+    assert!(children[1..].iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "{children:?}");
+}
+
+/// A bitmap placed past the document's range is left out with a warning that names bitmaps and
+/// the import limits, and without the warning for parts nested too deeply.
+#[test]
+fn a_bitmap_past_the_document_range_is_left_out() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let far = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]));
+    let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![far])).unwrap();
+    assert!(images(&doc).is_empty());
+    assert!(warnings.iter().any(|w| w.starts_with("CDR bitmaps past the import limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("nested too deeply")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
+}
+
+/// A container that clips one bitmap in range and one past it keeps the first as an image, and
+/// the warnings do not say that its contents were left out.
+#[test]
+fn a_container_that_keeps_one_of_its_bitmaps_is_not_named_empty() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let near = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), None);
+    let far = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]));
+    let clipped = synth::clpt(vec![(0x77, vec![near, far])]);
+    let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+    let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container])).unwrap();
+    assert_eq!(images(&doc).len(), 1);
+    assert!(warnings.iter().any(|w| w.starts_with("CDR bitmaps past the import limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
+}
+
+/// A container whose only bitmap is left out opens as a plain shape, and the warnings say that
+/// PowerClip contents were left out.
+#[test]
+fn a_container_whose_bitmap_is_left_out_is_named_in_the_warnings() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let far = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]));
+    let clipped = synth::clpt(vec![(0x77, vec![far])]);
+    let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+    let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container])).unwrap();
+    assert!(images(&doc).is_empty());
+    assert!(warnings.iter().any(|w| w.contains("PowerClip frames whose contents were left out opened empty")), "{warnings:?}");
+}
+
 /// An object with a lens or transparency opens opaque, and the warnings say so.
 #[test]
 fn lenses_and_transparency_are_named_in_the_warnings() {
@@ -582,7 +813,7 @@ fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
     std::fs::write(&src, &original).unwrap();
     let mut s = Session::new();
     let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("text, bitmaps"), "{opened}");
+    assert!(opened["warnings"].to_string().contains("CDR blends, contours"), "{opened}");
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);

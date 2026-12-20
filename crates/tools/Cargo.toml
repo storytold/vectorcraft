@@ -12,11 +12,11 @@ workspace = true
 testing = []
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-brush = { workspace = true }
-vectorcraft-pathops = { workspace = true }
+craft-pathops = { workspace = true }
 vectorcraft-effects = { workspace = true }
 vectorcraft-text = { workspace = true }
 kurbo = { workspace = true }

@@ -10,11 +10,11 @@
 
 use std::sync::{Arc, Mutex};
 
+use craft_geom::bez::unit;
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::bez::unit;
-use vectorcraft_geom::{Affine, Point, Vec2};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, edit};
 
 use crate::distort::perspective::in_quad;

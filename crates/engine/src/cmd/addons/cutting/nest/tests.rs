@@ -1,7 +1,7 @@
 //! Tests for `addon.cutting.nest`: packing the selected objects onto a sheet or a roll.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_geom::Rect;
 
 use super::{Skyline, pack};
 use crate::*;

@@ -1,9 +1,9 @@
 //! Smooth Bridge: the outline in place of the circles or above them, one undo step, the radius or
 //! gap, many circles joined to their neighbors within reach, and what it refuses.
 
+use craft_geom::kurbo::Shape;
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::kurbo::Shape;
+use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
 
 use crate::Session;
 
@@ -173,6 +173,50 @@ fn far_apart_nested_and_other_objects_are_refused() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed, no undo step");
 }
 
+#[test]
+fn a_refusal_says_why_an_object_is_not_a_circle() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    // A hand-drawn ellipse 1 pt taller than wide.
+    let oval = NodeId(s.execute("shape.ellipse", &json!({"x": 200, "y": 80, "width": 40, "height": 41})).unwrap()["id"].as_u64().unwrap());
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let stretched = circle(&mut s, 300.0, 100.0, 20.0);
+    s.execute("object.transform", &json!({"ids": [stretched.0], "matrix": [2.0, 0.0, 0.0, 1.0, 0.0, 0.0]})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    let e = err(&mut s, json!({"ids": [a.0, oval.0]}));
+    assert!(
+        e.ends_with(
+            "select two or more circles to bridge: an ellipse whose width and height differ is not a circle: draw it with Shift held, or give it equal width and height"
+        ),
+        "{e}"
+    );
+    let e = err(&mut s, json!({"ids": [a.0, square.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
+    // A circle stretched by a transform keeps its equal stored width and height, so it is not called unequal.
+    let equal = match s.doc().unwrap().doc.node(stretched).map(|n| &n.kind) {
+        Some(NodeKind::Path { live: Some(live), .. }) => matches!(**live, LiveShape::Ellipse { w, h, .. } if w == h),
+        _ => false,
+    };
+    assert!(equal, "the stretched circle keeps a live ellipse of equal width and height");
+    let e = err(&mut s, json!({"ids": [a.0, stretched.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is not a circle"), "{e}");
+    let e = err(&mut s, json!({"ids": [a.0]}));
+    assert!(e.ends_with("select two or more circles to bridge"), "one circle: {e}");
+    select(&mut s, &[b]);
+    s.execute("object.hide", &json!({})).unwrap();
+    let e = err(&mut s, json!({"ids": [a.0, b.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a selected object is hidden or locked"), "{e}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step for a refusal");
+
+    select(&mut s, &[a, b]);
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let c = circle(&mut s, 300.0, 200.0, 20.0);
+    let e = err(&mut s, json!({"ids": [compound.0, c.0]}));
+    assert!(e.ends_with("select two or more circles to bridge: a compound path is not a circle: release it first"), "{e}");
+}
+
 /// A 3 × 3 grid of circles of radius 10, 4 apart (centers 24 apart), in rows from (100, 100).
 fn grid(s: &mut Session) -> Vec<NodeId> {
     (0..9).map(|k| circle(s, 100.0 + 24.0 * (k % 3) as f64, 100.0 + 24.0 * (k / 3) as f64, 10.0)).collect()
@@ -182,7 +226,7 @@ fn ids(v: &Value) -> Vec<NodeId> {
     v.as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect()
 }
 
-fn path(s: &Session, id: NodeId) -> vectorcraft_geom::PathData {
+fn path(s: &Session, id: NodeId) -> craft_geom::PathData {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().clone()
 }
 
@@ -202,7 +246,7 @@ fn a_grid_of_circles_joins_each_to_its_neighbors_in_one_shape() {
     // Its outline and a hole in each square of four circles, which no diagonal bridge fills.
     let outline = path(&s, g[8]);
     assert_eq!(outline.subpaths.len(), 5, "{}", outline.subpaths.len());
-    let inside = |p: &vectorcraft_geom::PathData, x: f64, y: f64| p.to_bezpath().winding(vectorcraft_geom::kurbo::Point::new(x, y)) != 0;
+    let inside = |p: &craft_geom::PathData, x: f64, y: f64| p.to_bezpath().winding(craft_geom::kurbo::Point::new(x, y)) != 0;
     assert!(inside(&outline, 112.0, 100.0) && inside(&outline, 100.0, 112.0) && !inside(&outline, 112.0, 112.0));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(top_level(&s), g);
@@ -329,6 +373,118 @@ fn an_id_given_twice_is_one_circle() {
     assert_eq!(top_level(&s), [b]);
 }
 
+/// The objects directly inside `id`.
+fn inside(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+fn make(s: &mut Session, command: &str, ids: &[NodeId]) -> NodeId {
+    select(s, ids);
+    NodeId(s.execute(command, &json!({})).unwrap()["id"].as_u64().unwrap())
+}
+
+#[test]
+fn a_group_the_bridged_circles_leave_empty_goes_in_the_same_undo_step() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let ga = make(&mut s, "object.group", &[a]);
+    let gb = make(&mut s, "object.group", &[b]);
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = s.execute(BRIDGE, &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(r["id"], json!(b.0));
+    assert_eq!(top_level(&s), [gb], "the lower circle's group, left empty, goes");
+    assert_eq!(inside(&s, gb), [b], "the outline stays in the upper circle's group");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(top_level(&s), [ga, gb]);
+    assert_eq!((inside(&s, ga), inside(&s, gb)), (vec![a], vec![b]));
+
+    // Kept circles leave their groups as they are.
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0], "keepOriginals": true})).unwrap();
+    assert_eq!(top_level(&s), [ga, gb]);
+    assert_eq!(inside(&s, ga), [a]);
+}
+
+#[test]
+fn groups_above_an_emptied_group_go_in_turn_and_a_group_with_other_objects_stays() {
+    let mut s = session();
+    // a in a group that is all of another group; c in a group with a square; b on the layer.
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 150.0, 100.0, 20.0);
+    let c = circle(&mut s, 200.0, 100.0, 20.0);
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let inner = make(&mut s, "object.group", &[a]);
+    let outer = make(&mut s, "object.group", &[inner]);
+    let gc = make(&mut s, "object.group", &[square, c]);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let r = s.execute(BRIDGE, &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+    assert_eq!(ids(&r["ids"]), [c], "one shape, in the topmost circle's place");
+    assert_eq!(top_level(&s), [gc], "both groups around a go, b goes from the layer");
+    assert_eq!(inside(&s, gc), [c, square], "the group with the square stays");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(inner).is_none() && d.node(outer).is_none());
+    assert!(d.node(layer).is_some(), "the layer stays");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(inside(&s, outer), [inner]);
+    assert_eq!(inside(&s, inner), [a]);
+}
+
+#[test]
+fn a_compound_path_the_bridged_circles_leave_empty_goes() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let compound = make(&mut s, "object.compoundPath.make", &[a]);
+    assert_eq!(inside(&s, compound), [a]);
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(top_level(&s), [b]);
+    assert!(s.doc().unwrap().doc.node(compound).is_none());
+}
+
+#[test]
+fn a_selected_group_of_grouped_circles_keeps_only_the_outlines_group() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let ga = make(&mut s, "object.group", &[a]);
+    let gb = make(&mut s, "object.group", &[b]);
+    let outer = make(&mut s, "object.group", &[ga, gb]);
+    select(&mut s, &[outer]);
+    s.execute(BRIDGE, &json!({})).unwrap();
+    assert_eq!(top_level(&s), [outer]);
+    assert_eq!(inside(&s, outer), [gb], "the lower circle's group goes, the outline's stays");
+    assert_eq!(inside(&s, gb), [b]);
+}
+
+#[test]
+fn layers_and_sublayers_the_bridged_circles_leave_empty_stay() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let upper = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": upper.0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.setCurrent", &json!({"id": sub.0})).unwrap();
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let c = circle(&mut s, 220.0, 100.0, 20.0);
+    // a below in the first layer, b and c in the sublayer: c's shape takes a's and b's places.
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0, c.0], "reach": 30})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.layers.iter().any(|l| l.id != upper && l.children().is_some_and(|c| c.is_empty())), "the emptied layer stays");
+    assert_eq!(inside(&s, sub), [c]);
+    // The sublayer left with nothing in it stays too.
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let upper = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let sub = NodeId(s.execute("layer.newSublayer", &json!({"parent": upper.0})).unwrap()["id"].as_u64().unwrap());
+    s.execute("layer.setCurrent", &json!({"id": sub.0})).unwrap();
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    s.execute("layer.setCurrent", &json!({"id": upper.0})).unwrap();
+    let c = circle(&mut s, 220.0, 100.0, 20.0);
+    s.execute(BRIDGE, &json!({"ids": [a.0, b.0, c.0], "reach": 30})).unwrap();
+    assert_eq!(inside(&s, sub), Vec::<NodeId>::new(), "the emptied sublayer stays");
+    assert_eq!(inside(&s, upper), [sub, c]);
+}
+
 #[test]
 fn small_circles_at_the_default_reach_bridge_the_pairs_the_arcs_can_join() {
     let mut s = session();
@@ -353,4 +509,61 @@ fn locked_and_hidden_circles_are_not_bridged() {
     select(&mut s, &[a]);
     s.execute("object.hide", &json!({})).unwrap();
     assert!(err(&mut s, json!({"ids": [a.0, b.0]})).contains("select two or more circles to bridge"));
+}
+
+fn group(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    NodeId(s.execute("object.group", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap()["id"].as_u64().unwrap())
+}
+
+fn children(s: &Session, id: NodeId) -> Vec<NodeId> {
+    s.doc().unwrap().doc.node(id).unwrap().children().unwrap().iter().map(|n| n.id).collect()
+}
+
+#[test]
+fn a_selected_group_of_circles_bridges_the_circles_inside_it() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let g = group(&mut s, &[a, b]);
+    select(&mut s, &[g]);
+    let steps = s.doc().unwrap().history.undo.len();
+    let r = s.execute(BRIDGE, &json!({})).unwrap();
+    assert_eq!(r["id"], json!(b.0), "two circles, joined in the upper one's place");
+    assert_eq!(top_level(&s), [g]);
+    assert_eq!(children(&s, g), [b], "the outline stays in the group");
+    assert!(area(&s, b) > 2.0 * std::f64::consts::PI * 400.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(children(&s, g), [a, b]);
+
+    // A group inside a group, given with one of its own circles, and a loose circle: three circles, so the reach
+    // applies.
+    let c = circle(&mut s, 300.0, 100.0, 20.0);
+    let outer = group(&mut s, &[g]);
+    let r = s.execute(BRIDGE, &json!({"ids": [outer.0, a.0, c.0], "reach": 30})).unwrap();
+    assert_eq!(r["ids"], json!([b.0]), "the grouped circles are joined");
+    assert_eq!(r["alone"], json!([c.0]), "the far circle is out of reach");
+}
+
+#[test]
+fn a_selected_group_with_other_objects_or_a_clipping_group_is_refused() {
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let g = group(&mut s, &[a, b, square]);
+    let steps = s.doc().unwrap().history.undo.len();
+    assert!(err(&mut s, json!({"ids": [g.0]})).contains("select two or more circles to bridge"));
+    assert_eq!(children(&s, g), [a, b, square]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "nothing changed, no undo step");
+
+    let mut s = session();
+    let a = circle(&mut s, 100.0, 100.0, 20.0);
+    let b = circle(&mut s, 160.0, 100.0, 20.0);
+    let mask = circle(&mut s, 130.0, 100.0, 80.0);
+    select(&mut s, &[a, b, mask]);
+    let clip = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let before = top_level(&s);
+    assert!(err(&mut s, json!({"ids": [clip.0]})).contains("select two or more circles to bridge"));
+    assert_eq!(top_level(&s), before);
 }

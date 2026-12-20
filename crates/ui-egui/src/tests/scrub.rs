@@ -18,14 +18,10 @@ pub(super) fn window(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 fn app_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>, text: &str) -> Option<Rect> {
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0)));
     let out = crate::testing::app_frame(app, ctx, egui::RawInput { events, screen_rect, ..Default::default() });
-    fn find(shape: &egui::Shape, text: &str) -> Option<Rect> {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
-            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
-            _ => None,
-        }
-    }
-    out.shapes.iter().find_map(|s| find(&s.shape, text))
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .find(|(t, _)| t.galley.text() == text)
+        .map(|(t, transform)| transform * t.galley.rect.translate(t.pos.to_vec2()))
 }
 
 fn app_with_rect() -> (VectorcraftApp, egui::Context) {
@@ -105,6 +101,19 @@ fn scrubbing_w_in_the_app_is_one_undo_step() {
     assert!((width(&app) - 100.0).abs() < 1e-6, "Escape: {}", width(&app));
     assert_eq!(undo_len(&app), undo, "no step");
     assert!(!app.session.doc().unwrap().selection.objects.is_empty(), "Escape didn't deselect");
+}
+
+/// With Escape Deselects on (#11352), an Escape that ends a scrub puts the value back and keeps the selection.
+#[test]
+fn escape_ending_a_scrub_keeps_the_selection_with_escape_deselects_on() {
+    let (mut app, ctx) = app_with_rect();
+    app.run("prefs.set", json!({"key": "escapeDeselects", "value": true})).unwrap();
+    drag_w(&mut app, &ctx, 40.0, false);
+    assert!(width(&app) > 100.0, "the scrub changes the width: {}", width(&app));
+    app.run("edit.undo", json!({})).unwrap();
+    drag_w(&mut app, &ctx, 40.0, true);
+    assert!((width(&app) - 100.0).abs() < 1e-6, "Escape: {}", width(&app));
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "Escape ended the scrub and kept the selection");
 }
 
 /// A scrub does not close an undo group that is open in another document, and that document keeps its edits, when

@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, PathEl, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, PathData, PathEl, Point, SubPath};
 use vectorcraft_render::effects::{BEVEL_NAME, BEVEL_PROFILE, BevelProfile};
 
 use super::arrowheads::{may_reach, read, same_file, shown_error};
@@ -163,7 +163,7 @@ fn points_of(n: &Node, work: &mut u64) -> std::result::Result<Vec<(f64, f64)>, &
         }
         match (el, at) {
             (PathEl::MoveTo(p), _) => line.push(p),
-            (_, Some(start)) => vectorcraft_geom::flatten([PathEl::MoveTo(start), el], tolerance, |e| {
+            (_, Some(start)) => craft_geom::flatten([PathEl::MoveTo(start), el], tolerance, |e| {
                 if let PathEl::LineTo(p) = e {
                     line.push(p);
                 }

@@ -65,9 +65,15 @@ fn build_map(shapes: Vec<po::Shape>, live: bool, gap: f64) -> BuilderMap {
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<BuilderMap>> {
     let (tx, done) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let tell = super::background_finished().tell();
     let spawned = std::thread::Builder::new().name("vectorcraft-region-map".into()).spawn(move || {
+        // The sender goes first, so the count comes after the result or the build's failure.
+        #[cfg(test)]
+        let (_tell, tx) = (tell, tx);
+        let map = build_map(shapes, live, gap);
         // The tool may have dropped the receiver meanwhile (another tool, another selection).
-        let _ = tx.send(build_map(shapes, live, gap));
+        let _ = tx.send(map);
     });
     spawned.is_ok().then_some(done)
 }

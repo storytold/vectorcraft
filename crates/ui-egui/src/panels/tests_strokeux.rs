@@ -6,12 +6,44 @@ use craft::behavior::PartKey;
 use craft::ui::text::NumberField;
 use egui::Modifiers;
 use serde_json::json;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::tests_appearance::{app_with_rect, run};
 use super::*;
 use crate::tests::panel_harness::{Panel, ROOM};
 
 type Show = fn(&mut VectorcraftApp, &mut Ui);
+
+/// Changing the active type path stroke row refreshes cached mixed values without a document edit.
+#[test]
+fn type_path_mixed_stroke_cache_tracks_the_active_row() {
+    let mut app = app_with_rect();
+    let mut ids = vec![];
+    for x in [10, 100] {
+        let reply = run(&mut app, "text.create", json!({"x": x, "y": 20, "area": {"width": 80, "height": 60}, "text": "Hi"}));
+        ids.push(reply["id"].as_u64().unwrap());
+    }
+    run(&mut app, "select.typePath", json!({"ids": ids}));
+    run(&mut app, "stroke.set", json!({"weight": 2}));
+    app.session
+        .edit("Prepare lower stroke rows", |d, _| {
+            for id in &ids {
+                let NodeKind::Text(t) = &mut d.node_mut(NodeId(*id)).unwrap().kind else { panic!("not text") };
+                let ap = t.type_path_paint.as_deref_mut().unwrap();
+                ap.items.push(ap.items[0].clone());
+            }
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(ids[1])).unwrap().kind else { panic!("not text") };
+            t.type_path_paint.as_deref_mut().unwrap().stroke_at_mut(Some(0)).unwrap().width = 6.0;
+            Ok(())
+        })
+        .unwrap();
+    let ctx = crate::testing::ui_context();
+    assert!(!stroke_mixed(&app, &ctx).weight, "top strokes match");
+    run(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+    assert!(stroke_mixed(&app, &ctx).weight, "the cached top strokes must not hide the differing lower rows");
+    run(&mut app, "appearance.setActiveItem", json!({"index": 1}));
+    assert!(!stroke_mixed(&app, &ctx).weight, "the matching top strokes are shown again");
+}
 
 #[test]
 fn stroke_style_choices_cross_the_editor_bridge_in_both_directions() {
@@ -155,6 +187,28 @@ fn inside_and_outside_are_off_for_open_paths_and_on_for_type() {
     panel.frame();
     panel.click("Inside");
     assert_eq!(align(&panel), vectorcraft_doc::StrokeAlign::Inside, "type's characters do, around their glyphs");
+}
+
+/// A closed path without dashes still shows its cap and takes a new one, ready for when dashes are turned on.
+#[test]
+fn caps_stay_on_for_a_solid_closed_path() {
+    use craft::behavior::Mixed;
+    use vectorcraft_doc::LineCap;
+
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setStroke", json!({"color": "#222222"}));
+    run(&mut app, "stroke.set", json!({"cap": "square"}));
+    let mut panel = Panel::new(app, stroke::show);
+    panel.frame();
+    let stroke = |p: &Panel| current_stroke(&p.app()).unwrap();
+    assert!(stroke(&panel).dash.is_none(), "the rectangle's stroke is solid");
+    assert!(panel.enabled("Butt / Flat"));
+    assert!(panel.enabled("Square"));
+    assert_eq!(panel.toggled("Square"), Some(Mixed::Same(true)), "the current cap is lit");
+    let baseline = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Butt / Flat");
+    assert_eq!(stroke(&panel).cap, LineCap::Butt);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), baseline + 1);
 }
 
 /// While the Type tool edits text, Align Stroke styles the selected characters' stroke.

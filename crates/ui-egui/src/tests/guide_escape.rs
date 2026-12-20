@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::Point;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::{Document, Selection};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::VectorcraftApp;
 
@@ -104,8 +104,7 @@ impl GuideDrag {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0))),
             ..Default::default()
         };
-        crate::testing::app_frame(&mut self.app, &self.ctx, raw);
-        assert!(!self.app.ui.status.starts_with("Internal error:"), "{}", self.app.ui.status);
+        crate::testing::sound_app_frame(&mut self.app, &self.ctx, raw);
     }
 
     fn button(&self, pos: Pos2, pressed: bool) -> Event {

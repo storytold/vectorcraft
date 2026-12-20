@@ -4,6 +4,21 @@ use super::*;
 use crate::Node;
 
 #[test]
+fn renumber_anchors_checks_direction_for_each_subpath() {
+    let id = NodeId(1);
+    let mut path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    path.subpaths.push(path.subpaths[0].clone());
+    path.subpaths.push(path.subpaths[0].clone());
+    let mut selection = Selection::default();
+    selection.set([id]);
+    selection.segments.insert(id, BTreeSet::from([(0, 0), (1, 0), (2, 0)]));
+    selection.anchors.insert(id, BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]));
+    selection.renumber_anchors(id, &[vec![Some(1), Some(0), None, Some(2)], vec![Some(0), Some(3), None, Some(2)], vec![Some(0), Some(3)]], &path);
+    assert_eq!(selection.segments[&id], BTreeSet::from([(0, 0), (1, 3)]), "reversed contours keep ordinary and closing segments");
+    assert_eq!(selection.anchors[&id], BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 3)]), "two mapped anchors do not establish reversal");
+}
+
+#[test]
 fn basic_ops() {
     let mut s = Selection::default();
     s.add(NodeId(1));
@@ -14,6 +29,51 @@ fn basic_ops() {
     assert_eq!(s.objects, vec![NodeId(2)]);
     s.clear();
     assert!(s.is_empty());
+}
+
+/// Selected type paths are all the selected objects: adding another object ends them, removing
+/// them with either removal method keeps the rest, and a new selection clears them.
+#[test]
+fn type_paths_end_when_the_selection_holds_anything_else() {
+    let mut s = Selection::default();
+    s.set_type_paths([NodeId(1), NodeId(2)]);
+    assert!(s.is_type_paths());
+    s.remove(NodeId(1));
+    assert!(s.is_type_paths() && s.objects == [NodeId(2)]);
+    s.add(NodeId(3));
+    assert!(!s.is_type_paths() && s.type_paths.is_empty());
+    s.set_type_paths([NodeId(1), NodeId(2), NodeId(3)]);
+    s.remove_all([NodeId(1), NodeId(3)]);
+    assert!(s.is_type_paths() && s.objects == [NodeId(2)]);
+    assert_eq!(s.type_paths, BTreeSet::from([NodeId(2)]));
+    s.remove_all([NodeId(2)]);
+    assert!(!s.is_type_paths() && s.type_paths.is_empty());
+    s.set_type_paths([NodeId(2)]);
+    s.set([NodeId(2)]);
+    assert!(!s.is_type_paths());
+}
+
+/// Pruning keeps valid type paths, then ends the mode for the whole selection when one selected
+/// type object enters perspective, preserving the selected objects for ordinary paint commands.
+#[test]
+fn prune_ends_type_path_selection_when_type_enters_perspective() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id()];
+    for id in ids {
+        let mut t = crate::TextObject::point(craft_geom::Point::ZERO, "Hi", Default::default());
+        t.kind = crate::TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    }
+    let mut s = Selection::default();
+    s.set_type_paths(ids);
+    s.prune(&d);
+    assert!(s.is_type_paths());
+    d.node_mut(ids[0]).unwrap().extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 0.0)));
+    s.prune(&d);
+    assert_eq!(s.objects, ids);
+    assert!(s.type_paths.is_empty());
+    assert!(!s.is_type_paths());
 }
 
 #[test]
@@ -49,7 +109,7 @@ fn remove_all_does_what_removing_each_does() {
 /// objects at each level down to it, and leaves a selection it cannot open alone.
 #[test]
 fn expand_to_selects_a_member_in_place_of_its_selected_group() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let [x, g, e, h, b, c, dd] = [(); 7].map(|_| d.alloc_id());
@@ -117,6 +177,16 @@ fn expand_to_selects_a_member_in_place_of_its_selected_group() {
         assert!(!s.expand_to(&d, target), "{target:?}");
         assert_eq!(s, before);
     }
+    // Several at once: each selected group gives way to its own objects, in its own place, and an
+    // object inside nothing selected or a Shaper Group's original shape is left alone.
+    let mut several = Selection::default();
+    several.set([k, x, g, shaper]);
+    assert!(several.expand_to_each(&d, [b, e, x, shown, o1]));
+    assert_eq!(several.objects, [shown, last, x, e, dd, b, c, shaper]);
+    let before = several.clone();
+    assert!(!several.expand_to_each(&d, [b, x, o1]));
+    assert!(!several.expand_to_each(&d, []));
+    assert_eq!(several, before);
 }
 
 /// A selection with every field set: objects 1 to 6 with 3 listed twice, anchors, segments, a key,
@@ -221,7 +291,7 @@ fn set_slices_and_set_guides_keep_the_first_of_each_id() {
 /// for a layer with art, an empty layer and an object.
 #[test]
 fn toggle_target_does_what_toggling_its_art_one_by_one_does() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let art: Vec<NodeId> = (0..4).map(|_| d.alloc_id()).collect();
@@ -322,7 +392,7 @@ fn guides_are_selected_on_their_own() {
 /// or locks it, or one around it, or makes a layer around it a template, drops the pick.
 #[test]
 fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
-    let rect = || vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rect = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let leaf = Node::path(d.alloc_id(), rect(), crate::Appearance::default_art());
@@ -331,7 +401,7 @@ fn a_picked_symbol_part_is_dropped_once_it_cannot_be_edited() {
     let root = Node::group(d.alloc_id(), vec![Arc::new(group), Arc::new(layer)]);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Parts".into(), art: Arc::new(root.clone()) });
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Parts".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Parts".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     // The layer in the art holds a path too.
     let in_layer = Node::path(d.alloc_id(), rect(), crate::Appearance::default_art());
     let mut art = root;
@@ -452,7 +522,7 @@ fn selection_changes_clear_the_target() {
 
 #[test]
 fn a_chosen_object_on_a_path_needs_its_group_selected_alone() {
-    use vectorcraft_geom::{Point, Rect, shapes};
+    use craft_geom::{Point, Rect, shapes};
     let mut d = Document::new(200.0, 200.0);
     let l = d.layers[0].id;
     let (line, a, b, g, other) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());

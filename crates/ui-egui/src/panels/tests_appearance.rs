@@ -43,18 +43,10 @@ pub(super) fn frame_raw(
 ) -> Vec<(String, egui::Rect)> {
     let mut out = ctx.run_ui(raw, |ui| f(app, ui));
     out.textures_delta.clear();
-    fn collect(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
-    let mut texts = vec![];
-    for c in &out.shapes {
-        collect(&c.shape, &mut texts);
-    }
-    texts
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+        .collect()
 }
 
 /// Click at `pos` over three frames of `f` (hover, press, release).
@@ -335,6 +327,117 @@ fn object_row_names_the_selection_like_the_control_bar() {
     run(&mut panel.app(), "select.set", json!({ "ids": [t] }));
     assert_eq!(appearance::object_label(&panel.app()), "Type");
     assert!(shows(&mut panel, "Type"));
+}
+
+/// A selected type path is "Path", and the panel lists its own fill and stroke, not the type's
+/// Characters row. Clicking its stroke row makes that row active for stroke edits.
+#[test]
+fn a_selected_type_path_lists_as_a_path_with_its_fill_and_stroke() {
+    let app = app_with_rect();
+    let mut panel = Panel::new(app, appearance::show);
+    let t = run(&mut panel.app(), "text.create", json!({"x": 10, "y": 150, "size": 12, "area": {"width": 100, "height": 40}, "text": "Hi"}))["id"]
+        .clone();
+    run(&mut panel.app(), "select.set", json!({ "ids": [t] }));
+    assert!(shows(&mut panel, "Characters"));
+    run(&mut panel.app(), "select.typePath", json!({ "ids": [t] }));
+    run(&mut panel.app(), "paint.setFill", json!({ "color": "#ff0000" }));
+    run(&mut panel.app(), "paint.setStroke", json!({ "color": "#0000ff" }));
+    assert_eq!(appearance::object_label(&panel.app()), "Path");
+    assert!(shows(&mut panel, "Path") && shows(&mut panel, "Fill:") && shows(&mut panel, "Stroke:"));
+    assert!(!shows(&mut panel, "Characters"));
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    assert_eq!(panel.app().session.appearance_item(), Some(1));
+    run(&mut panel.app(), "stroke.set", json!({"weight": 6}));
+    assert_eq!(panel.app().session.shown_stroke().unwrap().width, 6.0);
+}
+
+/// An Appearance panel with an area type path selected and both of its paint rows visible.
+fn selected_type_path_panel() -> Panel {
+    let mut app = app_with_rect();
+    let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "area": {"width": 100, "height": 40}, "text": "Hi"}))["id"].clone();
+    run(&mut app, "select.typePath", json!({"ids": [id]}));
+    run(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut app, "paint.setStroke", json!({"color": "#0000ff"}));
+    appearance_panel(app, &[])
+}
+
+/// The document, undo and redo depths, and status before an unsupported stack gesture.
+fn stack_gesture_state(panel: &Panel) -> (std::sync::Arc<vectorcraft_doc::Document>, usize, usize, String) {
+    let app = panel.app();
+    let st = app.session.active().expect("a document");
+    (st.doc.clone(), st.history.undo.len(), st.history.redo.len(), app.ui.status.clone())
+}
+
+/// Both type path paint menus expose Duplicate and Delete as disabled menu items.
+#[test]
+fn type_path_row_menus_disable_duplicate_and_delete() {
+    for (row, duplicate, delete) in [("Fill:", "Duplicate Fill", "Delete Fill"), ("Stroke:", "Duplicate Stroke", "Delete Stroke")] {
+        let mut panel = selected_type_path_panel();
+        panel.secondary_click(row);
+        assert!(!panel.menu_item_enabled(duplicate), "{duplicate} is disabled");
+        assert!(!panel.menu_item_enabled(delete), "{delete} is disabled");
+    }
+}
+
+/// Delete on a selected type path paint row leaves the document, history and status unchanged.
+#[test]
+fn delete_on_a_type_path_row_does_not_attempt_a_stack_edit() {
+    let mut panel = selected_type_path_panel();
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    let before = stack_gesture_state(&panel);
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(stack_gesture_state(&panel), before);
+}
+
+/// A type path paint row cannot start a list drag; release leaves the document, history and status unchanged.
+#[test]
+fn dragging_a_type_path_row_does_not_offer_reordering() {
+    let mut panel = selected_type_path_panel();
+    let from = row_spot(&mut panel, "Fill:");
+    let to = row_spot(&mut panel, "Stroke:");
+    let before = stack_gesture_state(&panel);
+    panel.drag_hold_between(from, to);
+    assert!(craft::ui::runtime::drag::active::<craft::ui::contract::ListDrag<appearance::RowKey>>(panel.ctx()).is_none());
+    panel.release();
+    assert_eq!(stack_gesture_state(&panel), before);
+}
+
+/// Ordinary path paint menus enable Duplicate and Delete, each changing the stack in one undo step.
+#[test]
+fn ordinary_path_row_menus_allow_duplicate_and_delete() {
+    for (action, duplicates) in [("Duplicate Stroke", true), ("Delete Stroke", false)] {
+        let mut panel = appearance_panel(app_with_rect(), &[]);
+        let before = stack_items(&panel.app());
+        let undo = panel.app().session.active().expect("a document").history.undo.len();
+        panel.secondary_click("Stroke:");
+        assert!(panel.menu_item_enabled("Duplicate Stroke"));
+        assert!(panel.menu_item_enabled("Delete Stroke"));
+        panel.click_menu_item(action);
+        let after = stack_items(&panel.app());
+        assert_eq!(after.len(), if duplicates { before.len() + 1 } else { before.len() - 1 });
+        assert_eq!(panel.app().session.active().expect("a document").history.undo.len(), undo + 1);
+        run(&mut panel.app(), "edit.undo", json!({}));
+        assert_eq!(stack_items(&panel.app()), before);
+    }
+}
+
+/// Ordinary path rows still delete by keyboard and reorder by dragging, with each edit undoable in one step.
+#[test]
+fn ordinary_path_rows_allow_delete_and_reorder() {
+    let mut panel = appearance_panel(app_with_rect(), &[]);
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    let before = stack_items(&panel.app());
+    let undo = panel.app().session.active().expect("a document").history.undo.len();
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(stack_items(&panel.app()), before[..before.len() - 1]);
+    assert_eq!(panel.app().session.active().expect("a document").history.undo.len(), undo + 1);
+    run(&mut panel.app(), "edit.undo", json!({}));
+    assert_eq!(stack_items(&panel.app()), before);
+    drag_row(&mut panel, "Fill:", "Stroke:", egui::Modifiers::NONE);
+    assert_eq!(stack_items(&panel.app()), before.iter().copied().rev().collect::<Vec<_>>());
+    assert_eq!(panel.app().session.active().expect("a document").history.undo.len(), undo + 1);
+    run(&mut panel.app(), "edit.undo", json!({}));
+    assert_eq!(stack_items(&panel.app()), before);
 }
 
 /// The selected object's fills/strokes as (is fill, stroke weight).
@@ -666,6 +769,49 @@ fn editing_an_active_effect_keeps_aligned_rows_in_mixed_stacks() {
 }
 
 #[test]
+fn implicit_effect_dialog_edits_the_active_row_on_differently_painted_objects() {
+    for prompt in [false, true] {
+        let mut app = app_with_rect();
+        let back = app.session.doc().unwrap().selection.subjects()[0].0;
+        let front = app.run("shape.rectangle", json!({"x": 30, "y": 30, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("appearance.setItem", json!({"id": front, "index": 0, "color": "#123456"})).unwrap();
+        app.run("effect.apply", json!({"ids": [back, front], "effect": "distort.transform", "item": 0, "params": {"moveH": 12}})).unwrap();
+        if prompt {
+            app.run("effect.setParams", json!({"id": back, "item": 0, "index": 0, "params": {"copies": 2}})).unwrap();
+        }
+        let other = app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"id": other, "effect": "distort.twist", "item": 0})).unwrap();
+        app.run("select.set", json!({"ids": [front, back, other]})).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+
+        let mut p = json!({"effect": "distort.transform"});
+        if !prompt {
+            p["index"] = json!(0);
+        }
+        app.run("effect.dialog", p).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": null})).unwrap();
+        if prompt {
+            answer_prompt(&mut app, PromptChoice::Proceed);
+        }
+        assert_eq!(dialog_number(&mut app, "moveH"), 12.0);
+        set_dialog(&mut app, "moveH", json!(35));
+        app_frame(&mut app);
+        confirm_dialog(&mut app);
+
+        let doc = &app.session.doc().unwrap().doc;
+        let params = |id| &doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects_at(Some(0)).unwrap()[0].params;
+        for id in [back, front] {
+            let params = params(id);
+            assert_eq!(params["moveH"], 35, "object {id}");
+            if prompt && id == back {
+                assert_eq!(params["copies"], 2);
+            }
+        }
+        assert!(params(other).get("moveH").is_none());
+    }
+}
+
+#[test]
 fn editing_an_effect_keeps_its_original_item_when_the_active_row_changes() {
     for prompt in [false, true] {
         let mut app = app_with_rect();
@@ -850,6 +996,23 @@ fn fill_and_stroke_labels_are_links_and_their_empty_space_only_highlights() {
     // PLAN: the row's empty space has no name; its refusals need a point driver on op.A15
 }
 
+/// The "Fill:" link of a fill with a gradient opens the Gradient panel on that fill's stops, and opening it leaves the
+/// gradient as it is.
+#[test]
+fn a_gradient_fills_link_opens_the_gradient_panel() {
+    let mut app = app_with_rect();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(&mut app, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+    let before = crate::panels::current_paints(&app).0;
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = appearance_panel(app, &[]);
+    panel.click("Fill:");
+    let app = panel.app();
+    assert_eq!(app.ui.transient_panel.as_deref(), Some("gradient"));
+    assert_eq!(crate::panels::current_paints(&app).0, before, "opening it changes no stop");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
 /// "Delete keys": after a click on a group's Contents row or a type object's Characters link, Delete
 /// stays with the panel: the row can't be removed, so nothing is.
 #[test]
@@ -999,6 +1162,127 @@ fn with_nothing_selected_the_swatches_set_up_new_art() {
             "{label}: its link"
         );
     }
+}
+
+/// A row's swatches show the swatch its paint comes from chosen: the fill row's its fill's, the stroke row's its
+/// stroke's, and after a pick the picked one.
+#[test]
+fn a_rows_swatches_show_its_current_swatch_chosen() {
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setFill", json!({"swatch": "Red"}));
+    run(&mut app, "paint.setStroke", json!({"swatch": "Blue"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.selected("Red") && !panel.selected("Blue"), "the fill row's swatches choose its fill's swatch");
+    panel.click("Green");
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.selected("Green") && !panel.selected("Red"), "after a pick the picked swatch is chosen");
+    panel.click(&chip_of("Fill:"));
+    panel.click(&chip_of("Stroke:"));
+    panel.frame();
+    assert!(panel.selected("Blue") && !panel.selected("Green"), "the stroke row's swatches choose its stroke's swatch");
+}
+
+/// A fill painted with a pattern shows the pattern's swatch chosen.
+#[test]
+fn a_rows_swatches_choose_its_patterns_swatch() {
+    let mut app = app_with_rect();
+    let art = app.session.active().unwrap().selection.objects[0].0;
+    let tile = run(&mut app, "shape.rectangle", json!({"x": 150, "y": 150, "width": 10, "height": 10}))["id"].clone();
+    run(&mut app, "object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20}));
+    run(&mut app, "object.pattern.done", json!({}));
+    run(&mut app, "select.set", json!({"ids": [art]}));
+    run(&mut app, "paint.setFill", json!({"swatch": "Dots"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.selected("Dots") && !panel.selected("Black"), "the pattern's swatch is chosen");
+}
+
+/// A color no swatch holds leaves the swatches unchosen.
+#[test]
+fn a_rows_swatches_choose_nothing_for_a_paint_no_swatch_holds() {
+    let mut app = app_with_rect();
+    run(&mut app, "paint.setFill", json!({"color": "#123456"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    assert!(panel.shows("Black"), "the swatches are open");
+    assert!(!panel.selected("Black") && !panel.selected("White") && !panel.selected("[None]"), "no swatch is chosen");
+    panel.click("Black");
+    panel.click(&chip_of("Fill:"));
+    assert!(panel.selected("Black"), "a picker with no matching swatch still applies a pick");
+}
+
+/// The Characters fill swatch of a type object shows the characters' swatch chosen.
+#[test]
+fn the_characters_swatches_show_the_characters_swatch_chosen() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    let t = run(&mut app, "text.create", json!({"x": 0, "y": 60, "text": "Hi"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [t]}));
+    run(&mut app, "paint.setFill", json!({"swatch": "Orange", "target": "contents", "id": t}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click("Characters fill swatch");
+    panel.frame();
+    assert!(panel.selected("Orange") && !panel.selected("Black"), "the characters' swatch is chosen");
+}
+
+/// A long picker reveals the current swatch on each opening and lets the user scroll away between openings.
+#[test]
+fn a_rows_swatches_open_scrolled_to_its_current_swatch() {
+    let mut app = app_with_rect();
+    for i in 0..200 {
+        run(&mut app, "swatch.new", json!({"name": format!("Ink {i}"), "color": format!("#{:02x}{:02x}40", i % 256, (i * 7) % 256)}));
+    }
+    run(&mut app, "paint.setFill", json!({"swatch": "Ink 199"}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    panel.frame();
+    assert!(panel.selected("Ink 199"), "the current swatch is chosen");
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 199")), "the current chip is inside the picker viewport");
+    let revealed = panel.rect("Ink 199");
+    panel.scroll_at(revealed.center(), 2000.0);
+    panel.frame();
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 0")), "scrolling to the start is preserved");
+    panel.click(&chip_of("Fill:"));
+    panel.click(&chip_of("Fill:"));
+    panel.frame();
+    panel.frame();
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 199")), "reopening reveals the current swatch again");
+    panel.click("Ink 199");
+    assert!(!panel.shows("Ink 199"), "the revealed chip takes a click and closes the picker");
+}
+
+/// Repeated activation of an open Characters picker preserves scrolling; closing and reopening reveals again.
+#[test]
+fn the_characters_swatches_reveal_only_on_open() {
+    let mut app = app_with_rect();
+    let t = run(&mut app, "text.create", json!({"x": 0, "y": 60, "text": "Hi"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [t]}));
+    for i in 0..200 {
+        run(&mut app, "swatch.new", json!({"name": format!("Ink {i}"), "color": format!("#{:02x}{:02x}40", i % 256, (i * 7) % 256)}));
+    }
+    run(&mut app, "paint.setFill", json!({"swatch": "Ink 199", "target": "contents", "id": t}));
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click("Characters fill swatch");
+    panel.frame();
+    panel.frame();
+    let revealed = panel.rect("Ink 199");
+    assert!(panel.rect("Swatches").contains_rect(revealed), "the Characters picker reveals its current chip");
+    panel.scroll_at(revealed.center(), 2000.0);
+    panel.click("Characters fill swatch");
+    assert!(panel.rect("Swatches").contains_rect(panel.rect("Ink 0")), "another activation preserves the scroll to the start");
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!panel.shows("Ink 199"), "Escape closes the picker");
+    panel.click("Characters fill swatch");
+    panel.frame();
+    panel.frame();
+    panel.click("Ink 199");
+    assert!(!panel.shows("Ink 199"), "reopening reveals a chip that can be picked");
 }
 
 /// "weight target": the stroke row's weight is the same field with or without a selection: typed in,
@@ -1196,4 +1480,19 @@ fn right_clicking_multi_selected_items_shows_plural_duplicate_and_delete() {
     assert_eq!(stack_items(&panel.app()).len(), 4, "both rows copied");
     run(&mut panel.app(), "edit.undo", json!({}));
     assert_eq!(stack_items(&panel.app()).len(), 2, "one undo step");
+}
+
+/// A frame's object menu disables actions that require an ordinary object appearance.
+#[test]
+fn type_path_review_object_menu_disables_unsupported_actions() {
+    let mut frame = selected_type_path_panel();
+    let before = stack_gesture_state(&frame);
+    frame.secondary_click("Path");
+    assert!(!frame.menu_item_enabled("Clear Appearance"));
+    assert!(!frame.menu_item_enabled("Reduce to Basic Appearance"));
+    frame.click("Clear Appearance");
+    assert_eq!(stack_gesture_state(&frame), before);
+    let mut ordinary = appearance_panel(app_with_rect(), &[]);
+    ordinary.secondary_click("Rectangle");
+    assert!(ordinary.menu_item_enabled("Clear Appearance"));
 }
