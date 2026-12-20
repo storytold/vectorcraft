@@ -1,6 +1,5 @@
 use serde_json::Value;
 
-use super::fonts::MAX_RECENT_FONTS;
 use super::{VectorcraftApp, canvas, dialogs, fileio, io, menus, panels};
 use crate::placing;
 use crate::state::ReplaceFontWarning;
@@ -606,10 +605,7 @@ impl VectorcraftApp {
                     _ => None,
                 };
                 if let Some(font) = applied.as_deref() {
-                    let r = &mut self.ui.recent_fonts;
-                    r.retain(|f| !f.eq_ignore_ascii_case(font));
-                    r.insert(0, font.to_string());
-                    r.truncate(MAX_RECENT_FONTS);
+                    self.note_recent_font(font);
                 }
                 if id == "text.replaceFont" {
                     self.update_replace_font_status(&params, v);
