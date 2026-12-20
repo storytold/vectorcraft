@@ -360,6 +360,10 @@ impl Session {
         run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
+        // Coordinates the command checks without the document are checked against the active
+        // document's limit (an infinite canvas reaches further); a command with no document open
+        // uses a standard canvas's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         // A key the command's params description doesn't name is a parameter error (#1442), before
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again

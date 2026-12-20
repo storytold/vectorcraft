@@ -463,6 +463,8 @@ impl Session {
     /// holds for the type in symbol definitions, pattern tiles, graph designs and opacity masks too,
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
+        // The document is not open yet: the limit set is another document's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
         let mut warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(doc);
         // Inline graphics in text take their size from their symbols' art (not saved either).
@@ -489,6 +491,8 @@ impl Session {
         if !text_trees(&st.doc).any(|n| has_text_where(n, &mut stale)) {
             return;
         }
+        // The document can be in the back, or no command can be under way.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
             let doc = Arc::make_mut(doc);
             for tree in text_trees_mut(doc) {
@@ -903,6 +907,8 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
 /// changed. Only the type whose measuring differs is replaced, with the nodes on the way to it;
 /// when none differs, the document is left as it is, marked measured.
 fn measure_document(st: &mut DocState, now: u64) -> bool {
+    // Outside a command, or for a document in the back, the limit set is not this document's.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
     let mut trees = vec![];
     for (i, tree) in text_trees(&st.doc).enumerate() {
         let mut tree = tree.clone();

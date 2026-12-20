@@ -306,6 +306,7 @@ fn document_base(s: &Session) -> Value {
         "revision": st.revision,
         "units": d.units.label(),
         "colorMode": format!("{:?}", d.color_mode),
+        "canvas": d.canvas.key(),
         "artboards": d.artboards.iter().map(artboard_summary).collect::<Vec<_>>(),
         "currentLayer": st.active_layer.map(|l| l.0),
         // The rows highlighted in the Layers panel (`layer.setCurrent`, `layer.highlight`).
