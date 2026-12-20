@@ -1776,7 +1776,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let files = web_package_files(&letters, family, pairs, sample).map_err(|e| bad(cmd, e))?;
             let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
-            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len(),"files":names}));
+            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
@@ -1788,7 +1788,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     } else {
         export_with_warnings(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
-    let mut result = json!({"format":format,"glyphs":letters.len()});
+    let glyph_count = letters.len() + if format == "csv" { 0 } else { letters.named_glyphs.len() };
+    let mut result = json!({"format":format,"glyphs":glyph_count});
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
