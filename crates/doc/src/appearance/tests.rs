@@ -38,6 +38,28 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// The gradients kept for a print plate follow a move between boxes and a warp of the linear
+/// gradients, when the fill and stroke themselves have no gradient.
+#[test]
+fn plate_sources_follow_boxes_and_warps() {
+    use craft_geom::{Affine, Point, Rect};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let placed = |x: f64| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
+        Some(Box::new(Paint::Gradient(Box::new(g))))
+    };
+    let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    a.fill_mut().unwrap().plate_source = placed(0.0);
+    a.stroke_mut().unwrap().plate_source = placed(-5.0);
+    let starts = |a: &Appearance| a.drawing_gradients().map(|g| g.geom.unwrap().start).collect::<Vec<_>>();
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 300.0, 100.0));
+    a.rebase_gradients(from, to);
+    assert_eq!(starts(&a), [Point::new(100.0, 0.0), Point::new(95.0, 0.0)]);
+    a.warp_linear_gradients(to, &|_| Affine::translate((0.0, 7.0)));
+    assert_eq!(starts(&a), [Point::new(100.0, 7.0), Point::new(95.0, 7.0)]);
+}
+
 #[test]
 fn items_by_index() {
     let mut a = Appearance::default_art();

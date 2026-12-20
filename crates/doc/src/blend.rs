@@ -9463,6 +9463,25 @@ mod tests {
         }
     }
 
+    /// Each member of a group blended to a path takes that path's placed gradient onto its own step.
+    #[test]
+    fn a_placed_gradient_moves_with_each_member_of_a_group_blended_to_its_path() {
+        let xs = [50.0, 250.0];
+        let group = Node::group(NodeId(1), xs.iter().map(|&x| Arc::new(filled_square(x, Paint::solid(Color::BLACK)))).collect());
+        let path = filled_square(650.0, placed_at(650.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
+        for (a, b, t) in [(&group, &path, 0.25), (&path, &group, 0.75)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let NodeKind::Group { children, .. } = &step.kind else { panic!("the step is a group") };
+            assert_eq!(children.len(), 2);
+            for (member, x) in children.iter().zip(xs) {
+                let geom = step_geom(member);
+                let center = Point::new(lerp_f64(x, 650.0, 0.25), 50.0);
+                assert!(geom.start.midpoint(geom.end).distance(center) < 1e-6, "{geom:?}");
+                assert!(turn_between(geom.angle_deg(), 90.0) < 1e-6 && (geom.length() - 100.0).abs() < 1e-6, "{geom:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_copied_lower_row_moves_its_gradient_onto_the_step() {
         let mut two_fills = filled_square(50.0, Paint::solid(Color::BLACK));
