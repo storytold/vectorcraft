@@ -678,7 +678,7 @@ impl Renderer {
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
         let bitmap = separations.is_some() && super::raster::draws_transparent_bitmap(effects::outer_effects(a));
-        let symbols = if bitmap { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+        let symbols = if bitmap { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
         let mut art = self.fx_art(symbols, a, cache);
         if let Some(proof) = separations
             && !bitmap
