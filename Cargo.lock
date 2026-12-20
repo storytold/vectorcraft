@@ -1629,6 +1629,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-font-color"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
+dependencies = [
+ "write-fonts 0.55.0",
+]
+
+[[package]]
 name = "craft-font-features"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=4cba4d86263b8b5732e1fcc6dd812345897dbe18#4cba4d86263b8b5732e1fcc6dd812345897dbe18"
@@ -6979,6 +6987,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types 0.12.7",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7877,7 +7899,7 @@ dependencies = [
  "kurbo 0.13.1",
  "rustc-hash 2.1.3",
  "skrifa 0.42.1",
- "write-fonts",
+ "write-fonts 0.48.1",
 ]
 
 [[package]]
@@ -8800,6 +8822,7 @@ dependencies = [
  "craft-docpath",
  "craft-dwg",
  "craft-font-catalog",
+ "craft-font-color",
  "craft-font-features",
  "craft-font-store",
  "craft-geom",
@@ -8870,7 +8893,7 @@ dependencies = [
  "wat",
  "web-time",
  "windows-native-keyring-store",
- "write-fonts",
+ "write-fonts 0.48.1",
  "zbus-secret-service-keyring-store",
  "zune-core",
  "zune-jpegxl",
@@ -9203,7 +9226,7 @@ dependencies = [
  "unicode-segmentation",
  "vectorcraft-doc",
  "vello_cpu",
- "write-fonts",
+ "write-fonts 0.48.1",
 ]
 
 [[package]]
@@ -10379,6 +10402,19 @@ dependencies = [
  "kurbo 0.13.1",
  "log",
  "read-fonts 0.39.2",
+]
+
+[[package]]
+name = "write-fonts"
+version = "0.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91ad74b39f48f456560ed1ccc75959efa19bf6f0817d1560751bb49db84f6c"
+dependencies = [
+ "font-types 0.12.7",
+ "indexmap",
+ "kurbo 0.13.1",
+ "log",
+ "read-fonts 0.46.0",
 ]
 
 [[package]]
