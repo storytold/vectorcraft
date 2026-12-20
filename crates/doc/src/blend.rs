@@ -16,8 +16,10 @@
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //!   Gradients move with the steps: a placed one keeps its place relative to the step, and its
 //!   angle turns the shorter way round. Two freeform gradients with the same number of points
-//!   interpolate point by point, and a solid or a linear, radial, conic or diamond gradient against
-//!   a freeform one is sampled at its points. Other pairs of gradient kinds switch halfway.
+//!   interpolate point by point. A solid or a linear, radial, conic or diamond gradient with no
+//!   linked stops or plates against a freeform one is sampled at its points. Gradients of other
+//!   kinds with linked stops or plates switch halfway against a freeform one to preserve their
+//!   inks, as do other pairs of gradient kinds.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
 //!   out of the other group's centre. Compound paths stay compound paths unless one key is a
 //!   single point; a step of one subpath is a plain path.
@@ -298,13 +300,18 @@ fn lerp_degrees(a: f64, b: f64, t: f64) -> f64 {
     (a + turn * t + 180.0).rem_euclid(360.0) - 180.0
 }
 
+/// Whether any stop carries a swatch link or plates that freeform points cannot carry.
+fn has_ink_stops(g: &Gradient) -> bool {
+    g.stops.iter().any(|s| s.swatch.is_some() || s.plates.is_some())
+}
+
 /// Interpolate two gradients: their colors at `tc` and, with `boxes`, their placement at the
 /// step's shape position. `None` when they don't interpolate: they differ in kind and neither is
 /// freeform, exactly one is a contour gradient, one is freeform and the other runs along or across
-/// its stroke, or their freeform points differ in number when either key has its own points. With
-/// `boxes`, two freeform gradients without points interpolate their automatic key points if the
-/// counts agree and no stop has a swatch link or plates; otherwise the colors interpolate and the
-/// points fit each step automatically.
+/// its stroke or has a stop with a swatch link or plates, or their freeform points differ in
+/// number when either key has its own points. With `boxes`, two freeform gradients without
+/// points interpolate their automatic key points if the counts agree and no stop has a swatch
+/// link or plates; otherwise the colors interpolate and the points fit each step automatically.
 /// Without `boxes`, gradients are placed in one space, and one that fits its object takes the
 /// other's place.
 fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&StepBoxes>) -> Option<GradientPaint> {
@@ -314,6 +321,10 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&S
             let side = if free(a) { Side::A } else { Side::B };
             // A gradient along or across a stroke has no color at a point of the box.
             if !(if side == Side::A { boxes.in_box.1 } else { boxes.in_box.0 }) {
+                return None;
+            }
+            let other = if side == Side::A { b } else { a };
+            if has_ink_stops(&other.gradient) {
                 return None;
             }
             let mut own = (if side == Side::A { a } else { b }).clone();
@@ -330,7 +341,8 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&S
         }
         if free(a)
             && free(b)
-            && !a.gradient.stops.iter().chain(&b.gradient.stops).any(|s| s.swatch.is_some() || s.plates.is_some())
+            && !has_ink_stops(&a.gradient)
+            && !has_ink_stops(&b.gradient)
             && let Some(g) = lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t)
         {
             return Some(g);
@@ -8947,6 +8959,8 @@ mod tests {
         // Nothing jumps halfway.
         let lerp = Lerp::new(&free, &linear, (None, None));
         let (before, after) = (step_points(&lerp.at(0.499)), step_points(&lerp.at(0.501)));
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), 2);
         assert!(before.iter().zip(&after).all(|(p, q)| (p.color.to_rgb()[1] - q.color.to_rgb()[1]).abs() < 0.01), "{before:?} {after:?}");
     }
 
@@ -8977,6 +8991,24 @@ mod tests {
             let Paint::Gradient(g) = Lerp::new(&free, &other, (None, None)).at(0.75).appearance.stroke_paint() else { panic!("a gradient stroke") };
             assert_eq!(g.gradient.kind, kind, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn a_linked_gradient_still_switches_with_a_freeform_one() {
+        let free = filled_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
+        let mut g = red_to_blue(GradientKind::Linear);
+        g.gradient.stops[0].swatch = Some("Ink".into());
+        g.gradient.stops[0].tint = 0.5;
+        g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
+        let linear = filled_square(350.0, placed_at(350.0, g));
+        let step = Lerp::new(&free, &linear, (None, None)).at(0.75);
+        let gradient = step_gradient(&step);
+        assert_eq!(gradient.gradient.kind, GradientKind::Linear);
+        assert_eq!(gradient.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+        assert_eq!(gradient.gradient.stops[0].tint, 0.5);
+        let geom = step_geom(&step);
+        assert!(geom.start.distance(Point::new(225.0, 50.0)) < 1e-6, "{geom:?}");
+        assert!(geom.end.distance(Point::new(325.0, 50.0)) < 1e-6, "{geom:?}");
     }
 
     #[test]

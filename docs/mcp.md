@@ -21835,12 +21835,13 @@ with the step's shape. A gradient placed on a key (with the Gradient tool, or by
 its offset from the key's center on the step, its angle turns the shorter way round and its length lies between
 the keys'; a key whose gradient is not placed counts as placed where its gradient fits. Two
 freeform gradients with the same number of points interpolate each point's place, color, opacity and spread, and a
-solid color or a linear, radial, conic or diamond gradient against a freeform one is sampled at the freeform
-gradient's points, so every step is freeform. Other pairs of gradient kinds, a contour gradient or one along
-or across a stroke against a freeform one, and freeform gradients with different numbers of points switch halfway
-through the color transition, the copied gradient moved onto the step. Freeform gradients whose points were never
-edited keep laying them out on each step when their numbers differ or a stop is linked to a swatch, their colors
-interpolating. These gradient rules are VectorCraft's own. When one of two
+solid color or a linear, radial, conic or diamond gradient with no linked stops or plates against a freeform one
+is sampled at the freeform gradient's points, so every step is freeform. A non-freeform gradient with a stop
+linked to a swatch or carrying plates switches halfway against a freeform one, preserving its inks. Other pairs of gradient kinds,
+a contour gradient or one along or across a stroke against a freeform one, and freeform gradients with different
+numbers of points when either key has its own points also switch halfway through the color transition. The copied
+gradient moves onto the step. Freeform gradients whose points were never edited keep laying them out on each
+step when their numbers differ or a stop is linked to a swatch, their colors interpolating. These gradient rules are VectorCraft's own. When one of two
 path keys is a single point, the point takes the other key's fills and strokes first (see below), whichever key is
 in front. Where both keys paint a stroke, the point keeps its own, and the two strokes blend as those of any other
 pair of keys do (a pattern still switches halfway through the color transition); a point with no painted stroke shows the other key's stroke on every step. A filled point adds no fill to
