@@ -554,6 +554,8 @@ impl VectorcraftApp {
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
+        // Before any of its keys is taken out.
+        menus::model::note_input(self, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
     }
 
@@ -596,7 +598,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            menus::model::refresh(self, &ctx);
+            menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
