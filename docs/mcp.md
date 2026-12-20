@@ -23238,6 +23238,8 @@ differences of up to half a unit in the seventh decimal place. The command check
 For drafts and Actions, it checks outlines after geometry updates, including pixel alignment, Objects on Path placement, and connector routing.
 Independent path edits in matching groups can also be applied together.
 Opacity edits retain the submitted native value even when the projected SVG rounds it to three decimal places.
+Changing only the spelling of the displayed number (such as `0.375` to `37.5%`) preserves the existing native
+precision. To set exactly that displayed number, first apply a different opacity, then enter the desired value.
 An Action replay checks the exact recorded opacity of edited objects and existing objects changed by Global Edit.
 
 ### Smart Connectors
