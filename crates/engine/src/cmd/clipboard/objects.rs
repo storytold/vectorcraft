@@ -62,6 +62,8 @@ pub enum Requirement {
     ArrowheadShape,
     /// Arrowhead tip alignment at a path endpoint.
     ArrowheadTip,
+    /// An end arrowhead on a subpath before the last.
+    ArrowheadSubpath,
     /// An editable blend, envelope, mesh, repeat, placed document, or intertwine.
     LiveObject,
     /// Text that could not be outlined.
@@ -137,6 +139,7 @@ pub fn requirement(name: &str) -> Option<Requirement> {
         needs::DASH_CORNERS => Requirement::DashCorners,
         needs::ARROWHEAD_SHAPE => Requirement::ArrowheadShape,
         needs::ARROWHEAD_TIP => Requirement::ArrowheadTip,
+        needs::ARROWHEAD_SUBPATH => Requirement::ArrowheadSubpath,
         needs::LIVE_OBJECT => Requirement::LiveObject,
         needs::TEXT => Requirement::Text,
         needs::VERTICAL_TEXT => Requirement::VerticalText,
