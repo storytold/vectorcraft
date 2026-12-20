@@ -330,6 +330,9 @@ pub(crate) struct MovedState {
 pub(crate) struct JoinedScope {
     /// [`UndoScope::id`].
     pub(crate) id: Arc<()>,
+    /// The number of the scope's first journal entry, moved down when a canceled group or scope of
+    /// another document takes out entries before it.
+    pub(crate) journal: usize,
     /// The state that also changes without an undo step, from when the scope began, moved on by each
     /// Undo and Redo of a step outside the group: what playback reaches without the scope's own changes.
     pub(crate) kept: crate::cmd::Unrecorded,
@@ -370,7 +373,7 @@ pub struct UndoScope {
     /// Enclosing step metadata, restored when a joined scope is canceled.
     pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
     pub(crate) row_remaps: u64,
-    /// The journal's length when the scope began.
+    /// The journal's length when the scope began. [`JoinedScope::journal`] follows it in a joined scope.
     pub(crate) journal: usize,
     /// Number of identity edits already committed in a joined group.
     pub(crate) swatch_edits: usize,
