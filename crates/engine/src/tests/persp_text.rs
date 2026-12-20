@@ -403,6 +403,30 @@ fn outlining_type_in_perspective_applies_its_geometry_effects_before_the_project
     }
 }
 
+/// Both commands refuse incomplete geometry baking and keep the editable type and its history.
+#[test]
+fn outlining_type_in_perspective_refuses_geometry_over_budget() {
+    for command in ["type.createOutlines", "object.expand"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        // Each effect can request 1000 copies. Scaling the second set exhausts the line budget
+        // well before building the million copies that the two effects request together.
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(id).unwrap();
+        for params in [json!({"copies": 1000, "moveH": 1}), json!({"copies": 1000, "scaleH": 10000, "scaleV": 10000})] {
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        let before = (node(&s, id), undo_len(&s));
+        let error = s.execute(command, &json!({})).unwrap_err();
+        assert!(
+            matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+            "{command} must refuse incomplete geometry"
+        );
+        assert_eq!((node(&s, id), undo_len(&s)), before, "{command}: the document and history are unchanged");
+    }
+}
+
 /// A 3D effect is drawn from flat outlines, which type in perspective keeps with the live effect.
 #[test]
 fn outlining_type_in_perspective_keeps_its_flat_3d_profile() {
