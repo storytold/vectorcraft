@@ -56,9 +56,10 @@ const RETINA_RASTER: u32 = 48;
 /// bottom edges meet in a point, with no bridge. The pen nib keeps the same tip angles and outer
 /// sides but bridges its bottom corners so its slit and breather hole fit.
 const ARROW_POINTER: &str = "M2 2L2 18L7 13L14 13Z";
-/// The pen nib's outer contour: the arrow's tip angles and outer sides, keeping the short bridge
-/// from (6, 14) to (8.6, 13) between the bottom edges.
-const PEN_NIB_CONTOUR: &str = "M2 2L2 18L6 14L8.6 13L14 13Z";
+/// The pen nib's outer contour: the arrow's tip angles and outer sides, keeping the bridge between
+/// its bottom corners. The bottom bridge sits a little deeper than the arrow's point so the
+/// breather hole can sit toward the bottom lines with clear whitespace around it.
+const PEN_NIB_CONTOUR: &str = "M2 2L2 18L6 15.5L8.6 14.4L14 13Z";
 /// Where a badge sits beside an arrow or tool pointer, and its half size.
 const BADGE_X: f32 = 18.75;
 const BADGE_Y: f32 = 19.25;
@@ -1390,14 +1391,15 @@ fn compact_arrow(solid: bool) -> String {
 }
 
 /// A pen nib using the arrow pointer's tip angles and outer sides, keeping the bridge between
-/// its bottom corners, with a slit and breather hole along the tip bisector fitted inside that
-/// shape. The bottom-right corner stays free for a status badge.
+/// its bottom corners, with a slit and breather hole fitted toward the bottom lines so both have
+/// clear whitespace around them at small sizes. The bottom-right corner stays free for a status
+/// badge.
 fn pen_nib() -> String {
     format!(
         "{}{}{}",
         path(PEN_NIB_CONTOUR, "none", "#000"),
-        path("M2.28 2.64L4.7 8.13", "none", "#000"),
-        "<circle cx=\"5.46\" cy=\"9.87\" r=\"1.7\" fill=\"none\" stroke=\"#000\"/>"
+        path("M2.28 2.64L5.26 9.41", "none", "#000"),
+        "<circle cx=\"6.03\" cy=\"11.15\" r=\"1.7\" fill=\"none\" stroke=\"#000\"/>"
     )
 }
 
