@@ -194,9 +194,9 @@ impl Node {
     }
 }
 
-/// `n`, a group of a clipping path's pieces or one of them, keeping only its fills (`fill`) or its
-/// strokes and the pieces that have any, at every depth of the groups an effect put them in; `None`
-/// when it holds none. `paints` is set when one of the kept fills or strokes paints.
+/// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills
+/// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
+/// holds none. `paints` is set when one of the kept fills or strokes paints.
 fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::AppearanceItem) -> bool, paints: &mut bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
     if let NodeKind::Group { children, clip: false } = &n.kind {
@@ -215,13 +215,7 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
         return None;
     }
     *paints |= items.iter().any(paints_item);
-    let mut m = n.clone();
-    for i in (0..items.len()).rev() {
-        if matches!(items[i], AppearanceItem::Fill(_)) != fill {
-            m.appearance.remove_item(i);
-        }
-    }
-    Some(m)
+    Some(n.clone())
 }
 
 /// What a clipping path paints ([`Node::clip_paint`]).

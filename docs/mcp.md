@@ -18661,9 +18661,9 @@ hidden state and stay live on the group; none of them is copied onto the glyph p
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
 glyph.
 Type without glyphs or frame paint is removed, except type that clips a group or layer. Clipping type without glyphs
-becomes an empty clipping path and goes on hiding the art. The painted frame of type that clips becomes a path beside
-the clip group, under it, and is not part of the clip. The outlines go on clipping, and paint what the type painted: its
-fills under the clipped art and its strokes over it.
+becomes an empty clipping path and goes on hiding the art. What clipping type paints becomes separate outlines: its fills
+under the clipped art, its strokes over the clip group and its frame under the clip group. The frame is a path, or a
+group of that path with the type's effects when the type has any. The outlines that clip paint nothing.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of

@@ -1454,14 +1454,46 @@ fn separate_clip_with<E>(
     Ok(Some(wrap_clip(n, m, members, background, stroke)))
 }
 
-/// Separate the frame from clipping type, leaving the type and its effects live.
-pub fn separate_clipping_text_frame(n: &Node) -> Option<Node> {
+/// Remove clipping type's paint while keeping its glyphs and object effects.
+fn clear_clipping_text_paint(n: &mut Node) {
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke) = (vectorcraft_doc::color::Paint::None, vectorcraft_doc::color::Paint::None);
+        }
+        n.appearance.items.clear();
+        n.appearance.contents_index = None;
+    }
+}
+
+/// Separate clipping type's paint, leaving the type and its effects live. With `paints` unset, for
+/// a clip group that is, or is in, a clipping path itself, the paint is dropped, as it is not drawn.
+pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     let mut members = n.children().filter(|_| n.clips())?.to_vec();
     let first = Arc::make_mut(members.first_mut()?);
-    let background = first.clip_paint().background?;
-    let NodeKind::Text(t) = &mut first.kind else { return None };
-    t.type_path_paint = None;
-    Some(wrap_clip(n, n.clone(), members, Some(Arc::new(background)), None))
+    if !matches!(first.kind, NodeKind::Text(_)) {
+        return None;
+    }
+    let mut paint = first.clip_paint();
+    if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+        return None;
+    }
+    clear_clipping_text_paint(first);
+    if !paints {
+        paint = Default::default();
+    }
+    for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {
+        part.set_clipping_path(false);
+    }
+    if let Some(fill) = paint.fill {
+        members.insert(1, Arc::new(fill));
+    }
+    let mut m = n.clone();
+    if paint.background.is_none() && paint.stroke.is_none() {
+        *m.children_mut()? = members;
+        return Some(m);
+    }
+    Some(wrap_clip(n, m, members, paint.background.map(Arc::new), paint.stroke.map(Arc::new)))
 }
 
 /// Place the clipping members inside a wrapper with their outside paint.

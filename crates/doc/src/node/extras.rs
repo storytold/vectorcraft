@@ -156,9 +156,8 @@ pub struct NodeExtras {
     /// image is opaque ([`Node::knockout_outline`]).
     pub warp_piece: bool,
     /// A group of the pieces a clipping path's fills and strokes draw once their geometry effects
-    /// are applied, one path or compound path per fill and stroke, or of the outlines of clipping
-    /// type that paints: as the clipping path of a clip group it paints those pieces as the path
-    /// paints its fills and strokes ([`Node::clip_paint`]).
+    /// are applied, one path or compound path per fill and stroke: as the clipping path of a clip group it paints
+    /// those pieces as the path paints its fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
     /// As a group made the clipping path of a clip group by Object › Clipping Mask › Make: it clips
     /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).

@@ -41,7 +41,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, beside the clip group for type that clips one; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} \
+             convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or \
+             flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type \
+             object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the \
+             glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and \
+             effects, once; frame paint becomes a path behind the glyphs; clipping type's paint becomes separate \
+             outlines: fills under the clipped art, strokes over the clip group and frame paint under it; the outlines \
+             that clip paint nothing; type without glyphs or frame paint goes, except that type that clips becomes an \
+             empty clipping path; perspective text with stored frame paint is refused until detached; a frame of \
+             threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a \
+             plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -753,7 +763,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
         let mut new_sel: Vec<NodeId> = roots.iter().copied().filter(|r| !texts.contains(r)).collect();
         let mut out = vec![];
         let threaded = super::threads::frames(d);
-        let selected_texts: std::collections::HashSet<_> = roots.iter().copied().collect();
+        let mut selected_texts: std::collections::HashSet<_> = roots.iter().copied().collect();
         let mut texts = std::collections::VecDeque::from(texts);
         while let Some(tid) = texts.pop_front() {
             let Some(n) = d.node(tid).cloned() else { continue };
@@ -764,17 +774,31 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             let clips = idx == 0 && par.and_then(|id| d.node(id)).is_some_and(Node::clips);
             if clips
                 && let Some(parent) = par
-                && let Some(mut separated) = d.node(parent).and_then(vectorcraft_render::effects::separate_clipping_text_frame)
+                && let paints = !super::effectcmd::in_clipping_path(d, parent)
+                && let Some(mut separated) = d.node(parent).and_then(|group| vectorcraft_render::effects::separate_clipping_text_paint(group, paints))
             {
-                // Give the frame fresh ids and outline the original text inside the clip.
-                let frame = separated.children_mut().and_then(|children| children.first_mut()).ok_or(EngineError::NoNode(tid))?;
-                *frame = Arc::new(d.reid(frame));
-                let frame_id = frame.id;
-                vectorcraft_render::effects::fresh_ids(d, &mut separated, &mut Default::default());
+                // The frame precedes the clipping type, so renumber it before the other pieces.
+                if !separated.clips()
+                    && let Some(frame) = separated.children_mut().and_then(|children| children.first_mut()).filter(|c| !c.clips())
+                {
+                    *frame = Arc::new(d.reid(frame));
+                    out.push(frame.id);
+                    if selected_texts.contains(&tid) {
+                        new_sel.push(frame.id);
+                    }
+                }
+                let mut painted = vec![];
+                vectorcraft_render::effects::fresh_ids_with(d, &mut separated, &mut Default::default(), None, &mut |old, new| {
+                    if old == tid {
+                        painted.push(new);
+                    }
+                });
                 *d.node_mut(parent).ok_or(EngineError::NoNode(parent))? = separated;
-                out.push(frame_id);
-                if selected_texts.contains(&tid) {
-                    new_sel.push(frame_id);
+                for id in painted {
+                    if selected_texts.contains(&tid) {
+                        selected_texts.insert(id);
+                    }
+                    texts.push_front(id);
                 }
                 texts.push_front(tid);
                 continue;
@@ -844,7 +868,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             // those below the Characters row under the characters, the others over them, with
             // their unplaced gradients fixed to the layout's bounds in the document.
             let all = PathData::from_bezpath(&all).transformed(t.xf);
-            if !n.appearance.items.is_empty() && !all.is_empty() {
+            if !clips && !n.appearance.items.is_empty() && !all.is_empty() {
                 let (below, above) = n.appearance.split_contents();
                 let tb = t.xf.transform_rect_bbox(lay.bounds);
                 let mut whole = |items: &[AppearanceItem]| {
@@ -859,7 +883,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
                     children.push(whole(above));
                 }
             }
-            if let Some(mut path) = n.type_path_shape() {
+            if !clips && let Some(mut path) = n.type_path_shape() {
                 path.id = d.alloc_id();
                 children.insert(0, Arc::new(path));
             }
@@ -885,10 +909,6 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             let gid = d.alloc_id();
             let mut g = super::flatten::carry(&n, Node::group(gid, children));
             g.extras_mut().type_outlines = true;
-            // Clipping type that paints goes on painting as the clipping path.
-            if clips && vectorcraft_render::effects::clip_paints(&n) {
-                g.extras_mut().clip_pieces = true;
-            }
             d.insert(par, idx, g)?;
             out.push(gid);
             if selected_texts.contains(&tid) {

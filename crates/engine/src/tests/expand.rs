@@ -2153,34 +2153,81 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
 fn outlining_painted_clipping_type_keeps_its_paint() {
     use vectorcraft_color::{Color, Paint};
 
-    for frame in [false, true] {
-        let mut s = session();
-        let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 85, "width": 200, "height": 20}))["id"].as_u64().unwrap());
-        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
-        let t = if frame {
-            let area = json!({"x": 10, "y": 30, "area": {"width": 180, "height": 160}, "text": "HI", "size": 72});
-            NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap())
-        } else {
-            type_at(&mut s, 120.0, "HI")
-        };
-        clip(&mut s, t, art);
-        s.edit("Paint the type", |d, _| {
-            let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
-            for r in &mut t.runs {
-                r.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
-                (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 3.0);
-            }
-            if frame {
-                t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
-            }
-            Ok(())
-        })
-        .unwrap();
-        let before = render(&s);
-        run(&mut s, "type.createOutlines", json!({}));
-        assert!(s.doc().unwrap().doc.node(t).is_none(), "frame {frame}: the type has glyphs");
-        assert!(differing(&before, &render(&s), 8) < 10, "frame {frame}");
+    for (command, params) in [("type.createOutlines", json!({})), ("object.expand", json!({"fill": true, "stroke": true}))] {
+        for (frame, uneven, offset) in [(false, false, false), (true, false, false), (false, true, false), (true, true, true)] {
+            let mut s = session();
+            let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 85, "width": 200, "height": 20}))["id"].as_u64().unwrap());
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            let t = if frame {
+                let area = json!({"x": 10, "y": 30, "area": {"width": 180, "height": 160}, "text": "HI", "size": 72});
+                NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap())
+            } else {
+                type_at(&mut s, 120.0, "HI")
+            };
+            let g = clip(&mut s, t, art);
+            s.edit("Paint the type", |d, _| {
+                let n = d.node_mut(t).unwrap();
+                if offset {
+                    n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                    n.appearance.items[0].effects_mut().push(vectorcraft_render::effects::new_effect(OFFSET, &json!({"offset": 3})).unwrap());
+                }
+                let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                if uneven {
+                    t.xf *= craft_geom::Affine::scale_non_uniform(1.25, 0.8);
+                }
+                for r in &mut t.runs {
+                    r.style.fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+                    (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 3.0);
+                }
+                if frame {
+                    t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0)));
+                }
+                Ok(())
+            })
+            .unwrap();
+            let before = render(&s);
+            let want = region(&node(&s, g));
+            run(&mut s, command, params.clone());
+            let n = node(&s, g);
+            let inner = first_clip(&n).unwrap();
+            assert_same_region(command, region(&inner), want);
+            n.walk(&mut |part| assert!(!matches!(part.kind, NodeKind::Text(_))));
+            let moved = differing(&before, &render(&s), 8);
+            // A stroke drawn as a filled outline antialiases its edges differently in a few pixels.
+            assert!(moved < 40, "{command}, frame {frame}, uneven {uneven}, offset {offset}: {moved} pixels");
+        }
     }
+}
+
+/// The stroke of type that clips a clip group used as a clipping path itself is not drawn, and its
+/// outline does not join the region.
+#[test]
+fn outlining_type_in_a_nested_clip_group_keeps_the_outer_region() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let (outer_art, inner_art) = (backdrop(&mut s), backdrop(&mut s));
+    let t = type_at(&mut s, 120.0, "HI");
+    let inner = clip(&mut s, t, inner_art);
+    run(&mut s, "select.set", json!({"ids": [outer_art.0, inner.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    s.edit("Clip by the clip group, and paint the type", |d, _| {
+        d.move_node(inner, Some(g), 0)?;
+        d.node_mut(g).unwrap().set_clips(true);
+        let NodeKind::Text(t) = &mut d.node_mut(t).unwrap().kind else { panic!("type") };
+        t.xf *= craft_geom::Affine::scale_non_uniform(1.25, 0.8);
+        for r in &mut t.runs {
+            (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 12.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (before, want) = (render(&s), region(&node(&s, g)));
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    run(&mut s, "type.createOutlines", json!({}));
+    assert!(s.doc().unwrap().doc.node(t).is_none());
+    assert_same_region("nested clip group", region(&node(&s, g)), want);
+    assert!(differing(&before, &render(&s), 8) < 10);
 }
 
 /// A marked path inside a clipping region can expand when selected directly.

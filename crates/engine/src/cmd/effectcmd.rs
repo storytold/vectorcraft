@@ -1355,6 +1355,11 @@ enum ClipPlace {
     Inside,
 }
 
+/// Is `id` a clipping path of `d`, or in one ([`clip_place`])?
+pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
+    clip_place(d, id).is_some()
+}
+
 /// Is `id` a clipping path of `d`, or in one? The art that a nested clip group clips is not in a
 /// clipping path, even when that clip group is one.
 fn clip_place(d: &Document, id: NodeId) -> Option<ClipPlace> {
