@@ -12,8 +12,8 @@ use craft_geom::Point;
 #[cfg(test)]
 use craft_geom::Rect;
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{AnchorRef, NodeId, NodeKind};
+use vectorcraft_doc::hit::{hit_test, walk_drawn};
+use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind};
 
 use super::paint_owner;
 use crate::meshedit::{EditPoints, MeshEdit};
@@ -117,16 +117,12 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     // Anchors inside the loop for every editable path the Lasso may pick.
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
-    crate::draw2::walk_pickable(cx, |n| {
-        if EditPoints::may_be_on(n)
-            && let Some(points) = EditPoints::drawn(cx.doc, n.id)
-        {
+    let reads = |n: &Node| EditPoints::may_be_on(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+    walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, m| {
+        if let Some(points) = EditPoints::drawn_by(n, m) {
             inside.extend(points.filter(|q| point_in_polygon(poly, q)).into_iter().map(|i| (n.id, i)));
         }
-        if let NodeKind::Path { guide, .. } = &n.kind
-            && (cx.guides || !*guide)
-            && let Some(path) = crate::drawn::path(cx.doc, n.id)
-        {
+        if let Some(path) = drawn.path_data() {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
             if !v.is_empty() {
                 hits.push((n.id, v));
@@ -378,6 +374,31 @@ mod tests {
         assert_eq!(v["items"][0]["anchors"].as_array().unwrap().len(), 1);
         assert_eq!(v["mode"], "set");
         assert!(point_in_polygon(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0)], Point::new(2.0, 2.0)));
+    }
+
+    /// A Lasso loop picks the anchors and mesh points of a turned blend key where they are drawn,
+    /// and looks the key up no more often for forty paths than for one.
+    #[test]
+    fn lasso_reads_a_turned_blend_key_as_often_whatever_it_holds() {
+        let lookups = |count: u32| {
+            let (d, _, rows, mesh) = doc_with_turned_rows(count);
+            let (s, p) = (Selection::default(), paint());
+            let cx = cx(&d, &s, &p);
+            let around = |x0: f64, y0: f64, x1: f64, y1: f64| [Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)];
+            let mut picks = MeshEdit::default();
+            let before = crate::drawn::OBJECT_READS.get();
+            let drawn = lasso_select(&cx, &mut picks, &around(85.0, 125.0, 115.0, 135.0), false, false);
+            let lookups = crate::drawn::OBJECT_READS.get() - before;
+            let mut items: Vec<Value> = rows.iter().map(|id| json!({"id": id.0, "anchors": [[0, 1]]})).collect();
+            items.push(json!({"id": mesh.0, "anchors": []}));
+            assert_eq!(drawn, [Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": "set"}))]);
+            assert_eq!(picks.options()["meshPoints"].as_array().map(Vec::len), Some(2));
+            // Around the same ends where they are stored, the loop finds nothing.
+            let stored = lasso_select(&cx, &mut MeshEdit::default(), &around(125.0, 85.0, 135.0, 115.0), false, false);
+            assert_eq!(stored, [Action::Exec("select.anchorsMany".into(), json!({"items": [], "mode": "set"}))]);
+            lookups
+        };
+        assert_eq!(lookups(40), lookups(1));
     }
 
     #[test]

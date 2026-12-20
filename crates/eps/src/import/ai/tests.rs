@@ -2542,6 +2542,78 @@ fn a_transparency_set_in_a_dictionary_s_art_stays_after_it() {
     assert_eq!((paths[1].opacity, paths[1].blend), (1.0, BlendMode::Normal), "the state the text's art set");
 }
 
+/// A text object of story `story` whose frame is a box at x `x`, its art `paint` and the operator `op`.
+fn framed_text(story: u32, x: f64, paint: &str, op: &str) -> String {
+    format!(
+        "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{paint}{}{op}\nX+\n; /ConfiningPath ,\n\
+         2 /TextAntialiasing ,\n;\n",
+        rect_path(x, 0.0, x + 10.0, 10.0)
+    )
+}
+
+/// The fills and strokes that each of `art`'s text slots holds for its frame.
+fn frame_paints(art: &[Arc<Node>]) -> Vec<Option<Node>> {
+    art.iter().filter(|n| slot_of(n.name.as_deref()).is_some()).map(|n| n.type_path_shape()).collect()
+}
+
+#[test]
+fn a_text_s_slot_holds_the_paint_of_its_frame() {
+    // GUARDS: the fill and the stroke of an area text's frame were dropped with its dictionary: a
+    // filled text box came in as its text alone. The writer leaves out what doesn't change, so the
+    // frame of the next text, or the next object, has no operators for the paint it shares.
+    let paint = format!("{RED}0 0 1 0 0 0 1 XA\n3 w\n[4 2]0 d\n");
+    let body = [framed_text(0, 0.0, &paint, "b"), framed_text(1, 20.0, "", "b"), framed_text(2, 40.0, "", "n"), rect_path(60.0, 0.0, 70.0, 10.0)];
+    let a = art(&read_ok(&layer(&format!("{}b\n", body.concat()))).doc);
+    assert_eq!(a.len(), 4, "three texts and a path: {a:#?}");
+    let frames = frame_paints(&a);
+    let [Some(first), Some(second), None] = frames.as_slice() else { panic!("{frames:#?}") };
+    assert_eq!(first.appearance.items.len(), 2, "a fill and a stroke: {:?}", first.appearance);
+    assert_eq!(second.appearance.items, first.appearance.items, "the next text's frame");
+    assert_eq!(a[3].appearance.items, first.appearance.items, "the next object");
+    let x = |n: &Node| n.geometric_bounds().unwrap().x0;
+    assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
+}
+
+#[test]
+fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
+    // GUARDS: half-opaque each on its own, the frame would show through the text in front of it; and
+    // a transparency written after the text object was its text's alone, its frame left opaque.
+    let read = |body: &str| {
+        let r = read_ok(&layer(body));
+        let a = art(&r.doc);
+        let frame = frame_paints(&a).remove(0).expect("the frame's paint");
+        let rows: Vec<(f32, BlendMode)> = frame.appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        ((a[0].opacity, a[0].blend), rows, r.warnings)
+    };
+    let plain = (1.0, BlendMode::Normal);
+    let half = (0.5, BlendMode::Normal);
+    let after = |state: &str| format!("{state} 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let before = read(&format!("0 0.5 0 0 0 Xy\n{}", framed_text(0, 0.0, RED, "f")));
+    assert_eq!((before.0, before.1), (half, vec![plain]), "set before the text");
+    let trailing = read(&format!("{}{}", framed_text(0, 0.0, RED, "f"), after("0 0.5")));
+    assert_eq!((trailing.0, trailing.1), (half, vec![plain]), "set after it");
+    assert!(trailing.2.is_empty(), "{:?}", trailing.2);
+    // One that the frame's own art sets is the frame's.
+    let multiply = format!("1 0.25 0 0 0 Xy\n{RED}");
+    let own = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 1")));
+    assert_eq!((own.0, own.1), (plain, vec![(0.25, BlendMode::Multiply)]), "set in the frame's art");
+    assert!(own.2.is_empty(), "{:?}", own.2);
+    // Beside another of the text object's there is no place for it.
+    let both = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
+    assert_eq!((both.0, both.1), (half, vec![plain]));
+    assert!(both.2.iter().any(|w| w.contains("transparency of its own")), "{:?}", both.2);
+}
+
+#[test]
+fn a_text_frame_hidden_in_its_own_art_doesnt_paint() {
+    // GUARDS: `1 Xw` in the frame's art hides it, whatever its text object does.
+    for (hide, painted) in [("1 Xw\n", false), ("", true)] {
+        let a = art(&read_ok(&layer(&framed_text(0, 0.0, &format!("{hide}{RED}"), "f"))).doc);
+        let paths = a.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!((paths, frame_paints(&a)[0].is_some(), a[0].visible), (0, painted, true), "{hide:?}: {a:#?}");
+    }
+}
+
 #[test]
 fn a_transparency_set_in_a_clipping_group_stays_after_it() {
     // GUARDS: `Q` ends a clipping group but doesn't take the transparency back to what it was at

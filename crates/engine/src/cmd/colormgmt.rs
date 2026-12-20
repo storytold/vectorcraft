@@ -37,7 +37,7 @@ pub const PROFILES_KEY: &str = vectorcraft_doc::profiles::LEGACY_PROFILES_KEY;
 pub const CMYK_BPC_WARNING: &str =
     "CMYK colors were converted without black-point compensation because a profile's black point could not be measured.";
 
-/// Whether raw image samples use display sRGB or retain their legacy component interpretation.
+/// Whether prepared image samples are display sRGB or already use the document's working RGB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum ImageSampleSpace {
     Display,
@@ -45,17 +45,8 @@ pub(super) enum ImageSampleSpace {
 }
 
 impl ImageSampleSpace {
-    /// Resolve once per decoded image. Matching working RGB keeps its exact components.
-    /// Other usable non-sRGB profiles keep the legacy raw treatment (item 20416).
-    pub(super) fn resolve(icc: Option<&[u8]>, color: bool) -> Self {
-        let space = if color { *b"RGB " } else { *b"GRAY" };
-        if color
-            && let Some(bytes) = icc.filter(|bytes| vectorcraft_doc::cmyk::valid_icc(bytes, space))
-            && cms::IccProfile::from_bytes(None, bytes).is_ok_and(|source| cms::active().uses_rgb_icc(&source))
-        {
-            return Self::Raw;
-        }
-        if vectorcraft_doc::source_icc::source_profile(icc, color).is_some() { Self::Raw } else { Self::Display }
+    pub(super) fn from_working(working: bool) -> Self {
+        if working { Self::Raw } else { Self::Display }
     }
 
     pub(super) fn color(self, rgb: [f32; 3]) -> Color {
