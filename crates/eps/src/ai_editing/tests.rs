@@ -8090,8 +8090,8 @@ fn generated_instance_matrices_come_back() {
     }
 }
 
-/// Type in a symbol's art is written as its outlines (the reader reads no type there), so the
-/// symbol and its instance come back; type on the layers stays type.
+/// Type in a symbol's art is written as its outlines, so the symbol and its instance come back;
+/// type on the layers stays type.
 #[test]
 fn type_in_a_symbols_art_is_written_as_its_outlines() {
     let mut doc = Document::new(200.0, 100.0);
@@ -9172,6 +9172,37 @@ fn read_one(make: impl FnOnce(&mut Document) -> Node) -> (Arc<Node>, Vec<String>
     let out = export_ai_editing(&doc, &opts()).unwrap();
     let back = read_back(&doc);
     (back.layers[0].children().unwrap()[0].clone(), out.warnings, shown(&out.program))
+}
+
+/// Stroke widths that run on across the start of a closed path still do when the file is reopened,
+/// with width points a short way from the start too. Ends with a width of their own keep it, as
+/// near the curve through the other points as they may be.
+#[test]
+fn a_smooth_width_across_a_closed_paths_start_is_read_back_smooth() {
+    let reopened = |profile: &vectorcraft_doc::WidthProfile, start: f64| {
+        let (n, _, _) = read_one(|doc| {
+            let mut stroke = StrokeLayer::new(black_fill(), 4.0);
+            (stroke.profile, stroke.profile_start) = (Some(profile.clone()), start);
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects: vec![drop_shadow()], contents_index: None };
+            Node::path(doc.alloc_id(), shapes::ellipse(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+        });
+        n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile")
+    };
+    let wide = [(0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0)];
+    let steep = [(0.000149, 6.0, 6.0), (0.9999, 1.0, 1.0)];
+    for (inner, start) in [(wide, 0.0), (wide, 0.3), (steep, 0.0)] {
+        let mut points = vec![(0.0, 1.0, 1.0), inner[0], inner[1], (1.0, 1.0, 1.0)];
+        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
+        let smooth = vectorcraft_doc::WidthProfile { points };
+        let back = reopened(&smooth, start);
+        assert!(back.smooth_seam(), "{start}: {back:?}");
+        assert_eq!(back, smooth.shifted_by(start), "{start}");
+    }
+    for (end, a, b) in [(3.53, 0.0001, 0.9999), (3.50004, 0.25, 0.75)] {
+        let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, end, end), (a, 6.0, 6.0), (b, 1.0, 1.0), (1.0, end, end)] };
+        assert_eq!(reopened(&own, 0.0), own);
+        assert!(!own.smooth_seam(), "{own:?}");
+    }
 }
 
 /// A filled path or compound path with live effects that fills by the even-odd rule is written as its
@@ -16111,8 +16142,9 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, start points, an opacity mask, an effect or a fill of
-/// its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
+/// live by one thing: easing, a color shift, start points, a kept contour start other than the one
+/// the keys match best (a kept start that is the best one comes back live), an opacity mask, an
+/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
 /// the editing copy writes otherwise); a key with Offset Path or Roughen, a group key with a fill of its own, or a
@@ -16134,8 +16166,11 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
     let with_spec = |change: fn(&mut BlendSpec)| {
         move |doc: &mut Document| {
             let mut n = live(doc);
-            if let NodeKind::Blend { spec, .. } = &mut n.kind {
+            if let NodeKind::Blend { spec, children } = &mut n.kind {
                 change(spec);
+                for (m, pair) in spec.matches.iter_mut().zip(children.windows(2)) {
+                    m.keys = [pair[0].id, pair[1].id];
+                }
             }
             n
         }
@@ -16146,12 +16181,29 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() })
         }
     };
+    // A stored start for the squares' contours; `with_spec` names the blend's keys in it.
+    fn stored_start(start: u32) -> Vec<vectorcraft_doc::BlendPairMatches> {
+        let contours = vec![vectorcraft_doc::BlendMatch {
+            contour: 0,
+            picked: [None; 2],
+            anchors: [4, 4],
+            start,
+            reversed: false,
+            winding: None,
+            fold: None,
+            parts: vec![],
+            splits: Default::default(),
+        }];
+        vec![vectorcraft_doc::BlendPairMatches { keys: [vectorcraft_doc::NodeId(0); 2], layout: vec![[4, 4]], members: vec![], contours }]
+    }
     type Make = Box<dyn Fn(&mut Document) -> Node>;
     let cases: Vec<(&str, Make)> = vec![
         ("live", Box::new(live)),
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
+        ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
+        ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
         (
             "opacity mask",
             Box::new(move |doc: &mut Document| {

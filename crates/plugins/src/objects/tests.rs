@@ -1286,6 +1286,18 @@ fn bad_writes_are_refused_naming_the_object_and_the_field() {
             &InputKind::ALL,
             "text.runs[0].style.size: `size` must be from 0.1 to 1296".into(),
         ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuCharsBefore"] = json!(2.5))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuCharsBefore: `warichuCharsBefore` must be a whole number from 1 to 10".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuLines"] = json!(-1))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuLines: `warichuLines` must be a whole number from 1 to 6".into(),
+        ),
         (text, json!({"text": {"runs": styled(&|s| s["size"] = json!("big"))}}), &InputKind::ALL, "text.runs[0].style:".into()),
         (
             text,

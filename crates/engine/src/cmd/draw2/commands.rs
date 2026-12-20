@@ -4,6 +4,7 @@ use super::freehand::{blob, freehand};
 use super::quickpen::{quick_pen, quick_pen_length};
 use super::smooth::{join_scrub, smooth_region};
 use super::{CommandSpec, cmd, has_anchors, has_doc, has_selection};
+use crate::cmd::oncanvas::{holding, keeping_turn, on_canvas, with_whole_offset};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -30,9 +31,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature",
             [],
             None,
-            "{id, subpath?, op: \"move\"|\"insert\"|\"extend\"|\"close\", anchor?, segment?, t?, end?: \"start\"|\"end\", from?: \"keep\"|\"smooth\"|\"corner\", corner?, reflow?, x?, y?} edit a path with the Curvature tool, making the edited anchor direct-selected → {anchor}. move: anchor to x, y, re-curving its two segments. With reflow: true, also update the tangents of the adjacent smooth anchors on a path. The Curvature tool uses reflow when dragging an existing path point; an edit to a live shape uses the local move. insert: a smooth anchor at t on segment, the shape unchanged (with x, y: then moved there); extend: an open subpath goes on from its end (default) or start to a new end at x, y, curving into it unless corner is true; close: an open subpath closes from that end. The old end bends into the new segment as from says: keep its curve (default), smooth through its neighbours, or a corner",
+            "{id, subpath?, op: \"move\"|\"insert\"|\"extend\"|\"close\", anchor?, segment?, t?, end?: \"start\"|\"end\", from?: \"keep\"|\"smooth\"|\"corner\", corner?, reflow?, x?, y?, drawn?: bool (false; true: as in path.moveAnchor)} edit a path with the Curvature tool, making the edited anchor direct-selected → {anchor}. move: anchor to x, y, re-curving its two segments. With reflow: true, also update the tangents of the adjacent smooth anchors on a path. The Curvature tool uses reflow when dragging an existing path point; an edit to a live shape uses the local move. insert: a smooth anchor at t on segment, the shape unchanged (with x, y: then moved there); extend: an open subpath goes on from its end (default) or start to a new end at x, y, curving into it unless corner is true; close: an open subpath closes from that end. The old end bends into the new segment as from says: keep its curve (default), smooth through its neighbours, or a corner",
             has_doc,
-            curvature_edit
+            |s, p| on_canvas(s, p, "path.curvatureEdit", curvature_edit)
         ),
         cmd!(
             "path.quickPen",
@@ -59,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{id (a path, or type on a path), subpath?, anchor, curvature?} remove one anchor, re-fitting the curve (with curvature: true, the curve where it was follows the remaining anchors, as the Curvature tool curves its points); type on a path keeps two anchors on its path at least; on a path with rounded Live Corners, the corner the anchor belongs to is removed and the other corners stay live",
             has_doc,
-            remove_anchor
+            |s, p| keeping_turn(s, p, "path.removeAnchor", remove_anchor)
         ),
         cmd!(
             "path.removeAnchors",
@@ -68,25 +69,28 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{} remove the direct-selected anchors without opening their paths, refitting the curve round each; the anchor after each removed one is selected, so running it again goes on along the path; on a path with rounded Live Corners, the corners the anchors belong to are removed and the other corners stay live → {removedObjects}",
             has_anchors,
-            remove_anchors
+            |s, p| {
+                let ids: Vec<_> = s.doc()?.selection.anchors.keys().copied().collect();
+                holding(s, ids, |s| remove_anchors(s, p))
+            }
         ),
         cmd!(
             "path.convertAnchor",
             "Convert Anchor Point",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, to: \"corner\"|\"smooth\", x?, y?} (smooth with x/y: out handle there, in handle mirrored; without: as the Curvature tool curves a point, along the circle through it and its neighbours, or at an open end one handle into the curve)",
+            "{id (a path, or type on a path), subpath?, anchor, to: \"corner\"|\"smooth\", x?, y?, drawn?: bool (false; true: as in path.moveAnchor)} (smooth with x/y: out handle there, in handle mirrored; without: as the Curvature tool curves a point, along the circle through it and its neighbours, or at an open end one handle into the curve)",
             has_doc,
-            convert_anchor
+            |s, p| on_canvas(s, p, "path.convertAnchor", convert_anchor)
         ),
         cmd!(
             "path.reshapeSegment",
             "Reshape Segment",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, segment, t, dx, dy, perpendicular?: bool, keepAngles?: bool (Keep Handle Angles: both handles keep their directions and only change length; default: prefs reshapeKeepsHandleAngles)} bend a segment so the point at t moves by (dx, dy); with perpendicular (Shift, which wins over keepAngles), both handles stand at right angles to the line between its anchors at one length, and the point at t lies as far from that line as the moved point does; with keepAngles, the point lands within a fraction of a percent of the drag (handles that are nearly parallel let it lag across them instead of growing without bound), and a straight segment bends as without it",
+            "{id (a path, or type on a path), subpath?, segment, t, dx, dy, perpendicular?: bool, keepAngles?: bool (Keep Handle Angles: both handles keep their directions and only change length; default: prefs reshapeKeepsHandleAngles), drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} bend a segment so the point at t moves by (dx, dy); with perpendicular (Shift, which wins over keepAngles), both handles stand at right angles to the line between its anchors at one length, and the point at t lies as far from that line as the moved point does; with keepAngles, the point lands within a fraction of a percent of the drag (handles that are nearly parallel let it lag across them instead of growing without bound), and a straight segment bends as without it",
             has_doc,
-            reshape_segment
+            |s, p| on_canvas(s, &with_whole_offset(p), "path.reshapeSegment", reshape_segment)
         ),
         cmd!(
             "path.split",

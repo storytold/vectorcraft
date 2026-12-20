@@ -43,6 +43,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
     ),
     (
+        "alignPushTogether",
+        "Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.",
+    ),
+    (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
@@ -91,6 +95,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
     (
+        "repeatOptionsOnMake",
+        "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
+    ),
+    ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
@@ -106,6 +115,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "selectWidthEditedPaths",
         "Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.",
+    ),
+    (
+        "widthToolStartArrow",
+        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.",
     ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
@@ -372,6 +385,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
+    (
+        "taskBarPaintPopover",
+        "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
+    ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (
         "toolStripsInRow",
@@ -511,6 +528,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "useCompression",
         "VectorCraft files and templates are saved compressed, so they are smaller, unless a save says otherwise; saves for versions that cannot open compressed files stay uncompressed.",
+    ),
+    (
+        "explorerAppIcon",
+        "File Explorer and file dialogs show VectorCraft files and templates with the icon of the app that opens them, so they don't look like exported images; off, they show a picture of the artwork.",
     ),
     (
         "hostSaveInPlace",

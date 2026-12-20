@@ -227,6 +227,8 @@ fn paint_only_keeps_every_drawing_attribute_and_partial_equality() {
     field!(tcy_up_down, 1.0, false);
     field!(tcy_left_right, 1.0, false);
     field!(standard_vertical_roman, true, false);
+    field!(warichu_chars_before, 2, false);
+    field!(warichu_chars_after, 2, false);
     field!(digits, Digits::Hindi, false);
     field!(diacritic_horizontal, 100.0, true);
     field!(diacritic_vertical, -100.0, true);

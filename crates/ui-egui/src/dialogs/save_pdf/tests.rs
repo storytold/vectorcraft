@@ -129,10 +129,23 @@ fn settle(app: &mut VectorcraftApp) {
 /// How many frames [`settle`] pumps before it gives up on the check ending.
 const SETTLE_FRAMES: usize = 100;
 
-/// Press Save Summary… and let the check it waits for end.
+/// Press Save Summary… once the shown Summary's check has ended, and let the press write. The scan of the installed fonts
+/// starts another check when it ends, so it ends first.
 fn press_save_summary(app: &mut VectorcraftApp) {
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    settle(app);
     press(app, "Save Summary…");
     settle(app);
+}
+
+/// Where the last frame drew the control named `name`.
+fn control_rect(app: &mut VectorcraftApp, name: &str) -> egui::Rect {
+    let ctx = app.ui_ctx.clone().expect("a UI context");
+    let (find, _) = craft::automation::ControlRequest::new("ui.find", json!({"name": name}));
+    let craft::automation::Reply::Done(r) = crate::control::handle(app, &ctx, &find) else { panic!("ui.find {name} answered later") };
+    assert_eq!(r["ok"], true, "ui.find {name}: {r}");
+    let [x, y, width, height]: [f32; 4] = serde_json::from_value(r["result"]["rect"].clone()).expect("a rect");
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
 }
 
 /// Count starts at the encoder boundary on this thread, independent of the job's progress scope.
@@ -1521,11 +1534,51 @@ fn settling_checks_again_after_a_stale_result() {
 
     jobs.stale.store(STALE, std::sync::atomic::Ordering::SeqCst);
     set_field(&app, "thumbnails", json!(true));
-    press_save_summary(&mut app);
+    // The press comes while checks go stale, so it waits for the last one.
+    press(&mut app, "Save Summary…");
+    settle(&mut app);
     let written = written.borrow();
     assert_eq!(written.len(), 1, "{}", app.ui.status);
     assert_eq!(jobs.loaded.load(std::sync::atomic::Ordering::SeqCst), 2 * STALE, "every stale check ran");
     assert_eq!(written[0].0, "/tmp/stale-summary.txt");
+}
+
+/// Save Summary… keeps its place when the warnings of a check that ends replace the line that shows it running. A pointer
+/// that went down on the button before the check ended comes up on it and writes the file.
+#[test]
+fn save_summary_keeps_its_place_when_the_check_ends_under_a_click() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_keeps_its_place_when_the_check_ends_under_a_click") {
+        return;
+    }
+    let (mut app, written) = app();
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/steady-summary.txt".into()));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    // The first frame starts the check; the second shows it running.
+    pump(&mut app);
+    pump(&mut app);
+    assert!(summary(&app).contains(CHECKING), "{}", summary(&app));
+    let while_checking = control_rect(&mut app, "Save Summary…");
+
+    // The pointer goes down on the button, the check ends and its warnings show, then the pointer comes up.
+    let ctx = app.ui_ctx.clone().unwrap();
+    let at = while_checking.center();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(at), button(true)] {
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![event], ..Default::default() });
+    }
+    jobs.run_all();
+    pump(&mut app);
+    pump(&mut app);
+    assert!(!summary(&app).contains(CHECKING), "{}", summary(&app));
+    assert_eq!(control_rect(&mut app, "Save Summary…"), while_checking, "the warnings do not move the button");
+    assert!(written.borrow().is_empty(), "the pointer is still down");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![button(false)], ..Default::default() });
+    settle(&mut app);
+    assert_eq!(written.borrow().len(), 1, "{}", app.ui.status);
 }
 
 /// The Summary checks the artboards in the range, not the others: a page outside it that the file can't hold does not

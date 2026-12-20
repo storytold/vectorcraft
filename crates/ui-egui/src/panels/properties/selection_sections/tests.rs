@@ -31,10 +31,17 @@ pub(in crate::panels::properties) fn count_run(section: Section) {
 
 /// How many times each section ran in the next `frames` frames, in [`Section`]'s order.
 fn runs_in(panel: &mut Panel, frames: usize) -> [u64; 5] {
+    runs_during(|| {
+        for _ in 0..frames {
+            panel.frame();
+        }
+    })
+}
+
+/// How many times each section ran while `drive` ran, in [`Section`]'s order.
+pub(in crate::panels::properties) fn runs_during(drive: impl FnOnce()) -> [u64; 5] {
     let before = RUNS.with(std::cell::Cell::get);
-    for _ in 0..frames {
-        panel.frame();
-    }
+    drive();
     let after = RUNS.with(std::cell::Cell::get);
     std::array::from_fn(|i| after[i] - before[i])
 }
@@ -83,14 +90,14 @@ fn two_rectangles() -> Panel {
 }
 
 /// Sends a pointer event of `kind` at (`x`, `y`) in document space to the active tool.
-fn pointer(panel: &mut Panel, kind: PointerKind, x: f64, y: f64) {
+pub(in crate::panels::properties) fn pointer(panel: &mut Panel, kind: PointerKind, x: f64, y: f64) {
     let mut app = panel.app();
     let view = app.view_info();
     app.session.pointer(&vectorcraft_tools::PointerEvent::new(kind, x, y), view).unwrap();
 }
 
 /// Starts a drag of `tool` at (`x`, `y`) and moves it until the drag previews its edit, then runs two frames.
-fn start_drag(panel: &mut Panel, tool: &str, x: f64, y: f64) {
+pub(in crate::panels::properties) fn start_drag(panel: &mut Panel, tool: &str, x: f64, y: f64) {
     panel.app().select_tool(tool);
     runs_in(panel, 6);
     pointer(panel, PointerKind::Down, x, y);

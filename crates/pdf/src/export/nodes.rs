@@ -594,6 +594,9 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
                     let g = expanded.unwrap_or_else(|| {
                         vectorcraft_doc::symbol_overrides::with_source_inks(|| {
@@ -666,7 +669,8 @@ impl Exporter<'_> {
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
+        let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));
@@ -704,7 +708,7 @@ impl Exporter<'_> {
             let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
             let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect()
+            page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
         });
         let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);

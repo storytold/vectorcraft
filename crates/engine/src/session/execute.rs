@@ -188,6 +188,8 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
+        // So are Repeaters evaluated before a plug-in was installed or removed.
+        self.poll_plugin_art();
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
@@ -403,6 +405,8 @@ impl Session {
             self.note_depth = 1;
             self.journal_query = false;
             self.defaults_only_ran = None;
+            // A frontend can set the paints between commands.
+            self.settle_new_art_patterns(false);
             self.batch_stash = None;
             self.batch_step_prefix = None;
             self.batch_steps = None;
@@ -448,6 +452,8 @@ impl Session {
         if self.depth != 0 {
             // The next batch step can measure/outline definitions this step adopted.
             cmd::compositefonts::sync(self);
+            // It can read Repeaters whose boundary draws a plug-in effect too.
+            self.evaluate_plugin_art_after_step();
         }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
@@ -488,7 +494,7 @@ impl Session {
                 {
                     after.clone_from(&self.paint);
                     e.recost_paints();
-                    st.history.trim();
+                    st.trim_history();
                 }
             }
         }
@@ -502,7 +508,10 @@ impl Session {
             // composite fonts, also where no frame polls for it (the automation interface), and
             // before the active tool hears of the command below. The Type tool keeps its caret within
             // the text that flowed; Undo and Redo place it by the text as it ends.
-            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+            let relaid = self.poll_fonts_quietly().0;
+            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+            // command included.
+            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
                 self.notify_text_tool("text.relayoutAfterCommand");
             }
         }
@@ -720,6 +729,7 @@ impl Session {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
                 g.steps.retain(|&(n, _)| n < last);
+                g.history_moves.retain(|m| m.entry < last);
             }
         }
         Some(params)
@@ -768,7 +778,8 @@ impl Session {
     /// history outside script runs. During a script run, the run's own rollback restores it.
     /// The guard also restores the active document, drawing mode and Draw Inside target if that
     /// document is still open. If it stayed closed, the surviving active document can resume
-    /// Draw Inside.
+    /// Draw Inside. A `command.batch` rolls back before its panic gets here, so the documents its
+    /// steps closed are open again and the ones they opened are closed.
     pub(crate) fn run_guarded(&mut self, id: &str, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         // In a script's run a panic ends the run, and the run's rollback puts the histories back.
         let in_run = self.script_in_run;
@@ -805,6 +816,8 @@ impl Session {
                     st.doc = doc;
                     st.svg_source_targets = svg_source_targets;
                     st.selection = selection;
+                    // A batch can lock or hide guides and slices before a later step panics.
+                    crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;

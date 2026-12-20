@@ -6,7 +6,7 @@
 //! polygons, stars, spirals and 3D boxes are stored in the object's `vc-shape-tools` attribute
 //! entry (left out of SVG export) while keeping standard `LiveShape` variants synced.
 
-use craft_geom::corners::cut_corners;
+use craft_geom::corners::{cut_corners, path_corners};
 use craft_geom::shapes::{self, CornerKind, EllipseMode};
 use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,10 @@ pub enum CustomShape {
         radii_relative: bool,
         #[serde(default)]
         spoke_ratio: Option<f64>,
+        /// A polygon's ratio from when it was a star, which it takes again when it is made a star
+        /// without a new ratio. `None` on a star.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        star_ratio: Option<f64>,
         #[serde(default)]
         rounded: f64,
         #[serde(default)]
@@ -135,6 +139,14 @@ pub enum CustomShape {
     },
 }
 
+/// A `w` by `h` rectangle at the origin with the stored `radii` cut into its corners.
+fn rounded_in_own_space(w: f64, h: f64, radii: &[f64; 4], kinds: [CornerKind; 4], relative: bool) -> PathData {
+    let rect = Rect::new(0.0, 0.0, w, h);
+    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&shapes::rectangle(rect), radii, relative);
+    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
+    shapes::rectangle_with_corners(rect, r, kinds)
+}
+
 impl CustomShape {
     /// Regenerate the path for this customizable shape in the document. Rectangle corners follow
     /// the live rectangle's rounding, with arc cuts made in the rectangle's own space.
@@ -150,10 +162,7 @@ impl CustomShape {
                 let rect_path = if live.sheared_rectangle_outline().is_some() {
                     live.to_path().transformed(xf.inverse())
                 } else {
-                    let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
-                    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
-                    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
-                    shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds)
+                    rounded_in_own_space(*w, *h, radii, *kinds, *radii_relative)
                 };
                 let cut = shapes::apply_shape_arc(rect_path, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode);
                 cut.transformed(*xf)
@@ -161,7 +170,7 @@ impl CustomShape {
             CustomShape::Ellipse { w, h, pie, arc_mode, xf } => {
                 shapes::ellipse_arc(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, *arc_mode).transformed(*xf)
             }
-            CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode } => {
+            CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode, .. } => {
                 let raw = match spoke_ratio {
                     Some(ratio) => {
                         // Any ratio a live star takes (0 to 1) draws as it is.
@@ -186,6 +195,75 @@ impl CustomShape {
             CustomShape::Box3d { w, h, angle_x, angle_y, angle_z, parallel_x, parallel_y, parallel_z, xf } => {
                 shapes::box3d(Rect::new(0.0, 0.0, *w, *h), *angle_x, *angle_y, *angle_z, *parallel_x, *parallel_y, *parallel_z).transformed(*xf)
             }
+        }
+    }
+
+    /// The path an older version drew for a sheared rectangle cut to an arc: its corners were
+    /// rounded before the shear, so they came out elliptical. `None` for any other shape.
+    pub fn elliptical_path(&self) -> Option<PathData> {
+        let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, pie, arc_mode } = self else { return None };
+        let live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+        if *arc_mode == EllipseMode::Whole || live.sheared_rectangle_outline().is_none() {
+            return None;
+        }
+        let rounded = rounded_in_own_space(*w, *h, radii, *kinds, *radii_relative);
+        Some(shapes::apply_shape_arc(rounded, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode).transformed(*xf))
+    }
+
+    /// The largest radius each corner of a rectangle takes whatever the others' radii are
+    /// (`Corner::max_radius`), in the document, and the document length of a stored absolute
+    /// radius of 1 (the transform's mean scale).
+    fn corner_room(&self) -> Option<([f64; 4], f64)> {
+        let CustomShape::Rectangle { w, h, xf, .. } = self else { return None };
+        // A unit radius folds to the scale that moves into the size.
+        let live = LiveShape::Rectangle { w: *w, h: *h, radii: [1.0; 4], kinds: Default::default(), radii_relative: false, xf: *xf }.folded();
+        let LiveShape::Rectangle { w, h, radii: [folded, ..], .. } = live else { return None };
+        let (outline, scale) = live.sheared_rectangle_outline().unwrap_or_else(|| (shapes::rectangle(Rect::new(0.0, 0.0, w, h)), folded));
+        let mut room = [0.0; 4];
+        for c in path_corners(&outline) {
+            if let Some(slot) = room.get_mut(c.index) {
+                *slot = c.max_radius();
+            }
+        }
+        Some((room, scale))
+    }
+
+    /// A rectangle's corner radii ([tl, tr, br, bl]) as document lengths, also where they are stored
+    /// as fractions or the rectangle is sheared. `None` for other shapes.
+    pub fn corner_lengths(&self) -> Option<[f64; 4]> {
+        let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return None };
+        let (room, scale) = self.corner_room()?;
+        Some(std::array::from_fn(|i| if *radii_relative { radii[i].clamp(0.0, 1.0) * room[i] } else { radii[i] * scale }))
+    }
+
+    /// Set a rectangle's corner radii ([tl, tr, br, bl]) from document lengths, each brought
+    /// between 0 and the largest that leaves its neighbors as much room: half the shorter side at
+    /// a right angle. They stay fractions of that radius where the rectangle stores them so. A
+    /// corner given the length it has keeps its stored radius, also one drawn larger beside square
+    /// corners. A scale in the transform moves into the size, so the corners are circular. Other
+    /// shapes stay as they are.
+    pub fn set_corner_lengths(&mut self, lengths: [f64; 4]) {
+        if let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, .. } = self {
+            let mut live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+            if live.fold_scale()
+                && let LiveShape::Rectangle { w: w2, h: h2, radii: radii2, xf: xf2, .. } = live
+            {
+                (*w, *h, *radii, *xf) = (w2, h2, radii2, xf2);
+            }
+        }
+        let (Some((room, scale)), Some(now)) = (self.corner_room(), self.corner_lengths()) else { return };
+        let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return };
+        for (((slot, length), now), room) in radii.iter_mut().zip(lengths).zip(now).zip(room) {
+            // A rounding difference is no change.
+            if (length - now).abs() <= 1e-12 * length.abs() {
+                continue;
+            }
+            let length = length.max(0.0).min(room);
+            *slot = match *radii_relative {
+                true if room > 1e-12 => length / room,
+                true => 0.0,
+                false => length / scale,
+            };
         }
     }
 
@@ -237,7 +315,9 @@ impl CustomShape {
             CustomShape::Rectangle { pie, .. } | CustomShape::Ellipse { pie, .. } | CustomShape::Polygon { pie, .. } => *pie != (0.0, 360.0),
             _ => false,
         };
-        self.to_live_shape().is_none() || angles
+        // A polygon's `LiveShape` keeps no star ratio either.
+        let star_ratio = matches!(self, CustomShape::Polygon { star_ratio: Some(_), .. });
+        self.to_live_shape().is_none() || angles || star_ratio
     }
 
     /// Write this shape's regenerated path, `LiveShape` (if standard) and `vc-shape-tools` attribute
@@ -262,7 +342,7 @@ impl CustomShape {
     }
 
     /// Read a [`CustomShape`] from `n`: either from its `vc-shape-tools` attribute entry (synced with
-    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path.
+    /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path when it has neither.
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = n
@@ -273,6 +353,9 @@ impl CustomShape {
             .filter(|(_, text)| text.len() <= MAX_STORED)
             .and_then(|(_, text)| serde_json::from_str::<CustomShape>(text).ok());
         match (stored, live.as_deref()) {
+            // A stored shape that has a live shape was written with it, so without one the path
+            // was expanded or edited and is not a shape any more, even when it still looks like a star.
+            (Some(s), None) if s.to_live_shape().is_some() => None,
             (Some(s), None) => Some(s),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
             (None, None) => Self::detect_star_from_path(path),
@@ -331,13 +414,26 @@ impl CustomShape {
                 Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf })
             }
             LiveShape::Polygon { radius, sides, xf, radii, kinds, radii_relative } => {
-                let (spoke_ratio, rounded, randomized, pie, arc_mode) = match stored {
-                    Some(CustomShape::Polygon { spoke_ratio, rounded, randomized, pie, arc_mode, .. }) => {
-                        (spoke_ratio, rounded, randomized, pie, arc_mode)
+                let (spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode) = match stored {
+                    Some(CustomShape::Polygon { spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode, .. }) => {
+                        (spoke_ratio, star_ratio.filter(|_| spoke_ratio.is_none()), rounded, randomized, pie, arc_mode)
                     }
-                    _ => (None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
+                    _ => (None, None, 0.0, 0.0, (0.0, 360.0), EllipseMode::Whole),
                 };
-                Some(CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode })
+                Some(CustomShape::Polygon {
+                    radius,
+                    sides,
+                    xf,
+                    radii,
+                    kinds,
+                    radii_relative,
+                    spoke_ratio,
+                    star_ratio,
+                    rounded,
+                    randomized,
+                    pie,
+                    arc_mode,
+                })
             }
             LiveShape::Star { r1, r2, points, xf, radii, kinds, radii_relative } => {
                 let (rounded, randomized, pie, arc_mode) = match stored {
@@ -353,13 +449,15 @@ impl CustomShape {
                     kinds,
                     radii_relative,
                     spoke_ratio,
+                    star_ratio: None,
                     rounded,
                     randomized,
                     pie,
                     arc_mode,
                 })
             }
-            LiveShape::Line { .. } | LiveShape::Path { .. } => stored,
+            // A stored shape that has its own live shape was replaced by this one.
+            LiveShape::Line { .. } | LiveShape::Path { .. } => stored.filter(|s| s.to_live_shape().is_none()),
         }
     }
 
@@ -402,6 +500,7 @@ impl CustomShape {
             kinds: vec![],
             radii_relative: false,
             spoke_ratio: Some(ratio),
+            star_ratio: None,
             rounded: 0.0,
             randomized: 0.0,
             pie: (0.0, 360.0),
@@ -881,6 +980,57 @@ mod tests {
         assert!(arcs > 0, "the slice retains rounded corners");
     }
 
+    /// A sliced rectangle from a file can keep an uneven scale in its transform: its corners read
+    /// as document lengths, and setting them draws what the rectangle without that scale draws.
+    #[test]
+    fn setting_corner_lengths_on_an_unevenly_scaled_rectangle_rounds_circular_corners() {
+        let rectangle = |w: f64, xf: Affine, relative: bool, r: f64| CustomShape::Rectangle {
+            w,
+            h: 60.0,
+            radii: [r; 4],
+            kinds: Default::default(),
+            radii_relative: relative,
+            xf,
+            pie: (0.0, 270.0),
+            arc_mode: EllipseMode::Slice,
+        };
+        for relative in [false, true] {
+            let mut scaled = rectangle(50.0, Affine::new([4.0, 0.0, 0.0, 1.0, 5.0, 6.0]), relative, 0.5);
+            // Half the 60 pt side, or 0.5 times the mean scale.
+            let asked = if relative { 15.0 } else { 1.0 };
+            assert_eq!(scaled.corner_lengths(), Some([asked; 4]), "relative {relative}");
+            scaled.set_corner_lengths([12.0; 4]);
+            let even = rectangle(200.0, Affine::translate((5.0, 6.0)), false, 12.0);
+            assert_eq!(scaled.corner_lengths(), Some([12.0; 4]), "relative {relative}");
+            assert_eq!(scaled.to_path(), even.to_path(), "relative {relative}");
+        }
+    }
+
+    /// A rectangle with no height has no corners to round, and other shapes have no corner lengths.
+    #[test]
+    fn corner_lengths_need_a_rectangle_with_corners() {
+        let flat = |relative: bool| CustomShape::Rectangle {
+            w: 50.0,
+            h: 0.0,
+            radii: [0.0; 4],
+            kinds: Default::default(),
+            radii_relative: relative,
+            xf: Affine::IDENTITY,
+            pie: (0.0, 360.0),
+            arc_mode: EllipseMode::Whole,
+        };
+        for relative in [false, true] {
+            let mut shape = flat(relative);
+            shape.set_corner_lengths([5.0; 4]);
+            assert_eq!(shape, flat(relative));
+        }
+        let mut polygon = read_back(None, 5);
+        let before = polygon.clone();
+        assert_eq!(polygon.corner_lengths(), None);
+        polygon.set_corner_lengths([5.0; 4]);
+        assert_eq!(polygon, before);
+    }
+
     fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {
         let shape = CustomShape::Polygon {
             radius: 10.0,
@@ -890,6 +1040,7 @@ mod tests {
             kinds: vec![],
             radii_relative: false,
             spoke_ratio,
+            star_ratio: None,
             rounded: 0.0,
             randomized: 0.0,
             pie: (0.0, 360.0),
@@ -917,6 +1068,34 @@ mod tests {
         assert_eq!(sides, 3);
         let Some(LiveShape::Star { points, .. }) = read_back(Some(0.5), 0).to_live_shape() else { panic!("a live star") };
         assert_eq!(points, 2);
+    }
+
+    /// A polygon's ratio from when it was a star is stored with it, since its live shape has no
+    /// place for it, and read back with that live shape.
+    #[test]
+    fn a_polygon_keeps_the_ratio_it_had_as_a_star() {
+        let mut shape = read_back(None, 5);
+        assert!(!shape.needs_extra_storage(), "a plain polygon needs only its live shape");
+        let CustomShape::Polygon { star_ratio, .. } = &mut shape else { panic!("a polygon") };
+        *star_ratio = Some(0.382);
+        assert!(shape.needs_extra_storage());
+        let text = serde_json::to_string(&shape).unwrap_or_default();
+        let live = shape.to_live_shape().unwrap_or_else(|| panic!("a live polygon"));
+        let back = CustomShape::from_live_shape(&live, serde_json::from_str(&text).ok());
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: None, star_ratio: Some(r), .. }) if r == 0.382), "{back:?}");
+
+        // Stored settings with both ratios are a star's, so the kept one is dropped.
+        let mut both = shape.clone();
+        let CustomShape::Polygon { spoke_ratio, .. } = &mut both else { panic!("a polygon") };
+        *spoke_ratio = Some(0.4);
+        let back = CustomShape::from_live_shape(&live, Some(both));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. }) if r == 0.4), "{back:?}");
+
+        // A star keeps only its own ratio.
+        let star = read_back(Some(0.4), 5);
+        let live = star.to_live_shape().unwrap_or_else(|| panic!("a live star"));
+        let back = CustomShape::from_live_shape(&live, Some(shape));
+        assert!(matches!(back, Some(CustomShape::Polygon { spoke_ratio: Some(_), star_ratio: None, .. })), "{back:?}");
     }
 
     /// A whole star draws every point whatever its pie angles hold, so it stays live.

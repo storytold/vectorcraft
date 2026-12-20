@@ -196,12 +196,15 @@ impl VectorcraftApp {
                 pointer_presses_at: None,
                 keys_at: None,
                 type_keys_at: None,
+                type_editor: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
                 scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
+                value_edits: vec![],
+                value_copied: None,
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
@@ -559,7 +562,10 @@ impl VectorcraftApp {
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
+        // Before any of its keys is taken out.
+        menus::model::note_input(self, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        self.check_text_pastes(ctx, raw);
     }
 
     /// Saves the input that reached the Windows router's output, before the runtime filters it.
@@ -601,7 +607,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            menus::model::refresh(self, &ctx);
+            menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
@@ -656,9 +662,17 @@ impl VectorcraftApp {
     pub fn tick(&mut self, ctx: &egui::Context) {
         let confined = self.automation_scope(ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic(|| self.tick_frame(ctx))) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
+    }
+
+    /// Shows the panic `msg`, which [`Self::tick`] or [`Self::ui`] caught, in the status bar. In this crate's
+    /// tests it fails the test.
+    fn caught_panic(&mut self, msg: &str) {
+        self.session.set_replaying(false);
+        self.status(format!("Internal error: {msg} (please report this bug)"));
+        #[cfg(test)]
+        crate::testing::fail_on_caught_panic(msg);
     }
 
     /// [`Self::tick`]'s work.
@@ -806,6 +820,9 @@ impl VectorcraftApp {
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
         self.session.poll_fonts();
+        // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
+        // same way. One that installs below is followed in the frame it asks for.
+        self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
@@ -943,8 +960,7 @@ impl VectorcraftApp {
                 }
             })
         }) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
         // After the pass's UI, which reads whether the pass carries injected input.
         self.poll_input(&ctx);

@@ -1,9 +1,12 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
+
+use vectorcraft_doc::Symbol;
 
 use super::build::Frame;
 use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
 use super::slots::{MAX_PAIRS, OUTLINE_REACH, drawn_box};
-use super::{Arc, Document, Node, NodeId, NodeKind, Rect};
+use super::{Affine, Arc, Document, Node, NodeId, NodeKind, Rect};
 
 /// `doc` with its layers that don't print hidden, when it has any.
 fn as_printed(doc: &Document) -> Option<Document> {
@@ -211,7 +214,7 @@ impl Page {
     /// on `region`, both moved by (`dx`, `dy`) pixels from where the artboard and page lie.
     fn on(page: &Document, drawn: vectorcraft_render::Rendered, ra: Rect, region: Rect, scale: f64, (dx, dy): (f64, f64)) -> Self {
         let mut page_type = vec![];
-        type_areas(&page.layers, ra, scale, &mut page_type);
+        type_areas(page, ra, scale, &mut page_type);
         let (w, h) = (drawn.width as usize, drawn.height as usize);
         let typed = in_areas(&page_type, w, h);
         // A pixel with nothing drawn on it is white.
@@ -243,16 +246,17 @@ impl Page {
     /// type, in the page's pixels. With `reflow` (`b`'s type laid out again from the file's text),
     /// type counts as type only where both have something: `b`'s where the page has type or draws
     /// anything in at least [`MARKED`] of it, the page's where at least half of it lies where `b` has
-    /// a text object, shown or not, or a placed file. Elsewhere it is art the other lacks.
+    /// a text object, shown or not, or a placed file, including those in symbol instances.
+    /// Elsewhere it is art the other lacks.
     fn counted_type(&self, b: &Document, rb: Rect, reflow: bool, flowed: &[Rect]) -> Vec<Rect> {
         let mut areas = vec![];
-        type_areas(&b.layers, rb, self.scale, &mut areas);
+        type_areas(b, rb, self.scale, &mut areas);
         if reflow {
             let (w, h) = (self.drawn.width as usize, self.drawn.height as usize);
             let marked = shares(&self.page_marks, w, h, &areas);
             areas = areas.into_iter().zip(marked).filter(|(_, share)| *share >= MARKED).map(|(r, _)| r).collect();
             let mut texts = vec![];
-            all_type_areas(&b.layers, rb, self.scale, &mut texts);
+            all_type_areas(b, rb, self.scale, &mut texts);
             // The document still stores the whole story in its first frame during the import.
             // Recognize page text in the visible path frame's actual flowed glyph area, without
             // expanding the visible layers' type boxes or including the gap between the boxes.
@@ -860,8 +864,8 @@ pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Diff
     let x = comparison_render(&mut vectorcraft_render::Renderer::new(), a, ra, scale, samples);
     let y = comparison_render(&mut vectorcraft_render::Renderer::new(), b, rb, scale, samples);
     let mut areas = vec![];
-    type_areas(&a.layers, ra, scale, &mut areas);
-    type_areas(&b.layers, rb, scale, &mut areas);
+    type_areas(a, ra, scale, &mut areas);
+    type_areas(b, rb, scale, &mut areas);
     compared(&x, &y, &areas, &[])
 }
 
@@ -869,6 +873,7 @@ pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Diff
 pub(super) struct PageComparison<'a> {
     page: vectorcraft_render::Rendered,
     layers: Cow<'a, Document>,
+    layer_renderer: vectorcraft_render::Renderer,
     scale: f64,
     samples: u32,
 }
@@ -881,13 +886,16 @@ impl<'a> PageComparison<'a> {
         #[cfg(test)]
         REFERENCE_PAGE_DRAWS.with(|draws| draws.set(draws.get() + 1));
         let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), visible, page, scale, samples);
-        Self { page: rendered, layers, scale, samples }
+        // The two documents' images can share their keys and have different pixels. Keep a
+        // separate renderer for the same candidate layers across all the boards weighed.
+        #[cfg(test)]
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(count.get() + 1));
+        Self { page: rendered, layers, layer_renderer: vectorcraft_render::Renderer::new(), scale, samples }
     }
 
     /// The share of differing pixels. Choosing an artboard uses the total alone.
-    pub(super) fn difference(&self, board: Rect) -> f64 {
-        // The two documents' images can share their keys and have different pixels.
-        let rendered = comparison_render(&mut vectorcraft_render::Renderer::new(), &self.layers, board, self.scale, self.samples);
+    pub(super) fn difference(&mut self, board: Rect) -> f64 {
+        let rendered = comparison_render(&mut self.layer_renderer, &self.layers, board, self.scale, self.samples);
         let Some(pixels) = comparable_pixels(&self.page, &rendered) else { return 1.0 };
         let area = self.page.width as usize * self.page.height as usize;
         let different = pixels.take(area).filter(|(a, b)| differ(a, b)).count();
@@ -898,6 +906,7 @@ impl<'a> PageComparison<'a> {
 #[cfg(test)]
 thread_local! {
     static REFERENCE_PAGE_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANDIDATE_LAYER_RENDERERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -969,39 +978,83 @@ fn comparable_pixels<'a>(
     Some(x.pixels.as_chunks::<4>().0.iter().zip(y.pixels.as_chunks::<4>().0))
 }
 
-/// Where the type that shows in `nodes` is, in pixels of `region` drawn at `scale` (with a margin
-/// for the strokes round it): where it draws ([`drawn_box`]), so that type made from the text
-/// document that differs from the page's counts as type whatever its alignment. The type in a
-/// live envelope isn't: the envelope draws it bent, away from its text object's box, and is
-/// weighed as the art it draws, as its drawn art would be.
-fn type_areas(nodes: &[Arc<Node>], region: Rect, scale: f64, out: &mut Vec<Rect>) {
-    for n in nodes.iter().filter(|n| n.visible) {
-        if let NodeKind::Text(_) = n.kind
-            && let Some(b) = drawn_box(n)
-        {
-            let px =
-                |r: Rect| Rect::new((r.x0 - region.x0) * scale, (r.y0 - region.y0) * scale, (r.x1 - region.x0) * scale, (r.y1 - region.y0) * scale);
-            out.push(px(b.inflate(OUTLINE_REACH, OUTLINE_REACH)));
-        } else if !matches!(n.kind, NodeKind::Envelope { .. })
-            && let Some(c) = n.children()
-        {
-            type_areas(c, region, scale, out);
-        }
-    }
+/// Where visible type draws on the layers and in their symbol instances, in pixels of `region`
+/// drawn at `scale`, with a margin for strokes. A live envelope draws its type away from the text
+/// object's box, so its drawing is weighed as art.
+fn type_areas(doc: &Document, region: Rect, scale: f64, out: &mut Vec<Rect>) {
+    TypeAreas::new(&doc.symbols, region, scale, true, out).collect(&doc.layers, Affine::IDENTITY, 0);
 }
 
-/// Where every text object in `nodes` is, shown or not, as [`type_areas`] gives it, and every placed
-/// file (whose preview draws the type it has).
-fn all_type_areas(nodes: &[Arc<Node>], region: Rect, scale: f64, out: &mut Vec<Rect>) {
-    for n in nodes {
-        let placed = matches!(&n.kind, NodeKind::Image(im) if im.link.is_some());
-        if (placed || matches!(n.kind, NodeKind::Text(_)))
-            && let Some(b) = drawn_box(n)
-        {
-            let b = b.inflate(OUTLINE_REACH, OUTLINE_REACH);
-            out.push(Rect::new((b.x0 - region.x0) * scale, (b.y0 - region.y0) * scale, (b.x1 - region.x0) * scale, (b.y1 - region.y0) * scale));
-        } else if let Some(c) = n.children() {
-            all_type_areas(c, region, scale, out);
+/// Where all text objects and placed files lie on the layers and in their symbol instances,
+/// including hidden art. A placed file's preview draws the type it has.
+fn all_type_areas(doc: &Document, region: Rect, scale: f64, out: &mut Vec<Rect>) {
+    TypeAreas::new(&doc.symbols, region, scale, false, out).collect(&doc.layers, Affine::IDENTITY, 0);
+}
+
+/// The most nested symbol instances followed when collecting type areas, as in the import.
+const MAX_SYMBOL_NESTING: usize = 16;
+
+/// The most objects visited inside symbol instances when collecting type areas.
+const MAX_SYMBOL_VISITS: usize = 100_000;
+
+/// The walk of [`type_areas`] and [`all_type_areas`].
+struct TypeAreas<'a> {
+    symbols: HashMap<&'a str, &'a Arc<Node>>,
+    /// The drawn bounds of objects in symbols' art, in the symbol's space.
+    symbol_boxes: HashMap<NodeId, Option<Rect>>,
+    region: Rect,
+    scale: f64,
+    visible_only: bool,
+    /// The objects visited inside symbol instances.
+    visits: usize,
+    out: &'a mut Vec<Rect>,
+}
+
+impl<'a> TypeAreas<'a> {
+    fn new(symbols: &'a [Symbol], region: Rect, scale: f64, visible_only: bool, out: &'a mut Vec<Rect>) -> Self {
+        let symbols = symbols.iter().map(|s| (s.name.as_str(), &s.art)).collect();
+        TypeAreas { symbols, symbol_boxes: HashMap::new(), region, scale, visible_only, visits: 0, out }
+    }
+
+    /// Collects areas from `nodes`, which `xf` takes to the document. `nesting` counts the
+    /// instances already followed. Inside instances it visits at most [`MAX_SYMBOL_VISITS`] objects.
+    fn collect(&mut self, nodes: &[Arc<Node>], xf: Affine, nesting: usize) {
+        let (region, scale) = (self.region, self.scale);
+        for n in nodes {
+            if self.visible_only && !n.visible {
+                continue;
+            }
+            if nesting > 0 {
+                if self.visits >= MAX_SYMBOL_VISITS {
+                    return;
+                }
+                self.visits += 1;
+            }
+            let placed = !self.visible_only && matches!(&n.kind, NodeKind::Image(im) if im.link.is_some());
+            let bounds = if placed || matches!(n.kind, NodeKind::Text(_)) {
+                if nesting == 0 {
+                    drawn_box(n)
+                } else {
+                    self.symbol_boxes.entry(n.id).or_insert_with(|| drawn_box(n)).map(|b| xf.transform_rect_bbox(b))
+                }
+            } else {
+                None
+            };
+            if let Some(b) = bounds {
+                let b = b.inflate(OUTLINE_REACH, OUTLINE_REACH);
+                let px = Rect::new((b.x0 - region.x0) * scale, (b.y0 - region.y0) * scale, (b.x1 - region.x0) * scale, (b.y1 - region.y0) * scale);
+                self.out.push(px);
+            } else if let NodeKind::SymbolInstance { symbol, xf: own } = &n.kind {
+                if nesting < MAX_SYMBOL_NESTING
+                    && let Some(art) = self.symbols.get(symbol.as_str()).copied()
+                {
+                    self.collect(std::slice::from_ref(art), xf * *own, nesting + 1);
+                }
+            } else if (!self.visible_only || !matches!(n.kind, NodeKind::Envelope { .. }))
+                && let Some(c) = n.children()
+            {
+                self.collect(c, xf, nesting);
+            }
         }
     }
 }
@@ -1182,6 +1235,50 @@ pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_artboards_share_one_layer_renderer() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (layers, boards, _) = squares(4, 20.3, None);
+        CANDIDATE_LAYER_RENDERERS.with(|count| count.set(0));
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        for board in boards {
+            assert!(comparison.difference(board) < 0.01);
+        }
+        assert_eq!(CANDIDATE_LAYER_RENDERERS.with(|count| count.replace(0)), 1, "the same layer document keeps one renderer");
+    }
+
+    #[test]
+    fn candidate_artboards_reuse_the_layers_render_work() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (mut layers, boards, ids) = squares(2, 20.3, None);
+        layers.node_mut(ids[0]).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+            id: "threeD.extrude".into(),
+            params: serde_json::json!({"depth": 20.0, "position": "isometricTop"}),
+            visible: true,
+        });
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        let first = comparison.difference(boards[0]);
+        assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate");
+        assert!(comparison.layer_renderer.stats.three_d_built > 0, "the first comparison built the solid");
+        comparison.difference(boards[1]);
+        assert_eq!(comparison.difference(boards[0]), first);
+        assert!(comparison.layer_renderer.stats.drawn > 0, "the retained renderer drew the candidate again");
+        assert_eq!(comparison.layer_renderer.stats.three_d_built, 0, "the solid's geometry was kept between candidates");
+    }
+
+    #[test]
+    fn candidate_differences_match_fresh_renderers() {
+        let (visible, page, _) = squares(1, 0.0, None);
+        let (layers, boards, _) = squares(3, 20.3, Some(1));
+        let mut comparison = PageComparison::new(&visible, page[0], &layers);
+        for board in [boards[0], boards[1], boards[2], boards[0]] {
+            let fresh = difference(&visible, page[0], &layers, board).any;
+            let reused = comparison.difference(board);
+            assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
+        }
+        assert!(comparison.difference(boards[0]) < comparison.difference(boards[1]));
+    }
 
     /// One page that differs only in its type and another that differs only in its art keep both
     /// shares when they are taken together.

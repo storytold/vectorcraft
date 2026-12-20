@@ -6689,6 +6689,238 @@ fn a_symbol_pasted_twice_with_a_graph_the_document_draws_again_is_added_once() {
     assert_eq!(columns(&s), [2, 2, 2, 2], "drawn with the document's Coin");
 }
 
+/// The same with an object linked to a graphic style beside the graph: the link names the style by
+/// its id in each document, so it does not make the symbols differ.
+#[test]
+fn a_redrawn_symbol_with_a_graphic_style_pasted_twice_is_added_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("graphicStyle.new", &json!({"name": "Linked", "id": square})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0, square]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    s.execute("edit.paste", &json!({})).unwrap();
+    let mut styled = false;
+    s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art.walk(&mut |n| styled |= n.extras().graphic_style.is_some());
+    assert!(styled, "the pasted symbol keeps its style link");
+    s.execute("edit.paste", &json!({})).unwrap();
+    let names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["Chart"]);
+}
+
+/// A document's symbol that holds the copied art as it was drawn before is not the pasted symbol,
+/// whose graph the paste draws with the document's design.
+#[test]
+fn a_pasted_symbol_the_document_draws_again_is_not_one_that_shows_the_copied_design() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // The other document's design took another fill since its symbol was drawn.
+    s.execute("document.open", &json!({"name": "other.vectorcraft", "dataBase64": saved})).unwrap();
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut d.graph_designs[0].art).appearance.set_fill(red.clone());
+    let is_red = |s: &Session, name: &str| {
+        let mut found = false;
+        s.doc().unwrap().doc.symbols.iter().find(|x| x.name == name).unwrap().art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
+        found
+    };
+    for _ in 0..2 {
+        s.execute("edit.paste", &json!({})).unwrap();
+        let names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Chart", "Chart 2"]);
+        assert!(!is_red(&s, "Chart") && is_red(&s, "Chart 2"), "only the pasted symbol is drawn with the document's design");
+    }
+}
+
+/// The same after the document is saved and opened again, which gives the symbol's objects new ids,
+/// with an Objects on Path group, which names its objects by id, beside the graph.
+#[test]
+fn a_redrawn_symbol_of_objects_on_a_path_pasted_again_after_reopening_is_added_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let square =
+        |s: &mut Session, x: u32| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let (path, a, b) = (square(&mut s, 10), square(&mut s, 40), square(&mut s, 70));
+    let on_path = s.execute("object.objectsOnPath.attach", &json!({"path": path, "ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0, on_path]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // The document's "Coin" is other art, and its own squares hold the ids of the symbol's objects.
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    while square(&mut s, 10) <= instance {}
+    s.execute("edit.paste", &json!({})).unwrap();
+    let on_path_ids = |s: &Session| {
+        let mut found = None;
+        s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art.walk(&mut |n| {
+            found = found.or(n.extras().objects_on_path.as_ref().map(|o| o.path));
+        });
+        found.unwrap()
+    };
+    let before = on_path_ids(&s);
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    s.execute("document.open", &json!({"name": "again.vectorcraft", "dataBase64": saved})).unwrap();
+    assert_ne!(on_path_ids(&s), before, "opening the file gives the symbol's objects new ids");
+    s.execute("edit.paste", &json!({})).unwrap();
+    let names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["Chart"]);
+}
+
+/// The design the first paste added is the copied one, whatever ids its art took, so the second
+/// paste keeps the graph's art as it was copied too.
+#[test]
+fn a_graph_pasted_twice_with_the_design_it_brings_keeps_its_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    // An edit of the graph's art that drawing the graph again would not keep.
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    s.edit("Name", |d, _| {
+        if let Some(n) = d.node_mut(mark) {
+            n.name = Some("Mine".into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    for paste in ["first", "second"] {
+        s.execute("edit.paste", &json!({})).unwrap();
+        let st = s.doc().unwrap();
+        let pasted = st.selection.objects.to_vec()[0];
+        let name = series(st.doc.node(pasted).unwrap(), 0).children().unwrap()[0].name.clone();
+        assert_eq!(name.as_deref(), Some("Mine"), "the {paste} paste does not draw the graph again");
+    }
+}
+
+#[test]
+fn a_pasted_symbol_keeps_edited_graph_art_when_the_design_has_other_ids() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    s.edit("Name", |d, _| {
+        d.node_mut(mark).unwrap().name = Some("Mine".into());
+        Ok(())
+    })
+    .unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("document.open", &json!({"name": "unedited.vectorcraft", "dataBase64": saved})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = d.graph_designs[0].art.clone();
+    let reid = d.reid(&art);
+    d.graph_designs[0].art = std::sync::Arc::new(reid);
+    assert_ne!(d.graph_designs[0].art.id, art.id);
+    s.execute("edit.paste", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let marks: Vec<_> = d
+        .symbols
+        .iter()
+        .filter(|x| x.name.starts_with("Chart"))
+        .map(|x| {
+            let graph = graphs_in(&x.art).remove(0);
+            series(&graph, 0).children().unwrap()[0].name.clone()
+        })
+        .collect();
+    assert_eq!(marks.len(), 2);
+    assert_ne!(marks[0].as_deref(), Some("Mine"));
+    assert_eq!(marks[1].as_deref(), Some("Mine"));
+}
+
+#[test]
+fn a_symbol_pasted_twice_with_a_pattern_used_only_by_its_graph_design_is_added_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let tile = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [tile]})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    // The design's fill changed since the graph was drawn, so only the design uses Dots.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut d.graph_designs[0].art).appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Dots"));
+    let uses_pattern = |n: &vectorcraft_doc::Node, name: &str| {
+        let mut found = false;
+        n.walk(&mut |m| found |= vectorcraft_doc::pattern::uses_pattern(m, Some(name)));
+        found
+    };
+    assert!(!uses_pattern(d.node(id).unwrap(), "Dots"));
+    let design = d.graph_designs[0].art.clone();
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(d));
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+    // The rectangle brings Dots along even when the destination keeps its own Coin design.
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [rect], "swatch": "Dots"})).unwrap();
+    s.execute("select.set", &json!({"ids": [instance, rect]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let check_paste = |s: &Session, pattern: &str| {
+        let st = s.doc().unwrap();
+        let selected = st.selection.objects.to_vec();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().any(|id| matches!(&st.doc.node(*id).unwrap().kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Chart")));
+        assert!(selected.iter().any(|id| {
+            let n = st.doc.node(*id).unwrap();
+            matches!(n.kind, NodeKind::Path { .. }) && uses_pattern(n, pattern)
+        }));
+    };
+    check_paste(&s, "Dots");
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.symbols.len(), 1);
+    assert!(d.pattern("Dots 2").is_none());
+    assert!(!uses_pattern(&d.symbols[0].art, "Dots"), "pasting into the source keeps the graph's art");
+    s.execute("document.open", &json!({"name": "other.vectorcraft", "dataBase64": saved})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    assert!(crate::cmd::clipboard::resources::same_but_ids(std::slice::from_ref(&design), std::slice::from_ref(&d.graph_designs[0].art)));
+    let pattern = d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+    std::sync::Arc::make_mut(&mut pattern.art[0]).appearance.set_fill(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+    assert!(d.pattern("Dots 2").is_none());
+    for _ in 0..2 {
+        s.execute("edit.paste", &json!({})).unwrap();
+        check_paste(&s, "Dots 2");
+        let d = &s.doc().unwrap().doc;
+        assert!(d.pattern("Dots 2").is_some());
+        assert_eq!(d.patterns.iter().filter(|p| p.name.starts_with("Dots")).count(), 2);
+        assert_eq!(d.graph_designs.len(), 1);
+        assert!(uses_pattern(&d.graph_designs[0].art, "Dots"));
+        let charts: Vec<_> = d.symbols.iter().filter(|x| x.name.starts_with("Chart")).collect();
+        assert_eq!(charts.len(), 1);
+        assert!(uses_pattern(&charts[0].art, "Dots"), "the graph was drawn with the document's design");
+        assert!(!uses_pattern(&charts[0].art, "Dots 2"));
+    }
+}
+
 #[test]
 fn a_symbol_pasted_twice_whose_designs_swatch_takes_the_documents_color_is_added_once() {
     let mut s = Session::new();

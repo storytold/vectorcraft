@@ -151,11 +151,12 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 
 /// Queries that apply the edit the active tool is computing before they run, as edits do
 /// ([`Session::finish_tool_edit`]): a batch runs edits, Find Objects with `select`, Select All
-/// Instances and Lock Guides change the selection, and the proof views, the preferences and added
-/// fonts can give the documents new revisions (they draw again, and type lays out again).
+/// Instances and Lock Guides change the selection, and the proof views, preferences and added fonts
+/// can give the documents new revisions (they draw again, and type lays out again).
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
     "document.exportFontSpecimen",
+    "document.exportFontFeatures",
     "document.exportFontCollection",
     "script.run",
     "command.batch",
@@ -203,7 +204,7 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 
-const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen"];
+const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures"];
 
 /// Whether this query writes a file and journals the successful write. With no path, a font
 /// export reads the preview on show and returns the bytes.
