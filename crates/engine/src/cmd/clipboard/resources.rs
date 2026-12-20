@@ -949,6 +949,23 @@ fn same_art(r: &Relink, ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
     ours.len() == theirs.len() && same_but_ids(&relinked(&Relink::default(), ours), &relinked(r, theirs))
 }
 
+/// Is `ours` (a document symbol's art) the art a paste gives symbol art `theirs`: `redrawn`
+/// ([`Clipboard::redrawn_art`]) when the paste draws its graphs again, else `theirs` relinked by `r`
+/// ([`same_art`])?
+fn same_symbol_art(r: &Relink, ours: &Arc<Node>, theirs: &Arc<Node>, redrawn: Option<&Node>) -> bool {
+    match redrawn {
+        Some(art) => comparable_unstyled(ours) == *art,
+        None => same_art(r, std::slice::from_ref(ours), std::slice::from_ref(theirs)),
+    }
+}
+
+/// [`comparable_art`] of `art` without its graphic style links, which are relinked last.
+fn comparable_unstyled(art: &Node) -> Node {
+    let mut n = art.clone();
+    Relink::default().links(&mut n);
+    comparable_art(&n)
+}
+
 /// Are `a` and `b` the same art, whatever ids the objects of each have ([`comparable_art`])? A
 /// document gives the art of its definitions new ids when it is opened with ids its other objects
 /// hold, and when art is copied into it or drawn again.
@@ -1075,8 +1092,7 @@ impl<'c> Def<'c> {
             Def::Symbol(s, options) => d.symbols.iter().any(|x| {
                 x.name == name
                     && options.is_none_or(|o| SymbolOptions::of(d, name) == *o)
-                    && (same_art(r, std::slice::from_ref(&x.art), std::slice::from_ref(&s.art))
-                        || clipboard.redrawn_art(d, &s.art, false, out).is_some_and(|art| comparable_art(&x.art) == art))
+                    && same_symbol_art(r, &x.art, &s.art, clipboard.redrawn_art(d, &s.art, false, out).as_ref())
             }),
             Def::Pattern(p) => {
                 let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
@@ -1526,9 +1542,8 @@ impl Clipboard {
                             .collect(),
                         None => HashMap::new(),
                     };
-                    // A symbol whose graphs the paste draws again with the document's designs is
-                    // also the document's one that holds its art drawn that way (an earlier paste
-                    // added it).
+                    // A symbol whose graphs the paste draws again with the document's designs is the
+                    // document's one that holds its art drawn that way (an earlier paste added it).
                     let redrawn = (!fresh
                         && !(same_doc && d.symbols.iter().any(|s| s.name == def.name))
                         && d.symbols.iter().any(|s| copy_of(&def.name, &s.name)))
@@ -1536,10 +1551,7 @@ impl Clipboard {
                     .flatten();
                     let r = &out.relink;
                     let p = place(&mut d.symbols, def, same_doc, |a, b| {
-                        !fresh
-                            && options.is_none_or(|o| theirs.get(&a.name) == Some(o))
-                            && (same_art(r, std::slice::from_ref(&a.art), std::slice::from_ref(&b.art))
-                                || redrawn.as_ref().is_some_and(|art| comparable_art(&a.art) == *art))
+                        !fresh && options.is_none_or(|o| theirs.get(&a.name) == Some(o)) && same_symbol_art(r, &a.art, &b.art, redrawn.as_ref())
                     });
                     if let Some(name) = p.new_name(&def.name) {
                         if let Some(o) = options {
@@ -1960,8 +1972,8 @@ impl Clipboard {
 
     /// Symbol art `art` relinked as `out` has placed its resources, with its graphs drawn again with
     /// the designs of `d` that draw them otherwise ([`Self::design_differs`]), as a paste that adds
-    /// the symbol draws it, to compare ([`comparable_art`]). `None` when no graph of it draws with
-    /// such a design.
+    /// the symbol draws it, to compare ([`comparable_unstyled`]). `None` when no graph of it draws
+    /// with such a design.
     fn redrawn_art(&self, d: &Document, art: &Arc<Node>, same_doc: bool, out: &Imported) -> Option<Node> {
         let names = crate::cmd::graph::drawn_designs(art);
         if names.is_empty() {
@@ -1976,7 +1988,7 @@ impl Clipboard {
         out.relink.node(&mut n);
         // Comparing art must not consume document ids.
         crate::cmd::graph::redraw_detached(&mut d.clone(), &mut n, &differs);
-        Some(comparable_art(&n))
+        Some(comparable_unstyled(&n))
     }
 
     /// Graph designs: the document's design of a name stays as it is and the pasted graphs draw
