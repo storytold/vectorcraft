@@ -160,6 +160,23 @@ mod tests {
     }
 
     #[test]
+    fn recorded_material_download_requires_new_consent() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+        let archive = crate::cmd::materials::tests::texture_zip();
+        let imported = prepare_archive("Clay005", "Clay", archive).unwrap();
+        session.prepared_material_source = Some(PreparedDownload { asset: "Clay005".into(), variant: "1K-JPG", imported });
+        let params = json!({"assetId":"Clay005","variant":"1K-JPG","consent":true});
+        session.set_replaying(true);
+        let error = session.execute("material.source.install", &params).unwrap_err();
+        assert!(error.to_string().contains("new consent"), "{error}");
+        assert!(session.doc().unwrap().doc.materials.is_empty());
+        session.set_replaying(false);
+        assert!(session.execute("material.source.install", &params).is_ok());
+        assert_eq!(session.doc().unwrap().doc.materials.len(), 1);
+    }
+
+    #[test]
     fn downloaded_material_keeps_attribution_through_editable_package_exchange() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width":100,"height":100})).unwrap();
