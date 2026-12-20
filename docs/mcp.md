@@ -3935,7 +3935,11 @@ The `gradient` of a command that takes a paint refuses a `kind`, a `swatch` or a
 and `paint.editGradient` a `kind`, `mode` or `strokeMode`, with `` `kind` must be a string ``, naming the key; both refuse
 such a `swatch` in their `stops` list with `` stop 0: `swatch` must be a string ``. They change nothing. The freeform error
 starts with `freeform: `. In the `gradient` and its `stops`, a null `swatch` names no swatch; an explicit null for the other
-keys is refused, except in a saved step, where it reads as the key left out.
+keys is refused, except in a saved step, where it reads as the key left out. A `gradient` and its `angle` are checked only
+when the command uses that gradient. A `none` of true is used before a `swatch` name, the `swatch` name before the
+`gradient`, and the `gradient` before a `color`. `swatch.new` uses `colors` and a `pattern` name before all four, and
+`swatch.edit` a `pattern` name in its `paint`. These keys get no error in a `gradient` given along with one that is used
+before it.
 `shape.flare` takes the rings' end point as both `x2` and `y2` or neither: given only one of them, with the other left
 out or null, it answers `` missing number `y2` `` (or `` missing number `x2` ``), draws nothing and adds no undo step.
 With neither, `pathLength` and `direction` place the end point.
