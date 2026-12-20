@@ -354,10 +354,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(format) = Menu::new(tl!("Export Material")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked {
             exported(app, name, builtin, format);
         }
-        if clicked(&Button::new(tl!("Add to Library")).enabled(app.session.material_library_dir.is_some()).show(ui)) {
-            if run(app, "material.library.save", json!({"name": name, "builtIn": builtin})).is_some() {
-                refresh(app);
-            }
+        if clicked(&Button::new(tl!("Add to Library")).enabled(app.session.material_library_dir.is_some()).show(ui))
+            && run(app, "material.library.save", json!({"name": name, "builtIn": builtin})).is_some()
+        {
+            refresh(app);
         }
     }
     if app.session.material_library_dir.is_some() {
@@ -373,10 +373,10 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         if let Some(id) = app.three_d.library.selected_installed.clone() {
             Row::new().show(ui, |ui, _| {
-                if clicked(&Button::new(tl!("Add to Document")).show(ui)) {
-                    if let Some(result) = run(app, "material.library.load", json!({"id": id})) {
-                        app.three_d.library.selected = result["name"].as_str().map(|name| (false, name.into()));
-                    }
+                if clicked(&Button::new(tl!("Add to Document")).show(ui))
+                    && let Some(result) = run(app, "material.library.load", json!({"id": id}))
+                {
+                    app.three_d.library.selected = result["name"].as_str().map(|name| (false, name.into()));
                 }
                 if clicked(&Button::new(tl!("Remove from Library")).show(ui)) {
                     let id = id.clone();
