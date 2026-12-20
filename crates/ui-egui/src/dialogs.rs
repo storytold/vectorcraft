@@ -81,6 +81,7 @@ pub(crate) mod layer_color;
 pub mod layer_options;
 pub mod layers_panel_options;
 pub mod liquify;
+pub mod live_action_limit;
 pub mod live_paint_bucket;
 pub mod live_paint_gaps;
 pub mod live_paint_selection;

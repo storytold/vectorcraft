@@ -380,6 +380,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("tabs", "Tabs", "align-horizontal-justify-start"),
     ("history", "History", "history"),
     ("actions", "Actions", "dc-actions"),
+    (crate::panels::live_action::ID, "Live Action", "zap"),
     ("info", "Info", "info"),
     ("docInfo", "Document Info", "dc-list-view"),
     ("navigator", "Navigator", "map"),
@@ -426,7 +427,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],
-    &["history", "actions", "info", "navigator"],
+    &["history", "actions", "liveAction", "info", "navigator"],
     &["variables"],
 ];
 
@@ -1252,6 +1253,9 @@ pub struct UiState {
     /// The History panel's Show Bookmarks Only and the bookmark it shows for editing. Not saved.
     #[serde(skip)]
     pub history_ui: crate::panels::history::HistoryUi,
+    /// The Live Action panel's selection and stepped playback. Not saved.
+    #[serde(skip)]
+    pub live_action_ui: crate::panels::live_action::LiveActionUi,
     /// The Info panel's Hide Options. Not saved.
     #[serde(skip)]
     pub info_hide_options: bool,
@@ -1930,6 +1934,7 @@ impl Default for UiState {
             layers_ui: Default::default(),
             artboards_ui: Default::default(),
             history_ui: Default::default(),
+            live_action_ui: Default::default(),
             info_hide_options: false,
             doc_info: Default::default(),
             links: Default::default(),

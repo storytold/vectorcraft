@@ -660,7 +660,16 @@ impl Session {
             } else {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
-                self.journal.push((id.to_string(), p));
+                self.journal.push((id.to_string(), p.clone()));
+                // The Live Action list records what the journal records, into the document
+                // the command leaves in front (never while saved steps play, and never the
+                // Live Action commands themselves, which are not journaled anyway).
+                if !self.replaying
+                    && !id.starts_with("liveAction.")
+                    && let Some(st) = self.active_mut()
+                {
+                    st.live_action.record(spec.label.to_string(), id.to_string(), p);
+                }
             }
         }
         if self.depth == 0 {

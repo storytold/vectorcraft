@@ -1,0 +1,637 @@
+//! Live Action: the list of commands a document's Live Action panel records as they run,
+//! with groups, padlocks and a history limit. The working list lives with the session
+//! ([`Document::live_action`] holds only its saved form); everything here is plain data and
+//! list operations, so the rules are testable without a session.
+
+use serde::{Deserialize, Serialize};
+
+/// A padlock on an entry or a group: how far it is protected from deletion, rearrangement
+/// and the history limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Lock {
+    /// No padlock: the item can be deleted, rearranged and removed by the history limit.
+    #[default]
+    None,
+    /// History padlock: the item cannot be deleted or rearranged, and the history limit
+    /// cannot remove it.
+    History,
+    /// Full padlock: also protected when the list is cleared, and its entries are saved
+    /// with the document when the persist setting allows.
+    Full,
+}
+
+impl Lock {
+    /// Whether an item with this lock survives the history limit (and deletion and
+    /// rearrangement): either padlock protects it.
+    pub fn survives_limit(self) -> bool {
+        self != Lock::None
+    }
+    /// Whether an item with this lock survives clearing the list: only the full padlock.
+    pub fn survives_clear(self) -> bool {
+        self == Lock::Full
+    }
+}
+
+/// One recorded command in the list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEntry {
+    pub id: u64,
+    /// The name shown in the list (the command's name until renamed).
+    pub name: String,
+    /// The command that was recorded, played back as it was journaled.
+    pub command: String,
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub lock: Lock,
+    /// Pause recording commands of this entry's type while ticked.
+    #[serde(default)]
+    pub pause_type: bool,
+    /// A function key that plays this entry (or its group), if assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
+}
+
+/// A named group of entries, played and moved as one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveGroup {
+    pub id: u64,
+    pub name: String,
+    #[serde(default)]
+    pub lock: Lock,
+    #[serde(default)]
+    pub collapsed: bool,
+    /// A function key that plays this group, if assigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotkey: Option<String>,
+    pub children: Vec<LiveEntry>,
+}
+
+/// One row of the list: an entry, or a group of entries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum LiveNode {
+    Entry(LiveEntry),
+    Group(LiveGroup),
+}
+
+impl LiveNode {
+    pub fn id(&self) -> u64 {
+        match self {
+            LiveNode::Entry(e) => e.id,
+            LiveNode::Group(g) => g.id,
+        }
+    }
+    pub fn lock(&self) -> Lock {
+        match self {
+            LiveNode::Entry(e) => e.lock,
+            LiveNode::Group(g) => g.lock,
+        }
+    }
+}
+
+/// A document's Live Action list and its settings. (Playback Options are the Actions
+/// panel's, shared: the Live Action panel's settings menu opens that same dialog.)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveAction {
+    #[serde(default)]
+    pub nodes: Vec<LiveNode>,
+    #[serde(default = "default_next_id")]
+    pub next_id: u64,
+    /// History limit: at most this many entries are kept (0 keeps none). The oldest
+    /// removable entries go first when the limit is reached.
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    /// Recording is paused: new commands are not recorded.
+    #[serde(default)]
+    pub recording_paused: bool,
+    /// Whether padlocked entries are saved with the document and appear when it is
+    /// reopened, rather than being cleared when the file is closed.
+    #[serde(default)]
+    pub persist_locked: bool,
+}
+
+fn default_next_id() -> u64 {
+    1
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+impl Default for LiveAction {
+    fn default() -> Self {
+        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: false, persist_locked: false }
+    }
+}
+
+impl LiveAction {
+    /// Whether nothing would be saved for this list.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Whether recording a command of this type is paused by any entry's ticked field.
+    pub fn type_paused(&self, command: &str) -> bool {
+        self.nodes.iter().any(|node| match node {
+            LiveNode::Entry(e) => e.pause_type && e.command == command,
+            LiveNode::Group(g) => g.children.iter().any(|e| e.pause_type && e.command == command),
+        })
+    }
+
+    /// How many entries the list holds (group children count individually).
+    pub fn entry_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|node| match node {
+                LiveNode::Entry(_) => 1,
+                LiveNode::Group(g) => g.children.len(),
+            })
+            .sum()
+    }
+
+    /// Record a command as a new entry at the end of the list. Returns the entry's id, or
+    /// nothing when recording is paused, the command's type is paused, or the limit is 0.
+    /// Reaching the limit removes the oldest removable entries first.
+    pub fn record(&mut self, name: String, command: String, params: serde_json::Value) -> Option<u64> {
+        if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
+        self.enforce_limit();
+        (self.entry_count() <= self.limit || self.find_entry(id).is_some()).then_some(id)
+    }
+
+    /// Remove the oldest removable entries until the list fits the limit. Entries and
+    /// groups with either padlock stay; an emptied unlocked group goes with its children.
+    fn enforce_limit(&mut self) {
+        while self.entry_count() > self.limit {
+            if !self.remove_oldest_removable() {
+                break;
+            }
+        }
+    }
+
+    fn remove_oldest_removable(&mut self) -> bool {
+        for (index, node) in self.nodes.iter().enumerate() {
+            match node {
+                LiveNode::Entry(e) if !e.lock.survives_limit() => {
+                    self.nodes.remove(index);
+                    return true;
+                }
+                LiveNode::Group(g) => {
+                    if let Some(child) = g.children.iter().position(|e| !e.lock.survives_limit()) {
+                        let LiveNode::Group(mut group) = self.nodes.remove(index) else { return false };
+                        group.children.remove(child);
+                        self.settle_group(index, group);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Put a group back after a child was taken out, disbanding it under two children.
+    fn settle_group(&mut self, index: usize, mut group: LiveGroup) {
+        match group.children.len() {
+            0 => {}
+            1 => {
+                let only = group.children.remove(0);
+                self.nodes.insert(index.min(self.nodes.len()), LiveNode::Entry(only));
+            }
+            _ => self.nodes.insert(index.min(self.nodes.len()), LiveNode::Group(group)),
+        }
+    }
+
+    pub fn find_entry(&self, id: u64) -> Option<&LiveEntry> {
+        self.nodes.iter().find_map(|node| match node {
+            LiveNode::Entry(e) if e.id == id => Some(e),
+            LiveNode::Group(g) => g.children.iter().find(|e| e.id == id),
+            _ => None,
+        })
+    }
+
+    fn find_entry_mut(&mut self, id: u64) -> Option<&mut LiveEntry> {
+        self.nodes.iter_mut().find_map(|node| match node {
+            LiveNode::Entry(e) if e.id == id => Some(e),
+            LiveNode::Group(g) => g.children.iter_mut().find(|e| e.id == id),
+            _ => None,
+        })
+    }
+
+    pub fn find_group(&self, id: u64) -> Option<&LiveGroup> {
+        self.nodes.iter().find_map(|node| match node {
+            LiveNode::Group(g) if g.id == id => Some(g),
+            _ => None,
+        })
+    }
+
+    /// Rename an entry or a group.
+    pub fn rename(&mut self, id: u64, name: String) -> bool {
+        if let Some(entry) = self.find_entry_mut(id) {
+            entry.name = name;
+            return true;
+        }
+        match self.nodes.iter_mut().find_map(|node| match node {
+            LiveNode::Group(g) if g.id == id => Some(g),
+            _ => None,
+        }) {
+            Some(group) => {
+                group.name = name;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set an entry's or a group's padlock.
+    pub fn set_lock(&mut self, id: u64, lock: Lock) -> bool {
+        if let Some(entry) = self.find_entry_mut(id) {
+            entry.lock = lock;
+            return true;
+        }
+        match self.nodes.iter_mut().find_map(|node| match node {
+            LiveNode::Group(g) if g.id == id => Some(g),
+            _ => None,
+        }) {
+            Some(group) => {
+                group.lock = lock;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Tick or untick an entry's pause-this-type field.
+    pub fn set_pause_type(&mut self, id: u64, paused: bool) -> bool {
+        match self.find_entry_mut(id) {
+            Some(entry) => {
+                entry.pause_type = paused;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set the history limit, removing the oldest removable entries when it shrinks.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        self.enforce_limit();
+    }
+
+    /// Collapse or expand a group in the list.
+    pub fn set_collapsed(&mut self, id: u64, collapsed: bool) -> bool {
+        match self.nodes.iter_mut().find_map(|node| match node {
+            LiveNode::Group(g) if g.id == id => Some(g),
+            _ => None,
+        }) {
+            Some(group) => {
+                group.collapsed = collapsed;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Untick every entry's pause-this-type field.
+    pub fn clear_pause_types(&mut self) {
+        for node in &mut self.nodes {
+            match node {
+                LiveNode::Entry(e) => e.pause_type = false,
+                LiveNode::Group(g) => g.children.iter_mut().for_each(|e| e.pause_type = false),
+            }
+        }
+    }
+
+    /// Assign (or clear, with an empty key) an entry's or a group's function key.
+    pub fn set_hotkey(&mut self, id: u64, hotkey: Option<String>) -> bool {
+        if let Some(entry) = self.find_entry_mut(id) {
+            entry.hotkey = hotkey;
+            return true;
+        }
+        match self.nodes.iter_mut().find_map(|node| match node {
+            LiveNode::Group(g) if g.id == id => Some(g),
+            _ => None,
+        }) {
+            Some(group) => {
+                group.hotkey = hotkey;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Delete an entry or a group. A padlocked item stays, and so does a group that holds
+    /// a padlocked entry.
+    pub fn delete(&mut self, id: u64) -> bool {
+        if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
+            match &self.nodes[index] {
+                LiveNode::Entry(e) if e.lock.survives_limit() => return false,
+                LiveNode::Group(g) if g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()) => return false,
+                _ => {}
+            }
+            self.nodes.remove(index);
+            return true;
+        }
+        let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
+            return false;
+        };
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+            return false;
+        }
+        let mut group = match self.nodes.remove(parent) {
+            LiveNode::Group(g) => g,
+            other => {
+                self.nodes.insert(parent, other);
+                return false;
+            }
+        };
+        group.children.retain(|e| e.id != id);
+        self.settle_group(parent, group);
+        true
+    }
+
+    /// Clear the list, keeping only fully padlocked entries and groups.
+    pub fn clear(&mut self) {
+        self.nodes.retain(|node| match node {
+            LiveNode::Entry(e) => e.lock.survives_clear(),
+            LiveNode::Group(g) => g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()),
+        });
+        for node in &mut self.nodes {
+            if let LiveNode::Group(g) = node
+                && !g.lock.survives_clear()
+            {
+                g.children.retain(|e| e.lock.survives_clear());
+            }
+        }
+        // A kept group can drop under two children here; that is fine, it stays a group.
+    }
+
+    /// Take a node or an entry out of the list, returning it. Padlocked items stay put.
+    fn take(&mut self, id: u64) -> Option<LiveNode> {
+        if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
+            if self.nodes[index].lock().survives_limit() {
+                return None;
+            }
+            return Some(self.nodes.remove(index));
+        }
+        let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+            return None;
+        }
+        let mut group = match self.nodes.remove(parent) {
+            LiveNode::Group(g) => g,
+            other => {
+                self.nodes.insert(parent, other);
+                return None;
+            }
+        };
+        let child = group.children.iter().position(|e| e.id == id)?;
+        let entry = group.children.remove(child);
+        self.settle_group(parent, group);
+        Some(LiveNode::Entry(entry))
+    }
+
+    /// Move an entry or a group to a new place: into the named group (or the top level with
+    /// no group), at the given index among that level's children. A group with fewer than
+    /// two children left disbands. Padlocked items do not move.
+    pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
+        if parent == Some(id) {
+            return false;
+        }
+        let Some(node) = self.take(id) else { return false };
+        match parent {
+            None => {
+                let at = index.min(self.nodes.len());
+                self.nodes.insert(at, node);
+            }
+            Some(group_id) => {
+                let LiveNode::Entry(entry) = node else {
+                    // A group cannot go inside a group; put it back at the end.
+                    self.nodes.push(node);
+                    return false;
+                };
+                let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else {
+                    self.nodes.push(LiveNode::Entry(entry));
+                    return false;
+                };
+                let mut group = match self.nodes.remove(at) {
+                    LiveNode::Group(g) => g,
+                    other => {
+                        self.nodes.insert(at, other);
+                        self.nodes.push(LiveNode::Entry(entry));
+                        return false;
+                    }
+                };
+                let child_at = index.min(group.children.len());
+                group.children.insert(child_at, entry);
+                self.nodes.insert(at, LiveNode::Group(group));
+            }
+        }
+        true
+    }
+
+    /// Drop an entry onto another entry, grouping the pair (or joining the target's group).
+    /// Returns the group's id. Padlocked entries do not move.
+    pub fn group_onto(&mut self, moving_id: u64, target_id: u64) -> Option<u64> {
+        if moving_id == target_id {
+            return None;
+        }
+        let in_group = self.nodes.iter().any(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == target_id)));
+        if in_group {
+            let parent = self.nodes.iter().find_map(|node| match node {
+                LiveNode::Group(g) if g.children.iter().any(|e| e.id == target_id) => Some(g.id),
+                _ => None,
+            })?;
+            return self.move_to(moving_id, Some(parent), usize::MAX).then_some(parent);
+        }
+        let moving = self.take(moving_id)?;
+        let LiveNode::Entry(moving) = moving else {
+            self.nodes.push(moving);
+            return None;
+        };
+        let Some(at) = self.nodes.iter().position(|n| n.id() == target_id) else {
+            self.nodes.push(LiveNode::Entry(moving));
+            return None;
+        };
+        let target = match self.nodes.remove(at) {
+            LiveNode::Entry(e) => e,
+            other => {
+                self.nodes.insert(at, other);
+                self.nodes.push(LiveNode::Entry(moving));
+                return None;
+            }
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let group = LiveGroup { id, name: "Group".into(), lock: Lock::None, collapsed: false, hotkey: None, children: vec![target, moving] };
+        self.nodes.insert(at, LiveNode::Group(group));
+        Some(id)
+    }
+
+    /// The steps an entry or a group plays, in order: one step for an entry, the group's
+    /// children for a group.
+    pub fn steps(&self, id: u64) -> Vec<(String, serde_json::Value)> {
+        if let Some(entry) = self.find_entry(id) {
+            return vec![(entry.command.clone(), entry.params.clone())];
+        }
+        match self.find_group(id) {
+            Some(group) => group.children.iter().map(|e| (e.command.clone(), e.params.clone())).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The form saved with the document: only padlocked entries (and the groups holding
+    /// them) when the persist setting allows, otherwise an empty list. Settings carry over.
+    pub fn saved_form(&self) -> LiveAction {
+        let mut saved = self.clone();
+        if !self.persist_locked {
+            saved.nodes.clear();
+            return saved;
+        }
+        saved.nodes.retain(|node| match node {
+            LiveNode::Entry(e) => e.lock.survives_limit(),
+            LiveNode::Group(g) => g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()),
+        });
+        for node in &mut saved.nodes {
+            if let LiveNode::Group(g) = node
+                && !g.lock.survives_limit()
+            {
+                g.children.retain(|e| e.lock.survives_limit());
+            }
+        }
+        saved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(commands: &[&str]) -> LiveAction {
+        let mut live = LiveAction::default();
+        for command in commands {
+            live.record((*command).into(), (*command).into(), serde_json::json!({}));
+        }
+        live
+    }
+
+    fn commands(live: &LiveAction) -> Vec<String> {
+        let mut out = Vec::new();
+        for node in &live.nodes {
+            match node {
+                LiveNode::Entry(e) => out.push(e.command.clone()),
+                LiveNode::Group(g) => out.extend(g.children.iter().map(|e| e.command.clone())),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn recording_appends_entries_in_order() {
+        let live = recorded(&["a", "b", "c"]);
+        assert_eq!(commands(&live), ["a", "b", "c"]);
+        assert_eq!(live.entry_count(), 3);
+    }
+
+    #[test]
+    fn a_paused_recording_records_nothing() {
+        let mut live = recorded(&["a"]);
+        live.recording_paused = true;
+        assert_eq!(live.record("b".into(), "b".into(), serde_json::json!({})), None);
+        assert_eq!(commands(&live), ["a"]);
+    }
+
+    #[test]
+    fn a_ticked_type_pauses_recording_that_type_only() {
+        let mut live = recorded(&["a"]);
+        let id = live.find_entry(1).unwrap().id;
+        assert!(live.set_pause_type(id, true));
+        assert_eq!(live.record("a".into(), "a".into(), serde_json::json!({})), None);
+        assert!(live.record("b".into(), "b".into(), serde_json::json!({})).is_some());
+        live.clear_pause_types();
+        assert!(live.record("a".into(), "a".into(), serde_json::json!({})).is_some());
+    }
+
+    #[test]
+    fn the_limit_removes_the_oldest_removable_entries_first() {
+        let mut live = LiveAction { limit: 3, ..LiveAction::default() };
+        for command in ["a", "b", "c", "d"] {
+            live.record(command.into(), command.into(), serde_json::json!({}));
+        }
+        assert_eq!(commands(&live), ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn the_limit_spares_padlocked_entries() {
+        let mut live = LiveAction { limit: 2, ..LiveAction::default() };
+        live.record("a".into(), "a".into(), serde_json::json!({}));
+        let first = live.nodes[0].id();
+        live.set_lock(first, Lock::History);
+        for command in ["b", "c"] {
+            live.record(command.into(), command.into(), serde_json::json!({}));
+        }
+        assert_eq!(commands(&live), ["a", "c"]);
+    }
+
+    #[test]
+    fn padlocked_entries_cannot_be_deleted_or_moved() {
+        let mut live = recorded(&["a", "b"]);
+        let first = live.nodes[0].id();
+        live.set_lock(first, Lock::Full);
+        assert!(!live.delete(first));
+        assert!(!live.move_to(first, None, 1));
+        assert_eq!(commands(&live), ["a", "b"]);
+    }
+
+    #[test]
+    fn clearing_keeps_only_fully_padlocked_items() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        live.set_lock(a, Lock::History);
+        live.set_lock(b, Lock::Full);
+        live.clear();
+        assert_eq!(commands(&live), ["b"]);
+    }
+
+    #[test]
+    fn grouping_two_entries_and_disbanding_under_two() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        assert_eq!(live.nodes.len(), 2);
+        assert_eq!(live.steps(group).len(), 2);
+        assert!(live.delete(b));
+        // One child left: the group disbanded back to a plain entry.
+        assert!(matches!(live.nodes[0], LiveNode::Entry(_)));
+        assert_eq!(commands(&live), ["a", "c"]);
+    }
+
+    #[test]
+    fn moving_an_entry_out_of_a_group_disbands_it_under_two() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        live.group_onto(b, a);
+        assert!(live.move_to(b, None, 2));
+        assert_eq!(live.nodes.len(), 3);
+        assert_eq!(commands(&live), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn saved_form_keeps_only_padlocked_entries_when_persisting() {
+        let mut live = recorded(&["a", "b"]);
+        let a = live.nodes[0].id();
+        live.set_lock(a, Lock::History);
+        assert!(live.saved_form().nodes.is_empty(), "persist off saves nothing");
+        live.persist_locked = true;
+        let saved = live.saved_form();
+        assert_eq!(commands(&saved), ["a"]);
+    }
+}

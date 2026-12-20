@@ -61,6 +61,7 @@ pub mod library;
 pub mod linkfiles;
 pub mod links;
 mod live;
+pub mod liveaction;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
@@ -373,6 +374,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(edit::specs());
         v.extend(bookmarks::specs());
+        v.extend(liveaction::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());

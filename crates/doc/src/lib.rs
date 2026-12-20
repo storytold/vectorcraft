@@ -57,6 +57,8 @@ pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
 pub mod links;
 pub mod live;
+pub mod live_action;
+pub use live_action::{LiveAction, LiveEntry, LiveGroup, LiveNode, Lock};
 pub mod live_paint;
 pub mod marks;
 mod mem;
@@ -315,6 +317,10 @@ pub struct Document {
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
+    /// The document's saved Live Action list (padlocked entries only, and only when the
+    /// persist setting allows). The working list lives with the session, not in this form.
+    #[serde(default, skip_serializing_if = "LiveAction::is_empty")]
+    pub live_action: LiveAction,
     // The document-wide resources below are [`Shared`]: an edit copies the document (copy-on-write)
     // and the undo history keeps every version, so what an edit doesn't change stays one copy.
     // Reads, writes and the saved form are those of the value itself.

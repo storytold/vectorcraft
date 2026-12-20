@@ -639,7 +639,15 @@ fn doc_to_save(st: &DocState, source: &Arc<Document>, f: &Format) -> Arc<Documen
     }
     let open = st.layers_open.saved(source);
     let active = moved_active_artboard(st, source, f);
-    if source.last_view == st.view && source.layers_open == open && source.transparency_grid == st.transparency_grid && active.is_none() {
+    // The saved form of the Live Action list: padlocked entries only, and only while its
+    // persist setting is on; the working list stays with the session.
+    let live = st.live_action.saved_form();
+    if source.last_view == st.view
+        && source.layers_open == open
+        && source.transparency_grid == st.transparency_grid
+        && active.is_none()
+        && source.live_action == live
+    {
         return source.clone();
     }
     let mut d = (**source).clone();
@@ -649,6 +657,7 @@ fn doc_to_save(st: &DocState, source: &Arc<Document>, f: &Format) -> Arc<Documen
     d.last_view = st.view.clone();
     d.transparency_grid = st.transparency_grid;
     d.layers_open = open;
+    d.live_action = live;
     Arc::new(d)
 }
 

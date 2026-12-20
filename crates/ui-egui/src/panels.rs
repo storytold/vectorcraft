@@ -32,6 +32,7 @@ pub mod learn;
 pub mod libraries;
 pub mod library_panel;
 pub mod links;
+pub mod live_action;
 pub mod magic_wand;
 pub(crate) mod memo;
 pub mod navigator;
@@ -602,6 +603,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "transform" => transform::show(app, ui),
         "history" => history::show(app, ui),
         "actions" => actions::show(app, ui),
+        live_action::ID => live_action::show(app, ui),
         "info" => info::show(app, ui),
         "separations" => separations::show(app, ui),
         "artboards" => artboards::show(app, ui),
@@ -716,6 +718,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("pathfinder", pathfinder),
     menu!("transform", transform),
     menu!("history", history),
+    menu!(live_action::ID, live_action),
     menu!("info", info),
     menu!("separations", separations),
     menu!("artboards", artboards),

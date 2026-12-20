@@ -1,0 +1,660 @@
+//! Live Action panel: the commands the active document records as they run
+//! ([`vectorcraft_doc::LiveAction`]), as a list of entries and groups that can be renamed,
+//! rearranged, padlocked and played back. Everything the list holds lives with the session;
+//! the panel runs the `liveAction.*` commands for its changes and reads the list back from
+//! the document's state. Playback Options are the Actions panel's, shared: the settings
+//! menu opens that same dialog, and stepped playback follows it.
+
+use std::borrow::Cow;
+
+use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource, Selection};
+use craft::keymap::CommandRef;
+use craft::ui::contract::{
+    Bind, CollectionEvent, ColumnSpec, Props as _, ReorderRule, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, ToggleColumn,
+    request_rename,
+};
+use craft::ui::layout_components::Stack;
+use craft::ui::list::{List, ListRow};
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
+use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::env::Label;
+use craft::ui::sections::{FooterAction, FooterBar};
+use egui::Ui;
+use serde_json::{Value, json};
+use vectorcraft_doc::{LiveAction, LiveNode, Lock};
+
+use crate::VectorcraftApp;
+use crate::panels::actions::PlaybackSpeed;
+
+/// The panel's id in the dock and the Window menu.
+pub const ID: &str = "liveAction";
+
+const PAUSE: ColumnKey = ColumnKey::new("pause");
+const NAME: ColumnKey = ColumnKey::new("name");
+
+/// The Live Action panel's session state, which is not saved.
+#[derive(Clone, Debug, Default)]
+pub struct LiveActionUi {
+    /// The selected entry or group.
+    pub selection: Selection<u64>,
+    /// A group playback stepping through its entries, one at a time.
+    pub playing: Option<LivePlaying>,
+}
+
+/// A stepped playback in progress: the entries still to play and when the next one runs
+/// (seconds on the egui clock).
+#[derive(Clone, Debug)]
+pub struct LivePlaying {
+    pub entries: Vec<u64>,
+    pub next: usize,
+    pub due: f64,
+}
+
+/// One shown row of the list: an entry, or a group with its children under it.
+#[derive(Clone, Debug)]
+struct Row {
+    key: u64,
+    depth: usize,
+    group: bool,
+    open: bool,
+    name: String,
+    detail: String,
+    lock: Lock,
+    pause: bool,
+    hotkey: Option<String>,
+}
+
+impl Row {
+    fn entry(&self) -> bool {
+        !self.group
+    }
+}
+
+/// The shown rows as the list's source: groups report their children and open state, the
+/// pause column reports an entry's ticked field.
+struct Rows<'a> {
+    rows: &'a [Row],
+}
+
+impl DisplayOrder<u64> for Rows<'_> {
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+    fn key(&self, at: usize) -> u64 {
+        self.rows[at].key
+    }
+    fn depth(&self, at: usize) -> usize {
+        self.rows[at].depth
+    }
+    fn has_children(&self, at: usize) -> bool {
+        self.rows[at].group
+    }
+    fn open(&self, at: usize) -> bool {
+        self.rows[at].open
+    }
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        Some(self.rows[at].name.as_str().into())
+    }
+}
+
+impl ItemSource<u64> for Rows<'_> {
+    fn toggled(&self, at: usize, column: &ColumnKey) -> bool {
+        *column == PAUSE && self.rows[at].pause
+    }
+    fn toggle_enabled(&self, at: usize, column: &ColumnKey) -> bool {
+        *column == PAUSE && self.rows[at].entry()
+    }
+}
+
+/// The rows the list shows for `live`: each group, then its children unless it is collapsed.
+fn flatten(live: &LiveAction) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for node in &live.nodes {
+        match node {
+            LiveNode::Entry(e) => rows.push(Row {
+                key: e.id,
+                depth: 0,
+                group: false,
+                open: false,
+                name: e.name.clone(),
+                detail: detail(&e.command, &e.hotkey),
+                lock: e.lock,
+                pause: e.pause_type,
+                hotkey: e.hotkey.clone(),
+            }),
+            LiveNode::Group(g) => {
+                rows.push(Row {
+                    key: g.id,
+                    depth: 0,
+                    group: true,
+                    open: !g.collapsed,
+                    name: g.name.clone(),
+                    detail: child_count(&g.children.len()),
+                    lock: g.lock,
+                    pause: false,
+                    hotkey: g.hotkey.clone(),
+                });
+                if !g.collapsed {
+                    for e in &g.children {
+                        rows.push(Row {
+                            key: e.id,
+                            depth: 1,
+                            group: false,
+                            open: false,
+                            name: e.name.clone(),
+                            detail: detail(&e.command, &e.hotkey),
+                            lock: e.lock,
+                            pause: e.pause_type,
+                            hotkey: e.hotkey.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn child_count(n: &usize) -> String {
+    crate::i18n::fmt(tl!("{n} entries"), &[("n", &n.to_string())])
+}
+
+fn detail(command: &str, hotkey: &Option<String>) -> String {
+    match hotkey {
+        Some(key) => format!("{command} · {key}"),
+        None => command.to_string(),
+    }
+}
+
+/// What a row's menu or the footer asked for, run after the list's pass.
+enum Act {
+    Play(u64),
+    Delete(u64),
+    Lock(u64, Lock),
+    Hotkey(u64, Option<String>),
+    Save(u64),
+}
+
+/// Draws the panel and runs what the user did in it.
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some((document, live)) = app.session.active().map(|st| (st.uid, st.live_action.clone())) else {
+        super::empty_state(ui, ID, tl!("No document"), tl!("Open a document to see its Live Action list."));
+        return;
+    };
+    let rows = flatten(&live);
+    let now = ui.ctx().input(|i| i.time);
+    advance_playback(app, now);
+    let mut selection = std::mem::take(&mut app.ui.live_action_ui.selection);
+    let mut acts: Vec<Act> = Vec::new();
+    let mut pending: Vec<(&'static str, Value)> = Vec::new();
+    let mut footer_pick = None;
+    let mut menu_row = None;
+    let mut rename_row = None;
+    let picked = selection.lead;
+    Stack::new()
+        .fill()
+        .footer(|ui, _| {
+            let footer = FooterBar::actions([
+                FooterAction::new(IconId::new("trash"), tl!("Clear Live Action List")),
+                FooterAction::new(IconId::new("x"), tl!("Delete Selected Entry")).enabled(picked.is_some()),
+                FooterAction::new(IconId::new("list-checks"), tl!("Resume Recording All Command Types")),
+                FooterAction::new(IconId::new("save"), tl!("Save Selected as Action")).enabled(picked.is_some()),
+                if live.recording_paused {
+                    FooterAction::new(IconId::new("play"), tl!("Resume Recording"))
+                } else {
+                    FooterAction::new(IconId::new("pause"), tl!("Pause Recording"))
+                },
+                FooterAction::new(IconId::new("play"), tl!("Play Selected Entry or Group")).enabled(picked.is_some()),
+            ])
+            .show_footer(ui);
+            if !ui.is_sizing_pass() {
+                footer_pick = footer.picked;
+            }
+        })
+        .show(ui, |ui, _| {
+            let columns =
+                vec![ColumnSpec::toggle(PAUSE, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
+            // Padlocked rows can be played but not renamed or dragged.
+            let locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock != Lock::None).map(|r| r.key).collect();
+            let drag_locked = locked.clone();
+            let list = List::<u64>::new(tl!("Live Action"))
+                .id(ui.scope_id().with(("live-action-rows", document)))
+                .tree(true)
+                .columns(columns)
+                .select(SelectMode::Single)
+                .deletable(true)
+                .row_menu()
+                .rename(true)
+                .can_rename(move |key: &u64| !locked.contains(key))
+                .can_drag(move |key: &u64| !drag_locked.contains(key))
+                .reorder(ReorderRule::new().into_groups())
+                .selection(Bind::bound(&mut selection))
+                .sizing(Sizing::Fill);
+            let out = list.show_items(ui, &Rows { rows: &rows }, &mut |key, icx| {
+                let row = &rows[icx.at];
+                let mut item = ListRow::new(row.name.clone()).depth(row.depth).cells(icx.cells()).state(icx.row.clone());
+                if row.group {
+                    item = item.group(icx.row.open);
+                }
+                if row.lock != Lock::None {
+                    item = item.icon(IconId::new("lock").into());
+                }
+                if !row.detail.is_empty() {
+                    item = item.detail(row.detail.clone());
+                }
+                let _ = key;
+                item
+            });
+            if ui.is_sizing_pass() {
+                return;
+            }
+            if let Some(request) = out.menu.as_ref() {
+                menu_row = Some(request.key);
+            }
+            for event in &out.events {
+                match event {
+                    CollectionEvent::Toggle(edit) => {
+                        if let Some(after) = edit.value() {
+                            pending.push(("liveAction.setPauseType", json!({ "id": after.key, "paused": after.on })));
+                        }
+                    }
+                    CollectionEvent::Open(change) => {
+                        pending.push(("liveAction.setCollapsed", json!({ "id": change.key, "collapsed": !change.open })));
+                    }
+                    CollectionEvent::Rename(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) => {
+                        pending.push(("liveAction.rename", json!({ "id": after.key, "name": after.name })));
+                    }
+                    CollectionEvent::Rename(_) => {}
+                    CollectionEvent::Delete(keys) => {
+                        for key in keys {
+                            acts.push(Act::Delete(*key));
+                        }
+                    }
+                    CollectionEvent::Activate(key) => acts.push(Act::Play(*key)),
+                    CollectionEvent::Reorder(edit) => {
+                        if let Some(mv) = edit.value() {
+                            pending.extend(move_commands(&live, &rows, mv));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(key) = menu_row {
+                let row = rows.iter().find(|r| r.key == key);
+                let locked = row.is_some_and(|r| r.lock != Lock::None);
+                let shown = Menu::context(tl!("Live Action"), &out.response).show(ui, |ui, _| {
+                    if MenuItem::new(tl!("Play")).show(ui).ran {
+                        acts.push(Act::Play(key));
+                    }
+                    if MenuItem::new(tl!("Rename")).enabled(!locked).show(ui).ran {
+                        rename_row = Some(key);
+                    }
+                    if MenuItem::new(tl!("Save as Action…")).show(ui).ran {
+                        acts.push(Act::Save(key));
+                    }
+                    let _ = Menu::submenu_row(ui, tl!("Padlock"), |ui, _| {
+                        for (lock, label) in
+                            [(Lock::None, tl!("No Padlock")), (Lock::History, tl!("History Padlock")), (Lock::Full, tl!("Full Padlock"))]
+                        {
+                            if MenuItem::new(label).show(ui).ran {
+                                acts.push(Act::Lock(key, lock));
+                            }
+                        }
+                    });
+                    let _ = Menu::submenu_row(ui, tl!("Function Key"), |ui, _| {
+                        if MenuItem::new(tl!("None")).show(ui).ran {
+                            acts.push(Act::Hotkey(key, None));
+                        }
+                        for n in 2..=12 {
+                            if MenuItem::new(format!("F{n}")).show(ui).ran {
+                                acts.push(Act::Hotkey(key, Some(format!("F{n}"))));
+                            }
+                        }
+                    });
+                    if MenuItem::new(tl!("Delete")).enabled(!locked).show(ui).ran {
+                        acts.push(Act::Delete(key));
+                    }
+                });
+                let _ = shown;
+            }
+            if let Some(key) = rename_row {
+                request_rename(ui.ctx(), out.response.id, &key);
+            }
+        });
+    app.ui.live_action_ui.selection = selection;
+    for (command, params) in pending {
+        let _ = app.run(command, params);
+    }
+    // Hotkeys play their entry or group while the panel is open and no text field takes the keys.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        for row in &rows {
+            if let Some(hotkey) = &row.hotkey
+                && let Some(key) = fkey(hotkey)
+                && ui.ctx().input(|i| i.key_pressed(key))
+            {
+                acts.push(Act::Play(row.key));
+            }
+        }
+    }
+    match footer_pick {
+        Some(0) => {
+            let _ = app.run("liveAction.clear", json!({}));
+        }
+        Some(1) => {
+            if let Some(id) = picked {
+                acts.push(Act::Delete(id));
+            }
+        }
+        Some(2) => {
+            let _ = app.run("liveAction.clearPauseTypes", json!({}));
+        }
+        Some(3) => {
+            if let Some(id) = picked {
+                acts.push(Act::Save(id));
+            }
+        }
+        Some(4) => {
+            let _ = app.run("liveAction.setRecording", json!({ "paused": !live.recording_paused }));
+        }
+        Some(5) => {
+            if let Some(id) = picked {
+                acts.push(Act::Play(id));
+            }
+        }
+        _ => {}
+    }
+    for act in acts {
+        match act {
+            Act::Play(id) => play(app, &live, id),
+            Act::Delete(id) => {
+                let _ = app.run("liveAction.delete", json!({ "id": id }));
+            }
+            Act::Lock(id, lock) => {
+                let _ = app.run("liveAction.setLock", json!({ "id": id, "lock": lock_name(lock) }));
+            }
+            Act::Hotkey(id, hotkey) => {
+                let _ = app.run("liveAction.setHotkey", json!({ "id": id, "hotkey": hotkey }));
+            }
+            Act::Save(id) => save_as_action(app, id),
+        }
+    }
+}
+
+/// The commands a drag the list reported runs: into a group, onto an entry (grouping the
+/// pair), or to a place at a level.
+fn move_commands(live: &LiveAction, rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>) -> Vec<(&'static str, Value)> {
+    if mv.copy || mv.keys.is_empty() {
+        return Vec::new();
+    }
+    mv.keys
+        .iter()
+        .map(|key| match mv.parent {
+            // Dropped into a group, or onto an entry (which groups the pair).
+            Some(parent) if live.find_group(parent).is_some() => {
+                ("liveAction.move", json!({ "id": key, "parent": parent, "index": child_index_at(rows, mv, parent) }))
+            }
+            Some(target) => ("liveAction.group", json!({ "id": key, "target": target })),
+            None => {
+                let (parent, index) = place_at(rows, mv);
+                ("liveAction.move", json!({ "id": key, "parent": parent, "index": index }))
+            }
+        })
+        .collect()
+}
+
+/// The child index in group `parent` that a drop at `mv.to` (a display position in the order
+/// without the dragged rows) names.
+fn child_index_at(rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>, parent: u64) -> usize {
+    let dragged: Vec<u64> = mv.keys.clone();
+    let mut index = 0;
+    let mut in_group = false;
+    let mut position = 0;
+    for row in rows {
+        if dragged.contains(&row.key) {
+            continue;
+        }
+        if position >= mv.to {
+            break;
+        }
+        position += 1;
+        if row.group {
+            in_group = row.key == parent;
+        } else if in_group && row.depth == 1 {
+            index += 1;
+        }
+    }
+    index
+}
+
+/// The (parent group, index at that level) a drop at the top level names.
+fn place_at(rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>) -> (Option<u64>, usize) {
+    let dragged: Vec<u64> = mv.keys.clone();
+    let remaining: Vec<&Row> = rows.iter().filter(|r| !dragged.contains(&r.key)).collect();
+    let at = mv.to.min(remaining.len());
+    // Walk to the landing place: `top` counts the top-level rows before it, and `group` with
+    // `child` counts the children of the group the landing row sits among, if any.
+    let (mut top, mut group, mut child) = (0, None, 0);
+    for row in &remaining[..at] {
+        if row.depth == 0 {
+            top += 1;
+            group = if row.group { Some(row.key) } else { None };
+            child = 0;
+        } else {
+            child += 1;
+        }
+    }
+    if at < remaining.len()
+        && remaining[at].depth == 1
+        && let Some(group) = group
+    {
+        return (Some(group), child);
+    }
+    (None, top)
+}
+
+/// Play an entry or a group: at once with Accelerated, stepped with the other speeds.
+fn play(app: &mut VectorcraftApp, live: &LiveAction, id: u64) {
+    match app.ui.action_playback.speed {
+        PlaybackSpeed::Accelerated => {
+            if let Err(e) = app.run("liveAction.play", json!({ "id": id })) {
+                app.status(e);
+            }
+        }
+        _ => {
+            let entries: Vec<u64> = if live.find_entry(id).is_some() {
+                vec![id]
+            } else if let Some(group) = live.find_group(id) {
+                group.children.iter().map(|e| e.id).collect()
+            } else {
+                return;
+            };
+            if entries.is_empty() {
+                return;
+            }
+            app.ui.live_action_ui.playing = Some(LivePlaying { entries, next: 0, due: 0.0 });
+        }
+    }
+}
+
+/// Run the next stepped entry when its time comes (the panel's pass runs every frame).
+fn advance_playback(app: &mut VectorcraftApp, now: f64) {
+    let Some(mut playing) = app.ui.live_action_ui.playing.take() else { return };
+    if playing.next >= playing.entries.len() {
+        return;
+    }
+    if now < playing.due {
+        app.ui.live_action_ui.playing = Some(playing);
+        return;
+    }
+    let id = playing.entries[playing.next];
+    playing.next += 1;
+    let pause = match app.ui.action_playback.speed {
+        PlaybackSpeed::Pause => f64::from(app.ui.action_playback.seconds),
+        _ => 0.0,
+    };
+    playing.due = now + pause;
+    if let Err(e) = app.run("liveAction.play", json!({ "id": id })) {
+        app.status(e);
+        return;
+    }
+    if playing.next < playing.entries.len() {
+        app.ui.live_action_ui.playing = Some(playing);
+    }
+}
+
+/// Save an entry or a group as a regular action in the Actions panel's current set.
+fn save_as_action(app: &mut VectorcraftApp, id: u64) {
+    let out = match app.run("liveAction.steps", json!({ "id": id })) {
+        Ok(out) => out,
+        Err(e) => return app.status(e),
+    };
+    let name = out["name"].as_str().unwrap_or("Live Action").to_string();
+    let steps: Vec<(String, Value)> = out["steps"]
+        .as_array()
+        .map(|steps| steps.iter().filter_map(|s| Some((s["command"].as_str()?.to_string(), s["params"].clone()))).collect())
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return app.status(tl!("Nothing to save: the entry has no steps.").to_string());
+    }
+    let name = app.ui.actions.unique_name(&name);
+    let mut action = craft::automation::actions::Action::new(name.clone(), crate::panels::actions::model::steps_from(steps));
+    action.set = app.ui.actions.sets().first().map(|s| s.to_string());
+    if let Err(e) = app.ui.actions.push(action) {
+        app.status(e.to_string());
+    }
+}
+
+fn lock_name(lock: Lock) -> &'static str {
+    match lock {
+        Lock::None => "none",
+        Lock::History => "history",
+        Lock::Full => "full",
+    }
+}
+
+/// The egui key a stored hotkey name (`F5`) names.
+fn fkey(name: &str) -> Option<egui::Key> {
+    use egui::Key::*;
+    Some(match name {
+        "F1" => F1,
+        "F2" => F2,
+        "F3" => F3,
+        "F4" => F4,
+        "F5" => F5,
+        "F6" => F6,
+        "F7" => F7,
+        "F8" => F8,
+        "F9" => F9,
+        "F10" => F10,
+        "F11" => F11,
+        "F12" => F12,
+        _ => return None,
+    })
+}
+
+/// The panel menu's rows (the settings hamburger).
+pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+    vec![
+        PanelRow::Command(CommandRef::new("ui.liveAction.playbackOptions")),
+        PanelRow::Command(CommandRef::new("ui.liveAction.limit")),
+        PanelRow::Separator,
+        PanelRow::Command(CommandRef::new("ui.liveAction.persistLocked")),
+        PanelRow::Separator,
+        PanelRow::Command(CommandRef::new("ui.liveAction.pauseRecording")),
+        PanelRow::Command(CommandRef::new("ui.liveAction.playSelected")),
+    ]
+}
+
+/// The titles and enabled states of [`menu_rows`].
+pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
+    let state = |title: &'static str, enabled: bool| CommandState::new().title(title).enabled(enabled);
+    let live = app.session.active().map(|st| &st.live_action);
+    states.set(CommandRef::new("ui.liveAction.playbackOptions"), state(tl!("Playback Options…"), true));
+    states.set(CommandRef::new("ui.liveAction.limit"), state(tl!("History Limit…"), live.is_some()));
+    states.set(
+        CommandRef::new("ui.liveAction.persistLocked"),
+        state(tl!("Save Padlocked Entries with the Document"), live.is_some()).checked(live.is_some_and(|l| l.persist_locked)),
+    );
+    states.set(
+        CommandRef::new("ui.liveAction.pauseRecording"),
+        state(tl!("Pause Recording"), live.is_some()).checked(live.is_some_and(|l| l.recording_paused)),
+    );
+    states.set(
+        CommandRef::new("ui.liveAction.playSelected"),
+        state(tl!("Play Selected Entry or Group"), app.ui.live_action_ui.selection.lead.is_some()),
+    );
+}
+
+/// Runs the panel menu's own rows; `None` for an id that is not one of them.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option<Result<Value, String>> {
+    match id {
+        "ui.liveAction.playbackOptions" => {
+            crate::dialogs::action_playback::open(app);
+            Some(Ok(Value::Null))
+        }
+        "ui.liveAction.limit" => Some(crate::dialogs::live_action_limit::open(app).map(|_| Value::Null)),
+        "ui.liveAction.persistLocked" => {
+            let on = app.session.active().is_some_and(|st| st.live_action.persist_locked);
+            Some(app.run("liveAction.setPersistLocked", json!({ "persist": !on })))
+        }
+        "ui.liveAction.pauseRecording" => {
+            let on = app.session.active().is_some_and(|st| st.live_action.recording_paused);
+            Some(app.run("liveAction.setRecording", json!({ "paused": !on })))
+        }
+        "ui.liveAction.playSelected" => {
+            let live = app.session.active()?.live_action.clone();
+            let id = app.ui.live_action_ui.selection.lead?;
+            play(app, &live, id);
+            Some(Ok(Value::Null))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_engine::Session;
+
+    fn run(app: &mut VectorcraftApp, id: &str, p: Value) -> Value {
+        app.session.execute(id, &p).unwrap()
+    }
+
+    fn entries(app: &VectorcraftApp) -> usize {
+        app.session.active().map_or(0, |st| st.live_action.entry_count())
+    }
+
+    #[test]
+    fn the_panel_lists_recorded_commands_and_plays_the_selection() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(panel.shows("Rectangle"), "the recorded step is listed by its command's name");
+        panel.click("Rectangle");
+        panel.click("Play Selected Entry or Group");
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 2, "playing the entry drew the rectangle again");
+    }
+
+    #[test]
+    fn pausing_recording_in_the_footer_stops_new_entries() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let before = entries(&app);
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        panel.click("Pause Recording");
+        {
+            let mut app = panel.app();
+            assert!(app.session.active().unwrap().live_action.recording_paused);
+            run(&mut app, "shape.rectangle", json!({ "x": 90, "y": 20, "width": 60, "height": 60 }));
+        }
+        panel.frame();
+        assert_eq!(entries(&panel.app()), before, "nothing was recorded while paused");
+    }
+}
