@@ -43,6 +43,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
     ),
     (
+        "alignPushTogether",
+        "Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.",
+    ),
+    (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),

@@ -3874,8 +3874,8 @@ that is not true or false with `` `strokes` must be true or false ``, naming the
 undo history as they were: the options `copy`, `strokes`, `corners`, `patterns`, `objects` and `typeAreas` in
 `object.transform`, `object.move`, `object.nudge`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
 `object.transformAgain` and `object.setBounds`; `anchors`, `releaseOutside` and `drawBehind` in `object.transform`; `big` and `fine` in `object.nudge`;
-`absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`
-and `object.distributeSpacing`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
+`absolute` in `object.rotate`; `proportional` in `object.setBounds`; `patterns` in `object.align`, `object.distribute`,
+`object.distributeSpacing` and `object.pushTogether`; `visible`, `locked`, `isolate` and `knockoutShape` in `object.setProps`; and
 `invertPie`, `makeSidesEqual`, `relativeRadii`, `strokes` and `patterns` in `object.setLiveShape`. A null is read as a
 key left out.
 
@@ -13352,7 +13352,8 @@ that takes no params and runs what a click on the button runs: `align.horizontal
 `align.distributeVerticalBottom`, `align.distributeHorizontalLeft`, `align.distributeHorizontalCenter`,
 `align.distributeHorizontalRight`, `align.distributeVerticalSpace` and `align.distributeHorizontalSpace`, and the
 outside-edge buttons `align.horizontalOutsideLeft`, `align.horizontalOutsideRight`, `align.verticalOutsideTop` and
-`align.verticalOutsideBottom` (see Align to outside edges). The Align
+`align.verticalOutsideBottom` (see Align to outside edges), and the buttons `align.pushTogetherVertical` and
+`align.pushTogetherHorizontal` (see Push Together). The Align
 commands send `to: "key"` while the selection has a key, else `"artboard"` for one selected object without selected
 anchor points, else the Align To choice. The Distribute commands send `to: "key"` while the selection has a key, else
 the Align To choice, and while there is a key object or a key guide they send the panel's Distribute Spacing value as
@@ -13746,6 +13747,43 @@ alignment is VectorCraft's own.
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignOutsideEdges","value":true}}}
 {"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"outsideRight","to":"key"}}}
+```
+
+## Push Together
+
+`object.pushTogether {axis?, spacing?, bounds?, patterns?}` slides the selected objects along `axis` (`"horizontal"`,
+the default, or `"vertical"`) until their outlines touch, so that slanted or curved sides meet and the bounding boxes
+can overlap. `spacing` (points, 0 by default) is then added at each meeting point, measured along the axis. With a
+negative value no two objects overlap by more than that.
+
+Objects in each other's way keep the order of their left (top) edges. An object that leans over another one stops
+just after the other's edge (0.001 pt), even when the outlines do not touch yet. The key object (`select.key`) stays
+where it is, and the others come to it from both sides. Without one the first object stays. Each object stops at the
+first outline in its way, whichever object that is. An object with nothing in its way stays where it is. Objects that
+overlap are pushed apart. An object without an outline, such as a clip group whose clipping region is empty, stays put
+and stops nothing. A path without paint still counts. When nothing has to move, no undo step is recorded. An object
+aligned to the pixel grid snaps to it after the move, as with Align and Distribute, so it can end up to half a point
+from the meeting point.
+
+`bounds` is `"preview"` or `"geometric"`, and the Use Preview Bounds preference decides without it. Preview takes in
+strokes and geometry effects, and not shadows, glows or blurs. Type counts by its glyphs, a clip group by its clipping
+path, and images and placed files by their frame. Gradient meshes, art in perspective and type with inline graphics
+count by their box. 3D art and brushed strokes count by their box with preview bounds, and by their path with geometric
+bounds. An envelope, a compound shape or, with preview bounds, an object with a geometry effect that holds one of
+these members also counts by its own box. A selected object whose outline takes too much work to
+follow counts by its box. So does each part of an object that is nested too deep, while the rest of that object still
+counts by its outline. In both cases the reply includes a `warning` string, even when nothing moves.
+
+The command needs two or more objects selected whole: it is an error with anchor points selected, and selected ruler
+guides stay where they are. The General preference `alignPushTogether` (Show Push Together Buttons, off by default)
+adds its two buttons to the Align panel's Distribute Spacing row. They send the Distribute Spacing value. The field
+accepts only nonnegative values for objects, but a negative value entered for artboards is retained and sent. They
+are also the UI commands `align.pushTogetherVertical` and `align.pushTogetherHorizontal`, which work whether or not
+the buttons are shown and are an error with the Artboard tool chosen. Push Together is VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"alignPushTogether","value":true}}}
+{"name":"run_command","arguments":{"command":"object.pushTogether","params":{"axis":"horizontal","spacing":4}}}
 ```
 
 ## Align to Glyph Bounds
