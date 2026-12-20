@@ -1286,6 +1286,31 @@ mod tests {
         assert!(matches!(m.color_at(0, 0, 0.5, 0.5).0, Color::Rgb { .. }));
     }
 
+    /// Under a working RGB space other than sRGB, a mesh that mixes in display RGB shows the mix of
+    /// the colors its corners show, and corners of one color keep that color, one the display can't
+    /// show too.
+    #[test]
+    fn an_rgb_mesh_shows_the_mix_of_its_corners_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (a, b) = (Color::rgb(0.5, 0.3, 0.4), Color::lab(70.0, -20.0, 30.0));
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut m = GradientMesh::for_path(&square, 1, 1, a, MeshAppearance::Flat, 0.0).unwrap();
+            m.points[0].color = b;
+            let (shown, other) = (a.to_rgb(), b.to_rgb());
+            let want = [0, 1, 2].map(|i| shown[i] * 0.75 + other[i] * 0.25);
+            let got = m.color_at(0, 0, 0.5, 0.5).0.to_rgb();
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+            let green = Color::rgb(0.0, 1.0, 0.0);
+            let mut flat = GradientMesh::for_path(&square, 1, 1, green, MeshAppearance::Flat, 0.0).unwrap();
+            assert_eq!(flat.color_at(0, 0, 0.3, 0.6).0, green);
+            // At a corner the others don't count.
+            flat.points[3].color = a;
+            assert_eq!(flat.color_at(0, 0, 0.0, 0.0).0, green);
+        });
+    }
+
     /// #3232: the Appearance highlight lightens each point towards white in its own model, so a
     /// CMYK mesh stays CMYK (K shrinks with the other inks) and a grey one stays grey.
     #[test]
