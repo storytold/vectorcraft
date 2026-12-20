@@ -194,6 +194,8 @@ pub(super) struct Writer<'a> {
     symbol_nodes: u64,
     /// The objects written so far, counted as the reader counts the objects it reads.
     objects: usize,
+    /// How many objects were written that are not groups, those given back later included.
+    painted: usize,
     /// How many times art was left out for [`Self::max_objects`].
     left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
@@ -452,6 +454,7 @@ impl<'a> Writer<'a> {
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             objects: 0,
+            painted: 0,
             left_out: 0,
             definition_objects: 0,
             definition_links: 0,
@@ -489,6 +492,7 @@ impl<'a> Writer<'a> {
             return false;
         }
         self.objects = total;
+        self.painted += count;
         true
     }
 
@@ -498,6 +502,7 @@ impl<'a> Writer<'a> {
         if !self.take_objects(1) {
             return false;
         }
+        self.painted -= 1;
         self.line(op);
         true
     }
@@ -1010,7 +1015,7 @@ impl<'a> Writer<'a> {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
             let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
             let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
-            let objects = self.objects;
+            let painted = self.painted;
             self.nest += 1;
             self.drawn += 1;
             for c in g.children().map(Vec::as_slice).unwrap_or_default() {
@@ -1018,8 +1023,8 @@ impl<'a> Writer<'a> {
             }
             self.drawn -= 1;
             self.nest -= 1;
-            // Past the object limit none of the art is written.
-            if undistorted && self.objects > objects {
+            // Past the object limit none of the art is written, or only the groups it is in.
+            if undistorted && self.painted > painted {
                 self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
             }
         }
