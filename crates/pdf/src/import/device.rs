@@ -1,7 +1,7 @@
 use crate::import_scan::ImageScope;
 use craft_image_codecs::ChannelLayout;
 
-use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, TEXT_OUTLINES, UNSORTED, WHITE_KEY};
+use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
     samples_png, stroke_layer, stroke_outline,
@@ -72,7 +72,14 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush_glyphs();
         self.flush_type3();
         let walked = self.walked(false);
-        if self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
+        // Check the actual stroke before trying to join it to a preceding text fill. That
+        // optimization keeps an average-width editable stroke, which may lose the visible part
+        // of a nonuniform stroke whose path is outside the artboard.
+        let visible_off_page = match draw_mode {
+            PathDrawMode::Stroke(props) if nonuniform_stroke(transform, props) => off_page_stroke_outline(self.page, path, transform, props),
+            _ => None,
+        };
+        if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
             return;
         }
         self.flush_text();
@@ -138,9 +145,7 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             PathDrawMode::Stroke(props) => {
                 // Preserve a visible strip even if the average-width editable stroke would miss it.
-                if band.is_none()
-                    && nonuniform_stroke(transform, props)
-                    && let Some(outline) = off_page_stroke_outline(self.page, path, transform, props)
+                if band.is_none() && let Some(outline) = visible_off_page
                 {
                     self.last_fill = None;
                     let mut fill = FillLayer::new(paint);
@@ -242,30 +247,6 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.flush_type3();
                 let scale = mean_scale(transform);
                 let overprint = self.glyph_overprint(stroke.is_some());
-                if let Some(props) = &stroke
-                    && nonuniform_stroke(transform, props)
-                {
-                    // A text matrix places the glyph in the stroke's own space; the CTM then
-                    // stretches the glyph and the stroke together, exactly as a painted path.
-                    let mut local = o.outline();
-                    local.apply_affine(glyph_transform);
-                    if let Some(outline) = off_page_stroke_outline(self.page, &local, transform, props) {
-                        self.flush_glyphs();
-                        self.flush_text();
-                        let (paint, opacity) = self.paint(paint, true, self.walked(true));
-                        let mut fill = FillLayer::new(paint);
-                        (fill.opacity, fill.overprint) = (opacity, overprint);
-                        let mut art = Node::path(
-                            self.id(),
-                            PathData::from_bezpath(&outline),
-                            Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() },
-                        );
-                        art.name = Some(TEXT_OUTLINES.into());
-                        self.push_node(art);
-                        self.warn(OUTLINED_TEXT_NOTE);
-                        return;
-                    }
-                }
                 if self.type_glyph(o, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
