@@ -926,8 +926,21 @@ fn windings_measure_each_point_against_the_segments_level_with_it() {
         let before = WINDING_SEGMENTS.with(std::cell::Cell::get);
         assert!(windings(&squares.to_bezpath(), &middles).iter().all(|w| w.is_some_and(|w| w != 0)));
         let measured = WINDING_SEGMENTS.with(std::cell::Cell::get) - before;
-        assert!(measured <= 4 * n, "{measured} segments for {n} squares (row={row})");
+        assert!(measured <= 5 * n, "{measured} candidates for {n} squares (row={row})");
     }
+    let side = 24;
+    let origins = (0..side).flat_map(|y| (0..side).map(move |x| Point::new(f64::from(x) * 20.0, f64::from(y) * 20.0)));
+    let mut squares = PathData::default();
+    let mut middles = vec![];
+    for p in origins {
+        squares.subpaths.extend(shapes::rectangle(Rect::new(p.x, p.y, p.x + 10.0, p.y + 10.0)).subpaths);
+        middles.push(Some(Point::new(p.x + 5.0, p.y + 5.0)));
+    }
+    let outline = squares.to_bezpath();
+    let before = WINDING_SEGMENTS.with(std::cell::Cell::get);
+    assert_eq!(windings(&outline, &middles), middles.iter().map(|p| p.map(|p| outline.winding(p))).collect::<Vec<_>>());
+    let measured = WINDING_SEGMENTS.with(std::cell::Cell::get) - before;
+    assert!(measured <= 32 * middles.len(), "{measured} candidates for {} grid squares", middles.len());
 }
 
 /// An input keeps the edges between its faces up to a bound on the unions they take, and every
@@ -940,7 +953,8 @@ fn shape_builder_merge_bounds_the_unions_of_nested_loops() {
     let shape = po::Shape::new(path, FillRule::NonZero, 0);
     let regions = po::shape_builder(std::slice::from_ref(&shape), false).regions;
     assert_eq!(regions.len(), n);
-    let groups = super::map::by_winding(&shape, &regions.iter().collect::<Vec<_>>());
+    let (groups, limited) = super::map::by_winding(&shape, &regions.iter().collect::<Vec<_>>());
+    assert!(limited);
     assert_eq!(groups.len(), super::map::MAX_LEVELS);
     assert_eq!(groups[0].1.len(), n, "every face is in the first");
     assert_eq!(groups.last().unwrap().1.len(), 5, "the faces past the bound are in the last");

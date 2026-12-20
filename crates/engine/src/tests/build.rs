@@ -70,6 +70,39 @@ fn layer_children(s: &Session) -> usize {
 
 // ---------- Shape Builder ----------
 
+/// A merge warns when the remaining path loses edges between its winding levels.
+#[test]
+fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
+    for n in [4, 260] {
+        let mut s = session();
+        let path = PathData::new(
+            (0..n).flat_map(|k| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-f64::from(k))).subpaths).collect(),
+        );
+        let id = s
+            .edit("t", |d, sel| {
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))?;
+                sel.set([id]);
+                Ok(id)
+            })
+            .unwrap();
+        let params = json!({"ids": [id.0], "points": [[300, 300]]});
+        let r = s.execute("shapeBuilder.merge", &params).unwrap();
+        assert_eq!(r["regions"], 1);
+        if n > 256 {
+            assert_eq!(
+                r["warnings"],
+                json!(["Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times."])
+            );
+            s.execute("edit.undo", &json!({})).unwrap();
+            let ui = s.apply_actions(vec![vectorcraft_tools::Action::Exec("shapeBuilder.merge".into(), params)]).unwrap();
+            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warnings"][0].as_str())));
+        } else {
+            assert!(r.get("warnings").is_none());
+        }
+    }
+}
+
 #[test]
 fn shape_builder_drag_merges_touched_regions() {
     let mut s = session();

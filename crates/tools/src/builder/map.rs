@@ -464,6 +464,8 @@ pub struct MergeGeometry {
     pub union: PathData,
     /// For each closed input, what goes in its place when the gesture changes it.
     pub rests: Vec<Option<Rest>>,
+    /// Whether a rest loses its own edges at the winding level limit.
+    pub winding_limited: bool,
 }
 
 /// The new shapes of a gesture over `map` that touched `touched`, closing gaps up to `gap`: the
@@ -480,6 +482,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
     let picked: Vec<&po::Region> = touched.regions.iter().filter_map(|&i| map.regions.get(i).map(|r| &r.0)).collect();
     let faces = map.face_merger(gap);
     let union = if picked.is_empty() { PathData::default() } else { faces.merge(&picked) };
+    let mut winding_limited = false;
     let rests = map
         .shapes
         .iter()
@@ -498,7 +501,8 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
                     .filter(|(k, (r, ..))| r.sources.contains(&i) && !touched.regions.contains(k))
                     .map(|(_, (r, ..))| r)
                     .collect();
-                let groups = by_winding(sh, &kept);
+                let (groups, limited) = by_winding(sh, &kept);
+                winding_limited |= limited;
                 // One union alone keeps the way round it comes back.
                 let one = groups.len() == 1;
                 groups
@@ -528,7 +532,7 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
             (in_union || cut).then_some(Rest { path, united: in_union })
         })
         .collect();
-    MergeGeometry { union, rests }
+    MergeGeometry { union, rests, winding_limited }
 }
 
 /// The most unions the faces an input keeps are merged into ([`by_winding`]).
@@ -544,8 +548,9 @@ pub(super) const MAX_LEVELS: usize = 256;
 /// divided by the same edges. The edge that closes a filled open path counts as one of its edges,
 /// as it does round the outside of its faces. A face with no count goes with those nearest to 0.
 /// Each group merges over the whole map, so an input that winds round its faces in more than
-/// [`MAX_LEVELS`] ways keeps no edges of its own past that many.
-pub(super) fn by_winding<'a>(shape: &po::Shape, faces: &[&'a po::Region]) -> Vec<(i32, Vec<&'a po::Region>)> {
+/// [`MAX_LEVELS`] ways keeps no edges of its own past that many. The second result says whether
+/// any levels are dropped.
+pub(super) fn by_winding<'a>(shape: &po::Shape, faces: &[&'a po::Region]) -> (Vec<(i32, Vec<&'a po::Region>)>, bool) {
     let points: Vec<Option<Point>> = faces.iter().map(|f| po::interior_point(&f.path)).collect();
     let counts: Vec<Option<i32>> = windings(&shape.path.to_bezpath(), &points).into_iter().map(|w| w.filter(|w| *w != 0)).collect();
     let mut levels: Vec<i32> = counts.iter().flatten().copied().collect();
@@ -557,52 +562,84 @@ pub(super) fn by_winding<'a>(shape: &po::Shape, faces: &[&'a po::Region]) -> Vec
         seen += 1;
         !std::mem::replace(&mut met[usize::from(*w > 0)], true) || seen <= MAX_LEVELS
     });
+    let limited = levels.len() < seen;
     let nearest = levels.first().copied().unwrap_or(1);
     let counts: Vec<i32> = counts.into_iter().map(|w| w.unwrap_or(nearest)).collect();
     if levels.is_empty() && !faces.is_empty() {
         levels.push(nearest);
     }
     let in_level = |w: i32, level: i32| w.signum() == level.signum() && w.abs() >= level.abs();
-    levels.into_iter().map(|level| (level, faces.iter().zip(&counts).filter(|(_, w)| in_level(**w, level)).map(|(f, _)| *f).collect())).collect()
+    let groups =
+        levels.into_iter().map(|level| (level, faces.iter().zip(&counts).filter(|(_, w)| in_level(**w, level)).map(|(f, _)| *f).collect())).collect();
+    (groups, limited)
 }
 
-/// How many times `path` winds round each of `points`. The points are taken from the top down, so
-/// that each is measured only against the segments level with it, within each closed contour's x range.
+/// How many times `path` winds round each of `points`, summed over its contours. Each closed
+/// contour tests the smaller of the points in its x and y ranges, and each open contour tests
+/// the points in its y range. A sweep measures the points inside those bounds against the
+/// contour's segments level with them.
 pub(super) fn windings(path: &BezPath, points: &[Option<Point>]) -> Vec<Option<i32>> {
     use kurbo::{ParamCurve as _, PathEl};
-    let mut segments: Vec<(Rect, kurbo::PathSeg)> = vec![];
-    for contour in path.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))) {
-        let start = segments.len();
-        segments.extend(kurbo::segments(contour.iter().copied()).map(|s| (s.bounding_box(), s)));
-        let entries = &mut segments[start..];
-        let closed = entries.first().zip(entries.last()).is_some_and(|((_, first), (_, last))| first.start() == last.end());
-        // Open contours can have nonzero winding outside their bounds.
-        let (x0, x1) = if closed {
-            entries.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(x0, x1), (b, _)| (x0.min(b.x0), x1.max(b.x1)))
-        } else {
-            (f64::NEG_INFINITY, f64::INFINITY)
-        };
-        // Keep each segment's y bounds and its contour's x bounds.
-        for (b, _) in entries {
-            b.x0 = x0;
-            b.x1 = x1;
+    let mut counts: Vec<_> = points.iter().map(|p| p.map(|_| 0)).collect();
+    let mut by_y: Vec<(usize, Point)> = points.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))).collect();
+    // Non-finite coordinates cannot be searched by bounds.
+    let finite_path = path.is_finite();
+    by_y.retain(|(i, p)| {
+        let finite = finite_path && p.is_finite();
+        if !finite {
+            #[cfg(test)]
+            WINDING_SEGMENTS.with(|n| n.set(n.get() + path.segments().count()));
+            counts[*i] = Some(path.winding(*p));
         }
+        finite
+    });
+    if by_y.is_empty() {
+        return counts;
     }
-    segments.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
-    let mut segments = segments.into_iter().peekable();
-    let mut order: Vec<(usize, Point)> = points.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))).collect();
-    order.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
-    let mut level: Vec<(Rect, kurbo::PathSeg)> = vec![];
-    let mut counts = vec![None; points.len()];
-    for (i, p) in order {
-        while let Some((b, s)) = segments.next_if(|(b, _)| b.y0 <= p.y) {
-            level.push((b, s));
+    by_y.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+    let mut by_x = by_y.clone();
+    by_x.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    for contour in path.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))) {
+        let mut segments: Vec<_> = kurbo::segments(contour.iter().copied()).map(|s| (s.bounding_box(), s)).collect();
+        let Some(((first_bounds, first), (_, last))) = segments.first().zip(segments.last()) else { continue };
+        let closed = first.start() == last.end();
+        let bounds = segments.iter().fold(*first_bounds, |bounds, (b, _)| bounds.union(*b));
+        // Open contours can have nonzero winding outside their x bounds.
+        let ys = &by_y[by_y.partition_point(|(_, p)| p.y < bounds.y0)..];
+        let ys = &ys[..ys.partition_point(|(_, p)| p.y <= bounds.y1)];
+        let mut candidates = ys;
+        let mut x_order = false;
+        if closed {
+            let xs = &by_x[by_x.partition_point(|(_, p)| p.x < bounds.x0)..];
+            let xs = &xs[..xs.partition_point(|(_, p)| p.x <= bounds.x1)];
+            if xs.len() < ys.len() {
+                candidates = xs;
+                x_order = true;
+            }
         }
-        level.retain(|(b, _)| b.y1 >= p.y);
-        let nearby = level.iter().filter(|(b, _)| b.x0 <= p.x && p.x <= b.x1).map(|(_, s)| *s);
         #[cfg(test)]
-        WINDING_SEGMENTS.with(|n| n.set(n.get() + nearby.clone().count()));
-        counts[i] = Some(BezPath::from_path_segments(nearby).winding(p));
+        WINDING_SEGMENTS.with(|n| n.set(n.get() + candidates.len()));
+        let mut candidates: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|(_, p)| bounds.y0 <= p.y && p.y <= bounds.y1 && (!closed || (bounds.x0 <= p.x && p.x <= bounds.x1)))
+            .collect();
+        if x_order {
+            candidates.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        }
+        segments.sort_by(|a, b| a.0.y0.total_cmp(&b.0.y0));
+        let mut segments = segments.into_iter().peekable();
+        let mut level = vec![];
+        for (i, p) in candidates {
+            while let Some((b, s)) = segments.next_if(|(b, _)| b.y0 <= p.y) {
+                level.push((b, s));
+            }
+            #[cfg(test)]
+            WINDING_SEGMENTS.with(|n| n.set(n.get() + level.len()));
+            level.retain(|(b, _)| b.y1 >= p.y);
+            let winding = BezPath::from_path_segments(level.iter().map(|(_, s)| *s)).winding(p);
+            counts[i] = counts[i].map(|w| w + winding);
+        }
     }
     counts
 }
@@ -691,7 +728,7 @@ pub fn sample_polyline(pts: &[Point], step: f64) -> Vec<Point> {
 thread_local! {
     /// The edges [`hatch`] has tested against a scanline on this thread.
     pub(super) static HATCH_EDGE_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The segments [`windings`] has measured points against on this thread.
+    /// The candidate points and active segments [`windings`] examines on this thread.
     pub(super) static WINDING_SEGMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

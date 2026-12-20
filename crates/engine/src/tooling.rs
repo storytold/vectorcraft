@@ -2482,6 +2482,11 @@ impl Session {
                     if let Some(w) = result.get("warning").and_then(Value::as_str) {
                         ui.push(UiRequest::Status(w.to_string()));
                     }
+                    if cmd == "shapeBuilder.merge" {
+                        for warning in result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            ui.push(UiRequest::Status(warning.to_string()));
+                        }
+                    }
                     if let Some(id) = result.get("id").and_then(Value::as_u64) {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, NodeId(id)));
                     }

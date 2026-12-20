@@ -21288,7 +21288,7 @@ With `pickColorFrom` `swatches`, the run takes the current fill as its stroke. T
 its own outline, so each area its lines enclose is a region, and a merge keeps its lines outside the merged regions.
 When the selected paths have more than 65,536 segments together, a path's own crossings do not divide its filled area.
 What is left of a path whose outline winds round its areas in more than 256 different ways keeps its filled area, but
-not its own lines between the areas past that many.
+not its own lines between the areas past that many. The reply includes a `warnings` array when this happens.
 
 ```json
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"shapeBuilder","values":{"selection":"straightLine","pickColorFrom":"swatches"}}}}
