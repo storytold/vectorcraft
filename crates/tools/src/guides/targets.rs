@@ -521,6 +521,14 @@ fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
     (bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) })
 }
 
+/// Crossings of two segments, preferring the one near `p` for two curves.
+fn crossings(a: &PathSeg, b: &PathSeg, p: Point) -> Vec<Point> {
+    match (a, b) {
+        (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
+        _ => meeting(a, b, p).into_iter().collect(),
+    }
+}
+
 impl Targets {
     pub fn collect(doc: &Document, exclude: &[NodeId], visible: Option<Rect>) -> Self {
         Self::collect_inner(doc, exclude, None, visible, Gather::Bounds, HitOptions::default())
@@ -1603,6 +1611,35 @@ impl Targets {
             .map(|(c, n)| (*c, c.eval(n.t)))
     }
 
+    /// Other visible paths a width point or its handles can land on. Locked paths count,
+    /// but the edited stroke (including all members of a compound) cannot attract itself.
+    pub(crate) fn for_width(cx: &ToolContext, owner: NodeId) -> Self {
+        let mut targets = Self::default();
+        let mut budget = BUDGET;
+        walk_but_topmost_first(&cx.doc.layers, None, &HashSet::from([owner]), &mut |v| {
+            let NodeKind::Path { path, guide, .. } = &v.node.kind else { return };
+            if budget == 0 || (*guide && !cx.guides_visible) || (cx.hide_templates && v.lineage().iter().any(|n| n.is_template())) {
+                return;
+            }
+            for sp in &path.subpaths {
+                targets.push_segments(sp, |_| false, &mut budget);
+            }
+        });
+        targets
+    }
+
+    /// Unlike a free point, a width point must stay on its stroke and a handle on its normal.
+    /// Test only that segment against nearby paths, with the same limit as [`Self::crossing`].
+    pub(crate) fn crossing_on(&self, along: PathSeg, p: Point, tol: f64) -> Option<Point> {
+        self.segments
+            .iter()
+            .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
+            .take(32)
+            .flat_map(|(_, c)| crossings(&along, c, p))
+            .filter(|q| q.distance(p) <= tol)
+            .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
+    }
+
     /// Where two target paths, a path and a ruler guide, or two ruler guides cross, the crossing
     /// nearest `p` within `tol` ("intersect", #1602).
     pub(super) fn crossing(&self, p: Point, tol: f64) -> Option<Point> {
@@ -1644,11 +1681,7 @@ impl Targets {
         let mut best: Option<Point> = None;
         for (i, a) in near.iter().enumerate() {
             for b in near.iter().skip(i + 1) {
-                let hits: Vec<Point> = match (a, b) {
-                    (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
-                    _ => meeting(a, b, p).into_iter().collect(),
-                };
-                for q in hits {
+                for q in crossings(a, b, p) {
                     if q.distance(p) <= tol && best.is_none_or(|b| q.distance(p) < b.distance(p)) {
                         best = Some(q);
                     }

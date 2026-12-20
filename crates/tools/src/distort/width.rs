@@ -3,6 +3,8 @@
 //! Hovering a stroked path shows a hollow width-point diamond with the stroke's width at that
 //! spot. Dragging outward from the path creates (or, on an existing width point's handle end,
 //! edits) a width point — symmetric by default, Alt changes only the side being dragged.
+//! With Smart Guides on, a new, moved or copied point snaps at a visible crossing,
+//! and a handle snaps where a path crosses its normal. Locked paths can guide either edit.
 //! Alt+Shift-clicking a stroked path adds a width point at that spot with the stroke's current
 //! width without opening a dialog. Dragging
 //! a width point's centre slides it along the path; Alt-dragging the centre slides a copy; dropping
@@ -57,6 +59,7 @@ use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, Widt
 
 use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
+use crate::guides::Targets;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// Width points closer than this (in t) are at the same place (the two sides of a discontinuous
@@ -203,8 +206,21 @@ impl Drag {
         }
     }
 
-    fn apply_width(&mut self, p: Point, side: Option<bool>) {
-        let off = (p - self.spot.p).dot(self.spot.n);
+    fn apply_width(&mut self, cx: &ToolContext, snap: &WidthSnap, p: Point, side: Option<bool>) {
+        let Spot { owner, p: center, n, .. } = self.spot;
+        let mut off = (p - center).dot(n);
+        // The handle travels on the normal even when the pointer wanders off it. Projecting
+        // a free snap back to the normal would miss a sloping path.
+        let end = center + n * off;
+        // Keep the search on this side of the stroke. In particular, crossing the centre
+        // with Alt held must still let the dragged side shrink to zero.
+        let arm = n * (off.signum() * cx.snap_tol());
+        let from = if off.abs() < cx.snap_tol() { center } else { end - arm };
+        if off != 0.0
+            && let Some(q) = snap.crossing(cx, owner, PathSeg::Line(Line::new(from, end + arm)), end, true)
+        {
+            off = (q - center).dot(n);
+        }
         match side {
             None => {
                 self.left = off.abs();
@@ -702,8 +718,66 @@ fn path_geom_hash(sp_list: &[SubPath]) -> u64 {
     h
 }
 
+struct WidthTargets {
+    revision: (u64, u64),
+    owner: NodeId,
+    guides_visible: bool,
+    hide_templates: bool,
+    targets: Targets,
+}
+
+#[derive(Default)]
+struct WidthSnap(RefCell<Option<Box<WidthTargets>>>);
+
+impl WidthSnap {
+    /// Placement, moving and copying follow the same branch of the stroke at a crossing.
+    fn on_stroke(
+        &self,
+        cx: &ToolContext,
+        owner: NodeId,
+        sp: &SubPath,
+        (seg, mut u, mut q): (usize, f64, Point),
+        dragging: bool,
+    ) -> (f64, Point, Vec2) {
+        let c = sp.segment(seg);
+        let along = if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) };
+        if let Some(hit) = self.snap.crossing(cx, owner, along, q, dragging) {
+            u = c.nearest(hit, 1e-9).t;
+            q = c.eval(u);
+        }
+        (fraction_at(sp, seg, u), q, left_normal(tangent(&c, u)))
+    }
+
+    fn crossing(&self, cx: &ToolContext, owner: NodeId, along: PathSeg, p: Point, dragging: bool) -> Option<Point> {
+        if !cx.smart_guides || cx.snap_to_grid || cx.snaps_to_pixel(crate::PixelOp::Drawing) || cx.snap_tol() <= 0.0 {
+            self.0.take();
+            return None;
+        }
+        // Width previews change the revision but only touch the excluded stroke. Keep the
+        // press's targets throughout the drag, then refresh on the next hover.
+        let mut cache = self.0.borrow_mut();
+        if cache.as_ref().is_none_or(|c| {
+            c.owner != owner
+                || c.guides_visible != cx.guides_visible
+                || c.hide_templates != cx.hide_templates
+                || c.revision.0 != cx.revision.0
+                || (!dragging && c.revision != cx.revision)
+        }) {
+            *cache = Some(Box::new(WidthTargets {
+                revision: cx.revision,
+                owner,
+                guides_visible: cx.guides_visible,
+                hide_templates: cx.hide_templates,
+                targets: Targets::for_width(cx, owner),
+            }));
+        }
+        cache.as_ref()?.targets.crossing_on(along, p, cx.snap_tol())
+    }
+}
+
 #[derive(Default)]
 pub struct WidthTool {
+    snap: WidthSnap,
     hover: Option<Spot>,
     hover_start: Option<(StartHandle, Point)>,
     /// Owner kept visible while the pointer crosses the narrow gap between an unselected stroke
@@ -847,7 +921,7 @@ impl WidthTool {
             passed_over.set(passed_over.get() || keeps);
             keeps
         };
-        Self::spot_at(cx, p, &skip).ok_or_else(|| passed_over.get())
+        self.spot_at(cx, p, &skip).ok_or_else(|| passed_over.get())
     }
 
     /// The hovered stroke while the tool still edits it: a brush applied since the last pointer
@@ -860,9 +934,9 @@ impl WidthTool {
     /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), in isolation
     /// mode in the isolated object, passing over the strokes whose owner `skip` returns true for.
     /// `skip` is asked only about strokes within reach.
-    fn spot_at(cx: &ToolContext, p: Point, skip: &dyn Fn(NodeId) -> bool) -> Option<Spot> {
+    fn spot_at(&self, cx: &ToolContext, p: Point, skip: &dyn Fn(NodeId) -> bool) -> Option<Spot> {
         let editable = cx.editable_in_isolation();
-        let consider = |id: NodeId| -> Option<(f64, Spot)> {
+        let consider = |id: NodeId| {
             if !editable(id) {
                 return None;
             }
@@ -878,31 +952,36 @@ impl WidthTool {
             if !path.bounds()?.inflate(reach, reach).contains(p) {
                 return None;
             }
-            let (sub, t, q, tan, d) = nearest_fraction(path, p)?;
+            let (sub, seg, u, q, d) = path.nearest(p)?;
             if d > reach || skip(owner) {
                 return None;
             }
-            let sp = path.subpaths.get(sub)?;
-            let mut at = (st.profile_t(t, sp.closed), q, left_normal(tan));
-            if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
-                at = Self::off_seam(st, st.profile.as_ref(), sp, at);
-            }
-            let (prof_t, q, n) = at;
-            let (left, right) = sides_at(st, prof_t);
-            Some((d, Spot { owner, id, sub, t: prof_t, p: q, n, left, right }))
+            Some((d, id, owner, sub, seg, u, q))
         };
         let best_of = |ids: &mut dyn Iterator<Item = NodeId>| ids.filter_map(consider).min_by(|a, b| a.0.total_cmp(&b.0));
         // The selected paths first (a selected compound path: its members).
-        if let Some(b) = best_of(&mut cx.selection.objects.iter().flat_map(|id| paths_of(cx.doc, *id))) {
-            return Some(b.1);
+        let selected = best_of(&mut cx.selection.objects.iter().flat_map(|id| paths_of(cx.doc, *id)));
+        let (_, id, owner, sub, seg, u, q) = selected.or_else(|| {
+            let mut all = vec![];
+            cx.doc.walk(|n| {
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    all.push(n.id);
+                }
+            });
+            best_of(&mut all.into_iter().rev())
+        })?;
+        // Pick the editable stroke first. Only then can a crossing guide the placement,
+        // without changing which segment (or branch of a self-crossing) gets edited.
+        let st = stroke_of(cx.doc, owner)?;
+        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(sub)?;
+        let (raw_t, q, n) = self.snap.on_stroke(cx, owner, sp, (seg, u, q), false);
+        let mut at = (st.profile_t(raw_t, sp.closed), q, n);
+        if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
+            at = Self::off_seam(st, st.profile.as_ref(), sp, at);
         }
-        let mut all = vec![];
-        cx.doc.walk(|n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
-                all.push(n.id);
-            }
-        });
-        best_of(&mut all.into_iter().rev()).map(|b| b.1)
+        let (t, p, n) = at;
+        let (left, right) = sides_at(st, t);
+        Some(Spot { owner, id, sub, t, p, n, left, right })
     }
 
     /// The place (fraction along the profile, point and left normal) of a width point of `st` at
@@ -1259,7 +1338,7 @@ impl WidthTool {
                 // a release past the 2 pt click threshold still applies as a final width drag.
                 if d.add_on_click && !d.moved && p.distance(d.press) >= cx.tol(2.0) {
                     if let Mode::Width(side) = d.mode {
-                        d.apply_width(p, side);
+                        d.apply_width(cx, &self.snap, p, side);
                     }
                     self.selected = Some((d.spot.owner, vec![d.t]));
                     return vec![Self::preview(&d, cx.select_width_edited_paths), Action::Commit];
@@ -1625,34 +1704,31 @@ impl Tool for WidthTool {
                 d.moved = true;
                 d.follow_alt(ev.mods.alt);
                 match d.mode {
-                    Mode::Width(side) => d.apply_width(p, side),
+                    Mode::Width(side) => d.apply_width(cx, &self.snap, p, side),
                     Mode::Move if d.fixed => return vec![],
                     Mode::Move | Mode::Copy => {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
-                        let Some((_, mut raw_t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
-                        let mut raw_p = q;
-                        let prof_t = stroke_of(cx.doc, d.spot.owner).map_or(raw_t, |st| st.profile_t(raw_t, sp.closed));
-                        let mut next_t = prof_t;
-                        let (mut nq, mut nn) = (q, left_normal(tan));
-                        // Dropped onto another width point (a single point only): it lands exactly
-                        // there, making a discontinuous point.
-                        let tol = cx.tol(5.0);
-                        if d.group.is_none()
-                            && let Some(o) = d.others.iter().find(|o| o.p.distance(q) <= tol)
+                        let Some((_, seg, u, q, _)) = craft_geom::PathData::single(sp.clone()).nearest(p) else { return vec![] };
+                        let stroke = stroke_of(cx.doc, d.spot.owner);
+                        // An existing width point has priority over a nearby crossing. Dropping
+                        // a single point there still makes a discontinuity.
+                        let (raw_t, next_t, nq, nn) = if d.group.is_none()
+                            && let Some(o) = d.others.iter().find(|o| o.p.distance(q) <= cx.tol(5.0))
                         {
-                            (next_t, nq, nn) = (o.t, o.p, o.n);
-                            raw_t = stroke_of(cx.doc, d.spot.owner).map_or(o.t, |st| st.path_t(o.t, sp.closed));
-                            raw_p = o.p;
-                        }
+                            (stroke.map_or(o.t, |st| st.path_t(o.t, sp.closed)), o.t, o.p, o.n)
+                        } else {
+                            let (t, q, n) = self.snap.on_stroke(cx, d.spot.owner, sp, (seg, u, q), true);
+                            (t, stroke.map_or(t, |st| st.profile_t(t, sp.closed)), q, n)
+                        };
                         if sp.closed {
                             let mut step = raw_t - d.path_t;
-                            if step.abs() > 0.5 && crosses_closed_seam(sp, d.path_t, raw_t, d.path_p.distance(raw_p)) {
+                            if step.abs() > 0.5 && crosses_closed_seam(sp, d.path_t, raw_t, d.path_p.distance(nq)) {
                                 step -= step.signum();
                             }
                             d.move_dt += step;
                             d.path_t = raw_t;
-                            d.path_p = raw_p;
+                            d.path_p = nq;
                         } else {
                             d.move_dt = next_t - d.spot.t;
                         }
@@ -1812,6 +1888,7 @@ impl Tool for WidthTool {
         self.drag.is_some() || self.start_drag.is_some()
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.snap = WidthSnap::default();
         self.hover = None;
         self.hover_start = None;
         self.hover_start_owner = None;
@@ -2102,7 +2179,7 @@ mod tests {
             let shown = tool.drag.as_ref().unwrap().spot.p;
             assert!(shown.distance(want) < 1e-6, "{alt}: {shown:?}");
         }
-        let spot = WidthTool::spot_at(&c, Point::new(10000.0, 0.0), &|_| false).unwrap();
+        let spot = WidthTool::default().spot_at(&c, Point::new(10000.0, 0.0), &|_| false).unwrap();
         assert!(spot.t == WidthProfile::SEAM_INSET && spot.p.distance(want) < 1e-6, "{spot:?}");
     }
 
@@ -2225,6 +2302,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn width_placement_and_handles_snap_to_visible_locked_paths() {
+        let (mut d, id) = doc_line();
+        // A crossing at x=150 and a sloping path through the handle at (150,220).
+        let crossing = add_line(&mut d, (150.0, 100.0), (150.0, 300.0));
+        let slope = add_line(&mut d, (140.0, 210.0), (170.0, 240.0));
+        for target in [crossing, slope] {
+            d.node_mut(target).unwrap().locked = true;
+        }
+        let (s, p) = (Selection::default(), paint());
+        let mut tool = WidthTool::default();
+        let cases = [(true, true, 1.0, true), (false, true, 1.0, false), (true, true, 3.0, false), (true, false, 1.0, false)];
+        for (smart_guides, visible, zoom, snaps) in cases {
+            for target in [crossing, slope] {
+                d.node_mut(target).unwrap().visible = visible;
+            }
+            let c = ToolContext { smart_guides, zoom, revision: (1, u64::from(!visible)), ..cx(&d, &s, &p) };
+            assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 120.0)).is_empty());
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 152.0, 201.0));
+            let hover = tool.hover.unwrap();
+            assert_eq!(hover.owner, id);
+            assert!((hover.p.x - if snaps { 150.0 } else { 152.0 }).abs() < 1e-5);
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 152.0, 201.0));
+            let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 151.0, 218.0));
+            let (_, v) = preview(&acts);
+            assert_eq!(v["id"], json!(id.0));
+            assert!((v["t"].as_f64().unwrap() - if snaps { 0.25 } else { 0.26 }).abs() < 1e-6);
+            for side in ["left", "right"] {
+                assert!((v[side].as_f64().unwrap() - if snaps { 20.0 } else { 18.0 }).abs() < 1e-5, "{v}");
+            }
+            assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 151.0, 218.0)), vec![Action::Commit]);
+        }
+    }
+
+    fn add_line(d: &mut Document, a: (f64, f64), b: (f64, f64)) -> NodeId {
+        let id = d.alloc_id();
+        let path = PathData::single(SubPath::polyline(&[a.into(), b.into()], false));
+        d.insert(Some(d.layers[0].id), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        id
+    }
+
+    #[test]
+    fn width_point_moves_and_alt_copies_snap_to_crossings_after_existing_width_points() {
+        let (mut d, id) = doc_three_points();
+        for x in [180.0, 197.0] {
+            let guide = add_line(&mut d, (x, 100.0), (x, 300.0));
+            d.node_mut(guide).unwrap().locked = true;
+        }
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        for alt in [false, true] {
+            let mods = Mods { alt, ..Default::default() };
+            let mut tool = WidthTool::default();
+            tool.pointer(&c, &ev(PointerKind::Down, 150.0, 200.0, mods));
+            for (x, expected) in [(182.0, 0.4), (197.0, 0.5)] {
+                let acts = tool.pointer(&c, &ev(PointerKind::Drag, x, 200.0, mods));
+                let (cmd, v) = preview(&acts);
+                assert_eq!(cmd, if alt { "stroke.widthPoint.copy" } else { "stroke.widthPoint.set" });
+                assert_eq!((&v["id"], &v["index"]), (&json!(id.0), &json!(1)));
+                assert!((v["t"].as_f64().unwrap() - expected).abs() < 1e-6, "{v}");
+            }
+        }
+    }
+
+    #[test]
+    fn width_handle_snaps_on_its_normal_for_alt_and_a_release_without_drag_samples() {
+        let (s, p) = (Selection::default(), paint());
+        let (mut d, id) = doc_three_points();
+        add_line(&mut d, (180.0, 160.0), (220.0, 200.0));
+        let near = add_line(&mut d, (180.0, 198.0), (220.0, 198.0));
+        d.node_mut(near).unwrap().locked = true;
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool::default();
+        let alt = Mods { alt: true, ..Default::default() };
+        tool.pointer(&c, &ev(PointerKind::Down, 200.0, 195.0, alt));
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, 204.0, 182.0, alt));
+        let (_, v) = preview(&acts);
+        assert_eq!(v["id"], json!(id.0));
+        assert_eq!(v["index"], 2);
+        assert!((v["left"].as_f64().unwrap() - 20.0).abs() < 1e-5);
+        assert_eq!(v["right"], 5.0);
+        // The free pointer is near the slope, but the actual handle is now out of range.
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, 207.0, 187.0, alt));
+        assert!((preview(&acts).1["left"].as_f64().unwrap() - 13.0).abs() < 1e-5);
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, 200.0, 201.0, alt));
+        assert_eq!(preview(&acts).1["left"], 0.0, "the opposite side cannot pull an Alt drag back across the stroke");
+
+        let (mut d, id) = doc_line();
+        add_line(&mut d, (180.0, 160.0), (220.0, 200.0));
+        let c = cx(&d, &s, &p);
+        let mut tool = WidthTool::default();
+        let mods = Mods { shift: true, ..alt };
+        tool.pointer(&c, &ev(PointerKind::Down, 200.0, 199.0, mods));
+        let up = tool.pointer(&c, &ev(PointerKind::Up, 204.0, 182.0, mods));
+        let [Action::Preview(_, v), Action::Commit] = up.as_slice() else { panic!("{up:?}") };
+        assert_eq!(v["id"], json!(id.0));
+        assert!((v["left"].as_f64().unwrap() - 20.0).abs() < 1e-5);
+        assert_eq!(v["right"], 5.0);
     }
 
     #[test]
