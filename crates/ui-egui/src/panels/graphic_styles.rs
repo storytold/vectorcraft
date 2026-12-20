@@ -222,22 +222,24 @@ fn slash(img: &mut egui::ColorImage) {
 }
 
 /// What a style's thumbnail paints with besides the style: the patterns, brushes and color mode of
-/// a document, or the patterns of a library (in RGB).
+/// a document, or the patterns and brushes of a library (in RGB).
 #[derive(Clone, Copy)]
 struct Paints<'a> {
     patterns: &'a [PatternDef],
-    brushes: Option<&'a Value>,
+    /// The stored brush library; `None` draws with the brushes a new document has.
+    brushes: Option<&'a [Value]>,
     mode: ColorMode,
 }
 
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
-        Self { patterns: &d.patterns, brushes: d.unknown.get("brushes"), mode: d.color_mode }
+        let brushes = d.unknown.get("brushes").map(|v| v.as_array().map_or(&[][..], Vec::as_slice));
+        Self { patterns: &d.patterns, brushes, mode: d.color_mode }
     }
 
-    /// The patterns of a library, whose styles have no document.
-    fn library(patterns: &'a [PatternDef]) -> Self {
-        Self { patterns, brushes: None, mode: ColorMode::Rgb }
+    /// The patterns and brushes of a library, whose styles have no document.
+    fn library(lib: &'a StyleLibrary) -> Self {
+        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes[..]).filter(|b| !b.is_empty()), mode: ColorMode::Rgb }
     }
 }
 
@@ -257,7 +259,7 @@ fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
         }
     }
     if uses_brush(g) {
-        paints.brushes.map(Value::to_string).hash(&mut h);
+        paints.brushes.map(|b| serde_json::to_vec(b).unwrap_or_default()).hash(&mut h);
     }
     h.finish()
 }
@@ -297,7 +299,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     if uses_brush(g)
         && let Some(b) = paints.brushes
     {
-        doc.unknown.insert("brushes".into(), b.clone());
+        doc.unknown.insert("brushes".into(), Value::Array(b.to_vec()));
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
@@ -369,7 +371,7 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
     }
 
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
-        let paints = Paints::library(&self.style.lib.patterns);
+        let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
 }
@@ -1059,7 +1061,7 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
             return shown.clone();
         }
-        let paints = Paints::library(&lib.patterns);
+        let paints = Paints::library(&lib);
         let shown: LibStyles =
             Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, g) }).collect());
         if c.len() >= 16 {
@@ -1412,7 +1414,7 @@ mod tests {
         let lib = Arc::new(StyleLibrary {
             name: "Plain".into(),
             styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],
-            patterns: vec![],
+            ..Default::default()
         });
         let before = shown_library(lib.clone());
         let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
@@ -1423,6 +1425,29 @@ mod tests {
             assert!(Arc::ptr_eq(&after, &shown_library(lib)), "idle frames reuse the library looks");
             assert!(shown_library(Arc::new(StyleLibrary::default())).is_empty(), "an empty library has no stale pictures");
         });
+    }
+
+    /// A library style's thumbnail draws the stroke with the library's brush, as the document the
+    /// library was saved from does, and is made again when that brush changes.
+    #[test]
+    fn a_library_thumbnail_draws_the_librarys_brush() {
+        let mut app = app();
+        app.run("brush.new", json!({"type": "calligraphic", "name": "Wide Nib", "params": {"angle": 30, "roundness": 20, "size": 28}})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap()["id"].clone();
+        app.run("brush.apply", json!({"ids": [id], "name": "Wide Nib"})).unwrap();
+        app.run("graphicStyle.new", json!({"name": "Inked", "id": id})).unwrap();
+        let data = app.run("graphicStyle.saveLibrary", json!({"names": ["Inked"]})).unwrap()["data"].clone();
+        let key = app.run("graphicStyle.loadLibrary", json!({"data": data, "name": "inks.vcstyles"})).unwrap()["library"].clone();
+        let lib = stylelib::library(&app.session, key.as_str().unwrap()).unwrap().1;
+        let look = ThumbLook::of(&app, Preview::Square);
+        let picture = |paints: Paints, g: &GraphicStyle| render(paints, g, look, 40).unwrap().pixels;
+        let d = doc(&app);
+        let own = picture(Paints::of(&d), d.graphic_style("Inked").unwrap());
+        let style = &lib.styles[0];
+        assert!(picture(Paints::library(&lib), style) == own);
+        let without = StyleLibrary { brushes: vec![], ..(*lib).clone() };
+        assert!(picture(Paints::library(&without), style) != own);
+        assert_ne!(look_hash(Paints::library(&lib), style), look_hash(Paints::library(&without), style));
     }
 
     /// Is `c` the slash's red?

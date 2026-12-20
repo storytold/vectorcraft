@@ -116,6 +116,31 @@ fn a_loaded_library_adds_its_styles_by_click_and_footer_button() {
     assert_eq!(app.run("appearance.newArt", json!({})).unwrap(), new_art);
 }
 
+/// A click on a library style whose brush is in neither the library nor the document adds the
+/// style and names the brush in the status bar.
+#[test]
+fn adding_a_style_without_its_brush_names_the_brush_in_the_status_bar() {
+    let mut app = app();
+    let ctx = context();
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    source.execute("brush.new", &json!({"type": "calligraphic", "name": "Wide Nib", "params": {"size": 28}})).unwrap();
+    let id = source.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    source.execute("brush.apply", &json!({"ids": [id], "name": "Wide Nib"})).unwrap();
+    source.execute("graphicStyle.new", &json!({"name": "Inked", "id": id})).unwrap();
+    let data = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Inked"]})).unwrap()["data"].clone();
+    let mut old: serde_json::Value = serde_json::from_str(data.as_str().unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("brushes");
+    for (file, data, missing) in [("old.vcstyles", old.to_string(), true), ("new.vcstyles", data.as_str().unwrap().to_string(), false)] {
+        let r = app.run("graphicStyle.loadLibrary", json!({"data": data, "name": file})).unwrap();
+        app.run("window.graphicStyleLibrary", json!({"library": r["library"]})).unwrap();
+        app.status("");
+        click(&mut app, &ctx, "Inked", Modifiers::NONE, 0.0);
+        assert!(app.session.doc().unwrap().doc.graphic_style("Inked").is_some());
+        assert_eq!(app.ui.status.contains("The brush `Wide Nib` is missing"), missing, "{file}: {}", app.ui.status);
+    }
+}
+
 #[test]
 fn paper_cutouts_opens_from_the_window_menu_and_applies_a_layered_style() {
     let mut app = app();

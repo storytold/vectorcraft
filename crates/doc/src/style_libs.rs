@@ -1,6 +1,6 @@
 //! Graphic style libraries: named, read-only sets of graphic styles (Window → Graphic Style
 //! Libraries). The built-in ones are generated here in code ([`STYLE_LIBRARIES`]); user libraries
-//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern
+//! are `.vcstyles` files ([`write`], [`read`]): JSON holding the styles and the pattern and brush
 //! definitions they paint with.
 //!
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
@@ -18,7 +18,7 @@ use crate::{
     StrokeLayer, WidthProfile,
 };
 
-/// A graphic style library: its name, its styles and the patterns they paint with.
+/// A graphic style library: its name, its styles and the patterns and brushes they paint with.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StyleLibrary {
     pub name: String,
@@ -27,6 +27,10 @@ pub struct StyleLibrary {
     /// The pattern swatches the styles' fills and strokes paint with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<PatternDef>,
+    /// The definitions of the brushes the styles' strokes name, as a document stores its brush
+    /// library (its `brushes` value). Files written before libraries held brushes have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brushes: Vec<Value>,
 }
 
 impl StyleLibrary {
@@ -41,7 +45,8 @@ impl StyleLibrary {
     }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with.
+    /// `name`, standing alone ([`GraphicStyle::standalone`]) with the patterns they paint with. Its
+    /// `brushes` are left empty for the caller, which can read brush definitions, to fill in.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
@@ -56,7 +61,7 @@ impl StyleLibrary {
                 patterns.push(def.clone());
             }
         }
-        Ok(Self { name, styles, patterns })
+        Ok(Self { name, styles, patterns, brushes: vec![] })
     }
 }
 
@@ -71,17 +76,17 @@ impl GraphicStyle {
     pub fn standalone(&self) -> GraphicStyle {
         let mut g = GraphicStyle { id: 0, ..self.clone() };
         for it in &mut g.appearance.items {
-            match it.paint_mut() {
-                // The colour shown stays, unlinked.
-                Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
-                Paint::Gradient(gp) => {
-                    gp.swatch = None;
-                    gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
-                }
-                Paint::None | Paint::Pattern { .. } => {}
-            }
+            unlink_paint(it.paint_mut());
         }
         g
+    }
+
+    /// The names of the document's brushes the style's strokes use.
+    pub fn brushes(&self) -> impl Iterator<Item = &str> {
+        self.appearance.items.iter().filter_map(|it| match it {
+            AppearanceItem::Stroke(s) if s.brush_placement.is_none() => s.brush.as_deref(),
+            _ => None,
+        })
     }
 
     /// The names of the patterns the style's fills and strokes paint with.
@@ -90,6 +95,18 @@ impl GraphicStyle {
             Paint::Pattern { pattern, .. } => Some(pattern.as_str()),
             _ => None,
         })
+    }
+}
+
+/// Unlink `paint` from the swatches it names: the color or gradient it shows stays.
+pub fn unlink_paint(paint: &mut Paint) {
+    match paint {
+        Paint::Solid { swatch, tint, .. } => (*swatch, *tint) = (None, 1.0),
+        Paint::Gradient(gp) => {
+            gp.swatch = None;
+            gp.gradient.stops.iter_mut().for_each(|st| st.set_color(st.color, None));
+        }
+        Paint::None | Paint::Pattern { .. } => {}
     }
 }
 
@@ -170,7 +187,7 @@ pub const STYLE_LIBRARIES: &[BuiltinStyleLibrary] = &[
 pub fn builtin_style_library(id: &str) -> Option<Arc<StyleLibrary>> {
     static LIBS: OnceLock<Vec<Arc<StyleLibrary>>> = OnceLock::new();
     let libs = LIBS.get_or_init(|| {
-        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), patterns: vec![] })).collect()
+        STYLE_LIBRARIES.iter().map(|b| Arc::new(StyleLibrary { name: b.name.into(), styles: (b.make)(), ..Default::default() })).collect()
     });
     STYLE_LIBRARIES.iter().position(|b| b.id == id).map(|i| libs[i].clone())
 }

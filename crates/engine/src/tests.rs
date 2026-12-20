@@ -245,6 +245,7 @@ mod strokegradient;
 mod strokereach;
 mod strokeux;
 mod stylelib;
+mod stylelib_brushes;
 mod stylepanel;
 mod styles;
 mod svgfilter;

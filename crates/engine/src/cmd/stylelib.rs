@@ -19,6 +19,10 @@ use super::swatchlib::{
 };
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, has_doc, str_param, switch_or, text_param, unique_name};
 
+mod brushes;
+
+use brushes::Brushes;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -44,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns they paint with come along (a name taken by another pattern or swatch gets a number) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn)}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along (a name taken by another pattern or swatch, or by another brush, gets a number; one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -53,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with); refuses to save a style whose pattern tile contains an image or placed document → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with); refuses to save a style whose pattern tile contains an image or placed document, or whose brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses a symbol, a pattern or another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -62,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes; a brush whose art graphicStyle.saveLibrary would refuse is left out, and adding its style warns when the document has no brush of that name) → {library: id, name, count}",
             always,
             load
         ),
@@ -72,11 +76,19 @@ pub fn specs() -> Vec<CommandSpec> {
 impl LibraryFile for StyleLibrary {
     const EXTS: &'static [&'static str] = &[STYLES_EXT];
     fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
-        style_libs::read(&String::from_utf8_lossy(bytes), stem)
+        read_library(&String::from_utf8_lossy(bytes), stem)
     }
     fn name(&self) -> &str {
         &self.name
     }
+}
+
+/// The library in the `.vcstyles` file `text` (called `name` when it has no name), without the
+/// brushes a library can't hold.
+fn read_library(text: &str, name: &str) -> std::result::Result<StyleLibrary, String> {
+    let mut lib = style_libs::read(text, name)?;
+    brushes::tidy(&mut lib);
+    Ok(lib)
 }
 
 /// User Defined and loaded graphic style libraries.
@@ -168,14 +180,15 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef) -> Option<&'a Pattern
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
-/// name → its name in `d`, filled in as they come) and a free name and id.
-fn adopt(d: &mut Document, lib: &StyleLibrary, g: &GraphicStyle, renamed: &mut HashMap<String, String>) -> GraphicStyle {
+/// name → its name in `d`, filled in as they come), its `brushes` too, and a free name and id.
+fn adopt(d: &mut Document, lib: &StyleLibrary, g: &GraphicStyle, renamed: &mut HashMap<String, String>, brushes: &mut Brushes) -> GraphicStyle {
     let mut g = g.clone();
     for it in &mut g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint_mut() {
             *pattern = renamed.entry(pattern.clone()).or_insert_with_key(|n| bring_pattern(d, lib, n)).clone();
         }
     }
+    brushes.bring(&mut g);
     g.name = unique_name(&g.name, |n| d.graphic_style(n).is_some());
     g.id = d.next_graphic_style_id();
     g
@@ -216,6 +229,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
         "existing": placed.iter().filter(|(_, added)| !*added).map(|(name, _)| name).collect::<Vec<_>>(),
     });
+    let missing = brushes::missing(&s.doc()?.doc, placed.iter().map(|(name, _)| name.as_str()));
+    if !missing.is_empty() {
+        let warnings: Vec<String> =
+            missing.iter().map(|b| format!("The brush `{b}` is missing, so the strokes that use it are drawn without it")).collect();
+        out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
+    }
     if let Some((name, _)) = placed.first().filter(|_| apply) {
         let mut params = json!({"name": name, "add": add});
         if ids_given {
@@ -235,35 +255,38 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<Vec<(String, bool)>> {
     let d = &s.doc()?.doc;
-    let existing: Vec<Option<String>> = picked.iter().map(|g| reusable_plain_style(d, lib, g)).collect();
+    let mut brushes = Brushes::new(d, lib);
+    let existing: Vec<Option<String>> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
     if existing.iter().all(Option::is_some) {
         return Ok(existing.into_iter().flatten().map(|name| (name, false)).collect());
     }
     s.edit("Add to Graphic Styles", |d, _| {
         let mut renamed = HashMap::new();
-        Ok(picked
+        let placed = picked
             .iter()
             .zip(existing)
             .map(|(g, existing)| {
                 if let Some(name) = existing {
                     return (name, false);
                 }
-                let new = adopt(d, lib, g, &mut renamed);
+                let new = adopt(d, lib, g, &mut renamed, &mut brushes);
                 let name = new.name.clone();
                 d.graphic_styles.push(new);
                 (name, true)
             })
-            .collect())
+            .collect();
+        brushes.store(d);
+        Ok(placed)
     })
 }
 
-/// A style can keep the tile it already names when its options and artwork match the library's.
-fn reusable_plain_style(d: &Document, lib: &StyleLibrary, style: &GraphicStyle) -> Option<String> {
-    let name = unique_name(&style.name, |name| d.graphic_style(name).is_some_and(|have| !matches_plain_style(d, lib, have, style)));
+/// A style can keep the tiles and brushes it already names when their options and artwork match the library's.
+fn reusable_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, style: &GraphicStyle) -> Option<String> {
+    let name = unique_name(&style.name, |name| d.graphic_style(name).is_some_and(|have| !matches_plain_style(d, lib, brushes, have, style)));
     d.graphic_style(&name).map(|_| name)
 }
 
-fn matches_plain_style(d: &Document, lib: &StyleLibrary, have: &GraphicStyle, style: &GraphicStyle) -> bool {
+fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have: &GraphicStyle, style: &GraphicStyle) -> bool {
     let mut candidate = style.clone();
     for (item, have_item) in candidate.appearance.items.iter_mut().zip(&have.appearance.items) {
         let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
@@ -278,7 +301,7 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, have: &GraphicStyle, st
         }
         pattern.clone_from(kept);
     }
-    have.same_look(&candidate)
+    brushes.match_names(&mut candidate, have) && have.same_look(&candidate)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -286,7 +309,15 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let names = names_param(p, C)?;
-    let lib = StyleLibrary::from_document(&st.doc, &names, name).map_err(|e| bad(C, e))?;
+    let mut lib = StyleLibrary::from_document(&st.doc, &names, name).map_err(|e| bad(C, e))?;
+    if let Some(brush) = brushes::fill_in(&mut lib, &st.doc).first()
+        && let Some(style) = lib.styles.iter().find(|style| style.brushes().any(|b| b == brush))
+    {
+        return Err(bad(
+            C,
+            format!("graphic style `{}` uses brush `{brush}` with artwork the library cannot keep. Save the drawing to keep the brush.", style.name),
+        ));
+    }
     // The library has the tile art, but its file bytes live elsewhere in the document.
     if let Some(tile) = lib.patterns.iter().find(|tile| pattern_tile_uses_files(tile))
         && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
@@ -353,7 +384,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     let (info, lib) = s.style_libraries.load(p, C, |bytes, file| {
         // A library file, or a document whose graphic styles become the library.
         match std::str::from_utf8(bytes).ok().filter(|t| style_libs::sniff(t)) {
-            Some(t) => style_libs::read(t, stem(file)).map_err(|e| bad(C, e)),
+            Some(t) => read_library(t, stem(file)).map_err(|e| bad(C, e)),
             None => {
                 let loaded = super::fileio::load(file, bytes).map_err(|e| bad(C, e.to_string()))?;
                 if loaded.preview_only {
@@ -370,7 +401,9 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if styles_unread(&loaded.warnings) {
                     return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
                 }
-                let library = StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))?;
+                let mut library = StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))?;
+                // A style whose brush is left out still loads; adding it warns that the brush is missing.
+                brushes::fill_in(&mut library, &loaded.doc);
                 if check_tiles {
                     check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
                 }

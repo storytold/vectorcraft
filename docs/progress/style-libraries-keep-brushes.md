@@ -1,0 +1,9 @@
+# Graphic style libraries keep the brushes their styles use
+
+- `graphicStyle.saveLibrary` writes the brushes the saved styles' strokes use into the `.vcstyles` file, in an optional `brushes` list. Their art is unlinked from swatches and graphic styles, as the styles are. Files without the list open as before.
+- `graphicStyle.addFromLibrary` and a click in a library panel bring the brushes along with the styles in the same undo step. A brush the document already has, under any name, is used as it is, and a name another brush has gets a number. A style the document already has, with the same brush, is not added again.
+- A style whose brush is in neither the library nor the document is still added. The status bar and the result's `warning` name the missing brush.
+- A style whose brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses a symbol, a pattern or another brush is refused by the save. A document loaded as a library leaves such a brush out.
+- The thumbnails in a library panel draw the library's brushes.
+- These rules are VectorCraft's own.
+- Tests: `tests::stylelib_brushes` in the engine, `a_library_thumbnail_draws_the_librarys_brush` in `crates/ui-egui/src/panels/graphic_styles.rs` and `adding_a_style_without_its_brush_names_the_brush_in_the_status_bar` in `crates/ui-egui/src/panels/tests_style_libraries.rs`.
