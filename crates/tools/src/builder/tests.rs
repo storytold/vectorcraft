@@ -697,8 +697,8 @@ fn map_of(d: &Document, s: &Selection) -> BuilderMap {
 }
 
 /// Each closed path a merge changes keeps its lines outside the merged region where its curves
-/// cross themselves: three rings of six looped curves, each turned from the last, where a click
-/// merges one region of two of them (#12847).
+/// cross themselves, and gets no lines of the other paths: three rings of six looped curves, each
+/// turned from the last, where three clicks one after another each merge a region (#12847).
 #[test]
 fn shape_builder_merge_keeps_the_loops_of_curves_that_cross_themselves() {
     let ring = |turn: f64| {
@@ -711,24 +711,43 @@ fn shape_builder_merge_keeps_the_loops_of_curves_that_cross_themselves() {
             .collect();
         PathData::new(vec![SubPath { anchors, closed: true }])
     };
-    let rings = [0.0, -15.0, -30.0].map(ring);
-    let mut d = Document::new(600.0, 600.0);
-    let l = d.layers[0].id;
-    let mut s = Selection::default();
-    for (k, path) in rings.iter().enumerate() {
-        let id = d.alloc_id();
-        d.insert(Some(l), k, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
-        s.add(id);
+    let mut paths: Vec<PathData> = [0.0, -15.0, -30.0].map(ring).into();
+    // The last region is in all three rings' middles, less what the first two clicks took.
+    for (y, changed) in [(529.0, 2), (300.0, 3), (71.0, 2)] {
+        let mut d = Document::new(600.0, 600.0);
+        let l = d.layers[0].id;
+        let mut s = Selection::default();
+        for (k, path) in paths.iter().enumerate() {
+            let id = d.alloc_id();
+            d.insert(Some(l), k, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+            s.add(id);
+        }
+        let map = map_of(&d, &s);
+        let touched = map.merge_touched(&[Point::new(300.0, y)], None, None);
+        assert_eq!(touched.regions.len(), 1);
+        let inputs: Vec<MergeInput> = paths.iter().map(|p| MergeInput { outline: Some(p.clone()), fill_closes: true }).collect();
+        let geometry = merge_geometry(&map, &touched, 0.0, &inputs);
+        assert_eq!(geometry.rests.iter().flatten().count(), changed, "the paths the region at {y} is in");
+        for (path, rest) in paths.iter_mut().zip(geometry.rests) {
+            let Some(rest) = rest else { continue };
+            assert_lines_kept(path, &rest, &geometry.union);
+            assert_no_lines_added(path, &rest, &geometry.union);
+            *path = rest.path;
+        }
+        paths.push(geometry.union);
     }
-    let map = map_of(&d, &s);
-    let touched = map.merge_touched(&[Point::new(300.0, 529.0)], None, None);
-    assert_eq!(touched.regions.len(), 1);
-    let inputs = rings.clone().map(|p| MergeInput { outline: Some(p), fill_closes: true });
-    let geometry = merge_geometry(&map, &touched, 0.0, &inputs);
-    let changed: Vec<(&PathData, &Rest)> = rings.iter().zip(&geometry.rests).filter_map(|(p, r)| Some((p, r.as_ref()?))).collect();
-    assert_eq!(changed.len(), 2, "the region is in two of the rings");
-    for (path, rest) in changed {
-        assert_lines_kept(path, rest, &geometry.union);
+}
+
+/// Every point along the outline of `rest` is on the outline of `path` or of `merged`.
+#[track_caller]
+fn assert_no_lines_added(path: &PathData, rest: &Rest, merged: &PathData) {
+    use kurbo::ParamCurve as _;
+    for seg in rest.path.to_bezpath().segments() {
+        for i in 0..=20 {
+            let p = seg.eval(f64::from(i) / 20.0);
+            let off = distance_to_outline(path, p).min(distance_to_outline(merged, p));
+            assert!(off < 0.01, "{p:?} on the rest's outline is {off} pt from the outlines it came from");
+        }
     }
 }
 
