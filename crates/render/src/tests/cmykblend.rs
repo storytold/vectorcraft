@@ -1579,16 +1579,18 @@ fn pattern_inline_mask_cache_matches_each_proof_mode() {
     let expected_overprint = fresh(&overprint);
     let expected_separate = fresh(&separate);
     assert!(expected_overprint != expected_separate, "the mask coverage differs between proof modes");
-    for (first, expected_first, second, expected_second) in [
-        (&overprint, &expected_overprint, &separate, &expected_separate),
-        (&separate, &expected_separate, &overprint, &expected_overprint),
-    ] {
+    for (first, expected_first, second, expected_second) in
+        [(&overprint, &expected_overprint, &separate, &expected_separate), (&separate, &expected_separate, &overprint, &expected_overprint)]
+    {
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut renderer = Renderer::new();
-                assert!(draw(&mut renderer, first) == *expected_first, "fresh mode");
-                assert!(draw(&mut renderer, second) == *expected_second, "switched mode must use its own tile");
-            }).join().unwrap()
+            scope
+                .spawn(|| {
+                    let mut renderer = Renderer::new();
+                    assert!(draw(&mut renderer, first) == *expected_first, "fresh mode");
+                    assert!(draw(&mut renderer, second) == *expected_second, "switched mode must use its own tile");
+                })
+                .join()
+                .unwrap()
         });
     }
 }
