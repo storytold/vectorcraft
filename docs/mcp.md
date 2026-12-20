@@ -18792,7 +18792,7 @@ are too complex to apply in full or their plug-in fails, is missing or is turned
 A fill or stroke of such type with a random Transform effect has its
 geometry effects applied too. Its inline graphics become symbol instances drawn on the plane: a Transform effect moves
 them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
-type becomes its flat outlines, which are what it clips by. Type with a visible 3D effect is drawn from its flat
+type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
