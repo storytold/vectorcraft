@@ -1555,8 +1555,7 @@ fn feature_source(p: &Value, cmd: &str) -> crate::Result<String> {
 pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     const CMD: &str = "document.updateLinkedFontMetrics";
     let st = session.doc()?;
-    let FontOptions { sequence, baseline, auto_space, margin, mut features, .. } =
-        parse_font_options(p, st.doc.unknown.get(KEY), CMD, true, false)?;
+    let FontOptions { sequence, baseline, auto_space, margin, mut features, .. } = parse_font_options(p, st.doc.unknown.get(KEY), CMD, true, false)?;
     let doc = &st.doc;
     let update = (|| -> Result<Features, String> {
         // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
@@ -1577,7 +1576,8 @@ pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> 
         features.glyph_metrics = features.updated_linked_metrics(&letters)?;
         features.apply(&mut letters)?;
         Ok(features)
-    })().map_err(|error| bad(CMD, error))?;
+    })()
+    .map_err(|error| bad(CMD, error))?;
     Ok(json!({"features": update}))
 }
 

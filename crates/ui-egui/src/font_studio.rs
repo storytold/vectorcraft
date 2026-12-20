@@ -3567,7 +3567,8 @@ mod tests {
         studio.set_custom_metrics(&doc)?;
         studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 700;
         assert_eq!(studio.features.glyph_metrics[&'B'].advance, 620);
-        let result = session.execute("document.updateLinkedFontMetrics", &studio.metric_link_params(&studio.features)).map_err(|error| error.to_string())?;
+        let result =
+            session.execute("document.updateLinkedFontMetrics", &studio.metric_link_params(&studio.features)).map_err(|error| error.to_string())?;
         let updated: Features = serde_json::from_value(result["features"].clone()).map_err(|error| error.to_string())?;
         assert_eq!(updated.glyph_metrics[&'B'].advance, 720);
         assert_eq!(session.active().ok_or("Missing drawing")?.revision, revision);
