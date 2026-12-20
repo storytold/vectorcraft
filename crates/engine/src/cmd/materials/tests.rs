@@ -94,6 +94,40 @@ fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
     assert_eq!(s.doc().unwrap().doc.materials.len(), 1);
 }
 
+#[test]
+fn gltf_height_conversion_respects_each_surface_wrap_axis() {
+    let mut s = set_up();
+    let heights = [63, 126, 63, 0];
+    let image = image::RgbaImage::from_fn(4, 4, |x, y| {
+        let h = (heights[x as usize] + heights[y as usize]) as u8;
+        image::Rgba([h, h, h, 255])
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&bytes.into_inner());
+    for (i, wrap) in [["repeat", "clamp"], ["mirror", "repeat"], ["repeat", "repeat"], ["clamp", "mirror"]].into_iter().enumerate() {
+        let name = format!("Height {i}");
+        command(&mut s, "material.new", json!({"name":name,"surface":{"heightScale":1.0,"wrap":wrap}}));
+        command(&mut s, "material.setMap", json!({"name":name,"role":"height","dataBase64":data,"linear":true}));
+        let exported = command(&mut s, "material.export", json!({"name":name,"format":"gltf"}));
+        let imported = command(
+            &mut s,
+            "material.import",
+            json!({"name":"Height.gltf","materialName":format!("Normal {i}"),"dataBase64":exported["dataBase64"]}),
+        );
+        let doc = &s.doc().unwrap().doc;
+        let back = doc.material(imported["name"].as_str().unwrap()).unwrap();
+        let map = &back.surface.maps[&Role::Normal];
+        let (normal, _) = vectorcraft_doc::decode::decode_within(&doc.images[&map.key].bytes, 1 << 20).unwrap().unwrap();
+        let actual = normal.to_rgba8().get_pixel(0, 0).0;
+        let [gx, gy] = wrap.map(|mode| if mode == "repeat" { 63.0 / 255.0 } else { 31.5 / 255.0 });
+        let length = (gx * gx + gy * gy + 1.0_f32).sqrt();
+        let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0]
+            .map(|v| (v * 255.0).round() as u8);
+        assert_eq!(actual, expected, "exported normal sample for {wrap:?}");
+    }
+}
+
 /// The open-format package keeps mapping parameters and original map bytes. Its MaterialX
 /// document is valid XML, and the glTF formats can re-import their editable base-color map.
 #[test]

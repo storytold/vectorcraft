@@ -123,19 +123,23 @@ fn color_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool) -> image::
     }
 }
 
+fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, _alpha: MaterialAlpha) -> image::Rgba32FImage {
+    let (w, h) = size(image.width(), image.height());
+    if matches!(role, Role::BaseColor | Role::Emissive) {
+        color_map(&image, w, h, !linear)
+    } else {
+        image.resize_exact(w, h, image::imageops::FilterType::Triangle).into_rgba32f()
+    }
+}
+
 fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result<Option<Image>, String> {
     let Some(reference) = surface.maps.get(&role) else { return Ok(None) };
     let blob = doc.and_then(|d| d.images.get(&reference.key)).ok_or(INVALID)?;
     let (image, icc) = vectorcraft_doc::decode::decode_within(&blob.bytes, MAX_MAP_BYTES).map_err(err)?.ok_or(INVALID)?;
     let color = matches!(role, Role::BaseColor | Role::Emissive);
     let image = if color && !reference.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
-    let (w, h) = size(image.width(), image.height());
-    // Filter color maps in linear light and keep the original image unchanged for export.
-    let image = if color {
-        color_map(&image, w, h, !reference.linear)
-    } else {
-        image.resize_exact(w, h, image::imageops::FilterType::Triangle).into_rgba32f()
-    };
+    let image = render_texture_map(image, role, reference.linear, surface.alpha);
+    let (w, h) = image.dimensions();
     let kind = if color || role == Role::Normal { Kind::Color } else { Kind::Gray };
     Image::try_generate(w, h, kind, &limits(), |x, y| {
         let mut p = image.get_pixel(x, y).0.map(finite_unit);
@@ -390,7 +394,7 @@ mod tests {
     #[test]
     fn oversized_srgb_color_maps_average_in_linear_light() {
         let mut doc = Document::new(10.0, 10.0);
-        let mut surface = SurfaceMaterial::default();
+        let mut surface = SurfaceMaterial { alpha: MaterialAlpha::Opaque, ..Default::default() };
         for role in [Role::BaseColor, Role::Emissive] {
             map(
                 &mut doc,
@@ -405,6 +409,43 @@ mod tests {
                 let value = resized.get(512, 0, false);
                 assert!(value[..3].iter().all(|v| (*v - 0.5).abs() < 0.01), "{role:?}, linear={linear}: {value:?}");
                 assert!((value[3] - 128.0 / 255.0).abs() < 0.005, "alpha is linear: {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_base_color_filters_transparent_pixels_without_color_fringes() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        for role in [Role::BaseColor, Role::Emissive] {
+            map(
+                &mut doc,
+                &mut surface,
+                role,
+                image::RgbaImage::from_fn(2048, 2, |x, _| image::Rgba(if x.is_multiple_of(2) { [255, 0, 0, 0] } else { [0, 0, 255, 255] })),
+            );
+            surface.maps.get_mut(&role).unwrap().linear = false;
+            for alpha in [MaterialAlpha::Auto, MaterialAlpha::Mask, MaterialAlpha::Blend, MaterialAlpha::Opaque] {
+                surface.alpha = alpha;
+                let image = load(Some(&doc), &surface, role).unwrap().unwrap();
+                let pixel = image.get(512, 0, false);
+                let expected = if role == Role::BaseColor && alpha != MaterialAlpha::Opaque { [0.0, 0.0, 1.0, 0.5] } else { [0.5, 0.0, 0.5, 0.5] };
+                assert!(pixel.iter().zip(expected).all(|(p, e)| (*p - e).abs() < 0.01), "{role:?}, {alpha:?}: {pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_float_data_maps_sanitize_source_samples_before_filtering() {
+        let source = image::Rgba32FImage::from_fn(2048, 2, |x, _| {
+            image::Rgba(if x.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
+        });
+        for role in [Role::Roughness, Role::Metallic, Role::Height, Role::AmbientOcclusion, Role::Opacity, Role::Normal] {
+            let image = render_texture_map(image::DynamicImage::ImageRgba32F(source.clone()), role, true, MaterialAlpha::Auto);
+            let value = image.get_pixel(512, 0).0.map(finite_unit);
+            assert!((value[0] - 0.5).abs() < 0.01, "{role:?}: {value:?}");
+            if role == Role::Normal {
+                assert!((value[1] - 0.25).abs() < 0.01 && (value[2] - 0.5).abs() < 0.01, "{value:?}");
             }
         }
     }
