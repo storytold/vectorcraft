@@ -369,7 +369,8 @@ fn a_strip_is_named_in_the_ui_language() {
     assert_eq!(name(Lang::EN), "Pen Tool Group");
 }
 
-/// A docked toolbar, which replays while nothing it shows changed, takes its new name when it is renamed.
+/// A docked toolbar, which replays while nothing it shows changed, takes its new name when it is renamed. The version
+/// the dock replays it by holds the name.
 #[test]
 fn a_renamed_docked_toolbar_is_read_by_its_new_name() {
     let mut h = settled();
@@ -379,7 +380,11 @@ fn a_renamed_docked_toolbar_is_read_by_its_new_name() {
     h.frames(15);
     assert_eq!(rails_with(&h, "Pen Tool"), ["Mine", "Tools"]);
     assert_eq!(rail_runs_in(&mut h, |h| h.frames(5)), 0, "the toolbar and the Tools panel replay");
+    let mine = Owner::Toolbar(h.app.ui.custom_toolbars.first().expect("the toolbar is made").id);
+    let version = |h: &Harness| crate::toolbar::rail_version(&h.app, &h.ctx, &mine).expect("a toolbar with no commands replays");
+    let before = version(&h);
     run(&mut h, "window.toolbar.rename", json!({"name": "Mine", "to": "Pens"}));
+    assert_ne!(version(&h), before, "the rail's version holds its name");
     h.frames(2);
     assert_eq!(rails_with(&h, "Pen Tool"), ["Pens", "Tools"]);
 }
