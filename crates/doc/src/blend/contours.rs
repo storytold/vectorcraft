@@ -1,13 +1,13 @@
 //! Matching two closed contours that have different anchor counts.
 //!
-//! Each anchor of one contour pairs with the place on the other that lies at the same position
-//! round it, and the other contour is split there. Corners of both contours that lie near each
-//! other pair up, and the positions between two such pairs spread evenly from one to the next.
+//! Corners of both contours that lie near each other pair up. Each other anchor pairs with the
+//! place on the other contour that lies as far on from one such pair to the next, and that contour
+//! is split there. Without corners that pair up, it is the place at the same position round it.
 //!
 //! The position is the direction from the contour's centroid when both contours run once round
-//! theirs without turning back, as a star, a pie and an ellipse do. Two such contours keep their
-//! places when both are stretched together. Otherwise it is the fraction of the contour's length,
-//! from the starts where the two lie closest.
+//! theirs without turning back, as a star, a pie and an ellipse do. Otherwise it is the fraction
+//! of the contour's length, measured along [`CELLS`] chords to a segment, from the starts where
+//! the two lie closest.
 
 use std::f64::consts::TAU;
 
@@ -238,7 +238,8 @@ impl<'a> Course<'a> {
         let cells = self.at.get(i * CELLS..=(i + 1) * CELLS).unwrap_or_default();
         let k = cells.partition_point(|&v| v <= u).saturating_sub(1).min(CELLS - 1);
         let (Some(&lo), Some(&hi)) = (cells.get(k), cells.get(k + 1)) else { return 0.0 };
-        let within = if hi > lo { ((u - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+        // The last cell whose start is not past `u` has no length only at the segment's end.
+        let within = if hi > lo { ((u - lo) / (hi - lo)).clamp(0.0, 1.0) } else { f64::from(u >= hi) };
         let cell = |f: f64| (k as f64 + f) / CELLS as f64;
         if hi - lo <= 1e-12 || within <= 0.0 || within >= 1.0 {
             return cell(within);
@@ -354,8 +355,7 @@ impl<'a> Walk<'a> {
 
     /// The anchors of both contours that pair up before any other place, in order along both:
     /// their first anchors when `picked`, then the corners nearest each other, then those nearest
-    /// each other among the corners left between two pairs. Without any, the first contour's first
-    /// anchor and an anchor within [`JOIN`] of it.
+    /// each other among the corners left between two pairs.
     fn knots(&self, shift: f64, picked: bool) -> Vec<(usize, usize)> {
         let [a, b] = &self.course;
         let corners = [a.corners(), b.corners()];
@@ -424,7 +424,7 @@ impl<'a> Walk<'a> {
     }
 
     /// The first anchors when `picked`, then the corners of both contours that are each other's
-    /// nearest all the way round. Without any, see [`Self::knots`].
+    /// nearest all the way round.
     fn first_knots(&self, corners: &[Vec<usize>; 2], shift: f64, picked: bool) -> Vec<(usize, usize)> {
         let [a, b] = &self.course;
         let (ra, rb) = (Ring::new(a, 0.0, corners[0].iter().copied()), Ring::new(b, shift, corners[1].iter().copied()));
@@ -439,10 +439,6 @@ impl<'a> Walk<'a> {
                 .collect();
         pairs.sort_unstable();
         found.extend(pairs);
-        if found.is_empty() {
-            let near = Ring::new(b, shift, 0..b.len()).nearest(a.anchor(0), true);
-            found.extend(near.filter(|n| n.1 <= JOIN).map(|n| (0, n.0)));
-        }
         // Both contours must meet the pairs in the same order.
         let mut kept: Vec<(usize, usize)> = Vec::with_capacity(found.len());
         for (i, j) in found {
@@ -467,13 +463,25 @@ impl<'a> Walk<'a> {
             }
         } else {
             let [na, nb] = [0, 1].map(|side: usize| self.course[side].len());
-            // The first anchor pairs with a place between two anchors of the second contour.
             let (ua, ub) = (self.course[0].anchor(0), self.course[1].anchor(0));
-            let at = ub + (ua + shift - ub).rem_euclid(1.0);
-            let seg = (1..nb).take_while(|&j| self.course[1].anchor(j) <= at).last().unwrap_or(0);
-            self.split(1, seg, at);
-            self.first = Partner::Split(0);
-            self.span(Span { anchors: [1..na, seg + 1..seg + nb + 1], ends: [(ua, ua + 1.0), (at, at + 1.0)] });
+            let (ra, rb) = (Ring::new(&self.course[0], 0.0, 0..na), Ring::new(&self.course[1], shift, 0..nb));
+            let mutual = |j: usize| ra.nearest(self.course[1].anchor(j) - shift, false).is_some_and(|n| n.0 == 0);
+            let near = rb.nearest(ua, true).filter(|n| n.1 <= JOIN && mutual(n.0));
+            let (at, inside) = if let Some((j, _)) = near {
+                // The first anchor pairs with an anchor that may lie a little off its position.
+                // The others still count from the position itself.
+                self.first = Partner::Anchor(j);
+                let off = (ua + shift - self.course[1].anchor(j) + 0.5).rem_euclid(1.0) - 0.5;
+                (self.course[1].anchor(j) + off, j + 1..j + nb)
+            } else {
+                // The first anchor pairs with a place between two anchors of the second contour.
+                let at = ub + (ua + shift - ub).rem_euclid(1.0);
+                let seg = (1..nb).take_while(|&j| self.course[1].anchor(j) <= at).last().unwrap_or(0);
+                self.split(1, seg, at);
+                self.first = Partner::Split(0);
+                (at, seg + 1..seg + nb + 1)
+            };
+            self.span(Span { anchors: [1..na, inside], ends: [(ua, ua + 1.0), (at, at + 1.0)] });
         }
         self.finish()
     }
@@ -838,8 +846,85 @@ mod tests {
     fn a_contour_without_area_is_matched_by_length() {
         let eight = [(0.0, 0.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0)].map(|(x, y)| Point::new(x, y));
         let eight = PathData::single(SubPath::polyline(&eight, true));
-        let pair = PathPair::new(&eight, &polygon(Point::ZERO, &[50.0; 5], 0.0), (None, None));
-        assert_eq!(pair.a[0].anchors.len(), pair.b[0].anchors.len());
-        assert!(pair.a[0].anchors.len() <= 9, "at most every anchor of both");
+        let pts = samples(&eight.subpaths[0]).unwrap();
+        assert!(Course::by_angle(&eight.subpaths[0], &pts).is_none() && Course::by_length(&eight.subpaths[0], &pts).is_some());
+        let mut copy = eight.clone();
+        copy.subpaths[0].insert_anchor(1, 0.4);
+        let pair = PathPair::new(&eight, &copy.transformed(Affine::translate((300.0, 0.0))), (None, None));
+        assert_eq!(pair.a[0].anchors.len(), 5);
+        for (x, y) in pair.a[0].anchors.iter().zip(&pair.b[0].anchors) {
+            assert!((y.p - x.p - Vec2::new(300.0, 0.0)).hypot() < 1e-6, "{:?} goes to {:?}", x.p, y.p);
+        }
+    }
+
+    /// Which anchor either contour starts from does not change which places pair up.
+    #[test]
+    fn the_first_anchors_do_not_change_the_pairs() {
+        // An anchor close before one that both circles have.
+        let mut close = shapes::ellipse(disk(0.0, 100.0));
+        close.subpaths[0].insert_anchor(1, 0.97);
+        let shapes = [
+            (close, shapes::ellipse(disk(400.0, 80.0))),
+            (star(Point::ZERO, 17.0), shapes::ellipse(disk(400.0, 80.0))),
+            (polygon(Point::ZERO, &[100.0; 4], 45.0), polygon(Point::new(400.0, 0.0), &[90.0; 7], 5.0)),
+        ];
+        for (a, b) in shapes {
+            let places = |i: usize, j: usize| {
+                let (mut a, mut b) = (a.clone(), b.clone());
+                a.subpaths[0].anchors.rotate_left(i);
+                b.subpaths[0].anchors.rotate_left(j);
+                let pair = PathPair::new(&a, &b, (None, None));
+                assert_eq!(pair.a[0].anchors[0].p, a.subpaths[0].anchors[0].p, "the first key keeps its start");
+                pair.a[0].anchors.iter().zip(&pair.b[0].anchors).map(|(x, y)| (x.p, y.p)).collect::<Vec<_>>()
+            };
+            let want = places(0, 0);
+            for i in 0..a.subpaths[0].anchors.len() {
+                for j in 0..b.subpaths[0].anchors.len() {
+                    let got = places(i, j);
+                    assert_eq!(got.len(), want.len(), "starts {i} and {j}");
+                    for (p, q) in &want {
+                        let off = got.iter().map(|(x, y)| x.distance(*p) + y.distance(*q)).fold(f64::MAX, f64::min);
+                        assert!(off < 1e-6, "starts {i} and {j}: a place moves by {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Anchors that share a place on one contour each get a place of their own on the other,
+    /// between their neighbors' and in order.
+    #[test]
+    fn anchors_that_share_a_place_pair_in_order() {
+        let mut a = polygon(Point::ZERO, &[100.0; 4], 45.0);
+        let corner = a.subpaths[0].anchors[1];
+        a.subpaths[0].anchors.insert(1, corner);
+        a.subpaths[0].anchors.insert(1, corner);
+        let b = polygon(Point::new(400.0, 0.0), &[90.0; 4], 45.0);
+        for pair in [PathPair::new(&a, &b, (None, None)), PathPair::new(&b, &a, (None, None))] {
+            assert_eq!((pair.a[0].anchors.len(), pair.b[0].anchors.len()), (6, 6));
+            for (x, y) in pair.a[0].anchors.iter().zip(&pair.b[0].anchors) {
+                let [x, y] = [x, y].map(|p| direction(p.p, Point::new(if p.p.x > 200.0 { 400.0 } else { 0.0 }, 0.0)));
+                assert!(between(x, y) < 1e-6, "{x} goes to {y}");
+            }
+        }
+    }
+
+    /// An oval drawn with two anchors goes to a circle of four without turning, whichever way
+    /// either is drawn.
+    #[test]
+    fn a_two_anchor_oval_is_matched_too() {
+        let oval = shapes::ellipse_with_anchors(disk(0.0, 100.0), 2);
+        let mut circle = shapes::ellipse(disk(400.0, 80.0));
+        circle.subpaths[0].anchors.rotate_left(1);
+        for reversed in [false, true] {
+            if reversed {
+                circle.subpaths[0].reverse();
+            }
+            let pair = PathPair::new(&oval, &circle, (None, None));
+            for (x, y) in pair.a[0].anchors.iter().zip(&pair.b[0].anchors) {
+                let off = between(direction(x.p, Point::ZERO), direction(y.p, Point::new(400.0, 0.0)));
+                assert!(off < 1.0, "reversed: {reversed}: an anchor turns by {off}");
+            }
+        }
     }
 }

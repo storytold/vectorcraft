@@ -2006,7 +2006,9 @@ impl PathPair {
                 None
             };
             // A point supplies neither a winding nor a start for the other contour to match.
-            let align_closed = can_align && sa.closed && sb.closed && (folded || (sa.anchors.len() > 2 && sb.anchors.len() > 2));
+            // Two contours of two anchors each keep their starts and directions.
+            let (fewer, more) = (sa.anchors.len().min(sb.anchors.len()), sa.anchors.len().max(sb.anchors.len()));
+            let align_closed = can_align && sa.closed && sb.closed && (folded || (fewer >= 2 && more > 2));
             let area = |p: &SubPath, folded_side: bool| if align_closed && !folded_side { p.area() } else { 0.0 };
             let areas = [area(&sa, matches!(fold, Some(BlendFold::First(_)))), area(&sb, matches!(fold, Some(BlendFold::Second(_))))];
             let winding = areas.map(|a| (a > 0.0) as i8 - (a < 0.0) as i8);
@@ -2028,9 +2030,10 @@ impl PathPair {
             // were matched this way, does not fit and is matched again.
             let by_position = (align_closed && fold.is_none() && drawn[0] != drawn[1])
                 .then(|| {
-                    let kept = stored.map(|s| contours::ContourMatch { splits: s.splits.clone(), start: s.start as usize });
-                    kept.filter(|m| contours::fits(&m.splits, m.start, drawn) && (matched || m.start == 0))
-                        .or_else(|| contours::match_contours(&sa, &sb, explicit))
+                    stored
+                        .filter(|s| contours::fits(&s.splits, s.start as usize, drawn) && (matched || s.start == 0))
+                        .map(|s| contours::ContourMatch { splits: s.splits.clone(), start: s.start as usize })
+                        .or_else(|| contours::match_contours(&sa, &sb, explicit).filter(|m| contours::fits(&m.splits, m.start, drawn)))
                 })
                 .flatten();
             let given = stored.map(|s| s.parts.as_slice());
@@ -6310,12 +6313,15 @@ mod tests {
             used
         };
         assert!(stored(&|_| ()), "the splits fit");
-        let damages: [(&str, &dyn Fn(&mut BlendMatch)); 6] = [
+        let damages: [(&str, &dyn Fn(&mut BlendMatch)); 9] = [
             ("parts and no splits", &|m| (m.parts, m.splits) = (vec![3, 3, 2, 2], Default::default())),
             ("a missing split", &|m| m.splits[1].truncate(1)),
-            ("a segment past the last", &|m| m.splits[1][0].segment = 4),
+            ("a segment past the last of the first contour", &|m| m.splits[0][1].segment = 10),
+            ("a segment past the last of the second contour", &|m| m.splits[1][7].segment = 4),
             ("a parameter past the end", &|m| m.splits[1][0].at = 1.5),
-            ("splits out of order", &|m| m.splits[1].reverse()),
+            ("a parameter before the start", &|m| m.splits[0][0].at = -0.5),
+            ("the first contour's splits out of order", &|m| m.splits[0].reverse()),
+            ("the second contour's splits out of order", &|m| m.splits[1].reverse()),
             ("a start past the last anchor", &|m| m.start = 12),
         ];
         for (name, damage) in damages {
@@ -6365,9 +6371,24 @@ mod tests {
         let stored = &mut spec.matches[0].contours[0];
         stored.start = (stored.start + 1) % 4;
         assert_ne!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+        let mut split = spec.clone();
+        split.matches[0].contours[0].splits = [vec![BlendSplit { segment: 0, at: 0.5 }], vec![BlendSplit { segment: 0, at: 0.5 }]];
+        assert_eq!(blend_matches(&keys, &split), fresh);
         spec.matches[0].contours[0].parts = vec![1; 4];
         assert_eq!(blend_matches(&keys, &spec), fresh);
         assert_eq!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+    }
+
+    /// A blend read back from a native file keeps its stored splits, also when its keys would now
+    /// be split elsewhere.
+    #[test]
+    fn stored_splits_read_back_from_a_native_file_draw_the_same_step() {
+        let (keys, slanted) = (hexagon_and_square_keys(0.0), hexagon_and_square_keys(0.3));
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        let read: BlendSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(read, spec);
+        assert_eq!(middle_step(&slanted, &read), middle_step(&slanted, &spec));
+        assert_ne!(middle_step(&slanted, &read), middle_step(&slanted, &BlendSpec::default()));
     }
 
     /// Stored matches go with the two keys they were made for. With the first two of four keys
