@@ -68,8 +68,8 @@ pub(crate) use read::{
     slot_frame, slot_of, symbol_art_member,
 };
 pub use read::{
-    BindingRef, Brushes, GraphicStyles, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols, active_artboard, artboards,
-    bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
+    BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols,
+    active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;

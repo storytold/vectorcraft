@@ -575,6 +575,95 @@ fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
     assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
 }
 
+/// A table cell like DesignCraft's tightest (a 16.5 pt row, insets 4 at the top and bottom and 6
+/// at the sides, 8.5 pt text on 11 pt leading) pastes as type that shows its line where the
+/// cell's insets put it. Its exploded frame has no bottom inset, so the frame's inset is 0 and
+/// its other sides move in by their insets.
+#[test]
+fn a_tight_table_cell_pastes_with_its_text_shown_at_its_insets() {
+    use craft_objects::model::{CellFormat, CellFormatId, Insets, Leading, Table, TableRow};
+    let text = "Ink Plum";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    let attrs = CharAttrs { leading: Leading::Points(11.0), ..CharAttrs::new(FontId(0), 8.5) };
+    payload.stories =
+        vec![Story { text: text.into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(text.len(), attrs)], frames: vec![] }];
+    let mut table = Table::new(vec![80.0], vec![TableRow::new(16.5)]);
+    table.formats = vec![CellFormat { insets: Insets { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 }, ..CellFormat::default() }];
+    if let Some(cell) = table.cell_mut(0, 0) {
+        (cell.format, cell.story) = (Some(CellFormatId(0)), Some(StoryId(0)));
+    }
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Table(table))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    assert!(!report.dropped().contains(&Feature::TextInsets), "{:?}", report.dropped());
+    let mut texts = vec![];
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind {
+                texts.push((**t).clone());
+            }
+        });
+    }
+    let [t] = texts.as_slice() else { panic!("one cell's type: {texts:?}") };
+    assert_eq!(t.plain_text(), text);
+    assert!(t.area.inset.abs() < 1e-9, "{}", t.area.inset);
+    let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    let bounds = frame.bounds().unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(bounds.x0, 6.0) && near(bounds.x1, 74.0) && near(bounds.y0, 4.0) && near(bounds.y1, 16.5), "{bounds:?}");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert!(!layout.overflow && layout.lines.len() == 1, "overset: {} lines, overflow {}", layout.lines.len(), layout.overflow);
+}
+
+/// An area frame of `corners` (closed, straight) with `insets`, pasted: its frame's bounds, its
+/// inset and whether the insets were reported as dropped.
+fn pasted_area_frame(corners: &[(f64, f64)], insets: craft_objects::model::Insets) -> (Rect, f64, bool) {
+    let text = "Ink";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    payload.stories = vec![Story {
+        text: text.into(),
+        paragraphs: vec![Paragraph::default()],
+        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
+        frames: vec![CoId(1)],
+    }];
+    let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+    let mut frame = Text::new(StoryId(0), Frame::Area { path });
+    frame.insets = insets;
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(frame))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut found = None;
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind
+                && let TextKind::Area { frame } = &t.kind
+            {
+                found = Some((frame.bounds().unwrap(), t.area.inset));
+            }
+        });
+    }
+    let (bounds, inset) = found.expect("one area type");
+    (bounds, inset, report.dropped().contains(&Feature::TextInsets))
+}
+
+/// Unequal insets move only a true rectangle's sides, and only when the smallest is not
+/// negative: a negative inset, or a path that retraces its sides, keeps its frame and the top
+/// inset and reports the rest.
+#[test]
+fn unequal_insets_keep_the_frame_unless_it_is_a_rectangle_with_no_negative_inset() {
+    use craft_objects::model::Insets;
+    let rect = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
+    assert!(!dropped && (inset - 2.0).abs() < 1e-9 && bounds == Rect::new(4.0, 2.0, 76.0, 40.0), "{bounds:?} {inset}");
+    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: -2.0, left: 6.0 });
+    assert!(dropped && (inset - 4.0).abs() < 1e-9 && bounds == Rect::new(0.0, 0.0, 80.0, 40.0), "{bounds:?} {inset}");
+    let retraced = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (80.0, 0.0)];
+    let (_, inset, dropped) = pasted_area_frame(&retraced, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
+    assert!(dropped && (inset - 4.0).abs() < 1e-9, "{inset}");
+}
+
 /// A session with a symbol instance and point type on the right plane of a two-point grid: the
 /// session, the instance's id and the type's id.
 fn in_perspective() -> (crate::Session, NodeId, NodeId) {

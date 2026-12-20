@@ -1267,6 +1267,14 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
+/// Import reads linked placeholders before resolving their files. Keep the notice only while
+/// a picture still shows such a placeholder, after the linked files have been read.
+fn clear_resolved_placeholder_warning(loaded: &mut Loaded) {
+    if loaded.warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PLACEHOLDERS) && !crate::cmd::links::shows_linked_placeholder(&loaded.doc) {
+        loaded.warnings.retain(|w| w != vectorcraft_eps::LINKED_PLACEHOLDERS);
+    }
+}
+
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
 /// profiles the document `loaded` holds is tagged with, and their notes go to its warnings →
 /// whether they changed the document.
@@ -1447,6 +1455,7 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
+        clear_resolved_placeholder_warning(&mut self.loaded);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1573,6 +1582,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
+    clear_resolved_placeholder_warning(&mut loaded);
     open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 
