@@ -361,7 +361,11 @@ fn install(s: &mut Session, mut imported: formats::Imported, name: Option<&str>)
     }
     if doc.material(&base).is_some() {
         imported.preset.name = (2..=MaterialPreset::MAX + 1)
-            .map(|n| format!("{base} {n}"))
+            .map(|n| {
+                let suffix = format!(" {n}");
+                let end = base.floor_char_boundary(MaterialPreset::MAX_NAME_BYTES - suffix.len());
+                format!("{}{suffix}", &base[..end])
+            })
             .find(|name| doc.material(name).is_none())
             .ok_or_else(|| bad(C, "no free material name"))?;
     }

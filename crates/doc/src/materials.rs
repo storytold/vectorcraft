@@ -151,10 +151,11 @@ pub struct MaterialPreset {
 
 impl MaterialPreset {
     pub const MAX: usize = 256;
+    pub const MAX_NAME_BYTES: usize = 256;
 
     pub fn valid(&self) -> bool {
         !self.name.trim().is_empty()
-            && self.name.len() <= 256
+            && self.name.len() <= Self::MAX_NAME_BYTES
             && !self.name.chars().any(char::is_control)
             && self.surface.valid()
             && self.source.as_ref().is_none_or(|s| [&s.provider, &s.asset_id, &s.url, &s.licence].into_iter().all(|v| v.len() <= 2048))
