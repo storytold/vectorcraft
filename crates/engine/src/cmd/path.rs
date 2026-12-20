@@ -1237,8 +1237,8 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut turned = Vec::new();
     for id in &ids {
-        let path = path_mut(&mut d, *id)?;
-        let flip = flip_of(path);
+        // Read without `path_mut`, which expands a live shape: one that does not turn stays live.
+        let flip = flip_of(d.node(*id).and_then(Node::path_data).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?);
         if !flip.contains(&true) {
             continue;
         }

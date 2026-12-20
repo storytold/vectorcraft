@@ -180,6 +180,21 @@ fn reverse_path_direction_on_and_off_set_the_winding() {
     assert!(s.execute("path.reverse", &json!({})).is_err(), "nothing to reverse");
 }
 
+#[test]
+fn reverse_path_direction_leaves_a_live_shape_it_does_not_turn_live() {
+    let mut s = session();
+    let live = rect(&mut s, 10.0);
+    let ccw = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].signed_area() < 0.0;
+    let start = ccw(&s, live);
+    // A plain path running the other way, so that only it turns.
+    let d = if start { "M0 60 L40 60 L40 90 Z" } else { "M0 60 L40 90 L40 60 Z" };
+    let plain = NodeId(run(&mut s, "path.create", json!({"d": d}))["id"].as_u64().unwrap());
+    assert_ne!(ccw(&s, plain), start);
+    assert_eq!(run(&mut s, "path.reverse", json!({"ids": [live.0, plain.0], "reversed": start}))["changed"], 1);
+    assert_eq!(ccw(&s, plain), start, "the plain path turned");
+    assert!(s.doc().unwrap().doc.node(live).unwrap().live_shape().is_some(), "the rectangle, already running that way, stays a live rectangle");
+}
+
 /// Points of what is direct-selected on one path, rounded to whole points.
 #[derive(Debug, PartialEq)]
 struct Picked {
