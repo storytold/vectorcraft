@@ -704,7 +704,9 @@ impl How<'_> {
     /// their own colors before Separations Preview maps them to the visible plates; the renderer
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
+        darken_overprints(a, self.discard_white, &self.doc.images);
         // A transparent Bitmap's cutoff uses the source paint, before mapping it to visible plates.
+        // Keep the overprint blend that has just been prepared along with that paint.
         let bitmap_items: Vec<_> = if self.plates.is_some() {
             a.appearance
                 .items
@@ -716,7 +718,6 @@ impl How<'_> {
         } else {
             Vec::new()
         };
-        darken_overprints(a, self.discard_white, &self.doc.images);
         if self.white_characters(a)
             && let NodeKind::Text(t) = &mut Arc::make_mut(a).kind
         {
@@ -830,7 +831,9 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     // The resulting image is separated after the cutoff, just as Object › Rasterize is.
     if how.plates.is_some() && crate::fx::draws_transparent_bitmap(&n.appearance.effects) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
-        return Arc::new(Node::clone(n));
+        let mut source = Arc::new(Node::clone(n));
+        darken_overprints(&mut source, how.discard_white, &how.doc.images);
+        return source;
     }
     let members = n.children().map(|ch| {
         let (was, made) = earlier.and_then(|(w, m)| Some((w.children()?.as_slice(), m.children()?.as_slice()))).unwrap_or_default();
