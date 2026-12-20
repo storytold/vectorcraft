@@ -874,6 +874,18 @@ fn choose_collection_face(ui: &mut egui::Ui, pending: &mut PendingCollection, la
     .inner
 }
 
+fn apply_collection_action(app: &mut VectorcraftApp, ctx: &egui::Context, action: Option<bool>, open: bool) {
+    if let Some(import) = action {
+        if let Some(pending) = app.ui.font_import_collection.take()
+            && import
+            && open
+        {
+            app.ui.font_import_error = finish_collection_import(app, pending).err();
+        }
+        ctx.request_repaint();
+    }
+}
+
 fn finish_collection_import(app: &mut VectorcraftApp, pending: PendingCollection) -> Result<serde_json::Value, String> {
     if app.session.tool_editing() {
         return Err("Finish the current tool edit before working with the font.".into());
@@ -1982,15 +1994,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if let Some(ext) = action {
         s.perform_action(app, ext);
     }
-    if let Some(import) = collection_action {
-        if let Some(pending) = app.ui.font_import_collection.take()
-            && import
-            && open
-        {
-            app.ui.font_import_error = finish_collection_import(app, pending).err();
-        }
-        ctx.request_repaint();
-    }
+    apply_collection_action(app, &ctx, collection_action, open);
     if !open {
         app.ui.font_import_pick = None;
         app.ui.font_import_collection = None;
