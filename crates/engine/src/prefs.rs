@@ -32,8 +32,8 @@ fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
 }
 
-/// Only a saved boolean enables per-object export; malformed values leave other preferences intact.
-fn export_selection_per_object<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+/// An off-by-default option that only a saved `true` turns on; malformed values leave other preferences intact.
+fn saved_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
     let saved = <Value as serde::Deserialize>::deserialize(d)?;
     Ok(saved.as_bool().unwrap_or(false))
 }
@@ -424,7 +424,7 @@ pub struct Prefs {
     /// File Handling › Export Selection: one asset per object; an object inside another selected
     /// object is part of that object's asset. The default for `multiple` when File › Export
     /// Selection is invoked without that parameter. Off by default.
-    #[serde(deserialize_with = "export_selection_per_object")]
+    #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
@@ -557,6 +557,12 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Show App Icon Instead of Artwork in File Explorer (Windows desktop app, off
+    /// by default): File Explorer and the file dialogs show the app icon for native documents and
+    /// templates instead of a picture of the first artboard. The desktop app carries it to the
+    /// Explorer thumbnail handler (`apps/vectorcraft/src/windows_explorer_icons.rs`).
+    #[serde(deserialize_with = "saved_true")]
+    pub explorer_app_icon: bool,
     /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
     /// format when that format saves back; off, the document opens untitled and its first Save asks.
@@ -970,6 +976,7 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            explorer_app_icon: false,
             host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),
