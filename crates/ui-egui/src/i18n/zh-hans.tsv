@@ -11119,7 +11119,7 @@ file-filter	Applications	应用程序
 	Folder agents can open from	智能体可打开的文件夹
 	Folder agents can save to	智能体可保存到的文件夹
 	Folders	文件夹
-	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	当工作区跟随首选项时，“字符”控件中的字号和基线偏移使用此单位。除非针对派卡开启了“无单位数字为点”，否则直接输入的数字使用所显示的单位。
+	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	当工作区跟随首选项时，“字符”控件中的字号和基线偏移使用此单位。除非针对派卡开启了“无单位数字按点处理”，否则直接输入的数字使用所显示的单位。
 	Force Snap to Grid	强制对齐网格
 	German: Swiss	德语：瑞士
 	Getting the list of languages…	正在获取语言列表…
@@ -11153,7 +11153,7 @@ file-filter	Applications	应用程序
 	Language packs aren't available: there is no font store folder for this user.	语言包不可用：此用户没有字体存储文件夹。
 	Language packs can't be installed in the browser yet: only English is spell-checked here.	浏览器中尚无法安装语言包：此处仅提供英语拼写检查。
 	Language unavailable	语言不可用
-	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	“字符”控件中的行距使用此单位显示。除非针对派卡开启了“无单位数字为点”，否则直接输入的数字将使用此单位。
+	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	“字符”控件中的行距使用此单位显示。除非针对派卡开启了“无单位数字按点处理”，否则直接输入的数字将使用此单位。
 	Legacy Vector Clipboard	旧版矢量剪贴板
 	Legacy Vector Clipboard (No Transparency)	旧版矢量剪贴板 (无透明度)
 	Let AI agents use this window	允许 AI 智能体使用此窗口
@@ -11224,7 +11224,7 @@ file-filter	Applications	应用程序
 	Show a Center Handle on Radial Repeats	在径向重复上显示中心手柄
 	Show the Home Screen When No Documents Are Open	没有打开文档时显示主页
 	Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden.	在“路径精确工具”菜单中显示“中心线”；即使隐藏，自动化仍可使用此命令。
-	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	当径向重复是唯一选中的对象时，在它的中心显示一个控制柄；拖动它可以移动实例所在的圆。
+	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	当径向重复是唯一选中的对象时，在它的中心显示一个手柄；拖动它可以移动实例所在的圆。
 	Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.	以常规半粗界面字体显示文档标签名称，而不是较窄的压缩字体。“大标签页”不受影响。
 	Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.	在图稿与边缘或中心对齐的位置显示线条，并在图稿与网格线相交的位置显示虚线参考线。关闭此项后，“靠齐字符”不适用。
 	Shows the shadows around artboards in normal Preview.	在普通预览中显示画板周围的阴影。

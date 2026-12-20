@@ -10867,7 +10867,7 @@ file-filter	Applications	應用程式
 
 # Preferences dialog: labels, choices, descriptions, and the Language Packs and AI Integrations pages.
 	0 picks a free port; AI apps find it by themselves	填 0 會選擇可用連接埠；AI 應用程式會自行找到它
-	A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.	當按一下沒有填充的閉合形狀內部且該處沒有其他物件時，會選取該形狀；如果開啟了「僅按路徑選取物件」或檢視為外框，則不會這樣。關閉此項後，按一下未命中其他物件的位置會開始框選。
+	A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.	當按一下沒有填充的閉合形狀內部且該處沒有其他物件時，會選取該形狀；如果開啟了「僅依路徑選取物件」或檢視為外框，則不會這樣。關閉此項後，按一下未命中其他物件的位置會開始框選。
 	AI Integrations	AI 整合
 	AI apps such as Claude can open, edit and save documents in this window while ArtCraft Launcher › Settings › AI agents › Let AI agents use Craft apps is on. Only programs on this computer can connect.	開啟 ArtCraft Launcher › 設定 › AI 代理 › 允許 AI 代理使用 Craft 應用程式後，Claude 等 AI 應用程式可以在此視窗中開啟、編輯和儲存文件。只有本機上的程式才能連線。
 	Agents can connect on 127.0.0.1:{port}.	代理可透過 127.0.0.1:{port} 連線。
@@ -10912,8 +10912,8 @@ file-filter	Applications	應用程式
 	Croatian	克羅埃西亞文
 	Ctrl-Click to Select Objects Behind	按住 Ctrl 按一下選取後方物件
 	Current	目前
-	Czech	捷克語
-	Danish	丹麥語
+	Czech	捷克文
+	Danish	丹麥文
 	Display Bitmaps as Anti-Aliased Images	將點陣圖顯示為消除鋸齒的影像
 	Display Bitmaps as Anti-Aliased Images in Pixel Preview	在像素預視中將點陣圖顯示為消除鋸齒的影像
 	Document Tabs	文件分頁
@@ -10930,14 +10930,14 @@ file-filter	Applications	應用程式
 	Escape Deselects	Esc 取消選取
 	Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it.	沒有工具、拖曳、模式、旋轉檢視或全螢幕模式正在使用 Esc 時，無修飾鍵的 Esc 會取消選取所有內容。
 	Exceptions	例外
-	Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.	「匯出為螢幕所用格式」還會在格式行中顯示帶「儲存」和「刪除」按鈕的匯出預設、「資料夾」而非「建立子資料夾」、「插入」檔名標記、「起始於」、範例檔名和預設清單；關閉後，僅顯示標準控制項。
-	Export for Screens: Show Extended Options	匯出為螢幕所用格式：顯示擴充選項
+	Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.	「匯出為螢幕適用」還會在格式行中顯示帶「儲存」和「刪除」按鈕的匯出預設、「資料夾」而非「建立子資料夾」、「插入」檔名標記、「起始於」、範例檔名和預設清單；關閉後，僅顯示標準控制項。
+	Export for Screens: Show Extended Options	匯出為螢幕適用：顯示擴充選項
 	Eyedropper Options…	滴管選項…
-	Finnish	芬蘭語
+	Finnish	芬蘭文
 	Folder agents can open from	代理可開啟的資料夾
 	Folder agents can save to	代理可儲存到的資料夾
 	Folders	資料夾
-	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	當工作區跟隨偏好設定時，「字元」控制項中的字體大小和基線位移使用此單位。除非針對派卡開啟了「無單位數字為點」，否則直接輸入的數字使用所顯示的單位。
+	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	當工作區跟隨偏好設定時，「字元」控制項中的字體大小和基線位移使用此單位。除非針對派卡開啟了「無單位的數字視為 pt」，否則直接輸入的數字使用所顯示的單位。
 	Force Snap to Grid	強制對齊格點
 	German: Swiss	德文：瑞士
 	Getting the list of languages…	正在取得語言清單…
@@ -10971,7 +10971,7 @@ file-filter	Applications	應用程式
 	Language packs aren't available: there is no font store folder for this user.	語言套件無法使用：此使用者沒有字型存放區資料夾。
 	Language packs can't be installed in the browser yet: only English is spell-checked here.	瀏覽器中尚無法安裝語言套件：此處僅提供英文拼字檢查。
 	Language unavailable	語言無法使用
-	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	「字元」控制項中的行距使用此單位顯示。除非針對派卡開啟了「無單位數字為點」，否則直接輸入的數字將使用此單位。
+	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	「字元」控制項中的行距使用此單位顯示。除非針對派卡開啟了「無單位的數字視為 pt」，否則直接輸入的數字將使用此單位。
 	Legacy Vector Clipboard	舊版向量剪貼簿
 	Legacy Vector Clipboard (No Transparency)	舊版向量剪貼簿 (無透明度)
 	Let AI agents use this window	允許 AI 代理使用此視窗
@@ -10982,7 +10982,7 @@ file-filter	Applications	應用程式
 	No Language packs are installed.	未安裝任何語言套件。
 	No matching settings	沒有符合的設定
 	No results found for "{text}"	找不到「{text}」的結果
-	Norwegian	挪威語
+	Norwegian	挪威文
 	Object Identification	物件識別
 	Objects and Transform	物件與變形
 	Off: turn on AI agents in ArtCraft Launcher › Settings › AI agents.	已關閉：請在 ArtCraft Launcher › 設定 › AI 代理中開啟 AI 代理。
@@ -10998,7 +10998,7 @@ file-filter	Applications	應用程式
 	Pan Without Clicking While Holding Space	按住空白鍵時無需按一下即可平移
 	Panels and Tools	面板和工具
 	Perspective Grid Options…	透視格點選項…
-	Polish	波蘭語
+	Polish	波蘭文
 	Preferences File	偏好設定檔案
 	Prev	上一個
 	Preview Warichu Settings as Values Change	數值變更時預覽割注設定
@@ -11015,7 +11015,7 @@ file-filter	Applications	應用程式
 	Reset…	重設…
 	Run Startup Scripts	執行啟動指令碼
 	Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.	在 VectorCraft 啟動時以及執行「檔案 › 指令碼」中的每個指令碼之前，執行「啟動指令碼」資料夾中的指令碼；安全模式下不執行。
-	Russian	俄語
+	Russian	俄文
 	Save Every	儲存間隔
 	Save Files Opened by the Host Page Back Under Their Name	將託管頁面開啟的檔案依原檔名存回
 	Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.	「儲存」會將宿主頁面開啟的文件以原檔名和原格式傳送回該頁面；無法儲存回去的檔案仍會詢問。關閉後，首次「儲存」會詢問名稱和格式。
@@ -11042,7 +11042,7 @@ file-filter	Applications	應用程式
 	Show a Center Handle on Radial Repeats	在放射狀重複上顯示中心控制把手
 	Show the Home Screen When No Documents Are Open	沒有開啟文件時顯示首頁
 	Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden.	在「路徑精確工具」選單中顯示「中心線」；即使隱藏，自動化仍可使用此指令。
-	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	當放射狀重複對象是唯一選取的對象時，在其中心顯示一個控制把手；拖動該把手可移動實例所在的圓形。
+	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	當放射狀重複物件是唯一選取的物件時，在其中心顯示一個控制把手；拖曳該把手可移動實例所在的圓形。
 	Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.	以一般半粗體介面字型顯示文件分頁名稱，而不是較窄的壓縮字型。「大型頁籤」不受影響。
 	Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.	在圖稿與邊緣或中心對齊的位置顯示線條，並在圖稿與格線相交的位置顯示虛線參考線。關閉此項後，「靠齊字符」不適用。
 	Shows the shadows around artboards in normal Preview.	在正常預視中顯示工作區域周圍的陰影。
@@ -11053,7 +11053,7 @@ file-filter	Applications	應用程式
 	Snap to Glyph Options…	靠齊字符選項…
 	Spelling and hyphenation	拼字與連字號
 	Suggested settings	建議的設定
-	Swedish	瑞典語
+	Swedish	瑞典文
 	Switch Selection Tools Keeps the Drawing Tool During a Cmd/Ctrl Hold	按住 Cmd/Ctrl 時切換選取工具保留繪圖工具
 	Switch Selection Tools Keeps the Drawing Tool During a Command Hold	按住 Command 時切換選取工具保留繪圖工具
 	Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold	按住 Ctrl 時切換選取工具保留繪圖工具
@@ -11087,11 +11087,11 @@ file-filter	Applications	應用程式
 	Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls.	為介面文字、鍵盤焦點指示符和所選控制項的輪廓使用更高對比度。
 	Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.	「割注設定」開啟時會開啟「預覽」，以便在變更時顯示文字效果。關閉對話方塊時，其「預覽」核取方塊會儲存到此設定。
 	When Pasting Text	貼上文字時
-	When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen.	開啟「對齊格點」時，一律使用最近的格線。關閉此項後，僅在螢幕上兩個像素範圍內吸附。
+	When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen.	開啟「靠齊格點」時，一律使用最近的格線。關閉此項後，僅在螢幕上兩個像素範圍內吸附。
 	When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.	拖曳曲線段時，其兩個控制把手都保持方向不變，只變更長度；將控制把手推過錨點會使該錨點變為尖角。按住 Shift 拖曳會覆寫此行為，並沿垂直於弦線的方向彎曲，這可能會變更兩個控制把手的方向。
 	When {app} is closed	當 {app} 關閉時
 	Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.	當筆畫寬度超過曲線的緊繃程度時，筆畫內側會在曲線的中心處停止；此行為適用於畫布、「外框筆畫」以及 PDF、EPS 和 SVG 匯出。
-	Which way the interface is laid out: Language follows the interface language, right to left for Arabic, Hebrew and Persian; Left to Right and Right to Left keep one direction for every language.	介面的排版方向：「跟隨語言」會隨介面語言調整，阿拉伯語、希伯來語和波斯語從右到左排列；「從左到右」和「從右到左」會為所有語言固定一種方向。
+	Which way the interface is laid out: Language follows the interface language, right to left for Arabic, Hebrew and Persian; Left to Right and Right to Left keep one direction for every language.	介面的排版方向：「跟隨語言」會隨介面語言調整，阿拉伯語、希伯來語和波斯語由右至左排列；「由左至右」和「由右至左」會為所有語言固定一種方向。
 	While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft.	開啟「允許 AI 代理使用此視窗」和「允許代理控制」後，此電腦上的 AI 應用程式可以透過 vectorcraft-cli mcp 使用此視窗。代理只能在其代理資料夾中開啟和儲存檔案，預設位置為 Documents/ArtCraft/Agents/VectorCraft。
 	While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.	在圓或橢圓上拖曳文字括號時，會在其周圍每隔 5 度顯示一個刻度，並將括號吸附到附近的刻度。
 	While you hold Cmd/Ctrl with a drawing tool, Switch Selection Tools changes the temporary selection tool. Release Cmd/Ctrl to reset the choice.	使用繪圖工具時按住 Cmd/Ctrl，「切換選取工具」會變更暫時選取工具。釋放 Cmd/Ctrl 即可重設該選取。
