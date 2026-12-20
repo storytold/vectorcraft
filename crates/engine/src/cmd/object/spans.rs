@@ -108,13 +108,15 @@ impl Spans {
 
     /// The scales along x and y that give the visual box the size `size` with a scale about `c`,
     /// or come as near to it as the margins that stay allow ([`Self::solve`]), and the point that
-    /// goes to the reference point's place: point `refi` of the visual box they give. Returns
+    /// goes to the reference point's place: point `refi` of the visual box they give. A negative
+    /// size gives a negative scale for its magnitude. Returns
     /// `None`, which keeps `closed` (the scales and the point of [`set_bounds`]'s closed form), when
     /// the scales of `closed` put point `refi` at the point of `closed` and either give the size
     /// `size` or are the scales [`Self::solve`] finds, to within rounding (1e-12 of the largest
     /// value compared, or of 1).
     pub(super) fn refit(&self, c: Point, refi: usize, size: [f64; 2], closed: (f64, f64, Point)) -> Option<(f64, f64, Point)> {
-        let ([w, h], (sx, sy, at)) = (size, closed);
+        let ([w, h], (sx, sy, at)) = (size.map(f64::abs), closed);
+        let [turn_x, turn_y] = size.map(|s| if s < 0.0 { -1.0 } else { 1.0 });
         let b = self.visual(c, sx, sy)?;
         let p = craft_geom::reference_point(b, refi);
         let tolerance = 1e-12 * [b.x0, b.y0, b.x1, b.y1, w, h, at.x, at.y].iter().fold(1.0, |m: f64, v| m.max(v.abs()));
@@ -123,7 +125,9 @@ impl Spans {
         if placed && near(b.width(), w) && near(b.height(), h) {
             return None;
         }
+        // Turned over, the parts reach as far across as they do the same way round.
         let (tx, ty) = self.solve(w, h);
+        let (tx, ty) = (turn_x * tx, turn_y * ty);
         let same = |a: f64, b: f64| (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(1.0);
         if placed && same(tx, sx) && same(ty, sy) {
             return None;

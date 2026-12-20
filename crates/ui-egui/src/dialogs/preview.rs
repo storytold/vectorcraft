@@ -203,8 +203,8 @@ mod tests {
 
     use super::*;
 
-    /// An app with Real-time Drawing off and " world" typed after "Hello", not yet applied → the
-    /// type's id.
+    /// An app with Real-time Drawing off and " world" typed after "Hello", the typing in progress →
+    /// the type's id.
     fn typing(app: &mut crate::VectorcraftApp) -> u64 {
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
@@ -359,7 +359,6 @@ mod tests {
         let fill = json!({"color": "#00a000"});
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
         let id = typing(&mut app);
-        assert_eq!(plain(&app, id), "Hello", "the typing waits");
         let steps = app.session.active().unwrap().history.undo.len();
         let answer = LivePreview::default().run(&mut app, true, "Fill Color", "paint.setFill", &fill);
         assert!(matches!(answer, Some(Ok(_))), "{answer:?}");
@@ -368,7 +367,7 @@ mod tests {
         assert_eq!(st.history.undo.len(), steps + 1, "the typing is a step of its own");
         assert_eq!(st.interaction.as_ref().map(|it| it.label.as_str()), Some("Fill Color"));
 
-        // The typing's deferred preview warns that type is skipped (as Bloat does with type selected).
+        // A preview not in the document yet warns that type is skipped (as Bloat does with type selected).
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         let rect = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 200, "height": 200})).unwrap();
@@ -790,8 +789,8 @@ mod tests {
     }
 
     /// Typing begun while a dialog previews, with Real-time Drawing off, does not join the dialog's interaction: it
-    /// starts from the document without the preview, the dialog waits while it goes on, keeping it applies the typed
-    /// text as its own step, and the dialog then previews again.
+    /// starts from the document without the preview, the dialog waits while it goes on, keeping it makes the typed
+    /// text its own step, and the dialog then previews again.
     #[test]
     fn typing_begun_during_a_preview_is_its_own_edit() {
         let green = json!({"color": "#00a000"});
@@ -799,7 +798,7 @@ mod tests {
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
         let id = app.run("text.create", json!({"x": 100, "y": 100, "text": "Hello", "size": 20})).unwrap()["id"].as_u64().unwrap();
-        app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 100, "height": 100})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 100, "y": 200, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
         let original = app.session.doc().unwrap().doc.clone();
         let steps = app.session.doc().unwrap().history.undo.len();
         let mut preview = LivePreview::default();
@@ -814,14 +813,17 @@ mod tests {
         app.session.tool_text(" world", v).unwrap();
         let label = app.session.active().and_then(|st| st.interaction.as_ref()).map(|it| it.label.clone());
         assert_eq!(label.as_deref(), Some("Typing"), "the typing has its own interaction");
-        assert_eq!(app.session.doc().unwrap().doc, original, "the dialog's preview is off the document");
+        assert_eq!(plain(&app, id), "Hello world", "the text changes as it is typed");
+        let st = app.session.doc().unwrap();
+        let node = |doc: &vectorcraft_doc::Document| doc.node(vectorcraft_doc::NodeId(rect)).cloned();
+        assert_eq!(node(&st.doc), node(&original), "the dialog's preview is off the document");
         assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &green).is_none(), "the dialog waits for the typing");
         let mut reset = LivePreview::default();
         assert!(reset.run(&mut app, true, "Fill Color", "paint.setFill", &green).is_none(), "a dialog that reset its preview waits too");
         assert_eq!(app.session.active().and_then(|st| st.interaction.as_ref()).map(|it| it.label.as_str()), Some("Typing"));
 
         app.keep_typing().unwrap();
-        assert_eq!(plain(&app, id), "Hello world", "the queued text is applied");
+        assert_eq!(plain(&app, id), "Hello world", "the typed text is kept");
         let st = app.session.doc().unwrap();
         assert_eq!(st.history.undo.len(), steps + 1, "the typing is one step");
         assert_ne!(st.history.undo.last().map(|h| h.label.as_str()), Some("Fill Color"));
@@ -848,7 +850,7 @@ mod tests {
         app.session.pointer(&PointerEvent::new(PointerKind::Up, b.x1 - 1.0, b.center().y), v).unwrap();
         app.session.tool_text(" world", v).unwrap();
         assert!(preview.run(&mut app, true, "Fill Color", "paint.setFill", &fill).is_none(), "the dialog waits for typing");
-        assert_eq!(plain(&app, id), "Hello", "the text is still deferred");
+        assert_eq!(plain(&app, id), "Hello world", "the typing is still in the document");
         app.session.tool_text("!", v).unwrap();
 
         app.keep_typing().unwrap();
@@ -859,8 +861,109 @@ mod tests {
         assert_eq!(plain(&app, id), "Hello");
     }
 
-    /// The font menus end the typing session before their preview: the typing Real-time Drawing
-    /// off left unapplied is kept as a step of its own.
+    /// Opens the dialog `command` on type being edited, sets `fields` so that its preview shows, and types with no press
+    /// before it: first the selected character again, which leaves the preview on show, and then text at the caret. The
+    /// typed text takes none of the previewed formatting and is one undo step, which Cancel keeps. OK keeps the typing as
+    /// well: it then applies the dialog's values as a step of their own, or is refused (`ok_refused`) when the dialog's
+    /// range no longer holds the text it opened on.
+    fn typing_takes_no_previewed_formatting(command: &str, params: Value, fields: &[(&str, Value)], ok_refused: bool) {
+        let open = |app: &crate::VectorcraftApp| app.dialogs().expect("a window").with(|h| h.open_dialogs().last().map(|d| d.id));
+        let text = |app: &crate::VectorcraftApp, id: u64| app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        let editing = || {
+            let mut app = crate::testing::windowed(crate::VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            let area = json!({"x": 10, "y": 10, "text": "One\nTwo", "size": 20, "area": {"width": 200, "height": 100}});
+            let id = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+            app.run("charStyle.new", json!({"name": "Body", "attrs": {"size": 20}})).unwrap();
+            app.run("charStyle.apply", json!({"name": "Body", "id": id})).unwrap();
+            app.session.select_tool("type", ViewInfo::default()).unwrap();
+            app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+            (app, id)
+        };
+        let type_at_caret = |app: &mut crate::VectorcraftApp, text: &str| drop(app.session.tool_text(text, ViewInfo::default()).unwrap());
+        let (mut plain_app, plain_id) = editing();
+        plain_app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+        type_at_caret(&mut plain_app, "ab");
+        let typed = text(&plain_app, plain_id);
+
+        for ok in [false, true] {
+            let case = format!("{command}, {}", if ok { "OK" } else { "Cancel" });
+            let (mut app, id) = editing();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let (before, steps) = (text(&app, id), app.session.doc().unwrap().history.undo.len());
+            app.run(command, params.clone()).unwrap();
+            let dialog = open(&app).expect("the dialog is open");
+            for (field, value) in fields {
+                app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, field, value.clone())).unwrap();
+            }
+            crate::dialogs::host::pump(&mut app, &ctx);
+            let shown = text(&app, id);
+            assert_ne!(shown, before, "{case}: the preview shows");
+
+            // Retyping the selected character edits nothing and leaves the caret after it.
+            app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
+            type_at_caret(&mut app, "O");
+            assert!(!app.session.dialog_preview_suspended(), "{case}: the same character leaves the preview on show");
+            assert_eq!(text(&app, id), shown, "{case}: the same character leaves the preview on show");
+            crate::dialogs::host::pump(&mut app, &ctx);
+            for input in ["a", "b"] {
+                type_at_caret(&mut app, input);
+                crate::dialogs::host::pump(&mut app, &ctx);
+            }
+            assert_eq!(text(&app, id), typed, "{case}: the typing takes none of the preview");
+            if ok {
+                app.keep_typing().unwrap();
+                crate::dialogs::host::pump(&mut app, &ctx);
+                let confirmed = app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+                if !confirmed {
+                    crate::dialogs::host::pump(&mut app, &ctx);
+                    app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog));
+                }
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert_eq!(open(&app).is_some(), ok_refused, "{case}");
+                if !ok_refused {
+                    assert_ne!(text(&app, id), typed, "{case}: the dialog's values are applied");
+                    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 2, "{case}");
+                    app.run("edit.undo", json!({})).unwrap();
+                }
+            } else {
+                app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, dialog));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert!(open(&app).is_none(), "{case}");
+                app.keep_typing().unwrap();
+            }
+            assert!(!app.session.in_interaction(), "{case}");
+            assert_eq!(text(&app, id), typed, "{case}: the typing is kept");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "{case}: the typing is one step");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(text(&app, id), before, "{case}: Undo takes back the typing alone");
+        }
+    }
+
+    #[test]
+    fn typing_during_a_justification_preview_takes_none_of_it() {
+        typing_takes_no_previewed_formatting("ui.justification", json!({}), &[("preview", json!(true)), ("wordMax", json!(150))], false);
+    }
+
+    #[test]
+    fn typing_during_a_bullets_and_numbering_preview_takes_none_of_it() {
+        let fields = [("list", json!("bullet")), ("bullet", json!("square")), ("leftIndent", json!(20))];
+        typing_takes_no_previewed_formatting("ui.bulletsAndNumbering", json!({}), &fields, false);
+    }
+
+    #[test]
+    fn typing_during_a_character_style_preview_takes_none_of_it() {
+        typing_takes_no_previewed_formatting("ui.charStyleOptions", json!({"name": "Body"}), &[("size", json!(31))], false);
+    }
+
+    /// The typing is inside the characters the dialog opened on, so OK is refused.
+    #[test]
+    fn typing_during_a_warichu_preview_takes_none_of_it() {
+        typing_takes_no_previewed_formatting("ui.warichuSettings", json!({}), &[("preview", json!(true)), ("warichuLines", json!(4))], true);
+    }
+
+    /// The font menus end the typing session before their preview: the typing is kept as a step of
+    /// its own.
     #[test]
     fn ending_typing_for_the_font_menus_keeps_the_typing() {
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
@@ -875,7 +978,7 @@ mod tests {
     }
 
     /// A Character panel change keeps the typing first and acts on the characters the Type tool
-    /// selected in the typed text, not on a selection cut short to the text before the typing.
+    /// selected in the typed text.
     #[test]
     fn a_character_change_acts_on_characters_selected_in_the_typing() {
         let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());

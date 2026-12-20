@@ -619,6 +619,62 @@ fn band_fallback_on_the_second_artboard() -> Session {
 
 const BAND_FALLBACK: &str = "made at the resolution of the drawing around it";
 
+/// A hidden object's resource is omitted by ordinary exports. The same pattern is still written
+/// when SVG explicitly keeps hidden objects, or when PDF writes a hidden layer as an optional layer.
+#[test]
+fn hidden_pattern_rasterize_band_warnings_follow_written_art() {
+    let mut s = session(1100.0, 80.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let tile = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    s.execute("object.pattern.make", &json!({"name": "Wide", "width": 1000, "height": 10, "edit": false})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [tile]})).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let patterned = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [patterned], "swatch": "Wide"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#108000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 20, "width": 20, "height": 20})).unwrap();
+
+    let exports = [
+        ("svg", "document.export", json!({"format": "svg"})),
+        ("svg hidden", "document.export", json!({"format": "svg", "hiddenLayers": true})),
+        ("pdf", "document.exportPdf", json!({"preserveEditing": false, "thumbnails": false})),
+        ("pdf layers", "document.exportPdf", json!({"preserveEditing": false, "thumbnails": false, "createLayers": true})),
+        ("emf", "document.export", json!({"format": "emf"})),
+        ("wmf", "document.export", json!({"format": "wmf"})),
+        ("pict", "document.export", json!({"format": "pict"})),
+        ("eps", "document.export", json!({"format": "eps", "previewFormat": "none", "thumbnails": false})),
+        ("print pdf", "file.print", json!({"format": "pdf", "settings": {"scaling": "fit"}})),
+        ("print postscript", "file.print", json!({"format": "postscript", "settings": {"scaling": "fit"}})),
+        ("print all layers", "file.print", json!({"format": "pdf", "settings": {"scaling": "fit", "printLayers": "all"}})),
+    ];
+    let mut found = vec![];
+    let mut expected = vec![];
+    for state in ["visible", "hidden object", "hidden layer"] {
+        match state {
+            "hidden object" => {
+                s.execute("object.hide", &json!({"ids": [patterned]})).unwrap();
+            }
+            "hidden layer" => {
+                s.execute("object.showAll", &json!({})).unwrap();
+                s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+            }
+            _ => {}
+        }
+        for (name, command, options) in &exports {
+            let out = s.execute(command, options).unwrap();
+            found.push((state, *name, warnings_with(&out, BAND_FALLBACK)));
+            let kept = state == "visible" || *name == "svg hidden" || state == "hidden layer" && matches!(*name, "pdf layers" | "print all layers");
+            expected.push((state, *name, usize::from(kept)));
+        }
+    }
+    assert_eq!(found, expected, "(visibility, export, band warnings)");
+}
+
 /// EMF, WMF, PICT, EPS and version 7 `.ai` files of one artboard report a Rasterize band fallback
 /// only when that artboard shows the image.
 #[test]
@@ -780,7 +836,14 @@ fn svg_export_reports_no_rasterize_band_fallback_in_an_unused_symbol() {
     // Type on the artboard that shows the symbol as an inline graphic draws it.
     let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "x", "size": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("text.insertInline", &json!({"id": text, "at": 0, "symbol": "Wide"})).unwrap();
-    assert_eq!(fallbacks(&mut s, board), 1, "the symbol shown inline");
+    assert_eq!(fallbacks(&mut s, board.clone()), 1, "the symbol shown inline");
+    s.execute("object.hide", &json!({"ids": [text]})).unwrap();
+    assert_eq!(fallbacks(&mut s, board), 0, "the hidden inline symbol is omitted");
+    assert_eq!(
+        fallbacks(&mut s, json!({"format": "svg", "artboard": 0, "hiddenLayers": true})),
+        1,
+        "SVG that explicitly keeps the hidden inline symbol reports its fallback"
+    );
 }
 
 /// SVG export reports a Rasterize band fallback when the image's raster-effects padding reaches

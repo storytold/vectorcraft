@@ -201,6 +201,8 @@ impl VectorcraftApp {
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
+                value_edits: vec![],
+                value_copied: None,
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
@@ -553,6 +555,7 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        self.check_text_pastes(ctx, raw);
     }
 
     /// Saves the input that reached the Windows router's output, before the runtime filters it.
