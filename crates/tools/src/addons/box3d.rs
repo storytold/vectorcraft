@@ -6,7 +6,7 @@
 //! polygons, stars, spirals and 3D boxes are stored in the object's `vc-shape-tools` attribute
 //! entry (left out of SVG export) while keeping standard `LiveShape` variants synced.
 
-use craft_geom::corners::cut_corners;
+use craft_geom::corners::{cut_corners, path_corners};
 use craft_geom::shapes::{self, CornerKind, EllipseMode};
 use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,60 @@ impl CustomShape {
             }
             CustomShape::Box3d { w, h, angle_x, angle_y, angle_z, parallel_x, parallel_y, parallel_z, xf } => {
                 shapes::box3d(Rect::new(0.0, 0.0, *w, *h), *angle_x, *angle_y, *angle_z, *parallel_x, *parallel_y, *parallel_z).transformed(*xf)
+            }
+        }
+    }
+
+    /// The largest radius each corner of a rectangle takes, in the document, and the document
+    /// length of a stored absolute radius of 1 (a sheared rectangle's mean scale).
+    fn corner_room(&self) -> Option<([f64; 4], f64)> {
+        let CustomShape::Rectangle { w, h, xf, .. } = self else { return None };
+        // A unit radius folds to the scale that moves into the size.
+        let live = LiveShape::Rectangle { w: *w, h: *h, radii: [1.0; 4], kinds: Default::default(), radii_relative: false, xf: *xf }.folded();
+        let LiveShape::Rectangle { w, h, radii: [folded, ..], .. } = live else { return None };
+        let (outline, scale) = live.sheared_rectangle_outline().unwrap_or_else(|| (shapes::rectangle(Rect::new(0.0, 0.0, w, h)), folded));
+        let mut room = [0.0; 4];
+        for c in path_corners(&outline) {
+            if let Some(slot) = room.get_mut(c.index) {
+                *slot = c.max_radius();
+            }
+        }
+        Some((room, scale))
+    }
+
+    /// A rectangle's corner radii ([tl, tr, br, bl]) as document lengths, also where they are stored
+    /// as fractions or the rectangle is sheared. `None` for other shapes.
+    pub fn corner_lengths(&self) -> Option<[f64; 4]> {
+        let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return None };
+        let (room, scale) = self.corner_room()?;
+        Some(std::array::from_fn(|i| if *radii_relative { radii[i].clamp(0.0, 1.0) * room[i] } else { radii[i] * scale }))
+    }
+
+    /// Set a rectangle's corner radii ([tl, tr, br, bl]) from document lengths, each brought
+    /// between 0 and the largest its corner takes: half the shorter side at a right angle. They
+    /// stay fractions of that largest radius where the rectangle stores them so. A radius that
+    /// differs from the stored one by rounding alone keeps it. An uneven scale in the transform
+    /// moves into the size, so the corners are circular. Other shapes stay as they are.
+    pub fn set_corner_lengths(&mut self, lengths: [f64; 4]) {
+        if let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, .. } = self {
+            let mut live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+            if live.fold_scale()
+                && let LiveShape::Rectangle { w: w2, h: h2, radii: radii2, xf: xf2, .. } = live
+            {
+                (*w, *h, *radii, *xf) = (w2, h2, radii2, xf2);
+            }
+        }
+        let Some((room, scale)) = self.corner_room() else { return };
+        let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return };
+        for ((slot, length), room) in radii.iter_mut().zip(lengths).zip(room) {
+            let length = length.max(0.0).min(room);
+            let stored = match *radii_relative {
+                true if room > 1e-12 => length / room,
+                true => 0.0,
+                false => length / scale,
+            };
+            if (stored - *slot).abs() > 1e-12 * stored.abs() {
+                *slot = stored;
             }
         }
     }
@@ -879,6 +933,32 @@ mod tests {
             }
         }
         assert!(arcs > 0, "the slice retains rounded corners");
+    }
+
+    /// A sliced rectangle from a file can keep an uneven scale in its transform: its corners read
+    /// as document lengths, and setting them draws what the rectangle without that scale draws.
+    #[test]
+    fn setting_corner_lengths_on_an_unevenly_scaled_rectangle_rounds_circular_corners() {
+        let rectangle = |w: f64, xf: Affine, relative: bool, r: f64| CustomShape::Rectangle {
+            w,
+            h: 60.0,
+            radii: [r; 4],
+            kinds: Default::default(),
+            radii_relative: relative,
+            xf,
+            pie: (0.0, 270.0),
+            arc_mode: EllipseMode::Slice,
+        };
+        for relative in [false, true] {
+            let mut scaled = rectangle(50.0, Affine::new([4.0, 0.0, 0.0, 1.0, 5.0, 6.0]), relative, 0.5);
+            // Half the 60 pt side, or 0.5 times the mean scale.
+            let asked = if relative { 15.0 } else { 1.0 };
+            assert_eq!(scaled.corner_lengths(), Some([asked; 4]), "relative {relative}");
+            scaled.set_corner_lengths([12.0; 4]);
+            let even = rectangle(200.0, Affine::translate((5.0, 6.0)), false, 12.0);
+            assert_eq!(scaled.corner_lengths(), Some([12.0; 4]), "relative {relative}");
+            assert_eq!(scaled.to_path(), even.to_path(), "relative {relative}");
+        }
     }
 
     fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {

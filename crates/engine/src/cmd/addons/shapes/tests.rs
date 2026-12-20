@@ -459,6 +459,94 @@ fn configure_refuses_values_outside_their_ranges_before_changing_any_shape() {
     assert!(matches!(shape_of(&s, rect), CustomShape::Rectangle { radii, .. } if radii == [40.0; 4]));
 }
 
+/// A 100 by 60 rectangle with square corners, the transform `xf` and, where `relative`, radii kept
+/// as fractions.
+fn rect_with(s: &mut Session, xf: Affine, relative: bool) -> NodeId {
+    rect_storing(s, xf, [0.0; 4], relative)
+}
+
+/// [`rect_with`] with `radii` as the stored radii.
+fn rect_storing(s: &mut Session, xf: Affine, radii: [f64; 4], relative: bool) -> NodeId {
+    let id = id_of(s, "addon.shapes.rectangle", json!({"x": 0.0, "y": 0.0, "width": 100.0, "height": 60.0}));
+    let shape = LiveShape::Rectangle { w: 100.0, h: 60.0, radii, kinds: Default::default(), radii_relative: relative, xf };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path, live, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+    *path = shape.to_path();
+    *live = Some(Box::new(shape));
+    id
+}
+
+fn assert_same_path(a: &PathData, b: &PathData, what: &str) {
+    assert_eq!(a.anchor_count(), b.anchor_count(), "{what}");
+    for ((_, _, a), (_, _, b)) in a.anchors().zip(b.anchors()) {
+        let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(a, b)| a.distance(b));
+        assert!(off.iter().all(|d| *d < 1e-6), "{what}: {a:?} vs {b:?}");
+    }
+}
+
+const SHEARED: Affine = Affine::new([2.0, 0.0, 1.0, 1.0, 10.0, 20.0]);
+
+/// `configure` takes document lengths however a rectangle stores its radii: relative, sheared or
+/// both, it draws the corners `object.setLiveShape` draws for the same radius, and a repeated call
+/// changes nothing.
+#[test]
+fn configure_takes_document_radii_on_relative_and_sheared_rectangles() {
+    let c = "addon.shapes.configure";
+    for (xf, relative) in [(Affine::translate((10.0, 20.0)), true), (SHEARED, false), (SHEARED, true)] {
+        // The second radius is larger than any corner takes.
+        for radius in [7.0, 1000.0] {
+            let what = format!("{xf:?} relative {relative} radius {radius}");
+            let mut s = new_session();
+            let (a, b) = (rect_with(&mut s, xf, relative), rect_with(&mut s, xf, relative));
+            s.execute(c, &json!({"ids": [a.0], "radius": radius})).unwrap();
+            s.execute("object.setLiveShape", &json!({"ids": [b.0], "radius": radius})).unwrap();
+            assert_same_path(&path_of(&s, a), &path_of(&s, b), &what);
+            assert!(matches!(shape_of(&s, a), CustomShape::Rectangle { radii_relative, .. } if radii_relative == relative), "{what}");
+
+            let undo = s.doc().unwrap().history.undo.len();
+            let lengths = shape_of(&s, a).corner_lengths().unwrap();
+            for same in [json!({"ids": [a.0], "radius": radius}), json!({"ids": [a.0], "radii": lengths})] {
+                assert_eq!(s.execute(c, &same).unwrap()["updated"], 0, "{what}: {same}");
+            }
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}");
+        }
+    }
+}
+
+/// Giving a rectangle the lengths it already has records no undo step, also where the stored radii
+/// come back from a length with a rounding difference.
+#[test]
+fn configuring_the_lengths_a_rectangle_has_changes_nothing() {
+    for (xf, radii, relative) in [(Affine::IDENTITY, [0.03, 0.06, 0.12, 0.24], true), (SHEARED, [3.3, 3.5, 3.9, 5.7], false)] {
+        let mut s = new_session();
+        let id = rect_storing(&mut s, xf, radii, relative);
+        let lengths = shape_of(&s, id).corner_lengths().unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        assert_eq!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "radii": lengths})).unwrap()["updated"], 0, "{radii:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{radii:?}");
+        assert!(matches!(shape_of(&s, id), CustomShape::Rectangle { radii: kept, .. } if kept == radii), "{radii:?}");
+    }
+}
+
+/// Each of `radii` goes to its own corner, and an arc cut keeps the document lengths.
+#[test]
+fn configure_sets_each_relative_corner_to_its_own_length() {
+    let c = "addon.shapes.configure";
+    let radii = json!([3.0, 6.0, 12.0, 24.0]);
+    for arc in [json!({}), json!({"arcMode": "pie", "startAngle": 0.0, "endAngle": 270.0})] {
+        let mut s = new_session();
+        let plain = rect_with(&mut s, Affine::IDENTITY, false);
+        let relative = rect_with(&mut s, Affine::IDENTITY, true);
+        for id in [plain, relative] {
+            let mut p = arc.clone();
+            p["ids"] = json!([id.0]);
+            p["radii"] = radii.clone();
+            s.execute(c, &p).unwrap();
+        }
+        assert_same_path(&path_of(&s, relative), &path_of(&s, plain), &arc.to_string());
+    }
+}
+
 #[test]
 fn configure_records_no_undo_step_when_nothing_changes() {
     let mut s = new_session();

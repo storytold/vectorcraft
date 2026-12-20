@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; fitted to the largest each corner takes: half the rectangle's shorter side at a right angle), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -540,24 +540,11 @@ fn apply_arc_params(p: &Value, pie: &mut (f64, f64), arc_mode: &mut shapes::Elli
     changed
 }
 
-fn apply_rect_params(p: &Value, reset: bool, max_r: f64, radii: &mut [f64; 4], pie: &mut (f64, f64), arc_mode: &mut shapes::EllipseMode) -> bool {
-    let mut changed = false;
-    if reset {
-        *radii = [0.0; 4];
-        *pie = (0.0, 360.0);
-        *arc_mode = shapes::EllipseMode::Whole;
-        changed = true;
-    }
-    // A radius larger than half the rectangle's shorter side is fitted to that size.
-    if let Some(r) = num_param(p, "radius") {
-        *radii = [r.clamp(0.0, max_r); 4];
-        changed = true;
-    }
-    if let Ok(Some(four)) = radii_param(p, "addon.shapes.configure") {
-        *radii = four.map(|r| r.clamp(0.0, max_r));
-        changed = true;
-    }
-    changed | apply_arc_params(p, pie, arc_mode)
+/// The corner radii `p` gives for a rectangle, as document lengths: `radii`, or `radius` for all four.
+fn rect_radii(p: &Value) -> Option<[f64; 4]> {
+    // `check_configure` has refused radii that are not four numbers of 0 or more.
+    let radii = radii_param(p, "addon.shapes.configure").ok().flatten();
+    radii.or_else(|| num_param(p, "radius").map(|r| [r; 4]))
 }
 
 fn apply_poly_params(p: &Value, reset: bool, sides: &mut u32, spoke_ratio: &mut Option<f64>, rounded: &mut f64, randomized: &mut f64) -> bool {
@@ -596,7 +583,21 @@ fn apply_poly_params(p: &Value, reset: bool, sides: &mut u32, spoke_ratio: &mut 
 
 fn apply_shape_params(cs: &mut CustomShape, p: &Value, reset: bool) -> bool {
     match cs {
-        CustomShape::Rectangle { w, h, radii, pie, arc_mode, .. } => apply_rect_params(p, reset, w.min(*h) / 2.0, radii, pie, arc_mode),
+        CustomShape::Rectangle { radii, pie, arc_mode, .. } => {
+            let mut changed = false;
+            if reset {
+                *radii = [0.0; 4];
+                *pie = (0.0, 360.0);
+                *arc_mode = shapes::EllipseMode::Whole;
+                changed = true;
+            }
+            changed |= apply_arc_params(p, pie, arc_mode);
+            if let Some(lengths) = rect_radii(p) {
+                cs.set_corner_lengths(lengths);
+                changed = true;
+            }
+            changed
+        }
         CustomShape::Ellipse { pie, arc_mode, .. } => {
             let mut changed = false;
             if reset {

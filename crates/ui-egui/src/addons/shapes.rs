@@ -350,8 +350,11 @@ fn draw_rectangle_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, 
     }
     let (mut start_deg, mut end_deg, mut mode) =
         (opts["arcStart"].as_f64().unwrap_or(0.0), opts["arcEnd"].as_f64().unwrap_or(0.0), opts["arcMode"].as_str().unwrap_or("whole"));
-    if let Some(CustomShape::Rectangle { radii: nr, pie: (a0, a1), arc_mode, .. }) = selected_custom {
-        radii = nr;
+    // The fields and the command take document lengths, whatever way the rectangle stores its radii.
+    if let Some(lengths) = selected_custom.as_ref().and_then(CustomShape::corner_lengths) {
+        radii = lengths;
+    }
+    if let Some(CustomShape::Rectangle { pie: (a0, a1), arc_mode, .. }) = selected_custom {
         start_deg = a0;
         end_deg = a1;
         mode = mode_str(arc_mode);
@@ -632,6 +635,30 @@ mod cancel_tests {
                 }
             }
         }
+    }
+
+    /// A rectangle that keeps relative radii shows and passes on its radius as a document length:
+    /// unlinking the corners leaves it as it was drawn and gives the next shape the same length.
+    #[test]
+    fn a_relative_radius_shows_as_a_length_and_unlinking_keeps_it() {
+        let mut app = application();
+        let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 80, "radius": 10})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.setLiveShape", json!({"ids": [node], "relativeRadii": true})).unwrap();
+        app.run("tool.select", json!({"tool": "box3d"})).unwrap();
+        app.run("tool.setOption", json!({"values": {"shape": "rectangle", "cornerSymmetry": true}})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        let drawn = app.session.active().unwrap().doc.clone();
+        let mut panel = Panel::new(app, window);
+        panel.room(vec2(2200.0, 1000.0));
+        panel.frame();
+        panel.frame();
+        let shown = |panel: &Panel, name: &str| panel.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+        assert!((shown(&panel, "Radius") - 10.0).abs() < 1e-6, "{}", shown(&panel, "Radius"));
+        panel.click("Link");
+        panel.frame();
+        assert_eq!(panel.app().session.tool_options()["cornerSymmetry"], json!(false));
+        assert!((shown(&panel, "TL") - 10.0).abs() < 1e-6, "{}", shown(&panel, "TL"));
+        assert_eq!(panel.app().session.active().unwrap().doc, drawn, "unlinking changes no corner");
     }
 
     #[test]
