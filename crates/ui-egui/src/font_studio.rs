@@ -966,7 +966,7 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         studio.coverage_page = 0;
     }
     let audit = studio.audit.as_ref().map(|(_, audit)| audit);
-    let characters = match studio.glyph_filter.characters(&studio.features, audit) {
+    let characters = match studio.glyph_filter.characters(glyphs, &studio.features, audit) {
         Ok(characters) => characters,
         Err(error) => {
             let (message, detail) = error.split_once('\n').unwrap_or((&error, ""));
@@ -982,7 +982,7 @@ fn filtered_glyphs_ui(ui: &mut egui::Ui, studio: &mut Studio, glyphs: &[(char, u
         .filter(|&(ch, _)| matches_glyph(ch, filter) && characters.as_ref().is_none_or(|characters| characters.contains(&ch)))
         .collect();
     if matching.is_empty() {
-        ui.label(tr("No matching glyph artboards."));
+        Notice::new(Tone::Neutral, tr("No matching glyph artboards.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
     matching
 }
@@ -2724,10 +2724,7 @@ mod tests {
 
     #[test]
     fn glyph_coverage_can_filter_artboards_with_custom_metrics() {
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use egui_kittest::{Harness, kittest::Queryable};
 
         let mut doc = Document::new(275., 275.);
         doc.artboards[0].name = "A".into();
