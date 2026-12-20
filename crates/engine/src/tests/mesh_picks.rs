@@ -426,6 +426,47 @@ fn an_ended_drag_that_starts_over_leaves_a_later_preview_alone() {
     }
 }
 
+/// A new ruler guide that leaves the canvas closes its drag. A preview a panel opens before the guide
+/// comes back is not joined, whether the guide's interaction was still open when it left or had
+/// already ended. The next guide is one undo step.
+#[test]
+fn a_guide_that_comes_back_to_the_canvas_leaves_a_preview_opened_meanwhile_alone() {
+    let v = ViewInfo::default();
+    for (real_time, ended) in [(true, true), (true, false), (false, true), (false, false)] {
+        let at = format!("real time {real_time}, ended before it left {ended}");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.prefs.real_time_drawing = real_time;
+        let other = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let send = |s: &mut Session, kind: PointerKind, x: f64, on_canvas: bool| {
+            s.ruler_guide(true, &PointerEvent::new(kind, x, 50.0), on_canvas, v).unwrap();
+        };
+        send(&mut s, PointerKind::Drag, 100.0, true);
+        assert!(s.interaction_joined_by_tool(), "{at}: the guide shows");
+        if ended {
+            s.commit_interaction().unwrap();
+        }
+        send(&mut s, PointerKind::Drag, 110.0, false);
+        assert!(s.doc().unwrap().interaction.is_none(), "{at}: the guide left the canvas");
+
+        let opened = panel_move(&mut s, other);
+        let (shown, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        for (kind, x) in [(PointerKind::Drag, 120.0), (PointerKind::Drag, 130.0), (PointerKind::Up, 130.0)] {
+            send(&mut s, kind, x, true);
+            let d = s.doc().unwrap();
+            let open = d.interaction.as_ref().map(|it| (it.id, it.tool_joined));
+            assert_eq!(open, Some((opened, false)), "{at}, {kind:?}: the guide does not join the panel's preview");
+            assert_eq!(d.doc.layers, shown.layers, "{at}, {kind:?}: the panel's preview stays as it was");
+        }
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{at}: the panel's move is one step");
+
+        send(&mut s, PointerKind::Drag, 140.0, true);
+        send(&mut s, PointerKind::Up, 140.0, true);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2, "{at}: the next guide is one step");
+    }
+}
+
 /// A marquee begins no interaction, so dropping its press or pressing Escape during it does not
 /// cancel a panel's preview.
 #[test]

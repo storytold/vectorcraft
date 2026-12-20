@@ -575,9 +575,9 @@ pub struct Session {
     /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
     /// an interaction opened since ([`Session::tool_drag_ended`]).
     pub(crate) tool_drag: Option<u64>,
-    /// The tool closed a drag whose interaction had already ended while the press goes on, so a drag
-    /// the same press starts over does not join an interaction opened since. Cleared when that drag
-    /// opens its own interaction and when the press ends.
+    /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
+    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
+    /// press ends.
     pub(crate) ended_gesture: bool,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).

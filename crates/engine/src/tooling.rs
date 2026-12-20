@@ -2336,7 +2336,7 @@ impl Session {
             _ => false,
         };
         if closes {
-            self.ended_gesture |= ended && (self.pointer_held || self.ruler_guide.is_some());
+            self.ended_gesture |= self.tool_drag.is_some() && (self.pointer_held || self.ruler_guide.is_some());
             self.tool_drag = None;
             // The drag is over: the dabs of a Liquify stroke have no further use.
             self.liquify_stroke = None;
