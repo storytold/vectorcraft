@@ -143,6 +143,12 @@ pub(crate) struct Studio {
     instance_name: String,
     #[serde(skip)]
     editing_set: Option<u8>,
+    #[serde(skip)]
+    variation_base: String,
+    #[serde(skip)]
+    variation_selector: String,
+    #[serde(skip)]
+    variation_target: String,
     #[serde(rename = "characterSets", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     character_sets: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
@@ -171,6 +177,52 @@ fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> 
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
+fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
+    let tr = |text| crate::i18n::tr(lang, text);
+    let mut changed = false;
+    ui.collapsing(tr("Unicode variation sequences"), |ui| {
+        ui.label(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph."));
+        TextField::new(tr("Variation base character (U+0041)"), Bind::bound(&mut studio.variation_base)).show(ui);
+        TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
+        TextField::new(tr("Alternate glyph name"), Bind::bound(&mut studio.variation_target)).show(ui);
+        if Button::new(tr("Set variation sequence")).show(ui).clicked() {
+            let result = vectorcraft_engine::font_export::parse_variation_sequence(&studio.variation_base, &studio.variation_selector, &studio.variation_target)
+                .and_then(|sequence| {
+                    if let Some(name) = &sequence.glyph
+                        && !vectorcraft_engine::font_export::named_glyph_artboards(doc)?.contains_key(name.as_str())
+                    {
+                        return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                    }
+                    Ok(sequence)
+                });
+            match result {
+                Ok(sequence) => {
+                    let rules = &mut studio.features.variation_sequences;
+                    rules.retain(|rule| (rule.base, rule.selector) != (sequence.base, sequence.selector));
+                    rules.push(sequence);
+                    rules.sort_by_key(|rule| (rule.base, rule.selector));
+                    changed = true;
+                }
+                Err(error) => studio.error = error,
+            }
+        }
+        let mut remove = None;
+        for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
+                ui.label(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph"))));
+                if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            studio.features.variation_sequences.remove(index);
+            changed = true;
+        }
+    });
+    changed
+}
 fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) -> bool {
     let features = &mut studio.features;
     let notice = &mut studio.palette_notice;
@@ -1659,6 +1711,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     }
                 });
                 changed |= edit_palettes(ui, &mut s, lang);
+                changed |= variation_sequences_ui(ui, &mut s, &st.doc, lang);
             });
             if changed {
                 s.suggestion = None;

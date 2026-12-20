@@ -7,7 +7,7 @@ use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
 pub use crate::font_metadata::FontMetadata;
-pub use crate::font_opentype::{Features, GlyphMetrics, Style};
+pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,6 +100,15 @@ pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, St
         }
     }
     Ok(glyphs)
+}
+pub fn parse_variation_sequence(base: &str, selector: &str, target: &str) -> Result<VariationSequence, String> {
+    let base = artboard_character(base)?.ok_or("Enter one base character or Unicode code point.")?;
+    let selector = artboard_character(selector)?.ok_or("Enter one Unicode variation selector code point.")?;
+    if craft_font_cmap::is_variation_selector(base) || !craft_font_cmap::is_variation_selector(selector) {
+        return Err("Use a base character and a Unicode variation selector.".into());
+    }
+    let target = target.trim();
+    Ok(VariationSequence { base, selector, glyph: (!target.is_empty()).then(|| target.to_owned()) })
 }
 fn require_glyph_character(character: char) -> Result<(), String> {
     if !supported_glyph(character) {
@@ -1862,6 +1871,7 @@ pub(crate) fn rounded_advance(width: f64, height: f64) -> f64 {
 struct ArtboardMapping {
     letters: Letters,
     boards: Vec<GlyphBoard>,
+    named_boards: Vec<GlyphBoard<String>>,
     sampled: Option<String>,
     families: Vec<Vec<char>>,
     /// The weight family drawings a sample or a single glyph needs, kept when the mapping leaves them out.
@@ -1971,7 +1981,26 @@ fn map_artboards(
         letters.glyphs.insert(ch, (BezPath::new(), advance));
         boards.push((ch, r, artboard_to_font(r, baseline, scale)));
     }
-    if boards.is_empty() {
+    let mut named_boards = Vec::new();
+    if matches!(use_for, OutlineUse::Output(_)) {
+        let named = named_glyph_artboards(doc)?;
+        if letters.len() + named.len() > MAX_MAPPED_GLYPHS {
+            return Err(GLYPH_LIMIT_ERROR.into());
+        }
+        for (name, index) in named {
+            let rect = doc.artboards[index].rect;
+            let scale = 1000. / rect.height();
+            let advance = rounded_advance(rect.width(), rect.height());
+            if !rect.is_finite() || rect.height() <= 0. || rect.width() <= 0. || !scale.is_finite()
+                || (!auto_space && !GLYPH_ADVANCE_RANGE.contains(&advance))
+            {
+                return Err(format!("The glyph artboard has an invalid size.\n{name}"));
+            }
+            letters.named_glyphs.insert(name.to_owned(), (BezPath::new(), if auto_space { 1 } else { advance as u16 }));
+            named_boards.push((name.to_owned(), rect, artboard_to_font(rect, baseline, scale)));
+        }
+    }
+    if boards.is_empty() && named_boards.is_empty() {
         return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
     }
     let sampled = sample
@@ -2016,7 +2045,7 @@ fn map_artboards(
             }
         }
     }
-    Ok(ArtboardMapping { letters, boards, sampled, families, master_boards })
+    Ok(ArtboardMapping { letters, boards, named_boards, sampled, families, master_boards })
 }
 
 pub(crate) struct OutlineSource<'a> {
@@ -2570,35 +2599,17 @@ fn collect_named_and_nominal_shapes(
     doc: &Document,
     letters: &mut Letters,
     boards: &[GlyphBoard],
+    named: &[GlyphBoard<String>],
     required: impl Fn(char) -> bool,
-    baseline: u16,
     auto_space: bool,
     margin: u16,
 ) -> Result<GlyphShapes, String> {
-    let named = named_glyph_artboards(doc)?;
     if named.is_empty() {
         return collect_glyph_shapes(doc, boards, required, false);
     }
-    if letters.len() + named.len() > MAX_MAPPED_GLYPHS {
-        return Err(GLYPH_LIMIT_ERROR.into());
-    }
     let mut all_boards: Vec<_> = boards.iter().map(|&(character, rect, matrix)| (GlyphIdentity::Nominal(character), rect, matrix)).collect();
-    let mut advances = BTreeMap::new();
-    for (name, index) in named {
-        let rect = doc.artboards[index].rect;
-        let scale = 1000. / rect.height();
-        let advance = rounded_advance(rect.width(), rect.height());
-        if !rect.is_finite()
-            || rect.height() <= 0.
-            || rect.width() <= 0.
-            || !scale.is_finite()
-            || (!auto_space && !GLYPH_ADVANCE_RANGE.contains(&advance))
-        {
-            return Err(format!("The glyph artboard has an invalid size.\n{name}"));
-        }
-        advances.insert(name, advance as u16);
-        all_boards.push((GlyphIdentity::Named(name), rect, artboard_to_font(rect, baseline, scale)));
-    }
+    all_boards.extend(named.iter().map(|(name, rect, matrix)| (GlyphIdentity::Named(name.as_str()), *rect, *matrix)));
+    let mut remaining: BTreeSet<_> = named.iter().map(|(name, _, _)| name.as_str()).collect();
     let required_identity = |identity| match identity {
         GlyphIdentity::Nominal(character) => required(character),
         GlyphIdentity::Named(_) => true,
@@ -2615,17 +2626,18 @@ fn collect_named_and_nominal_shapes(
                 if outline.is_empty() || !crate::font_design::has_fill(&outline).map_err(|error| format!("{error}\n{name}"))? {
                     return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
                 }
-                let advance = advances.remove(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
+                let target = letters.named_glyphs.get_mut(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
+                remaining.remove(name);
                 let glyph = if auto_space {
                     crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?
                 } else {
-                    (outline, advance)
+                    (outline, target.1)
                 };
-                letters.named_glyphs.insert(name.to_owned(), glyph);
+                *target = glyph;
             }
         }
     }
-    if let Some((name, _)) = advances.first_key_value() {
+    if let Some(name) = remaining.first() {
         return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
     }
     Ok(nominal)
@@ -2645,13 +2657,13 @@ fn collect_outlines(
     let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
     features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, sampled, families, master_boards } =
+    let ArtboardMapping { mut letters, boards, named_boards, sampled, families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
     let shapes = if matches!(use_for, OutlineUse::Output(_)) {
-        collect_named_and_nominal_shapes(doc, &mut letters, &boards, required, baseline, auto_space, margin)?
+        collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, required, auto_space, margin)?
     } else {
         collect_glyph_shapes(doc, &boards, required, false)?
     };
