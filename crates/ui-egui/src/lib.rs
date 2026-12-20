@@ -500,9 +500,7 @@ fn layer_open_for(ctx: &egui::Context, filter: OpenFilter, left_out: &[egui::Id]
     // A delivered menu command leaves out the entire menu family, but other popups still own keys.
     if menu_pick {
         return overlay::any_open(ctx, filter)
-            || overlay::open_popups(ctx)
-                .iter()
-                .any(|(id, _, _)| !left_out.contains(id) && !craft::ui::menu::bar::owns_popup(ctx, *id));
+            || overlay::open_popups(ctx).iter().any(|(id, _, _)| !left_out.contains(id) && !craft::ui::menu::bar::owns_popup(ctx, *id));
     }
     // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
     let popup =
