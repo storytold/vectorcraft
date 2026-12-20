@@ -257,6 +257,320 @@ fn a_spot_ink_only_between_a_shadings_stops_keeps_its_swatch() {
     let d = &r.document;
     let varnish = d.swatch("Varnish").unwrap_or_else(|| panic!("no Varnish swatch: {:?}", d.swatches));
     assert!(varnish.spot && varnish.global, "{varnish:?}");
+    // The middle is a stop, though the color there is the color of the ends.
+    let stops = gradient_stops(d);
+    let [first, middle, last] = stops.as_slice() else { panic!("not three stops: {stops:?}") };
+    assert_eq!((first.swatch.as_deref(), middle.swatch.as_deref(), last.swatch.as_deref()), (None, Some("Varnish"), None), "{stops:?}");
+    assert!((middle.offset - 0.5).abs() <= Q && (middle.tint - 1.0).abs() <= Q, "{middle:?}");
+    assert!(middle.plates.is_some_and(|p| (p[0] - 0.3).abs() <= Q), "{middle:?}");
+}
+
+/// A shading of `entries` (its type, coordinates and function) in DeviceN inks Ocean and Berry,
+/// which `tint` (a calculator function's program) maps to CMYK, painted on a square and imported.
+fn ocean_berry(entries: &str, tint: &str) -> ImportReport {
+    let space = format!("[/DeviceN [/Ocean /Berry] /DeviceCMYK {} 0 R]", first_extra(1));
+    let func = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{tint}\nendstream", tint.len());
+    let resources = format!("/Shading << /Sh0 << {entries} /ColorSpace {space} >> >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+    import_with_report(&pdf_with(&[page], &[&func], None), &ImportOptions::default()).unwrap()
+}
+
+/// Ocean is cyan and Berry magenta: a mix of the two is not on the RGB line between them.
+const CYAN_MAGENTA: &str = "{ 0 0 }";
+/// Ocean and Berry are both cyan: a ramp from one to the other is one color.
+const BOTH_CYAN: &str = "{ add 0 0 0 }";
+const AXIAL: &str = "/ShadingType 2 /Coords [0 0 100 0] /Extend [true true]";
+
+/// A function running straight through the Ocean and Berry tints `points`, at even steps.
+fn ink_ramp(points: &[[f32; 2]]) -> String {
+    let pieces: Vec<String> =
+        points.windows(2).map(|w| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{} {}] /C1 [{} {}] /N 1 >>", w[0][0], w[0][1], w[1][0], w[1][1])).collect();
+    let bounds: String = (1..pieces.len()).map(|i| format!("{} ", i as f32 / pieces.len() as f32)).collect();
+    format!(
+        "/Function << /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{bounds}] /Encode [{}] >>",
+        pieces.join(" "),
+        "0 1 ".repeat(pieces.len())
+    )
+}
+
+/// Asserts that the stops of `r`'s gradient are, in order, these offsets, swatches and tints, with
+/// no process plates, and that nothing was read as RGB.
+fn assert_linked(r: &ImportReport, want: &[(f32, &str, f32)], what: &str) {
+    let stops = gradient_stops(&r.document);
+    assert_eq!(stops.len(), want.len(), "{what}: {stops:?}");
+    for (s, (offset, ink, tint)) in stops.iter().zip(want) {
+        assert!((s.offset - offset).abs() <= Q && (s.tint - tint).abs() <= Q, "{what}: {s:?}");
+        assert_eq!((s.swatch.as_deref(), s.plates), (Some(*ink), None), "{what}: {s:?}");
+    }
+    assert!(!r.warnings.iter().any(|w| w.contains("several inks")), "{what}: {:?}", r.warnings);
+}
+
+/// A stitched function of straight pieces through the Ocean and Berry tints `points` at offsets
+/// `bounds` (one for each point between the first and the last).
+fn ink_ramp_at(bounds: &[f32], points: &[[f32; 2]]) -> String {
+    let even = ink_ramp(points);
+    let (head, rest) = even.split_once("/Bounds [").unwrap();
+    let (_, tail) = rest.split_once(']').unwrap();
+    format!("{head}/Bounds [{}]{tail}", bounds.iter().map(|b| format!("{b} ")).collect::<String>())
+}
+
+#[test]
+fn spot_ink_tints_that_turn_between_samples_have_their_stops_at_the_turns() {
+    // Ocean to Berry at 30 %, back to Ocean at 71 % and to Berry: no turn is at a sample, where
+    // both inks would paint. With inks of one color, only the tints tell the turns.
+    let ramp = ink_ramp_at(&[0.3, 0.71], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]);
+    for tint in [CYAN_MAGENTA, BOTH_CYAN] {
+        let r = ocean_berry(&format!("{AXIAL} {ramp}"), tint);
+        assert_linked(&r, &[(0.0, "Ocean", 1.0), (0.3, "Berry", 1.0), (0.71, "Ocean", 1.0), (1.0, "Berry", 1.0)], tint);
+    }
+}
+
+#[test]
+fn spot_ink_tints_that_turn_near_either_end_keep_one_stop_at_the_turn() {
+    // A turn can fall outside one sample's bracket, or beside a sample that already fits.
+    for offset in [0.029, 0.971, 0.023_125, 0.984_687_5] {
+        let ramp = ink_ramp_at(&[offset], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]);
+        for tint in [CYAN_MAGENTA, BOTH_CYAN] {
+            let r = ocean_berry(&format!("{AXIAL} {ramp}"), tint);
+            assert_linked(&r, &[(0.0, "Ocean", 1.0), (offset, "Berry", 1.0), (1.0, "Ocean", 1.0)], tint);
+        }
+    }
+    // Widening the bracket for one turn must still leave the nearby turns their own stops.
+    let ramp = ink_ramp_at(&[0.029, 0.041, 0.053, 0.971], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]);
+    for tint in [CYAN_MAGENTA, BOTH_CYAN] {
+        let r = ocean_berry(&format!("{AXIAL} {ramp}"), tint);
+        assert_linked(
+            &r,
+            &[(0.0, "Ocean", 1.0), (0.029, "Berry", 1.0), (0.041, "Ocean", 1.0), (0.053, "Berry", 1.0), (0.971, "Ocean", 1.0), (1.0, "Berry", 1.0)],
+            tint,
+        );
+    }
+}
+
+#[test]
+fn a_mix_of_spot_inks_the_color_does_not_show_is_imported_with_a_warning() {
+    // Half of each ink at 30 %, in inks of one color: the look is straight from end to end.
+    let r = ocean_berry(&format!("{AXIAL} {}", ink_ramp_at(&[0.3], &[[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]])), BOTH_CYAN);
+    let stops = gradient_stops(&r.document);
+    assert_eq!(stops.iter().map(|s| s.swatch.as_deref()).collect::<Vec<_>>(), [Some("Ocean"), Some("Berry")], "{stops:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_gradient_between_two_spot_inks_keeps_both_inks() {
+    // #12933: 100 % Ocean to 100 % Berry (ISO 32000-1:2008, 8.6.6.5 and 8.7.4.5). Each end links to
+    // its own ink, and PDF export writes the two again as a DeviceN shading.
+    let ramp = ink_ramp(&[[1.0, 0.0], [0.0, 1.0]]);
+    let radial = "/ShadingType 3 /Coords [50 50 0 50 50 50] /Extend [true true]";
+    let by_function = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (what, kind, r) in [
+        ("axial", GradientKind::Linear, ocean_berry(&format!("{AXIAL} {ramp}"), CYAN_MAGENTA)),
+        ("radial", GradientKind::Radial, ocean_berry(&format!("{radial} {ramp}"), CYAN_MAGENTA)),
+        ("function-based", GradientKind::Linear, ocean_berry_by_function(&by_function, "{ pop dup 1 exch sub exch }", CYAN_MAGENTA)),
+    ] {
+        assert_linked(&r, &[(0.0, "Ocean", 1.0), (1.0, "Berry", 1.0)], what);
+        let d = &r.document;
+        assert!(has_gradient(d, kind), "{what}");
+        for (name, color) in [("Ocean", Color::cmyk(1.0, 0.0, 0.0, 0.0)), ("Berry", Color::cmyk(0.0, 1.0, 0.0, 0.0))] {
+            let ink = d.swatch(name).unwrap_or_else(|| panic!("{what}: no {name} swatch"));
+            assert!(ink.spot && ink.global && near(ink.paint.color().unwrap(), color), "{what}: {ink:?}");
+        }
+        let out = export_with_report(d, &PdfOptions::uncompressed()).unwrap();
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert!(text.contains("/DeviceN[/Ocean/Berry]"), "{what}: no DeviceN space of both inks");
+        assert!(text.contains("/C0[1 0]/C1[0 1]"), "{what}: Ocean falls as Berry rises");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// [`ocean_berry`], with the shading's own function a calculator function (`program`, from a point
+/// to the two tints) that `entries` refers to as the second extra object.
+fn ocean_berry_by_function(entries: &str, program: &str, tint: &str) -> ImportReport {
+    let f = first_extra(1);
+    let domain = entries.split_once("/Domain [").unwrap().1.split_once(']').unwrap().0;
+    let calculator = |domain: &str, range: &str, program: &str| {
+        format!("<< /FunctionType 4 /Domain [{domain}] /Range [{range}] /Length {} >>\nstream\n{program}\nendstream", program.len())
+    };
+    let resources = format!("/Shading << /Sh0 << {entries} /ColorSpace [/DeviceN [/Ocean /Berry] /DeviceCMYK {f} 0 R] >> >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+    let extra = [calculator("0 1 0 1", "0 1 0 1 0 1 0 1", tint), calculator(domain, "0 1 0 1", program)];
+    import_with_report(&pdf_with(&[page], &[&extra[0], &extra[1]], None), &ImportOptions::default()).unwrap()
+}
+
+fn has_gradient(d: &Document, kind: GradientKind) -> bool {
+    let mut found = false;
+    d.walk(|n: &Node| found |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == kind)));
+    found
+}
+
+#[test]
+fn a_gradient_through_several_spot_inks_has_a_stop_where_its_tints_turn() {
+    // Ocean to Berry and back to 40 % Ocean.
+    let r = ocean_berry(&format!("{AXIAL} {}", ink_ramp(&[[1.0, 0.0], [0.0, 1.0], [0.4, 0.0]])), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Ocean", 1.0), (0.5, "Berry", 1.0), (1.0, "Ocean", 0.4)], "three stops");
+}
+
+#[test]
+fn a_sharp_change_between_spot_inks_of_one_color_keeps_both_inks() {
+    // The color never changes, only the ink: Ocean up to the middle, then Berry.
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let half = |tints: &str| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{tints}] /C1 [{tints}] /N 1 >>");
+    let axial = format!(
+        "{AXIAL} /Function << /FunctionType 3 /Domain [0 1] /Functions [{} {}] /Bounds [0.5] /Encode [0 1 0 1] >>",
+        half("1 0"),
+        half("0 1")
+    );
+    let by_function = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    for (what, r) in [
+        ("axial", ocean_berry(&axial, BOTH_CYAN)),
+        ("function-based", ocean_berry_by_function(&by_function, "{ pop 0.5 lt { 1 0 } { 0 1 } ifelse }", BOTH_CYAN)),
+    ] {
+        assert_linked(&r, &[(0.0, "Ocean", 1.0), (0.5, "Ocean", 1.0), (0.5, "Berry", 1.0), (1.0, "Berry", 1.0)], what);
+    }
+}
+
+#[test]
+fn a_function_based_shading_of_one_color_runs_along_the_axis_its_inks_change_along() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Ocean 1 - x, Berry x; then Ocean 1 - y, Berry y.
+    for (what, program, vertical) in [("across", "{ pop dup 1 exch sub exch }", false), ("up", "{ exch pop dup 1 exch sub exch }", true)] {
+        let r = ocean_berry_by_function(&entries, program, BOTH_CYAN);
+        assert_linked(&r, &[(0.0, "Ocean", 1.0), (1.0, "Berry", 1.0)], what);
+        let mut geoms = vec![];
+        r.document.walk(|n: &Node| geoms.extend(n.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None })));
+        let [g] = geoms.as_slice() else { panic!("{what}: {geoms:?}") };
+        let along = g.end - g.start;
+        assert_eq!(along.y.abs() > along.x.abs(), vertical, "{what}: {g:?}");
+    }
+    // Inks that change along both axes have no one gradient.
+    let r = ocean_berry_by_function(&entries, "{ mul dup 1 exch sub exch }", BOTH_CYAN);
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_periodic_function_based_shading_of_one_color_runs_along_its_ink_axis() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Seventeen repeats up the page put every grid point in the same stripe.
+    let r = ocean_berry_by_function(&entries, "{ exch pop 17 mul dup truncate sub 0.5 lt { 1 0 } { 0 1 } ifelse }", BOTH_CYAN);
+    let mut geoms = vec![];
+    r.document.walk(|n: &Node| geoms.extend(n.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None })));
+    let [g] = geoms.as_slice() else { panic!("{geoms:?}") };
+    let along = g.end - g.start;
+    assert!(along.y.abs() > along.x.abs(), "{g:?}");
+    let stops = gradient_stops(&r.document);
+    assert!(stops.iter().any(|s| s.swatch.as_deref() == Some("Ocean")));
+    assert!(stops.iter().any(|s| s.swatch.as_deref() == Some("Berry")));
+    assert!(!r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_function_based_shading_with_inks_changing_across_its_color_axis_warns() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Ocean changes the color along one axis. Berry is invisible and changes across that axis,
+    // with no tint on the center line where the stops are read.
+    for (program, vertical) in [("{ 0.5 sub abs }", false), ("{ exch 0.5 sub abs }", true)] {
+        let r = ocean_berry_by_function(&entries, program, "{ pop 0 0 0 }");
+        assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+        let mut geoms = vec![];
+        r.document.walk(|n: &Node| geoms.extend(n.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None })));
+        let [g] = geoms.as_slice() else { panic!("{geoms:?}") };
+        let along = g.end - g.start;
+        assert_eq!(along.y.abs() > along.x.abs(), vertical, "{g:?}");
+    }
+}
+
+#[test]
+fn a_conic_function_based_shading_warns_when_ink_tints_change_along_a_ray() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [-1 1 -1 1] /Matrix [50 0 0 50 50 50] /Function {} 0 R", first_extra(1) + 1);
+    // Berry is invisible and paints only outside the circle where the stops are read.
+    let tint = "{ pop 0 0 0 }";
+    let changing = "{ 2 copy exch atan 360 div 3 1 roll dup mul exch dup mul add 0.1 gt { 1 } { 0 } ifelse }";
+    let following = "{ exch atan 360 div dup 0.5 lt { 0 } { pop 0 1 } ifelse }";
+    for (program, lost) in [(changing, true), (following, false)] {
+        let r = ocean_berry_by_function(&entries, program, tint);
+        assert!(has_gradient(&r.document, GradientKind::Conic), "{program}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), lost, "{program}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_diamond_function_based_shading_warns_when_ink_tints_change_along_a_square() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [-1 1 -1 1] /Matrix [50 0 0 50 50 50] /Function {} 0 R", first_extra(1) + 1);
+    // Berry is invisible and paints only on the half of the domain away from the stops.
+    let tint = "{ pop 0 0 0 }";
+    let changing = "{ 2 copy abs exch abs add 2 div 3 1 roll pop 0 lt { 1 } { 0 } ifelse }";
+    let following = "{ abs exch abs add 2 div dup 0.5 lt { 0 } { pop 0 1 } ifelse }";
+    for (program, lost) in [(changing, true), (following, false)] {
+        let r = ocean_berry_by_function(&entries, program, tint);
+        assert!(has_gradient(&r.document, GradientKind::Diamond), "{program}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), lost, "{program}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_function_based_shading_keeps_ink_stops_in_each_piece_that_can_keep_them() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Full Ocean to Berry and back, a hard change to half Ocean, then a curved ramp to half Berry.
+    // Both pieces have constant color, but only the first can keep its ink tints.
+    let program = concat!(
+        "{ pop dup 0.5 lt { dup 0.25 lt { 4 mul } { 4 mul 2 exch sub } ifelse dup 1 exch sub exch } ",
+        "{ 2 mul 1 sub dup mul 0.5 mul dup 0.5 exch sub exch } ifelse }"
+    );
+    let r = ocean_berry_by_function(&entries, program, BOTH_CYAN);
+    let stops = gradient_stops(&r.document);
+    let want = [(0.0, "Ocean", 1.0), (0.25, "Berry", 1.0), (0.5, "Ocean", 1.0), (0.5, "Ocean", 0.5), (1.0, "Berry", 0.5)];
+    assert_eq!(stops.len(), want.len(), "{stops:?}");
+    for (s, (offset, ink, tint)) in stops.iter().zip(want) {
+        assert_eq!(s.swatch.as_deref(), Some(ink), "{s:?}");
+        assert!((s.offset - offset).abs() <= Q && (s.tint - tint).abs() <= Q, "{s:?}");
+    }
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_gradient_that_turns_at_a_mix_of_two_spot_inks_is_rgb_there_with_a_warning() {
+    // Half Ocean and 80 % Berry together at the middle: one stop links to one swatch.
+    let r = ocean_berry(&format!("{AXIAL} {}", ink_ramp(&[[1.0, 0.0], [0.5, 0.8], [0.0, 1.0]])), CYAN_MAGENTA);
+    let stops = gradient_stops(&r.document);
+    assert!(stops.iter().any(|s| s.swatch.is_none() && matches!(s.color, Color::Rgb { .. })), "{stops:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+    assert!(["Ocean", "Berry"].iter().all(|n| r.document.swatch(n).is_some_and(|s| s.spot)), "both inks are still swatches");
+}
+
+#[test]
+fn one_gradient_stop_holds_one_spot_ink_with_process_plates_or_registration_alone() {
+    let func = "<< /FunctionType 4 /Domain [0 1 0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 5 >>\nstream\n{pop}\nendstream";
+    let names = ["Ocean", "Berry", "Cyan", "All", "None"].map(String::from);
+    let space = format!("/CS0 [/DeviceN [/Ocean /Berry /Cyan /All /None] /DeviceCMYK {} 0 R]", first_extra(1));
+    let file = craft::pdf::syntax::Pdf::new(pdf_with(&[page_with(&space, &[])], &[func], None)).unwrap();
+    let mut c = Colors::new(&file, vec![]);
+    let key = {
+        use craft::pdf::syntax::object::Object;
+        let tint = file.objects().into_iter().find(|o| matches!(o, Object::Stream(s) if s.dict().contains_key(b"FunctionType"))).unwrap();
+        format!("{:?}", craft::pdf::interpret::Function::new(&tint).unwrap())
+    };
+    let space = c.space_of(&format!("ColorSpace(DeviceN(DeviceN {{ tint_transform: {key} }}))"), 5, Some(&names));
+    assert_eq!(space, Space::Inks(0));
+    for (tints, fits) in [
+        ([0.0, 0.0, 0.0, 0.0, 0.0], true),
+        ([0.5, 0.0, 0.3, 0.0, 0.0], true),
+        ([0.5, 0.1, 0.0, 0.0, 0.0], false),
+        ([0.0, 0.0, 0.0, 0.7, 0.0], true),
+        ([0.0, 0.0, 0.3, 0.7, 0.0], false),
+        ([0.5, 0.0, 0.0, 0.7, 0.0], false),
+    ] {
+        assert_eq!(c.fits_one_stop(space, &tints), fits, "{tints:?}");
+    }
+    // A colorant that paints nothing has no tint, and a tint stays within 0 to 1.
+    assert_eq!(c.ink_tints(space, &[1.5, -0.5, 0.2, 0.0, 0.9]).as_slice(), [1.0, 0.0, 0.2, 0.0, 0.0]);
+    assert!(c.ink_tints(Space::Cmyk, &[0.1, 0.2, 0.3, 0.4]).is_empty());
 }
 
 /// The spaces `/CS1` and `/CS2` of two inks (`[/{kind} {a} …]`, `[/{kind} {b} …]`) with the same

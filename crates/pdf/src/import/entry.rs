@@ -641,6 +641,9 @@ fn read_opened(
     if b.colors.mixed {
         b.warn("colours mixing several inks (DeviceN) were imported as RGB");
     }
+    if b.colors.lost_tints {
+        b.warn("gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only");
+    }
     warn_missing_fonts(&mut b, &doc);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.

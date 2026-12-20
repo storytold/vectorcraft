@@ -2834,7 +2834,10 @@ that is not a string, and `document.pdfInfo` rejects a `thumbnailSize` that is n
 and nothing opens or is placed. Leaving a param out or giving null keeps its default.
 Imported colours keep their model:
 DeviceCMYK and CMYK ICC colours stay CMYK (a file painted mostly in CMYK opens as a CMYK document), DeviceGray is Gray,
-and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). CMYK images
+and Separation and DeviceN inks become spot swatches the art links to at its tint (gradient stops too). A gradient from one
+spot ink to another keeps both inks: each stop links to its own ink. A color that mixes several spot inks, as a fill or at
+a point where a gradient's tints turn, comes in as RGB with a warning. When the look of the gradient doesn't show such a
+point, the gradient keeps the inks of its other stops, with a warning too. CMYK images
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
 (masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). An Indexed image of 1, 2, 4 or 8 bits per sample whose
 palette is CMYK or a DeviceN of two or more process plates opens as a CMYK TIFF of each pixel's palette entry, and one
