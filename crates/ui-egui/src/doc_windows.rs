@@ -139,9 +139,9 @@ pub struct Windows {
     /// The last density the host read for the main window's display; the main window's views
     /// count from it while its display has not answered.
     pub(crate) main_read: Option<crate::ScreenPpi>,
-    /// The viewport currently owning an in-progress OS file hover or drop, so `ViewportId::ROOT`
-    /// cannot steal drops belonging to a native floating document window.
-    pub(crate) os_drop_viewport: Option<crate::place::OsDropOwner>,
+    /// The viewport that last received OS hovered/dropped files, cleared when a canvas or window
+    /// target takes the drop.
+    pub(crate) os_drop_viewport: Option<egui::ViewportId>,
 }
 
 impl Windows {

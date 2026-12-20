@@ -627,7 +627,10 @@ struct Host {
     close: bool,
     origin: Pos2,
     events: Vec<egui::Event>,
+    hovered_files: Vec<egui::HoveredFile>,
+    dropped_files: Vec<egui::DroppedFileHandle>,
     commands: Vec<egui::ViewportCommand>,
+    focused: Vec<egui::ViewportId>,
     strip: Option<egui::Rect>,
     tab: Option<egui::Rect>,
     last: Option<egui::ViewportId>,
@@ -649,7 +652,10 @@ fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
             focused: Some(false),
             ..Default::default()
         };
-        let events = std::mem::take(&mut shared.borrow_mut().events);
+        let (events, hovered_files, dropped_files) = {
+            let mut s = shared.borrow_mut();
+            (std::mem::take(&mut s.events), s.hovered_files.clone(), std::mem::take(&mut s.dropped_files))
+        };
         let os_windows = egui::Id::unique(OS_WINDOWS);
         let mut viewports = ctx.data_mut(|d| {
             let windows = d.get_temp_mut_or_default::<egui::ViewportIdMap<egui::ViewportInfo>>(os_windows);
@@ -658,11 +664,17 @@ fn native_host() -> std::rc::Rc<std::cell::RefCell<Host>> {
         });
         viewports.insert(egui::ViewportId::ROOT, main_window(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))));
         viewports.insert(id, info);
-        let input = egui::RawInput { viewport_id: id, viewports, screen_rect: Some(rect), events, ..Default::default() };
+        let input =
+            egui::RawInput { viewport_id: id, viewports, screen_rect: Some(rect), events, hovered_files, dropped_files, ..Default::default() };
         let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
         full.textures_delta.clear();
         let mut shared = shared.borrow_mut();
         shared.last = Some(id);
+        for (&vp, out) in &full.viewport_output {
+            if out.commands.contains(&egui::ViewportCommand::Focus) {
+                shared.focused.push(vp);
+            }
+        }
         shared.commands.extend(full.viewport_output.values().flat_map(|out| out.commands.iter().cloned()));
         let nodes = full.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
         let strip =
@@ -1826,33 +1838,118 @@ fn a_file_dropped_on_an_inactive_floating_document_window_places_in_that_documen
 }
 
 #[test]
-fn root_window_drop_yields_while_a_child_viewport_owns_an_os_drop() {
-    use crate::place::{OsDropOwner, allow_window_drop};
+fn a_file_dropped_on_a_native_floating_document_window_places_and_focuses_it() {
+    #[derive(Debug)]
+    struct DroppedBytes(std::path::PathBuf, Vec<u8>);
+    impl egui::DroppedFile for DroppedBytes {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(self.1.clone())
+        }
+    }
 
-    let root = egui::ViewportId::ROOT;
-    let child = egui::ViewportId::from_hash_of("floating-doc-window");
-    let mut owner: Option<OsDropOwner> = None;
+    let host = native_host();
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(2);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.active_index(), Some(0));
 
-    // 1. Child viewport claims hover; ROOT must yield even if ROOT also sees hovered files
-    //    (e.g. overlapping native windows) or runs on the next pass with no raw files.
-    assert!(allow_window_drop(&mut owner, child, true, false));
-    assert!(!allow_window_drop(&mut owner, root, true, false), "ROOT must not overwrite child hover");
-    assert!(!allow_window_drop(&mut owner, root, false, false), "ROOT must stay blocked while child hovers");
+    let child_vp = host.borrow().last.expect("native floating viewport opened");
+    let drop_pos = view(&app, (1, 1)).expect("floating window's view was noted").rect.center();
 
-    // 2. Child receives the drop; ROOT remains blocked on subsequent passes while the drop resolves.
-    assert!(allow_window_drop(&mut owner, child, false, true));
-    assert!(!allow_window_drop(&mut owner, root, false, true), "ROOT must not steal active child drop");
-    assert!(allow_window_drop(&mut owner, child, false, false), "child may still collect resolved drop");
+    let img = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255u8; 16])
+        .unwrap();
+    let png_bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(DroppedBytes(std::path::PathBuf::from("photo.png"), png_bytes));
+    let hovered = vec![egui::HoveredFile { path: Some(std::path::PathBuf::from("photo.png")), mime: "image/png".into() }];
 
-    // 3. Clearing ownership (as window_files does when the drop is delivered) restores ROOT.
-    owner = None;
-    assert!(allow_window_drop(&mut owner, root, true, false));
-    assert!(allow_window_drop(&mut owner, root, false, true));
+    host.borrow_mut().focused.clear();
+    let mut focused = Vec::new();
+    let mut step = |app: &mut VectorcraftApp| {
+        let out = run_frame(app, &ctx, vec![]);
+        for (&vp, vp_out) in &out.viewport_output {
+            if vp_out.commands.contains(&egui::ViewportCommand::Focus) {
+                focused.push(vp);
+            }
+        }
+    };
 
-    // 4. If a child hover is cancelled without a drop, stale ownership expires and ROOT recovers.
-    owner = None;
-    assert!(allow_window_drop(&mut owner, child, true, false));
-    assert!(!allow_window_drop(&mut owner, root, false, false));
-    assert!(!allow_window_drop(&mut owner, root, false, false));
-    assert!(allow_window_drop(&mut owner, root, false, false), "stale child ownership expires");
+    host.borrow_mut().events.push(egui::Event::PointerMoved(drop_pos));
+    host.borrow_mut().hovered_files = hovered;
+    step(&mut app);
+
+    host.borrow_mut().events.push(egui::Event::PointerMoved(drop_pos));
+    host.borrow_mut().hovered_files.clear();
+    host.borrow_mut().dropped_files.push(dropped);
+    step(&mut app);
+
+    step(&mut app);
+    focused.extend(host.borrow().focused.iter().copied());
+
+    assert_eq!(app.session.documents().len(), 2, "canvas drop opens no new document");
+    assert_eq!(app.session.active_index(), Some(1), "floating document became active");
+    assert_eq!(objects(&app, 0), 0, "main document untouched");
+    assert_eq!(objects(&app, 1), 1, "PNG placed in floating document 1");
+    assert!(focused.contains(&child_vp), "Focus command sent to child viewport {child_vp:?}: {focused:?}");
+}
+
+#[test]
+fn an_svg_dropped_off_the_canvas_of_a_native_floating_document_window_opens() {
+    #[derive(Debug)]
+    struct DroppedBytes(std::path::PathBuf, Vec<u8>);
+    impl egui::DroppedFile for DroppedBytes {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(self.1.clone())
+        }
+    }
+
+    let host = native_host();
+    let ctx = crate::testing::ui_context();
+    ctx.set_embed_viewports(false);
+    let mut app = app_with(2);
+    if !WindowHost::of(&ctx).viewports_available() {
+        // Wayland: the windows are inside the main window.
+        return;
+    }
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+
+    let tab = host.borrow().tab.expect("floating window drew its tab off the canvas");
+    let canvas_rect = view(&app, (1, 1)).expect("floating window's view was noted").rect;
+    assert!(!canvas_rect.contains(tab.center()), "drop point is off the floating canvas");
+
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#;
+    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(DroppedBytes(std::path::PathBuf::from("art.svg"), svg.to_vec()));
+    let hovered = vec![egui::HoveredFile { path: Some(std::path::PathBuf::from("art.svg")), mime: "image/svg+xml".into() }];
+
+    host.borrow_mut().events.push(egui::Event::PointerMoved(tab.center()));
+    host.borrow_mut().hovered_files = hovered;
+    frame(&mut app, &ctx, vec![]);
+
+    host.borrow_mut().events.push(egui::Event::PointerMoved(tab.center()));
+    host.borrow_mut().hovered_files.clear();
+    host.borrow_mut().dropped_files.push(dropped);
+    frame(&mut app, &ctx, vec![]);
+
+    frame(&mut app, &ctx, vec![]);
+
+    assert_eq!(app.session.documents().len(), 3, "SVG dropped off the canvas opens as a new document via window_files");
+    assert_eq!(app.session.active_index(), Some(2), "the opened SVG document is active");
 }

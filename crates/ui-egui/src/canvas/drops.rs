@@ -136,6 +136,8 @@ pub(crate) struct CanvasDrops<'a> {
     out: &'a RefCell<Option<Dropped>>,
     /// The files from the OS the canvas places, and where their drop goes.
     files: (CanvasFiles<'a>, &'a RefCell<Option<CanvasDrop>>),
+    /// Whether this viewport owns any active OS file hover/drop and may register its `OsFiles` target.
+    accept_os_files: bool,
 }
 
 impl Component for CanvasDrops<'_> {
@@ -198,8 +200,10 @@ impl Component for CanvasDrops<'_> {
             let library = cx.drop_target::<ListDrag<LibraryKey>, _>(&library);
             dropped = dropped.or(panel).or(style).or(symbol).or(brush).or(library);
         }
-        let (files, out) = &self.files;
-        *out.borrow_mut() = cx.drop_target::<OsFiles, _>(files);
+        if self.accept_os_files {
+            let (files, out) = &self.files;
+            *out.borrow_mut() = cx.drop_target::<OsFiles, _>(files);
+        }
         *self.out.borrow_mut() = dropped;
     }
 
@@ -235,12 +239,26 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
     });
     let (out, files_out) = (RefCell::new(None), RefCell::new(None));
     let ctx = ui.ctx().clone();
+    let accept_os_files = crate::place::os_drop_for_viewport(app, &ctx);
     let covered = |at: Pos2| crate::panel_docking::os_window_at(app, &ctx, at);
     let files = (CanvasFiles::new(app, rect, &view, (kind == BodyKind::Pane).then_some(document)), &files_out);
-    let drops =
-        CanvasDrops { common: Common::new(), view, kind, document, reverts, contents, sources, given_up, covered: &covered, out: &out, files };
+    let drops = CanvasDrops {
+        common: Common::new(),
+        view,
+        kind,
+        document,
+        reverts,
+        contents,
+        sources,
+        given_up,
+        covered: &covered,
+        out: &out,
+        files,
+        accept_os_files,
+    };
     drops.id_salt(("canvas-drops", win)).show_at(ui, rect);
     if let Some(files) = files_out.take() {
+        app.canvas.windows.os_drop_viewport = None;
         if kind == BodyKind::Pane {
             app.ui.home = None;
             crate::doc_windows::show_window(app, win);
