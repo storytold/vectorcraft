@@ -2599,10 +2599,10 @@ impl PathPair {
         }
     }
 
-    /// Start the contours of a step where the own ones of `side`'s key do, and run them its way,
-    /// where that key's stroke did not turn with them. A contour only the other key has follows
-    /// that key.
-    fn start_as_drawn(&self, path: &mut PathData, side: Side) {
+    /// Start the contours of a step where the own ones of `side`'s key do, and with `directions` run
+    /// them its way, where that key's stroke did not turn with them. A contour only the other key
+    /// has follows that key.
+    fn start_as_drawn(&self, path: &mut PathData, side: Side, directions: bool) {
         let turned = [!self.orient.0.is_identity(), !self.orient.1.is_identity()];
         let key = usize::from(side == Side::B);
         for (sp, own) in path.subpaths.iter_mut().zip(&self.own_starts) {
@@ -2610,10 +2610,10 @@ impl PathPair {
             let Some(own) = own[side].filter(|_| !turned[side]) else { continue };
             if sp.closed {
                 sp.anchors.rotate_left(own.anchor.min(sp.anchors.len()));
-                if own.reversed {
+                if directions && own.reversed {
                     reverse_closed(sp);
                 }
-            } else if own.reversed {
+            } else if directions && own.reversed {
                 sp.reverse();
             }
         }
@@ -4045,10 +4045,18 @@ impl Lerp {
                 let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
                 // The contours start and run as in the key the strokes come from, the one with the
                 // arrowheads if they have any.
-                if let Some(side) = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke) {
-                    pair.start_as_drawn(&mut path, self.heads_from.unwrap_or(side));
+                let source = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke).map(|side| self.heads_from.unwrap_or(side));
+                let (near, rule) = if t < 0.5 { (Side::A, rules.0) } else { (Side::B, rules.1) };
+                if let Some(side) = source {
+                    // Under the nonzero rule, a fill covers what the contours' directions say, so
+                    // they stay with the key that the fill rule comes from.
+                    let filled = |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && !fill_source(f).is_none());
+                    let directions = side == near || rule == FillRule::EvenOdd || !appearance.items.iter().any(filled);
+                    pair.start_as_drawn(&mut path, side, directions);
                 }
+                // With the other key's stroke, an exact key keeps that key's starts.
                 if (t == 0.0 || t == 1.0)
+                    && source.is_none_or(|side| side == near)
                     && !pair.split_endpoints.is_empty()
                     && let Some((key, ..)) = node_path(base)
                 {
@@ -4058,7 +4066,6 @@ impl Lerp {
                 let heads = (sources.start.is_some(), sources.end.is_some());
                 let from = |(side, sub): HeadSource| (self.heads_from.unwrap_or(side), sub);
                 let mut order = pair.step_order(sources.start.map(from), sources.end.map(from));
-                let rule = if t < 0.5 { rules.0 } else { rules.1 };
                 // A step of one subpath is a plain path, even between compound paths of one member.
                 let n = match members {
                     Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len(), &mut order, heads),
@@ -8216,6 +8223,43 @@ mod tests {
             let ends = [sp.anchors[0].p.x, sp.anchors[1].p.x];
             assert!((ends[0] - head).abs() < 1e-9 && (ends[1] - tail).abs() < 1e-9, "shape at {t}, color at {tc}: {ends:?}");
         }
+        // At an exact key, contours that gain anchors still start where the stroke's key starts them.
+        let disk = |x: f64| Rect::new(x - 100.0, -100.0, x + 100.0, 100.0);
+        let pies = [shapes::ellipse_pie(disk(0.0), 45.0, 225.0), shapes::ellipse_pie(disk(300.0), 80.0, 260.0)];
+        let circles = [shapes::ellipse(disk(0.0)), shapes::ellipse(disk(300.0))];
+        let [a, b] = [pies, circles].map(|paths| dashed(paths.map(|p| p.subpaths[0].clone()).to_vec(), black()));
+        let blend = Lerp::new(&a, &b, (None, None));
+        let (made, drawn) = (first(&blend.at_eased(1.0, 0.25)), first(&blend.at_eased(0.999, 0.25)));
+        assert!(made.iter().zip(&drawn).all(|(p, q)| p.distance(*q) < 1.0), "{made:?} for {drawn:?}");
+    }
+
+    /// The hole of a filled ring stays open where a step has the first key's nonzero fill rule and
+    /// the second key's stroke, whose contours both run the same way.
+    #[test]
+    fn a_stroke_from_the_other_key_does_not_close_a_hole() {
+        let ring = |turn: usize, hole_back: bool, rule: FillRule| {
+            let sub = |r: Rect| shapes::rectangle(r).subpaths[0].clone();
+            let (mut outline, mut hole) = (sub(Rect::new(0.0, 0.0, 90.0, 60.0)), sub(Rect::new(20.0, 20.0, 50.0, 40.0)));
+            outline.anchors.rotate_left(turn);
+            if hole_back {
+                hole.reverse();
+            }
+            let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 2.0);
+            ap.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![14.0, 9.0], offset: 0.0, align_corners: false });
+            let mut n = Node::path(NodeId(1), PathData::new(vec![outline, hole]), ap);
+            if let NodeKind::Path { rule: own, .. } = &mut n.kind {
+                *own = rule;
+            }
+            n
+        };
+        let runs_alike = |n: &Node| {
+            let subpaths = &n.path_data().unwrap().subpaths;
+            (subpaths[0].area() > 0.0) == (subpaths[1].area() > 0.0)
+        };
+        let (a, b) = (ring(0, true, FillRule::NonZero), ring(1, false, FillRule::EvenOdd));
+        let blend = Lerp::new(&a, &b, (None, None));
+        assert!(!runs_alike(&blend.at_eased(0.25, 0.75)), "the nonzero rule needs the hole to run back");
+        assert!(runs_alike(&blend.at_eased(0.75, 0.75)), "the second key's contours run its way");
     }
 
     /// A blend read back from a native file keeps its stored splits, also when its keys would now
