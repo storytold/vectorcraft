@@ -91,13 +91,7 @@ fn drops_held_value_after(id: &'static str, change: impl FnOnce(&mut Vectorcraft
     let mut panel = opened(
         app,
         id,
-        tpl::when_given_else(
-            &tpl::panel(id, ALLOWLIST, "[]"),
-            tpl::Given::Input,
-            r#""type":"change""#,
-            &received.to_string(),
-            &initial.to_string(),
-        ),
+        tpl::when_given_else(&tpl::panel(id, ALLOWLIST, "[]"), tpl::Given::Input, r#""type":"change""#, &received.to_string(), &initial.to_string()),
     );
     let rect = panel.rect_role("Amount", Role::SLIDER);
     panel.drag_hold_between(rect.center(), egui::pos2(rect.right() + 40.0, rect.center().y));
