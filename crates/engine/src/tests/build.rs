@@ -4879,11 +4879,12 @@ fn live_paint_group_default_clears_the_faces_and_gives_the_edges_a_thin_black_st
     assert_eq!(node(&s, r).appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()));
 }
 
-/// Edit Colors › Blend Front to Back grades the faces of a Live Paint group, selected itself or as a
-/// key of a selected blend, and leaves its hidden source paths as they are.
+/// Edit Colors › Blend Front to Back grades the faces of a Live Paint group, selected itself, as a
+/// key of a selected blend or in a compound shape (itself selected or a blend's key), and leaves its
+/// hidden source paths as they are.
 #[test]
 fn edit_colors_blend_leaves_live_paint_sources_alone() {
-    for in_blend in [false, true] {
+    for containers in [&[][..], &["object.blend.make"], &["object.compoundShape.make"], &["object.compoundShape.make", "object.blend.make"]] {
         let mut s = session();
         let g = live(&mut s);
         let faces: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|f| f.id).collect();
@@ -4892,15 +4893,17 @@ fn edit_colors_blend_leaves_live_paint_sources_alone() {
         }
         let sources = sources_looks(&s, g);
         s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
-        if in_blend {
-            // With no fill, the other key takes no part in the blend of colors.
+        let mut inner = g.0;
+        for make in containers {
+            // With no fill, the other object takes no part in the blend of colors.
             let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
             s.execute("paint.setFill", &json!({"ids": [r.0], "none": true})).unwrap();
-            let b = s.execute("object.blend.make", &json!({"ids": [r.0, g.0]})).unwrap();
-            s.execute("select.set", &json!({"ids": [b["id"]]})).unwrap();
+            s.execute("select.set", &json!({"ids": [r.0, inner]})).unwrap();
+            inner = s.execute(make, &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [inner]})).unwrap();
         }
         s.execute("edit.colors.blendFrontToBack", &json!({})).unwrap();
-        assert_eq!(sources_looks(&s, g), sources, "in a blend {in_blend}");
+        assert_eq!(sources_looks(&s, g), sources, "in {containers:?}");
         let fills: Vec<Paint> = part_looks(&s, g).0.iter().map(|f| f.fill_paint()).collect();
         assert_eq!((&fills[0], &fills[2]), (&Paint::solid(Color::BLACK), &Paint::solid(Color::WHITE)), "the end faces stay");
         assert_ne!(fills[1], Paint::solid(Color::rgb8(255, 0, 0)), "the middle face is graded");
