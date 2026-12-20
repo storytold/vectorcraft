@@ -1674,7 +1674,7 @@ dependencies = [
 [[package]]
 name = "craft-font-metrics"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=e38a9b0a80051ce3b0c4f22a588c5378d4ee438f#e38a9b0a80051ce3b0c4f22a588c5378d4ee438f"
+source = "git+https://github.com/storytold/craft-libs?rev=56fbb719a63999d343ae590214bab7de69543740#56fbb719a63999d343ae590214bab7de69543740"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
