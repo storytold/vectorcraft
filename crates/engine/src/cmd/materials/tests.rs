@@ -95,6 +95,44 @@ fn material_texture_renders_and_remains_applied_after_deleting_the_preset() {
 }
 
 #[test]
+fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
+    let mut s = set_up();
+    for (i, alpha, transparent, expected) in [
+        (0, "blend", true, [255, 255, 255, 128]),
+        (1, "mask", true, [255, 255, 255, 128]),
+        (2, "auto", true, [255, 255, 255, 128]),
+        (3, "opaque", true, [188, 188, 188, 255]),
+        (4, "opaque", false, [188, 188, 188, 255]),
+    ] {
+        let pixels = image::RgbaImage::from_fn(8192, 1, |x, _| {
+            image::Rgba(if x.is_multiple_of(2) { [0, 0, 0, if transparent { 0 } else { 255 }] } else { [255; 4] })
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let name = format!("Color {i}");
+        command(&mut s, "material.new", json!({"name":name,"surface":{"alpha":alpha}}));
+        command(
+            &mut s,
+            "material.setMap",
+            json!({"name":name,"role":"baseColor","linear":false,"dataBase64":vectorcraft_format::base64_encode(&bytes.into_inner())}),
+        );
+        let exported = command(&mut s, "material.export", json!({"name":name,"format":"gltf"}));
+        let imported = command(
+            &mut s,
+            "material.import",
+            json!({"name":"Color.gltf","materialName":format!("Imported {i}"),"dataBase64":exported["dataBase64"]}),
+        );
+        let doc = &s.doc().unwrap().doc;
+        let back = doc.material(imported["name"].as_str().unwrap()).unwrap();
+        let map = &back.surface.maps[&Role::BaseColor];
+        let (image, _) = vectorcraft_doc::decode::decode_within(&doc.images[&map.key].bytes, 1 << 20).unwrap().unwrap();
+        let rgba = image.to_rgba8();
+        assert_eq!(rgba.dimensions(), (4096, 1));
+        assert_eq!(rgba.get_pixel(2048, 0).0, expected, "{alpha}, transparent={transparent}");
+    }
+}
+
+#[test]
 fn gltf_height_conversion_respects_each_surface_wrap_axis() {
     let mut s = set_up();
     let heights = [63, 126, 63, 0];

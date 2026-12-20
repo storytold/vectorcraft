@@ -446,6 +446,30 @@ mod tests {
     }
 
     #[test]
+    fn combining_base_color_with_larger_opacity_map_weights_color_by_base_alpha() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { wrap: [MaterialWrap::Clamp; 2], ..Default::default() };
+        map(
+            &mut doc,
+            &mut surface,
+            Role::BaseColor,
+            image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(if x == 0 { [255, 0, 0, 0] } else { [0, 0, 255, 255] })),
+        );
+        map(&mut doc, &mut surface, Role::Opacity, image::RgbaImage::from_pixel(4, 1, image::Rgba([128; 4])));
+        for alpha in [MaterialAlpha::Auto, MaterialAlpha::Mask, MaterialAlpha::Blend, MaterialAlpha::Opaque] {
+            surface.alpha = alpha;
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let info = &textures.info[slots.base as usize];
+            assert_eq!((info.width, info.height), (4, 1));
+            let pixel = textures.pixels[info.offset as usize + 1];
+            let expected = if alpha == MaterialAlpha::Opaque { [0.75, 0.0, 0.25] } else { [0.0, 0.0, 1.0] };
+            assert!(pixel[..3].iter().zip(expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{alpha:?}: {pixel:?}");
+            assert!((pixel[3] - 0.25 * 128.0 / 255.0).abs() < 0.00001, "{pixel:?}");
+        }
+    }
+
+    #[test]
     fn oversized_float_data_maps_sanitize_source_samples_before_filtering() {
         let source = image::Rgba32FImage::from_fn(2048, 2, |x, _| {
             image::Rgba(if x.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
