@@ -5232,7 +5232,10 @@ fn a_saved_infinite_view_is_clamped_when_the_canvas_turns_standard_before_its_fi
         let ctx = crate::testing::ui_context();
         frame(&mut app, &ctx, vec![]);
         let shown = app.view().unwrap().zoom;
-        let max = vectorcraft_doc::CanvasKind::Standard.zoom_range().1;
+        let win = crate::doc_windows::current(&app);
+        let native_ppp = ctx.pixels_per_point() / ctx.zoom_factor();
+        let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(win), native_ppp, vectorcraft_doc::CanvasKind::Standard);
+        let max = CanvasView::points_per_unit(scheme.max_device(), native_ppp);
         assert!((shown - zoom.min(max)).abs() < 1e-9, "saved at {zoom}, shown at {shown}");
     }
 }
