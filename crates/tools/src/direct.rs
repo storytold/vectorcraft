@@ -73,7 +73,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use craft_geom::{Affine, Anchor, BezPath, PathData, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{
-    Hit, HitKind, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view,
+    Hit, HitKind, compound_part_hit, drawn_transform, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
 
@@ -81,7 +81,7 @@ use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
 use crate::distort::perspective::PerspectiveGrid;
 use crate::guides::{HandleSnap, Leave, PointSnap, Targets};
-use crate::meshedit::{MeshEdit, drawn_grid, may_have_grid};
+use crate::meshedit::{MeshEdit, drawn_grid, grid_drawn_by, may_have_grid};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds};
@@ -817,11 +817,10 @@ fn selected_part_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, craft_geom:
     crate::select::selected_part_boxes(cx, || {
         let editable = cx.doc.editable();
         let mut v = vec![];
-        for root in cx.selection.objects.iter().filter_map(|&id| cx.doc.node(id)) {
-            walk_pickable_from(root, &mut |n| {
-                if editable(n.id)
-                    && let Some(b) = drawn_editable_path(cx, n.id).and_then(|pd| pd.control_bounds())
-                {
+        for &root in &cx.selection.objects {
+            let reads = |n: &Node| edits_anchors_of(n) && editable(n.id);
+            walk_drawn(cx.doc, Some(root), reads, |n, drawn, _| {
+                if let Some(b) = editable_path(drawn).and_then(|pd| pd.control_bounds()) {
                     v.push((n.id, b));
                 }
             });
@@ -1878,11 +1877,10 @@ fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> 
     let lone = crate::select::lone_anchors(cx, || {
         let mut points = vec![];
         let editable = cx.doc.editable();
-        walk_pickable(cx.doc, cx.isolation, |node| {
-            if editable(node.id)
-                && node.path_data().is_some_and(|path| path.subpaths.iter().any(|part| part.anchors.len() == 1))
-                && let Some(path) = drawn::path(cx.doc, node.id)
-            {
+        let reads =
+            |n: &Node| editable(n.id) && n.path_data().is_some_and(|path| path.subpaths.iter().any(|part| part.anchors.len() == 1));
+        walk_drawn(cx.doc, cx.isolation, reads, |node, drawn, _| {
+            if let Some(path) = drawn.path_data() {
                 points.extend(path.subpaths.iter().filter(|part| part.anchors.len() == 1).map(|part| (node.id, part.anchors[0].p)));
             }
         });
@@ -2782,11 +2780,9 @@ impl DirectSelectionTool {
         // Anchors inside the rect, on editable paths inside isolation mode.
         let mut sel: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
         // Guide paths only while guides can be picked: not while they are locked or hidden (#8538).
-        walk_pickable(cx.doc, cx.isolation, |n| {
-            if let NodeKind::Path { guide, .. } = &n.kind
-                && (cx.guides || !*guide)
-                && let Some(path) = drawn::path(cx.doc, n.id)
-            {
+        let pickable = |n: &Node| matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+        walk_drawn(cx.doc, cx.isolation, pickable, |n, drawn, _| {
+            if let Some(path) = drawn.path_data() {
                 let v: Vec<AnchorRef> = path.anchors().filter(|(_, _, a)| r.contains(a.p)).map(|(s, i, _)| (s, i)).collect();
                 if !v.is_empty() {
                     sel.push((n.id, v));
@@ -2798,10 +2794,8 @@ impl DirectSelectionTool {
         // (with Shift, toggled), and the type with them, whole.
         let mut framed: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
         if !self.group {
-            walk_pickable(cx.doc, cx.isolation, |n| {
-                if is_area_type(n)
-                    && let Some(frame) = drawn_editable_path(cx, n.id)
-                {
+            walk_drawn(cx.doc, cx.isolation, is_area_type, |n, drawn, _| {
+                if let Some(frame) = editable_path(drawn) {
                     let inside: BTreeSet<AnchorRef> = frame.anchors().filter(|(_, _, a)| r.contains(a.p)).map(|(s, i, _)| (s, i)).collect();
                     if !inside.is_empty() {
                         framed.push((n.id, inside));
@@ -2820,11 +2814,8 @@ impl DirectSelectionTool {
         let joins = |id: NodeId, any: bool| toggle && any && !cx.selection.contains(id) && in_selection(cx, id);
         if !self.group {
             let mut inside: Vec<(NodeId, usize)> = vec![];
-            walk_pickable(cx.doc, cx.isolation, |n| {
-                if editable(n.id)
-                    && may_have_grid(n)
-                    && let Some(grid) = drawn_grid(cx.doc, n.id)
-                {
+            walk_drawn(cx.doc, cx.isolation, |n| may_have_grid(n) && editable(n.id), |n, _, m| {
+                if let Some(grid) = grid_drawn_by(n, m) {
                     inside.extend(grid.points.iter().enumerate().filter(|(_, q)| r.contains(q.p)).map(|(i, _)| (n.id, i)));
                 }
             });
@@ -2897,13 +2888,9 @@ impl DirectSelectionTool {
         // selected, as a click on it selects it (#4654).
         let mut crossed: Vec<(NodeId, Vec<AnchorRef>)> = vec![];
         if !self.group {
-            walk_pickable(cx.doc, cx.isolation, |n| {
-                if let NodeKind::Path { guide, .. } = &n.kind
-                    && (cx.guides || !*guide)
-                    && editable(n.id)
-                    && let Some(path) = drawn::path(cx.doc, n.id)
-                {
-                    let segs = crossed_segments(&path, r);
+            walk_drawn(cx.doc, cx.isolation, |n| pickable(n) && editable(n.id), |n, drawn, _| {
+                if let Some(path) = drawn.path_data() {
+                    let segs = crossed_segments(path, r);
                     if !segs.is_empty() {
                         crossed.push((n.id, segs));
                     }
