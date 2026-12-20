@@ -59,7 +59,7 @@ pub(crate) use analysis::{instance_group, outlined_text};
 pub(crate) use apply::flatten_expanded;
 pub(crate) use apply::{
     expand_transparent_tile_images, flatten_document, flatten_document_noting_in, flatten_expanded_noting_in, has_transparent_tile_images,
-    placed_art_shows_transparency, raster_scale,
+    placed_art_shows_transparency, raster_scale, symbol_art_shows_transparency,
 };
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};

@@ -1479,6 +1479,73 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         .any(|plain| sc.o.shows_transparency(&sc.doc, plain) || sc.o.draws_see_through_image(plain) || shows_transparent_tiles(&sc.doc, plain, &sc.o))
 }
 
+/// Whether the visible symbol instances in `doc` draw symbol art with transparency that `o`
+/// flattens, including instances nested in that art. Each instance is checked with its appearance
+/// overrides, stain and Repeater color applied. Unmodified symbol art is checked once per symbol.
+/// The first definition of each name is found through a shared name index. A visible effect that
+/// draws a symbol already counts as transparency of the object it is on.
+pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    if doc.symbols.is_empty() {
+        return false;
+    }
+    let symbols = doc.symbol_boxes();
+    let mut as_defined = HashMap::new();
+    let mut path = vec![];
+    let mut symbol_nodes_left = vectorcraft_doc::MAX_SYMBOL_NODES;
+    doc.layers.iter().any(|l| draws_transparent_symbol(doc, &symbols, o, l, &mut as_defined, &mut path, &mut symbol_nodes_left))
+}
+
+/// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art, looking up
+/// definitions by name through `symbols`. `as_defined` caches results for unmodified symbol art.
+/// `path` holds the enclosing symbols to avoid recursive expansion and limit nesting depth.
+/// `symbol_nodes_left` limits the cumulative art inspected on cache misses; art exceeding the
+/// budget is treated as possibly transparent.
+fn draws_transparent_symbol(
+    doc: &Document,
+    symbols: &vectorcraft_doc::SymbolBoxes<'_>,
+    o: &FlattenOptions,
+    n: &Node,
+    as_defined: &mut HashMap<String, bool>,
+    path: &mut Vec<String>,
+    symbol_nodes_left: &mut u64,
+) -> bool {
+    if !n.visible || path.len() >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        return false;
+    }
+    let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind else {
+        return n.children().into_iter().flatten().any(|c| draws_transparent_symbol(doc, symbols, o, c, as_defined, path, symbol_nodes_left));
+    };
+    let Some(s) = symbols.symbol(name) else { return false };
+    if path.contains(name) {
+        return false;
+    }
+    let changed =
+        !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::stain(n).is_some() || n.extras().repeater_color.is_some();
+    if !changed && let Some(&shows) = as_defined.get(name) {
+        return shows;
+    }
+    if *symbol_nodes_left == 0 {
+        return true;
+    }
+    let count = s.art.count_with_masks() as u64;
+    let fits = count <= *symbol_nodes_left;
+    *symbol_nodes_left = symbol_nodes_left.saturating_sub(count);
+    if !fits {
+        return true;
+    }
+    let drawn = changed.then(|| vectorcraft_render::instance_art(&s.art, n));
+    let art = drawn.as_ref().unwrap_or(&s.art);
+    path.push(name.clone());
+    let shows = o.shows_transparency(doc, art)
+        || o.draws_see_through_image(art)
+        || draws_transparent_symbol(doc, symbols, o, art, as_defined, path, symbol_nodes_left);
+    path.pop();
+    if !changed {
+        as_defined.insert(name.clone(), shows);
+    }
+    shows
+}
+
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
 #[cfg(test)]
@@ -1506,7 +1573,8 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
-        || placed_art_shows_transparency(doc, o);
+        || placed_art_shows_transparency(doc, o)
+        || symbol_art_shows_transparency(doc, o);
     if !needs_flatten {
         return Ok(None);
     }
@@ -2045,6 +2113,44 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    #[test]
+    fn symbol_transparency_scan_limits_modified_instances() {
+        for levels in [1, 12] {
+            let mut d = Document::new(10.0, 10.0);
+            let leaf = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            d.symbols.push(Symbol { name: "S0".into(), art: Arc::new(leaf), dynamic: false });
+            let instance = |d: &mut Document, level| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Default::default() });
+                n.appearance.set_fill(Paint::solid(Color::BLACK));
+                n
+            };
+            for level in 1..=levels {
+                let children = (0..4).map(|_| Arc::new(instance(&mut d, level - 1))).collect();
+                let art = Node::group(d.alloc_id(), children);
+                d.symbols.push(Symbol { name: format!("S{level}"), art: Arc::new(art), dynamic: false });
+            }
+            let root = instance(&mut d, levels);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, root).unwrap();
+            let o = FlattenOptions::default();
+            // A smaller budget exercises the limit across sibling instances with little work.
+            let mut left = 128;
+            let shows = draws_transparent_symbol(&d, &d.symbol_boxes(), &o, &d.layers[0], &mut HashMap::new(), &mut vec![], &mut left);
+            if levels == 1 {
+                assert!(!shows);
+                assert!(!symbol_art_shows_transparency(&d, &o));
+                assert!(left > 0);
+            } else {
+                assert!(shows, "the remaining symbol art may be transparent");
+                assert_eq!(left, 0);
+            }
+        }
+    }
 
     #[test]
     fn flatten_swatch_dependencies_respect_other_retained_sources() {
