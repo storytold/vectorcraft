@@ -695,25 +695,40 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
-    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
-    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
-    #[cfg(test)]
-    tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-    doc.keep_type_values_in_range();
+    // Plain layer art with no type, graph labels, named type styles or other stored
+    // artwork has nothing for the three recursive type validators to normalize. Detect that
+    // case during the required flag scan, and conservatively validate any mask or stored art.
+    let mut validate_type = !doc.char_styles.is_empty()
+        || !doc.para_styles.is_empty()
+        || !doc.symbols.is_empty()
+        || !doc.graph_designs.is_empty()
+        || !doc.patterns.is_empty()
+        || doc.pattern_edit.as_ref().is_some_and(|edit| edit.original.is_some());
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
     let mut connectors = false;
     doc.walk(|n| {
-        dimensions |= n.extras().dimension.is_some();
-        connectors |= n.extras().connector.is_some();
+        let extras = n.extras();
+        dimensions |= extras.dimension.is_some();
+        connectors |= extras.connector.is_some();
+        validate_type = validate_type || matches!(&n.kind, vectorcraft_doc::NodeKind::Text(_)) || extras.graph.is_some() || extras.mask.is_some();
     });
+    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
+    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_type_values_in_range();
+    }
     doc.dimensions = dimensions;
     doc.connectors = connectors;
     // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
-    #[cfg(test)]
-    tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-    doc.fix_ruby();
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.fix_ruby();
+    }
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
     doc.tidy_tags();
@@ -722,9 +737,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
     // labels and the character styles, within the ranges `document.setup` takes (after the depth
     // limit: the walk recurses).
-    #[cfg(test)]
-    tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
-    doc.keep_scripts_in_range();
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_scripts_in_range();
+    }
     // The conversions above bring an older document to today's version.
     doc.version = doc.version.max(vectorcraft_doc::FORMAT_VERSION);
     let profiles = f
