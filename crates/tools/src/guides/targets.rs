@@ -1,7 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::OnceLock;
+
+use vectorcraft_doc::hit::{drawn_transform, placed_keys};
 
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
@@ -216,25 +219,48 @@ pub(super) fn line_visible(line: Line, rect: Rect) -> bool {
     enter <= leave
 }
 
-/// Visit `nodes` and everything inside them, but the nodes in `skip`, the hidden nodes and
-/// everything inside those: one pass, however many are skipped. A Shaper Group's original
-/// shapes, its first child, are not shown and are skipped too.
-pub(super) fn walk_but<'a>(nodes: &'a [Arc<Node>], skip: &HashSet<NodeId>, f: &mut impl FnMut(&'a Node)) {
-    for n in nodes.iter().filter(|n| n.visible && !skip.contains(&n.id)) {
-        f(n);
-        if let Some(ch) = n.children() {
-            walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), skip, f);
-        }
+/// Pass the children of `n` to `f` where the canvas draws them when `n` is drawn where it stands:
+/// the keys of a blend where the blend draws them ([`placed_keys`]). A Shaper Group's original
+/// shapes, its first child, are not shown and are left out. Nothing for a node without children.
+fn with_drawn_children(n: &Node, f: impl FnOnce(&[Arc<Node>])) {
+    let placed = placed_keys(n);
+    if let Some(ch) = placed.as_deref().unwrap_or(n).children() {
+        f(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default());
     }
 }
 
-/// [`walk_but`] in reverse paint order: the topmost node first.
-fn walk_but_topmost_first<'a>(nodes: &'a [Arc<Node>], skip: &HashSet<NodeId>, f: &mut impl FnMut(&'a Node)) {
-    for n in nodes.iter().rev().filter(|n| n.visible && !skip.contains(&n.id)) {
-        if let Some(ch) = n.children() {
-            walk_but_topmost_first(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), skip, f);
-        }
+/// Visit `nodes` and everything inside them where the canvas draws it ([`with_drawn_children`]),
+/// but the nodes in `skip`, the hidden nodes and everything inside those: one pass, however many
+/// are skipped.
+pub(super) fn walk_but<F: FnMut(&Node)>(nodes: &[Arc<Node>], skip: &HashSet<NodeId>, f: &mut F) {
+    for n in nodes.iter().filter(|n| n.visible && !skip.contains(&n.id)) {
         f(n);
+        with_drawn_children(n, |ch| walk_but(ch, skip, f));
+    }
+}
+
+/// A node of a walk where the canvas draws it, and the containers the walk came through.
+struct Visited<'a> {
+    node: &'a Node,
+    holder: Option<&'a Visited<'a>>,
+}
+
+impl Visited<'_> {
+    /// The containers that hold the node, the layer first, and the node itself.
+    fn lineage(&self) -> Vec<&Node> {
+        let mut nodes: Vec<&Node> = std::iter::successors(Some(self), |v| v.holder).map(|v| v.node).collect();
+        nodes.reverse();
+        nodes
+    }
+}
+
+/// [`walk_but`] in reverse paint order, the topmost node first, from the children of `holder`
+/// (`None` for the layers).
+fn walk_but_topmost_first<F: FnMut(&Visited)>(nodes: &[Arc<Node>], holder: Option<&Visited>, skip: &HashSet<NodeId>, f: &mut F) {
+    for n in nodes.iter().rev().filter(|n| n.visible && !skip.contains(&n.id)) {
+        let visited = Visited { node: n, holder };
+        with_drawn_children(n, |ch| walk_but_topmost_first(ch, Some(&visited), skip, f));
+        f(&visited);
     }
 }
 
@@ -380,8 +406,8 @@ pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool)
                 return;
             }
             match n.children() {
-                Some(ch) if n.is_layer() || holders.contains(&n.id) => {
-                    push(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), moving, holders, art.as_deref_mut(), out)
+                Some(_) if n.is_layer() || holders.contains(&n.id) => {
+                    with_drawn_children(n, |ch| push(ch, moving, holders, art.as_deref_mut(), out));
                 }
                 _ => match art.as_deref_mut().and_then(|art| art.of(n)) {
                     Some(art) => out.extend(art.geometric_bounds()),
@@ -929,7 +955,8 @@ impl Targets {
         let mut from_guides: Vec<[Range<usize>; 4]> = vec![];
         // Topmost first, so when the budgets run out the objects in front, the newest, keep
         // their anchors, edges and centre (#8531).
-        walk_but_topmost_first(&doc.layers, &exclude.iter().copied().collect(), &mut |n| {
+        walk_but_topmost_first(&doc.layers, None, &exclude.iter().copied().collect(), &mut |visited| {
+            let n = visited.node;
             let (budget, segment_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
             if *budget == 0 || n.is_container() || !n.visible {
                 return;
@@ -953,7 +980,7 @@ impl Targets {
                 }
                 if gather != Gather::Bounds && *segment_budget != 0 {
                     let clips = matches!(gather, Gather::AngleEdges | Gather::Drawing)
-                        .then(|| vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options));
+                        .then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(&visited.lineage(), hit_options));
                     for sp in &path.subpaths {
                         let start = t.segments.len();
                         t.push_segments(sp, |_| false, segment_budget);
@@ -1135,10 +1162,16 @@ impl Targets {
             t.points.push((b.center(), Kind::Center));
         };
         for n in roots.iter().filter_map(|id| doc.node(*id)).filter(|n| n.visible) {
-            push(n);
-            if let Some(ch) = n.children() {
-                walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), &HashSet::new(), &mut push);
-            }
+            let m = drawn_transform(doc, n.id);
+            let root = if m == Affine::IDENTITY {
+                Cow::Borrowed(n)
+            } else {
+                let mut root = n.clone();
+                root.transform(m, false);
+                Cow::Owned(root)
+            };
+            push(&root);
+            with_drawn_children(&root, |ch| walk_but(ch, &HashSet::new(), &mut push));
         }
         t.index()
     }
