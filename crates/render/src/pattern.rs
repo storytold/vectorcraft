@@ -38,14 +38,14 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
-/// Rasterize banding, coverage opacity and overprint preview settings, document raster effects PPI, plate tables,
+/// Rasterize banding, coverage opacity, overprint preview settings, original mask source, document raster effects PPI, plate tables,
 /// neutral mark reference and visibility probe.
 type TileKey = (
     String,
     u64,
     Ink,
     std::mem::Discriminant<ColorMode>,
-    (bool, bool, bool, bool, bool, bool, Option<bool>, u64),
+    (bool, bool, bool, bool, bool, bool, Option<bool>, bool, u64),
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
@@ -550,6 +550,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 rasterize_bands,
                 f.opts.coverage_opacity,
                 crate::proof::overprints(f.opts).then_some(doc.setup.discard_white_overprint),
+                f.mask_source.is_some(),
                 doc.raster_effects_ppi.to_bits(),
             ),
             plate_generation,
