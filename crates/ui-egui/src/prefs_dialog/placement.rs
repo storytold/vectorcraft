@@ -58,6 +58,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreviewBounds",
                     "alignOpticalCenters",
                     "alignOutsideEdges",
+                    "alignPushTogether",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",

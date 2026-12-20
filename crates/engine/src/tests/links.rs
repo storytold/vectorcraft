@@ -2321,6 +2321,7 @@ fn links_of_an_imported_file_are_read_where_they_are_found() {
     write(&pic, &png(600, 300, RED));
     let r = open(&mut s, &doc_path);
     assert_eq!((&r["missingLinks"], &r["modifiedLinks"], &r["updatedLinks"]), (&json!([]), &json!([]), &json!([])), "{r}");
+    assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("low-resolution preview")), "{r}");
     let (b, im) = placed(&s);
     assert!(in_place(b) && (im.width, im.height) == (600, 300) && im.link.as_ref().is_some_and(|l| l.hash.is_some()), "{b:?} {im:?}");
     assert!(!s.doc().unwrap().doc.images[&im.key].is_proxy());
@@ -2350,8 +2351,7 @@ fn pattern_with_linked_placeholder(dir: &Folder, name: &str, link: &str, extra: 
     path
 }
 
-/// A no-preview linked image only needs a relink notice when it still shows that placeholder.
-/// A separate missing picture with a saved preview keeps its own notice.
+/// Each import notice follows the linked artwork still showing the corresponding preview or placeholder.
 #[test]
 fn imported_link_placeholder_notice_follows_the_art_that_remains() {
     let dir = Folder::new("imported-placeholder-notice");
@@ -2360,37 +2360,60 @@ fn imported_link_placeholder_notice_follows_the_art_that_remains() {
     let tiff = craft_image_codecs::encode(&rgb, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
     write(&dir.file("found.tif"), &tiff);
     write(&dir.file("corrupt.tif"), b"not a TIFF");
+    write(&dir.file("found-preview.png"), &png(600, 300, RED));
+    write(&dir.file("corrupt-preview.png"), b"not a PNG");
     let found = pattern_with_linked_placeholder(&dir, "found.ai", "found.tif", "");
     let missing = pattern_with_linked_placeholder(&dir, "missing.ai", "missing.tif", "");
     let corrupt = pattern_with_linked_placeholder(&dir, "corrupt.ai", "corrupt.tif", "");
     let preview = "%AI5_BeginPlace\n[0.1 0 0 -0.1 120 80] 0 0 600 300 4 4 0\n(missing-preview.png)`\n\
                    %AI26_BeginPlacedObjectPreview\n2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
     let mixed = pattern_with_linked_placeholder(&dir, "mixed.ai", "found.tif", preview);
+    let found_preview = preview.replace("missing-preview.png", "found-preview.png");
+    let corrupt_preview = preview.replace("missing-preview.png", "corrupt-preview.png");
+    let opposite = pattern_with_linked_placeholder(&dir, "opposite.ai", "missing.tif", &found_preview);
+    let both_missing = pattern_with_linked_placeholder(&dir, "both-missing.ai", "missing.tif", preview);
+    let both_found = pattern_with_linked_placeholder(&dir, "both-found.ai", "found.tif", &found_preview);
+    let corrupt_saved = pattern_with_linked_placeholder(&dir, "corrupt-saved.ai", "found.tif", &corrupt_preview);
     let has_notice =
         |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("linked pictures with no preview"));
+    let has_preview_notice =
+        |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview"));
     let mut s = session();
-    for (path, want_placeholder, want_missing) in [(&found, false, 0), (&missing, true, 1), (&corrupt, true, 1), (&mixed, false, 1)] {
+    for (path, want_placeholder, want_preview, want_missing) in [
+        (&found, false, false, 0),
+        (&missing, true, false, 1),
+        (&corrupt, true, false, 1),
+        (&mixed, false, true, 1),
+        (&opposite, true, false, 1),
+        (&both_missing, true, true, 2),
+        (&both_found, false, false, 0),
+        (&corrupt_saved, false, true, 1),
+    ] {
         let reply = open(&mut s, path);
         assert_eq!(reply["missingLinks"].as_array().unwrap().len(), want_missing, "{reply}");
         assert_eq!(has_notice(&reply), want_placeholder, "{path}: {reply}");
+        assert_eq!(has_preview_notice(&reply), want_preview, "{path}: {reply}");
         let doc = &s.doc().unwrap().doc;
         let mut linked_pattern = vec![];
+        let mut linked_previews = vec![];
         doc.visit_images(|_, im| {
             if im.link.as_ref().is_some_and(|link| link.path.ends_with(".tif")) {
                 linked_pattern.push(doc.images[&im.key].is_proxy());
+            } else if im.link.as_ref().is_some_and(|link| link.path.ends_with(".png")) {
+                linked_previews.push(doc.images[&im.key].is_proxy());
             }
         });
         assert_eq!(linked_pattern, [want_placeholder], "{path}");
-        if path == &mixed {
-            assert!(
-                reply["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or_default().contains("low-resolution preview")),
-                "{reply}"
-            );
+        if ![&found, &missing, &corrupt].contains(&path) {
+            assert_eq!(linked_previews, [want_preview], "{path}");
         }
     }
     let reply = s.execute("file.newFromTemplate", &json!({"path": found})).unwrap();
     assert_eq!(reply["missingLinks"], json!([]), "{reply}");
     assert!(!has_notice(&reply), "{reply}");
+    let reply = s.execute("file.newFromTemplate", &json!({"path": opposite})).unwrap();
+    assert_eq!(reply["missingLinks"].as_array().unwrap().len(), 1, "{reply}");
+    assert!(has_notice(&reply) && !has_preview_notice(&reply), "{reply}");
 }
 
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)

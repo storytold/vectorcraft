@@ -172,7 +172,8 @@ pub fn requirement(name: &str) -> Option<Requirement> {
 
 /// The copy as a craft-objects payload. What the format can't carry gets a per-node fallback.
 pub fn to_objects(clip: &Clipboard) -> Payload {
-    write::Writer::new(clip).payload()
+    let writer = write::Writer::new(clip);
+    vectorcraft_color::cms::with_active(writer.color_spaces(), || writer.payload())
 }
 
 /// The engine snapshot a craft-objects payload pastes as, and what the paste drops or replaces:

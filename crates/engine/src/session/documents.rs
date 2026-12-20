@@ -412,9 +412,11 @@ impl Session {
     /// through, in place of the working spaces (with no document open, or none assigned: the working
     /// spaces), after a switch, an open, a close, a revert or a restored document brought another
     /// document or another assignment to the front. The open documents redraw when the active color
-    /// settings change.
+    /// settings change. New art is left no paint of a pattern that document lacks
+    /// ([`Session::settle_new_art_patterns`]).
     pub(crate) fn sync_front_profiles(&mut self) {
         cmd::colormgmt::use_front_profiles(self);
+        self.settle_new_art_patterns(false);
     }
 
     /// Register the composite fonts of the document now in front ([`cmd::compositefonts::sync`]),

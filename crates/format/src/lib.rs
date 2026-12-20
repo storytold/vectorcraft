@@ -695,21 +695,40 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
-    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
-    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
-    doc.keep_type_values_in_range();
+    // Plain layer art with no type, graph labels, named type styles or other stored
+    // artwork has nothing for the three recursive type validators to normalize. Detect that
+    // case during the required flag scan, and conservatively validate any mask or stored art.
+    let mut validate_type = !doc.char_styles.is_empty()
+        || !doc.para_styles.is_empty()
+        || !doc.symbols.is_empty()
+        || !doc.graph_designs.is_empty()
+        || !doc.patterns.is_empty()
+        || doc.pattern_edit.as_ref().is_some_and(|edit| edit.original.is_some());
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
     let mut connectors = false;
     doc.walk(|n| {
-        dimensions |= n.extras().dimension.is_some();
-        connectors |= n.extras().connector.is_some();
+        let extras = n.extras();
+        dimensions |= extras.dimension.is_some();
+        connectors |= extras.connector.is_some();
+        validate_type = validate_type || matches!(&n.kind, vectorcraft_doc::NodeKind::Text(_)) || extras.graph.is_some() || extras.mask.is_some();
     });
+    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
+    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_type_values_in_range();
+    }
     doc.dimensions = dimensions;
     doc.connectors = connectors;
     // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
-    doc.fix_ruby();
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.fix_ruby();
+    }
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
     doc.tidy_tags();
@@ -718,7 +737,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
     // labels and the character styles, within the ranges `document.setup` takes (after the depth
     // limit: the walk recurses).
-    doc.keep_scripts_in_range();
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_scripts_in_range();
+    }
     // The conversions above bring an older document to today's version.
     doc.version = doc.version.max(vectorcraft_doc::FORMAT_VERSION);
     let profiles = f
@@ -1129,6 +1152,125 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static TYPE_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn native_path_only_load_avoids_text_validation_walks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        for i in 0..256 {
+            let id = doc.alloc_id();
+            let x = f64::from(i % 16) * 8.0;
+            let y = f64::from(i / 16) * 8.0;
+            doc.insert(Some(layer), usize::MAX, Node::path(id, shapes::rectangle(Rect::new(x, y, x + 4.0, y + 4.0)), Appearance::default_art()))
+                .unwrap();
+        }
+        doc.dimensions = true;
+        doc.connectors = true;
+        TYPE_VALIDATION_PASSES.with(|n| n.set(0));
+        let loaded = load(&save_file(&doc)).unwrap();
+        assert_eq!(loaded.node_count(), doc.node_count());
+        assert!(!loaded.dimensions && !loaded.connectors);
+        assert_eq!(loaded.peek_next_id(), doc.peek_next_id());
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 0, "plain path art needs no type normalization traversal");
+    }
+
+    fn load_with_type_checks(doc: &Document) -> Document {
+        TYPE_VALIDATION_PASSES.with(|n| n.set(0));
+        let loaded = load(&save_file(doc)).unwrap();
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 3);
+        loaded
+    }
+
+    #[test]
+    fn native_load_still_normalizes_text_in_every_stored_art_location() {
+        use vectorcraft_doc::{CharStyle, GraphDesign, OpacityMask, PatternDef, PatternEdit, RubySpan, Symbol, TextObject};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Location {
+            Layer,
+            Mask,
+            Symbol,
+            GraphDesign,
+            Pattern,
+            PatternOriginal,
+        }
+        for location in [Location::Layer, Location::Mask, Location::Symbol, Location::GraphDesign, Location::Pattern, Location::PatternOriginal] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let style = CharStyle { aki_left: 5000.0, small_caps: Some(500.0), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "abc", style);
+            text.ruby.push(RubySpan::new(2, 99, " ruby "));
+            let node = Node::new(id, NodeKind::Text(Box::new(text)));
+            match location {
+                Location::Layer => {
+                    doc.insert(Some(layer), 0, node).unwrap();
+                }
+                Location::Mask => {
+                    let owner = doc.alloc_id();
+                    let rect = Node::path(owner, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                    doc.insert(Some(layer), 0, rect.with_mask(Some(Box::new(OpacityMask::new(node, true))))).unwrap();
+                }
+                Location::Symbol => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(node), dynamic: false }),
+                Location::GraphDesign => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(node) }),
+                Location::Pattern => doc.patterns.push(PatternDef::new("P", vec![Arc::new(node)])),
+                Location::PatternOriginal => {
+                    doc.pattern_edit = Some(PatternEdit { pattern: "P".into(), layer, original: Some(PatternDef::new("P", vec![Arc::new(node)])) });
+                }
+            }
+            let loaded = load_with_type_checks(&doc);
+            let mut found = 0;
+            for root in loaded.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                    if let NodeKind::Text(text) = &node.kind {
+                        found += 1;
+                        assert_eq!(text.runs[0].style.aki_left, vectorcraft_doc::text::MAX_AKI, "{location:?}");
+                        assert_eq!(text.runs[0].style.small_caps, Some(200.0), "{location:?}");
+                        assert_eq!(text.ruby.len(), 1, "{location:?}");
+                        let ruby = &text.ruby[0];
+                        assert_eq!((ruby.start, ruby.end, ruby.text.as_str()), (2, 3, "ruby"), "{location:?}");
+                    }
+                });
+            }
+            assert_eq!(found, 1, "{location:?}");
+        }
+    }
+
+    #[test]
+    fn native_load_still_normalizes_graph_labels_and_style_definitions_without_text_nodes() {
+        use vectorcraft_doc::{CharStyle, GraphSpec, TextStyleDef};
+
+        let mut graph_doc = Document::new(200.0, 200.0);
+        let layer = graph_doc.layers[0].id;
+        let path_id = graph_doc.alloc_id();
+        let path = Node::path(path_id, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+        let graph_id = graph_doc.alloc_id();
+        let mut graph = Node::group(graph_id, vec![Arc::new(path)]);
+        let mut spec = GraphSpec::default();
+        spec.label_styles.values = Some(CharStyle { small_caps: Some(500.0), ..Default::default() });
+        graph.extras_mut().graph = Some(Box::new(spec));
+        graph_doc.insert(Some(layer), 0, graph).unwrap();
+        let loaded = load_with_type_checks(&graph_doc);
+        let styles = &loaded.node(graph_id).unwrap().extras().graph.as_ref().unwrap().label_styles;
+        assert_eq!(styles.values.as_ref().unwrap().small_caps, Some(200.0));
+
+        let mut char_doc = Document::new(200.0, 200.0);
+        char_doc
+            .char_styles
+            .push(TextStyleDef { name: "C".into(), attrs: serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone() });
+        let loaded = load_with_type_checks(&char_doc);
+        assert_eq!(loaded.char_styles[0].attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
+        assert_eq!(loaded.char_styles[0].attrs["small_caps"].as_f64(), Some(200.0));
+
+        let mut para_doc = Document::new(200.0, 200.0);
+        para_doc.para_styles.push(TextStyleDef { name: "P".into(), attrs: serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone() });
+        let loaded = load_with_type_checks(&para_doc);
+        assert_eq!(loaded.para_styles[0].attrs["left_indent"].as_f64(), Some(vectorcraft_doc::MAX_COORD));
+    }
 
     #[test]
     fn files_from_before_the_rename_still_open() {
