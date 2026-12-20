@@ -1195,7 +1195,7 @@ fn document_panel_event_refuses_commands_before_state_or_document_changes() {
             &manifest,
             tpl::Given::Input,
             r#""type":"document""#,
-            r#"{"panel":{},"state":"changed","commands":[{"command":"shape.rectangle","params":{"width":10,"height":10}}]}"#,
+            r#"{"panel":{},"state":"changed","commands":[{"command":"shape.rectangle","params":{"x":20,"y":20,"width":10,"height":10}}]}"#,
             r#"{"panel":{},"state":"initial"}"#,
         );
         let wasm = wat::parse_str(src).unwrap();
