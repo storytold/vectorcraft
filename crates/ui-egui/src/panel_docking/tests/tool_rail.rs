@@ -305,6 +305,101 @@ fn docked_toolbars_and_strips_replay_until_the_tool_changes() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// The names screen readers read for the toolbars that hold a button named `tool` in the last frame, sorted.
+fn rails_with(h: &Harness, tool: &str) -> Vec<String> {
+    use egui::accesskit::{Node, NodeId, Role};
+    let nodes: std::collections::HashMap<NodeId, &Node> = h.nodes.iter().map(|(id, node)| (*id, node)).collect();
+    let holds = |rail: &Node| {
+        let mut open = rail.children().to_vec();
+        while let Some(id) = open.pop() {
+            let Some(node) = nodes.get(&id) else { continue };
+            if node.role() == Role::Button && node.label() == Some(tool) {
+                return true;
+            }
+            open.extend_from_slice(node.children());
+        }
+        false
+    };
+    let rails = nodes.values().filter(|node| node.role() == Role::Toolbar && holds(node));
+    let mut names: Vec<String> = rails.map(|node| node.label().unwrap_or_default().to_owned()).collect();
+    names.sort();
+    names
+}
+
+/// The Tools panel, a toolbar made with New Toolbar and a strip torn off either of them each have a name of their own
+/// for screen readers: the toolbar the one the user gave it, a strip its group's, after the group's first tool. The dock
+/// names their panels the same.
+#[test]
+fn each_rail_has_its_own_name() {
+    use crate::toolbar::strip_id;
+    let mut h = settled();
+    // The Tools panel has neither the Artboard tool nor the Slice tool.
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "artboard", "toolbar": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "slice", "toolbar": "Mine", "slot": 0, "place": "group"}));
+    run(&mut h, "window.floatTools", json!({"tool": "pen", "floating": true}));
+    run(&mut h, "window.floatTools", json!({"tool": "artboard", "floating": true, "toolbar": "Mine"}));
+    h.frames(15);
+    assert_eq!(rails_with(&h, "Selection Tool"), ["Tools"]);
+    assert_eq!(rails_with(&h, "Add Anchor Point Tool"), ["Pen Tool Group"], "only the Pen strip shows the group's other tools");
+    assert_eq!(rails_with(&h, "Slice Tool"), ["Artboard Tool Group"], "only the Artboard strip shows the group's other tool");
+    assert_eq!(rails_with(&h, "Artboard Tool"), ["Artboard Tool Group", "Mine"], "the toolbar and its strip");
+
+    let mine = Owner::Toolbar(h.app.ui.custom_toolbars.first().expect("the toolbar is made").id);
+    let specs = Specs::of(&h.app, false);
+    let panels = [Owner::Tools.panel(), mine.panel(), strip_id(&Owner::Tools, "pen"), strip_id(&mine, "artboard")];
+    assert_eq!(panels.map(|panel| specs.label(&panel)), ["Tools", "Mine", "Pen Tool Group", "Artboard Tool Group"]);
+}
+
+/// A strip's name holds its first tool's name in the UI language, as the tool's button does, and differs from the
+/// button's name.
+#[test]
+fn a_strip_is_named_in_the_ui_language() {
+    use crate::i18n::{Lang, LangExt as _, set_current};
+    let strip = Owner::Strip(Box::new(Owner::Tools), "pen".into());
+    let name = |lang| {
+        set_current(lang);
+        strip.name(&|_| None).expect("the Pen tool has a name")
+    };
+    let german = name(Lang::from_code("de").expect("German is offered"));
+    let button = tl!("Pen Tool").to_string();
+    assert_ne!(button, "Pen Tool");
+    assert!(german.contains(&button), "{german} names {button}");
+    assert_ne!(german, button, "the strip and its tool button have different names");
+    assert_eq!(name(Lang::EN), "Pen Tool Group");
+}
+
+/// A docked toolbar, which replays while nothing it shows changed, takes its new name when it is renamed. The version
+/// the dock replays it by holds the name.
+#[test]
+fn a_renamed_docked_toolbar_is_read_by_its_new_name() {
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"}));
+    run(&mut h, "window.toolbar.dock", json!({"name": "Mine"}));
+    h.frames(15);
+    assert_eq!(rails_with(&h, "Pen Tool"), ["Mine", "Tools"]);
+    assert_eq!(rail_runs_in(&mut h, |h| h.frames(5)), 0, "the toolbar and the Tools panel replay");
+    let mine = Owner::Toolbar(h.app.ui.custom_toolbars.first().expect("the toolbar is made").id);
+    let version = |h: &Harness| crate::toolbar::rail_version(&h.app, &h.ctx, &mine).expect("a toolbar with no commands replays");
+    let before = version(&h);
+    run(&mut h, "window.toolbar.rename", json!({"name": "Mine", "to": "Pens"}));
+    assert_ne!(version(&h), before, "the rail's version holds its name");
+    h.frames(2);
+    assert_eq!(rails_with(&h, "Pen Tool"), ["Pens", "Tools"]);
+}
+
+/// A toolbar that is gone has no name, and a strip whose key names no tool has the name of the toolbar it was torn off.
+#[test]
+fn a_rail_with_no_name_of_its_own_falls_back_to_its_toolbar() {
+    let toolbar = |id: u32| (id == 1).then(|| "Mine".to_owned());
+    assert_eq!(Owner::Toolbar(2).name(&toolbar), None);
+    let strip = |owner| Owner::Strip(Box::new(owner), "noSuchTool".into());
+    assert_eq!(strip(Owner::Tools).name(&toolbar).as_deref(), Some("Tools"));
+    assert_eq!(strip(Owner::Toolbar(1)).name(&toolbar).as_deref(), Some("Mine"));
+    assert_eq!(strip(Owner::Toolbar(2)).name(&toolbar), None);
+}
+
 /// The floating window of the Pen group's strip and the rects of the tool buttons drawn inside it in the last frame,
 /// top to bottom and left to right.
 fn pen_strip(h: &Harness) -> (Rect, Vec<Rect>) {

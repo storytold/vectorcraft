@@ -887,6 +887,25 @@ fn isolating_ancestor_after_undo_clears_editing_from_redo_history() {
 }
 
 #[test]
+fn ending_text_editing_keeps_the_bookmarks_of_the_steps_it_rewrites() {
+    let (mut s, rect) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0, rect.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("perspective.editText", &json!({})).unwrap();
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 0, "insert": "Hello "})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let redo = s.doc().unwrap().history.undo.len() + 1;
+    let mark = s.execute("history.addBookmark", &json!({"index": redo, "name": "Edited"})).unwrap()["id"].clone();
+
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"].as_array().unwrap().len(), 1);
+    assert_eq!((&r["bookmarks"][0]["id"], &r["bookmarks"][0]["index"]), (&mark, &json!(redo)));
+}
+
+#[test]
 fn isolate_settles_pending_typing_interaction() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let (mut s, rect) = persp_session();

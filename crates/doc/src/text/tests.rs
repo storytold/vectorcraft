@@ -213,6 +213,67 @@ fn tsume_is_saved_only_when_set_and_kept_in_range() {
     assert_eq!((d.char_styles[0].attrs["tsume"].as_f64(), d.char_styles[1].attrs["tsume"].as_f64()), (Some(MAX_TSUME), Some(0.0)));
 }
 
+/// The Warichu Settings Line Breaking Options are 1 by default and saved only when not 1; styles
+/// written before them read as 1, and a value out of range from a file, in a run or a character
+/// style, is kept within 1 to 10.
+#[test]
+fn warichu_break_chars_are_saved_only_when_set_and_kept_in_range() {
+    let saved = serde_json::to_value(CharStyle::default()).unwrap();
+    assert!(saved.get("warichuCharsBefore").is_none() && saved.get("warichuCharsAfter").is_none());
+    // A style written before the options: the saved default, which holds neither key.
+    let read = serde_json::from_value::<CharStyle>(saved).unwrap();
+    assert_eq!((read.warichu_chars_before, read.warichu_chars_after), (1, 1));
+    let set = CharStyle { warichu_chars_before: 3, ..CharStyle::default() };
+    let saved = serde_json::to_value(&set).unwrap();
+    assert_eq!(saved.get("warichuCharsBefore").and_then(serde_json::Value::as_u64), Some(3));
+    assert!(saved.get("warichuCharsAfter").is_none());
+    assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    let mut damaged = CharStyle { warichu_chars_before: 0, warichu_chars_after: 40, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.warichu_chars_before, damaged.warichu_chars_after), (1, 10));
+    let mut d = crate::Document::new(100.0, 100.0);
+    let attrs = serde_json::json!({"warichuCharsBefore": 2.6, "warichuCharsAfter": 99, "warichuLines": 0});
+    d.char_styles.push(TextStyleDef { name: "Breaks".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
+    d.keep_type_values_in_range();
+    let kept = |key: &str| d.char_styles[0].attrs[key].as_u64();
+    assert_eq!((kept("warichuCharsBefore"), kept("warichuCharsAfter"), kept("warichuLines")), (Some(3), Some(10), Some(1)));
+}
+
+/// A saved Warichu Lines or Line Breaking Option that a byte can't hold, or with a fraction,
+/// reads, and is then kept within the option's range; a value that is not a number is refused.
+#[test]
+fn damaged_warichu_counts_are_read_and_kept_in_range() {
+    let read = |key: &str, value: serde_json::Value| {
+        let mut saved = serde_json::to_value(CharStyle::default()).unwrap();
+        saved[key] = value;
+        serde_json::from_str::<CharStyle>(&saved.to_string())
+    };
+    let counts = |s: &CharStyle| [s.warichu_lines, s.warichu_chars_before, s.warichu_chars_after];
+    for (i, (key, hi)) in [("warichuLines", 6), ("warichuCharsBefore", 10), ("warichuCharsAfter", 10)].into_iter().enumerate() {
+        for (value, want) in [(-1i64, 1), (i64::MIN, 1), (0, 1), (3, 3), (256, hi), (257, hi), (i64::MAX, hi)] {
+            let mut style = read(key, value.into()).unwrap();
+            // Out of range until it is kept in range, so the style commands can refuse it.
+            let unchanged = (1..=i64::from(hi)).contains(&value);
+            assert_eq!(style.check_ranges(|k| k == key).is_ok(), unchanged, "{key} {value}");
+            style.keep_dimensions_in_range();
+            assert_eq!(counts(&style)[i], want, "{key} {value}");
+        }
+        for (value, want) in [(2.6, 3), (0.2, 1), (-0.5, 1), (99.5, hi), (1e300, hi)] {
+            let mut style = read(key, value.into()).unwrap();
+            style.keep_dimensions_in_range();
+            assert_eq!(counts(&style)[i], want, "{key} {value}");
+        }
+        for (value, whole) in [(2.5, false), (-1.0, false), (0.0, false), (256.0, false), (3.0, true)] {
+            let attrs = serde_json::json!({key: value});
+            let checked = CharStyle::check_whole_numbers(attrs.as_object().unwrap());
+            assert_eq!(checked.map_err(|e| e.key), if whole { Ok(()) } else { Err(key.to_string()) }, "{key} {value}");
+        }
+        for value in [serde_json::json!("3"), serde_json::Value::Null] {
+            assert!(read(key, value.clone()).is_err(), "{key} {value}");
+        }
+    }
+}
+
 /// Each Indic numeral system draws 0–9 (and the Arabic-Indic sets) as the ten digits of its
 /// script's block; every system saves under its id, which reads back, and other names are refused.
 #[test]
@@ -929,6 +990,8 @@ fn style_ranges_name_the_attribute_out_of_range() {
     assert_eq!(key(CharStyle { kerning: Some(f64::INFINITY), ..d.clone() }), Err("kerning".into()));
     assert_eq!(key(CharStyle { rotation: 720.0, ..d.clone() }), Err("rotation".into()));
     assert_eq!(key(CharStyle { warichu_lines: 9, ..d.clone() }), Err("warichuLines".into()));
+    assert_eq!(key(CharStyle { warichu_chars_before: 0, ..d.clone() }), Err("warichuCharsBefore".into()));
+    assert_eq!(key(CharStyle { warichu_chars_after: 11, ..d.clone() }), Err("warichuCharsAfter".into()));
     assert_eq!(key(CharStyle { stroke_miter_limit: 0.0, ..d.clone() }), Err("stroke_miter_limit".into()));
     assert_eq!(key(CharStyle { small_caps: Some(0.0), ..d.clone() }), Err("small_caps".into()));
     let axes = std::iter::once(("wght".to_string(), f64::NAN)).collect();
