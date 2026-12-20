@@ -14261,7 +14261,8 @@ Guides change where a snapped point lands:
   `snapToPointTolerance` instead. The reference point of the Rotate, Reflect, Scale and Shear tools, clicked or dragged,
   lands on an anchor, a center, a path or a ruler guide that near. A clicked one takes the anchors, centers and paths of
   the selection and of the object under the pointer, also when that object is locked. Ruler guides count while they are shown and Lock Guides
-  is off (`view.guides.lock`), also one locked on its own or by its layer, and guide objects while the guides are shown. It is also how near a dragged pie widget's point on the outline must come to a 5°
+  is off (`view.guides.lock`), also one locked on its own or by its layer, guide objects while the guides are shown, and art on
+  template layers while those are shown. It is also how near a dragged pie widget's point on the outline must come to a 5°
   tick's to snap to it.
 - `constructionGuides` (on by default) and `constructionAngles` (`90° & 45° Angles` by default; also `90° Angles`,
   `45° Angles`, `60° Angles`, `30° Angles`, `90° & 45° & 30° Angles`): a point drawn near a line at one of those

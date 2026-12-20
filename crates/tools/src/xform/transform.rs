@@ -195,8 +195,9 @@ pub struct TransformTool {
 /// ([`TransformTool::snap_dragged_point`]).
 #[derive(Clone, Copy, PartialEq)]
 struct PointSnapOptions {
-    /// Smart Guides, Snap to Point, the grid and pixels snapping, and the guides unlocked and shown.
-    view: [bool; 6],
+    /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides unlocked and shown, and
+    /// the templates hidden.
+    view: [bool; 7],
     /// The Smart Guides and the Snap to Point distance.
     tolerances: [f64; 2],
     /// How the lines and labels that show where it lands are drawn.
@@ -470,12 +471,12 @@ impl TransformTool {
 
     /// Where the reference point dragged to `p` goes, and the guides showing why. The selection
     /// stays where it is, so its own anchors, center and paths are targets too. They are gathered
-    /// once for the drag, and again when a snapping option or distance is changed, or the guides are
-    /// hidden, shown, locked or unlocked, during it.
+    /// once for the drag, and again when a snapping option or distance is changed, the guides are
+    /// hidden, shown, locked or unlocked, or the templates are hidden or shown, during it.
     fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
         let options = PointSnapOptions {
-            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible],
+            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible, cx.hide_templates],
             tolerances: [cx.snapping_tolerance, cx.snap_tolerance],
             style: GuideStyle::of(cx),
         };
@@ -1578,6 +1579,39 @@ mod tests {
         let cx = cx(&d, &s, &p);
         assert!(clicked(TransformKind::Rotate, &cx, line.0).distance(line.1) < 1e-6);
         assert!(clicked(TransformKind::Rotate, &cx, Point::new(281.0, 170.0)).distance(Point::new(280.0, 170.0)) < 1e-6);
+    }
+
+    /// Art on a template layer pulls the reference point while templates are shown, and not while
+    /// View › Hide Template hides them, also when they are hidden during a drag of the point.
+    #[test]
+    fn art_on_a_hidden_template_does_not_pull_the_reference_point() {
+        use vectorcraft_doc::{Appearance, Node, NodeKind};
+        let (mut d, _) = doc_with_paths_and_guides();
+        let p = paint();
+        if let NodeKind::Layer { template, .. } = &mut d.node_mut(d.layers[0].id).unwrap().kind {
+            *template = true;
+        }
+        // The selection is on a layer of its own.
+        let layer = d.add_layer(None);
+        let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(600.0, 600.0, 700.0, 700.0)), Appearance::default_art());
+        let mut s = Selection::default();
+        s.add(square.id);
+        d.insert(Some(layer), 0, square).unwrap();
+        let shown = cx(&d, &s, &p);
+        let hidden = ToolContext { hide_templates: true, ..cx(&d, &s, &p) };
+        let (at, on_line) = (Point::new(331.0, 129.0), Point::new(330.0, 130.0));
+        let lands = |what: &str, q: Point, want: Point| assert!(q.distance(want) < 1e-6, "{what}: {q:?}");
+        for (cx, want) in [(&shown, on_line), (&hidden, at)] {
+            lands("clicked", clicked(TransformKind::Rotate, cx, at), want);
+            lands("dragged", dragged(TransformKind::Rotate, cx, at).0, want);
+        }
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        let from = t.reference_point(&shown).unwrap();
+        t.pointer(&shown, &ev(PointerKind::Down, from.x, from.y));
+        for (cx, want) in [(&shown, on_line), (&hidden, at), (&shown, on_line)] {
+            t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
+            lands("switched during a drag", t.drag.unwrap().pointer, want);
+        }
     }
 
     /// A transform drag pressed beside an edge or a ruler guide still starts from the pressed

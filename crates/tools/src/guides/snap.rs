@@ -762,6 +762,7 @@ fn snap_near(cx: &ToolContext, p: Point, locked: bool, segments: bool, add: impl
     let opt = HitOptions { tol, skip_guides, ..cx.hit_options() };
     roots.extend(hit_test(cx.doc, p, opt).map(|h| h.leaf));
     if locked {
+        let opt = HitOptions { hide_templates: cx.hide_templates, ..opt };
         roots.extend(hit_test_visible(cx.doc, p, opt).map(|h| h.leaf));
     }
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);

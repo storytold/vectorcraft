@@ -895,11 +895,12 @@ impl Targets {
 
     /// Targets for a transform tool's dragged reference point: all the art, the selection included
     /// (it stays where it is), its path segments too, and the ruler guides. Guide objects count
-    /// unless the guides are hidden.
+    /// unless the guides are hidden, and art on template layers unless the templates are hidden.
     pub(crate) fn for_reference_point(cx: &ToolContext) -> Self {
         let mut hidden = vec![];
-        if !cx.guides_visible {
-            walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| hidden.extend(n.is_guide().then_some(n.id)));
+        if cx.hide_templates || !cx.guides_visible {
+            let left_out = |n: &Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
+            walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| hidden.extend(left_out(n).then_some(n.id)));
         }
         Self::collect_inner(cx.doc, &hidden, None, None, Gather::Segments, HitOptions::default()).with_rulers(cx)
     }
