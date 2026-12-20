@@ -140,7 +140,9 @@ Automation uses `document.importFontFeatures` with `source` text, `path`, or a
 file `name` and `dataBase64`. It returns the validated `features` and `pairs` for
 the draft; pass the returned `features` and `pairs` (and any other draft options)
 to subsequent imports or exports. Omitted options read the saved font settings.
-Use `document.setFontSettings` with the remaining settings to save the draft.
+To save the draft, pass the returned `features` and `pairs` to
+`document.setFontSettings` along with the other font settings you want to retain.
+The command replaces the saved settings; leaving out these fields loses the draft rules.
 `document.exportFontFeatures` reads the draft or saved settings, returns `source`
 and `bytes` when no `path` is given, or writes a feature file at that path.
 Export refuses unsupported authored layout rules rather than omitting them.
