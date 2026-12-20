@@ -10119,9 +10119,12 @@ styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphic
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
 the patterns the styles paint with come along. `apply: true` also applies the first one to `ids` or the selection
-(`add: true` adds its appearance on top instead), in the same undo step: what clicking a style in the library panel
-does. Library styles keep placed gradients in unit-box space, so each object gets them at the same place relative to
-its bounds.
+(`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
+`applied`. With nothing selected and no `ids`, the next object drawn takes the style instead, as with
+`graphicStyle.apply`, and the result has `newArt: true` in place of `applied`; undo takes the added style out of the
+document but does not change what new art takes. With `apply`, an empty `ids` list is refused before a style is added.
+Clicking a style in the library panel runs this with `apply: true`. Library styles keep placed gradients in unit-box
+space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
 Contour, Wet Ink and Fine Pen. Each is a solid fill (Bristle Ochre and Ink Contour add a 1 pt stroke) under one object
