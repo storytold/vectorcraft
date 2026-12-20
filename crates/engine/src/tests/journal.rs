@@ -595,9 +595,14 @@ fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
     assert_eq!(s.paint.stroke, before_default_stroke, "a fill-only defaults edit leaves the stroke default alone");
 }
 
-#[test]
-fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
-    use vectorcraft_color::{GradientKind, Paint};
+struct MixedGradientReplay {
+    session: Session,
+    action: (String, serde_json::Value),
+    generated_text: NodeId,
+    target: u64,
+}
+
+fn mixed_gradient_replay() -> MixedGradientReplay {
     use vectorcraft_doc::NodeKind;
 
     let mut s = Session::new();
@@ -650,13 +655,22 @@ fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
         NodeKind::Text(text) if text.type_path_outline().is_some()
     ));
     assert!(!s.doc().unwrap().doc.is_graph_design_art(NodeId(target)));
-    let before = s.doc().unwrap().doc.clone();
+    MixedGradientReplay { session: s, action, generated_text, target }
+}
 
+fn saved_gradient_batch(action: &(String, serde_json::Value)) -> serde_json::Value {
     // A saved step can encode optional gradient settings as null.
     let mut marked_params = action.1.clone();
     marked_params["mode"] = json!(null);
     marked_params["angle"] = json!(null);
-    let batch = json!({"commands": [{"command": &action.0, "params": marked_params}]});
+    json!({"commands": [{"command": &action.0, "params": marked_params}]})
+}
+
+#[test]
+fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
+    let MixedGradientReplay { session: mut s, action, generated_text, target } = mixed_gradient_replay();
+    let before = s.doc().unwrap().doc.clone();
+    let batch = saved_gradient_batch(&action);
     for ids in [[generated_text.0, target], [target, generated_text.0]] {
         s.execute("select.typePath", &json!({"ids": ids})).unwrap();
         assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
@@ -668,13 +682,26 @@ fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
         assert_eq!(s.doc().unwrap().doc, before, "refused direct replay changes no artwork");
         assert_eq!(s.journal.len(), journal_len, "refused direct replay adds no journal entry");
 
-        let error = s.execute("command.batch", &batch).unwrap_err().to_string();
+        let live = json!({"commands": [{"command": &action.0, "params": &action.1}]});
+        let error = s.execute("command.batch", &live).unwrap_err().to_string();
+        assert!(error.contains("batch step 0 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "a rejected live batch changes no artwork");
+        assert_eq!(s.journal.len(), journal_len, "a rejected live batch adds no journal entry");
+
+        let error = s.replay("command.batch", &batch).unwrap_err().to_string();
         assert!(error.contains("batch step 0 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
         assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
         assert_eq!(s.doc().unwrap().doc, before, "refused batch replay changes no artwork");
         assert_eq!(s.journal.len(), journal_len, "refused batch replay adds no journal entry");
     }
+}
 
+#[test]
+fn rejected_gradient_replay_restores_earlier_batch_steps() {
+    let MixedGradientReplay { session: mut s, action, generated_text, target } = mixed_gradient_replay();
+    let before = s.doc().unwrap().doc.clone();
+    let batch = saved_gradient_batch(&action);
     // An action can mutate artwork and then bring a mixed selection in as a later step.
     // The failed gradient must restore the earlier artwork and the single-frame input.
     for ids in [[generated_text.0, target], [target, generated_text.0]] {
@@ -688,7 +715,7 @@ fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
             {"command": "select.typePath", "params": {"ids": ids}},
             &batch["commands"][0],
         ]});
-        let error = s.execute("command.batch", &selection_and_gradient).unwrap_err().to_string();
+        let error = s.replay("command.batch", &selection_and_gradient).unwrap_err().to_string();
         assert!(error.contains("batch step 2 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
         assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
         let restored = s.doc().unwrap();
@@ -700,6 +727,16 @@ fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
         assert_eq!(s.paint.fill, default_fill);
         assert_eq!(s.paint.stroke, default_stroke);
     }
+}
+
+#[test]
+fn recorded_gradient_preserves_mixed_and_single_frame_editing() {
+    use vectorcraft_color::{GradientKind, Paint};
+    use vectorcraft_doc::NodeKind;
+
+    let MixedGradientReplay { session: mut s, action, generated_text, target } = mixed_gradient_replay();
+    let before = s.doc().unwrap().doc.clone();
+    let batch = saved_gradient_batch(&action);
     s.execute("select.typePath", &json!({"ids": [target, generated_text.0]})).unwrap();
 
     let frame_gradient = |s: &Session| {
@@ -730,9 +767,58 @@ fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
     assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "replayed mixed edits still skip generated art");
 
     s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
-    s.execute("command.batch", &batch).expect("the remaining editable frame is still a valid replay target");
+    s.replay("command.batch", &batch).expect("the remaining editable frame is still a valid replay target");
     assert_eq!(frame_gradient(&s), Some(GradientKind::Linear), "replay applies the recorded fill to the editable frame");
     assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "valid replay does not edit generated art");
+
+    // Only saved steps can treat these null settings as omitted. A fresh batch must still reject them.
+    let error = s.execute("command.batch", &batch).unwrap_err().to_string();
+    assert!(error.contains("`mode` must be a string"), "{error}");
+}
+
+#[test]
+fn first_gradient_frame_fill_remaps_only_a_selected_frame_row() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let id =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame", "area": {"width": 180, "height": 40}})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Set two outer fills and one frame stroke", |doc, _| {
+        let node = doc.node_mut(NodeId(id)).unwrap();
+        node.appearance.items = vec![
+            AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
+            AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 50, 60)))),
+        ];
+        let NodeKind::Text(text) = &mut node.kind else { panic!("text frame") };
+        text.type_path_paint.get_or_insert_default().items =
+            vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(70, 80, 90)), 1.0))];
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+    let outer = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.clone();
+    let replay = json!({"typePath": true, "kind": "linear", "stroke": false});
+    s.execute("paint.editGradient", &replay).unwrap();
+    let node = s.doc().unwrap().doc.node(NodeId(id)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.fill_at(Some(0)).unwrap().paint, Paint::Gradient(_)));
+    assert!(path.stroke_at(Some(1)).is_some());
+    assert_eq!(node.appearance, outer);
+    assert_eq!(s.appearance_item(), Some(0), "the outer fill did not move");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(!s.fill_active, "Undo restored the original frame stroke at row zero");
+    s.execute("paint.editGradient", &json!({"typePath": true, "kind": "linear", "stroke": false, "item": null})).unwrap();
+    assert_eq!(s.appearance_item(), Some(1), "the frame stroke follows the inserted fill");
 }
 
 #[test]
