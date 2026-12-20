@@ -459,7 +459,7 @@ impl<'a> Walk<'a> {
             for (from, to) in self.between(&knots) {
                 let [a, b] = &self.course;
                 let ends = [(a.anchor(from.0), a.anchor(to.0)), (b.anchor(from.1), b.anchor(to.1))];
-                self.span(Span { anchors: [from.0 + 1..to.0, from.1 + 1..to.1], ends });
+                self.span(Span { anchors: [from.0 + 1..to.0, from.1 + 1..to.1], ends }, false);
             }
         } else {
             let [na, nb] = [0, 1].map(|side: usize| self.course[side].len());
@@ -481,7 +481,7 @@ impl<'a> Walk<'a> {
                 self.first = Partner::Split(0);
                 (at, seg + 1..seg + nb + 1)
             };
-            self.span(Span { anchors: [1..na, inside], ends: [(ua, ua + 1.0), (at, at + 1.0)] });
+            self.span(Span { anchors: [1..na, inside], ends: [(ua, ua + 1.0), (at, at + 1.0)] }, true);
         }
         self.finish()
     }
@@ -494,34 +494,44 @@ impl<'a> Walk<'a> {
     }
 
     /// Pair the anchors inside a span, in order: two within [`JOIN`] of each other that are each
-    /// other's nearest, else the earlier one with a split of the other contour.
-    fn span(&mut self, span: Span) {
+    /// other's nearest, else the earlier one with a split of the other contour. When `cyclic`,
+    /// anchors across the ends of the span also count as neighbors.
+    fn span(&mut self, span: Span, cyclic: bool) {
         let Span { anchors, ends } = span;
         let size = ends.iter().map(|e| e.1 - e.0).fold(0.0, f64::max);
         // How far through the span anchor `i` lies, by its place in order on a contour that does
-        // not move on there.
+        // not move on there. On a full turn, keep positions beyond the ends for the neighbors.
         let through = |side: usize, i: usize, course: &Course| -> Option<f64> {
             let ((lo, hi), range) = (ends[side], &anchors[side]);
-            range.contains(&i).then(|| {
+            (cyclic || range.contains(&i)).then(|| {
                 if hi - lo > 1e-12 {
-                    ((course.anchor(i) - lo) / (hi - lo)).clamp(0.0, 1.0)
+                    let f = (course.anchor(i) - lo) / (hi - lo);
+                    if cyclic { f } else { f.clamp(0.0, 1.0) }
                 } else {
                     (i + 1 - range.start) as f64 / (range.len() + 1) as f64
                 }
             })
         };
+        // Compare both neighbors, including those already passed. As on a ring, ties across the
+        // target favor the anchor after it on the second contour and before it on the first.
+        let nearest = |side: usize, i: usize, here: f64, target: f64, course: &Course| {
+            [i - 1, i + 1].into_iter().all(|k| {
+                through(side, k, course).is_none_or(|n| {
+                    let (off, other) = ((here - target).abs(), (n - target).abs());
+                    if (here < target) != (n < target) && (off - other).abs() <= 1e-6 { (here > n) == (side == 1) } else { off <= other }
+                })
+            })
+        };
         let place = |side: usize, f: f64| ends[side].0 + (ends[side].1 - ends[side].0) * f;
         let (mut i, mut j) = (anchors[0].start, anchors[1].start);
         loop {
-            let fa = through(0, i, &self.course[0]);
-            let fb = through(1, j, &self.course[1]);
+            let fa = through(0, i, &self.course[0]).filter(|_| anchors[0].contains(&i));
+            let fb = through(1, j, &self.course[1]).filter(|_| anchors[1].contains(&j));
             let from_a = match (fa, fb) {
                 (None, None) => return,
                 (Some(a), Some(b)) => {
                     let off = (a - b).abs();
-                    let nearest = through(0, i + 1, &self.course[0]).is_none_or(|n| (n - b).abs() >= off)
-                        && through(1, j + 1, &self.course[1]).is_none_or(|n| (n - a).abs() >= off);
-                    if off * size <= JOIN && nearest {
+                    if off * size <= JOIN && nearest(0, i, a, b, &self.course[0]) && nearest(1, j, b, a, &self.course[1]) {
                         if i == self.course[0].len() {
                             self.first = Partner::Anchor(j);
                         }
@@ -863,8 +873,15 @@ mod tests {
         // An anchor close before one that both circles have.
         let mut close = shapes::ellipse(disk(0.0, 100.0));
         close.subpaths[0].insert_anchor(1, 0.97);
+        // Both circles have an extra anchor after a shared anchor, but the two extra anchors
+        // are not each other's nearest.
+        let mut clustered = [shapes::ellipse(disk(0.0, 100.0)), shapes::ellipse(disk(400.0, 80.0))];
+        clustered[0].subpaths[0].insert_anchor(1, 0.012);
+        clustered[1].subpaths[0].insert_anchor(1, 0.034);
+        let [a, b] = clustered;
         let shapes = [
             (close, shapes::ellipse(disk(400.0, 80.0))),
+            (a, b),
             (star(Point::ZERO, 17.0), shapes::ellipse(disk(400.0, 80.0))),
             (polygon(Point::ZERO, &[100.0; 4], 45.0), polygon(Point::new(400.0, 0.0), &[90.0; 7], 5.0)),
         ];
@@ -925,6 +942,21 @@ mod tests {
                 let off = between(direction(x.p, Point::ZERO), direction(y.p, Point::new(400.0, 0.0)));
                 assert!(off < 1.0, "reversed: {reversed}: an anchor turns by {off}");
             }
+        }
+    }
+
+    /// A contour with too many anchors to match by position keeps its start and direction against
+    /// an oval of two anchors, whichever way it is drawn.
+    #[test]
+    fn a_two_anchor_oval_leaves_an_oversized_contour_as_drawn() {
+        let oval = shapes::ellipse_with_anchors(disk(0.0, 100.0), 2);
+        let mut many = polygon(Point::new(400.0, 0.0), &vec![80.0; MAX_ANCHORS + 1], 0.0);
+        for reversed in [false, true] {
+            if reversed {
+                many.subpaths[0].reverse();
+            }
+            let pair = PathPair::new(&oval, &many, (None, None));
+            assert!(pair.b[0].anchors.iter().map(|x| x.p).eq(many.subpaths[0].anchors.iter().map(|x| x.p)), "reversed: {reversed}");
         }
     }
 }

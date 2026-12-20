@@ -2006,9 +2006,11 @@ impl PathPair {
                 None
             };
             // A point supplies neither a winding nor a start for the other contour to match.
-            // Two contours of two anchors each keep their starts and directions.
+            // A contour of two anchors is aligned only where it can be matched by position. Two such
+            // contours keep their starts and directions.
             let (fewer, more) = (sa.anchors.len().min(sb.anchors.len()), sa.anchors.len().max(sb.anchors.len()));
-            let align_closed = can_align && sa.closed && sb.closed && (folded || (fewer >= 2 && more > 2));
+            let turns = fewer > 2 || (fewer == 2 && more > 2 && more <= contours::MAX_ANCHORS);
+            let align_closed = can_align && sa.closed && sb.closed && (folded || turns);
             let area = |p: &SubPath, folded_side: bool| if align_closed && !folded_side { p.area() } else { 0.0 };
             let areas = [area(&sa, matches!(fold, Some(BlendFold::First(_)))), area(&sb, matches!(fold, Some(BlendFold::Second(_))))];
             let winding = areas.map(|a| (a > 0.0) as i8 - (a < 0.0) as i8);
@@ -6313,7 +6315,8 @@ mod tests {
             used
         };
         assert!(stored(&|_| ()), "the splits fit");
-        let damages: [(&str, &dyn Fn(&mut BlendMatch)); 9] = [
+        type Damage<'a> = (&'a str, &'a dyn Fn(&mut BlendMatch));
+        let damages: [Damage; 9] = [
             ("parts and no splits", &|m| (m.parts, m.splits) = (vec![3, 3, 2, 2], Default::default())),
             ("a missing split", &|m| m.splits[1].truncate(1)),
             ("a segment past the last of the first contour", &|m| m.splits[0][1].segment = 10),
