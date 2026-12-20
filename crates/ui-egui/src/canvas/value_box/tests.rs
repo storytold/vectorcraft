@@ -1502,6 +1502,11 @@ fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
     step(&mut app, &ctx, key(Key::Num3, "3"));
     click_edit_menu(&mut app, &ctx);
     assert!(craft::ui::menu::bar::is_open(&ctx));
+    let menu = craft::ui::runtime::overlay::open_popups(&ctx)
+        .iter()
+        .find(|(id, _, _)| craft::ui::menu::bar::owns_popup(&ctx, *id))
+        .expect("Edit menu is open")
+        .0;
     crate::testing::part_frame(
         &mut app,
         &ctx,
@@ -1512,12 +1517,12 @@ fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
                 Text::new("Other popup").show(ui);
             });
             app.ui(ui);
+            craft::ui::runtime::overlay::raise(&ctx, menu);
         },
     );
     let popups = craft::ui::runtime::overlay::open_popups(&ctx);
-    let menu = popups.iter().find(|(id, _, _)| craft::ui::menu::bar::owns_popup(&ctx, *id)).expect("Edit menu remains open").0;
+    assert!(popups.iter().any(|(id, _, _)| *id == menu), "Edit menu remains open");
     assert!(popups.iter().any(|(id, _, _)| !craft::ui::menu::bar::owns_popup(&ctx, *id)));
-    craft::ui::runtime::overlay::raise(&ctx, menu);
     assert_eq!(craft::ui::runtime::overlay::top(&ctx), Some(menu));
     let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
     assert!(!paste_command(&mut app, &ctx, &fired));
