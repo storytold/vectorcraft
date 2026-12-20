@@ -197,6 +197,26 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     #[test]
+    fn display_rails_keep_their_srgb_colors_in_wide_working_spaces() {
+        use vectorcraft_color::cms;
+
+        let samples = || {
+            SLIDERS
+                .iter()
+                .map(|slider| (0..RAIL_STOPS).map(|k| slider.4(k as f32 / (RAIL_STOPS - 1) as f32)).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let in_space = |profile: &str| {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), samples)
+        };
+        let srgb = in_space(cms::SRGB);
+        assert_eq!(srgb[2][6], Color32::from_rgb(230, 46, 46), "the hue rail shows the adjustment's red midpoint");
+        assert_eq!(in_space(cms::PROPHOTO_RGB), srgb);
+        assert_eq!(in_space(cms::DISPLAY_P3), srgb);
+    }
+
+    #[test]
     fn graph_escape_restores_the_curve_during_a_held_drag() {
         for levels in [255, 100] {
             let original = format!("0,0 {},{} {levels},{levels}", levels / 2, levels / 2);
