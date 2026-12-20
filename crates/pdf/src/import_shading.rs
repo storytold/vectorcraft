@@ -56,7 +56,8 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         pts.push(s);
     }
     let pieces = [pts];
-    let (kept, exact) = stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints));
+    let inset = END_INSET / (domain[1] - domain[0]).abs().max(END_INSET);
+    let (kept, exact) = stop_samples(&pieces, &sample, inset, &|tints| colors.fits_one_stop(space, tints));
     colors.lost_tints |= !exact;
     // An ink that paints only at samples dropped is still a spot swatch.
     for s in pieces.iter().flatten() {
@@ -64,7 +65,7 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
     }
     let mut stop_at = |s: &Sample, offset: f32| -> GradientStop {
         let [r, g, b] = s.rgb;
-        shading_stop(colors, space, s.stop_components(&at).as_deref(), offset, Color::rgb(r, g, b))
+        shading_stop(colors, space, s.stop_components(at).as_deref(), offset, Color::rgb(r, g, b))
     };
     let c = |x: f32, y: f32| m * Point::new(x as f64, y as f64);
     let (kind, geom, stops) = if *axial {
@@ -119,6 +120,9 @@ const LEVELS: f32 = 1.5 / 255.0;
 /// How far the tint of an ink may be from the line between the stops chosen for their look before
 /// the stops are chosen for their inks instead ([`stop_samples`]).
 const TINT_SLACK: f32 = 0.02;
+/// The most an RGB number steps between two neighboring CMYK colors, whose conversion works in
+/// whole levels: 4 of the 255.
+const RGB_STEP: f32 = 4.0 / 255.0;
 
 /// A sample of a shading along its axis.
 #[derive(Clone)]
@@ -148,6 +152,13 @@ impl Sample {
     fn same(&self, other: &Sample) -> bool {
         self.components().zip(other.components()).all(|(a, b)| (a - b).abs() <= LEVELS)
     }
+
+    /// Whether the change from it to `other`, just beside it, is a hard one. Where the ink tints
+    /// are the same, a small change of color is a step of the conversion to RGB ([`RGB_STEP`]).
+    fn jumps_to(&self, other: &Sample) -> bool {
+        let steps = !self.tints.is_empty() && same_tints(&self.tints, &other.tints);
+        !self.same(other) && !(steps && self.rgb.iter().zip(&other.rgb).all(|(a, b)| (a - b).abs() <= RGB_STEP))
+    }
 }
 
 /// Samples of `sample` between `a` and `b`, pushed onto `out` in order: the span's middle where
@@ -160,7 +171,8 @@ fn refine(sample: &dyn Fn(f32) -> Option<Sample>, a: &Sample, b: &Sample, depth:
     if depth >= EDGE_DEPTH || out.len() >= MAX_EDGE_SAMPLES {
         return;
     }
-    let on_line = |u: f32, c: &Sample| a.components().zip(b.components()).zip(c.components()).all(|((a, b), c)| (a + (b - a) * u - c).abs() <= LEVELS);
+    let on_line =
+        |u: f32, c: &Sample| a.components().zip(b.components()).zip(c.components()).all(|((a, b), c)| (a + (b - a) * u - c).abs() <= LEVELS);
     let Some(c) = sample((a.offset + b.offset) / 2.0) else { return };
     if on_line(0.5, &c) && sample(a.offset + (b.offset - a.offset) * SECOND_LOOK).is_none_or(|p| on_line(SECOND_LOOK, &p)) {
         return;
@@ -248,22 +260,51 @@ fn corner(sample: &dyn Fn(f32) -> Option<Sample>, mut lo: Sample, mut hi: Sample
         }
         mid = sample((lo.offset + hi.offset) / 2.0)?;
     }
-    [mid, lo, hi].into_iter().find(|s| fits(&s.tints))
+    [mid, lo, hi].iter().find(|s| fits(&s.tints)).cloned()
+}
+
+/// How far past each end of its domain the interpreter lays out a stitching function, in the units
+/// of its input, with a little room for rounding: its ends are read that far inside its pieces.
+const END_INSET: f32 = 1.1e-4;
+
+/// The end `s` of a piece of an axis when its tints `fit` one stop. A steep ramp between two inks
+/// already has some of the other ink where the end is read (`inset` of the axis inside the ramp,
+/// [`END_INSET`]), so it is also tried with each tint within [`TINT_SLACK`] of 0 or 1 taken as
+/// that, when the line from the sample beside it, `inner`, gets there within that distance.
+fn settled(s: &Sample, inner: Option<&Sample>, inset: f32, fits: &dyn Fn(&[f32]) -> bool) -> Option<Sample> {
+    let mut s = s.clone();
+    if !fits(&s.tints) {
+        // A hard change within the axis is not an end of the function's domain.
+        let inner = inner.filter(|_| s.offset <= 0.0 || s.offset >= 1.0)?;
+        let ahead = inset / (s.offset - inner.offset).abs().max(1e-9);
+        for (t, from) in s.tints.iter_mut().zip(&inner.tints) {
+            let reached = *t + (*t - from) * ahead;
+            if *t <= TINT_SLACK && reached <= 0.0 {
+                *t = 0.0;
+            } else if *t >= 1.0 - TINT_SLACK && reached >= 1.0 {
+                *t = 1.0;
+            }
+        }
+    }
+    fits(&s.tints).then_some(s)
 }
 
 /// The stops of one piece of an axis for its ink tints: the samples of `pts` its tints bend at,
-/// each that doesn't `fit` one stop replaced by the [`corner`] beside it. Two neighboring
-/// samples can stand for one turn. `None` when there is no such corner, or the tints stray from
-/// the lines between these stops.
-fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> Option<Vec<Sample>> {
+/// each end [`settled`], and each other one that doesn't `fit` one stop replaced by the
+/// [`corner`] beside it. Two neighboring samples can stand for one turn. `None` when an end
+/// doesn't fit, there is no such corner, or the tints stray from the lines between these stops.
+fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, inset: f32, fits: &dyn Fn(&[f32]) -> bool) -> Option<Vec<Sample>> {
     let kept: Vec<&Sample> = linear_keep(pts, |s| &s.tints).into_iter().filter_map(|k| pts.get(k)).collect();
     let mut out: Vec<Sample> = Vec::with_capacity(kept.len());
     let mut i = 0usize;
     // The start of the preceding bracket, when its stop stands for just one sample.
     let mut previous_lo = None;
     while let Some(&s) = kept.get(i) {
-        if fits(&s.tints) {
-            out.push(s.clone());
+        // An end has no turn beside it to search for.
+        let end = i == 0 || i + 1 == kept.len();
+        if end || fits(&s.tints) {
+            let inner = if i == 0 { pts.get(1) } else { pts.iter().nth_back(1) };
+            out.push(settled(s, inner, inset, fits)?);
             previous_lo = i.checked_sub(1).and_then(|j| kept.get(j)).map(|before| (before.offset + s.offset) / 2.0);
             i += 1;
             continue;
@@ -274,9 +315,8 @@ fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn 
         let turn = corner(sample, lo.clone(), hi.clone(), fits);
         // Widen the bracket if no turn was found, or if a neighbor already fits because it
         // may be on the gentler side of the same turn.
-        let may_share = |p: &Sample| {
-            turn.as_ref().is_none_or(|s| fits(&p.tints) && s.tints.iter().zip(&p.tints).all(|(a, b)| (a - b).abs() <= LEVELS))
-        };
+        let may_share =
+            |p: &Sample| turn.as_ref().is_none_or(|s| fits(&p.tints) && s.tints.iter().zip(&p.tints).all(|(a, b)| (a - b).abs() <= LEVELS));
         let join = |lo: Sample, hi: Sample, a: &Sample, b: &Sample| {
             let turn = corner(sample, lo.clone(), hi.clone(), fits)?;
             // Both kept samples must lie on the lines through the recovered turn.
@@ -317,8 +357,8 @@ fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn 
 /// ink tints run straight between them too. Otherwise keep those its ink tints bend at, when
 /// possible ([`ink_stops`]). When neither holds, keep the samples its color bends at: one that
 /// doesn't fit becomes an RGB stop, and when each fits, the tints between them are lost
-/// (the returned flag is false).
-fn stop_samples(pieces: &[Vec<Sample>], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> (Vec<Sample>, bool) {
+/// (the returned flag is false). `inset`: how far inside the axis its ends are read ([`settled`]).
+fn stop_samples(pieces: &[Vec<Sample>], sample: &dyn Fn(f32) -> Option<Sample>, inset: f32, fits: &dyn Fn(&[f32]) -> bool) -> (Vec<Sample>, bool) {
     let mut out = vec![];
     let mut exact = true;
     for piece in pieces {
@@ -326,7 +366,7 @@ fn stop_samples(pieces: &[Vec<Sample>], sample: &dyn Fn(f32) -> Option<Sample>, 
         let all_fit = look.iter().all(|s| fits(&s.tints));
         if all_fit && tints_follow(piece, &look) {
             out.extend(look);
-        } else if let Some(inks) = ink_stops(piece, sample, fits) {
+        } else if let Some(inks) = ink_stops(piece, sample, inset, fits) {
             out.extend(inks);
         } else {
             out.extend(look);
@@ -539,7 +579,7 @@ fn function_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<
     };
     let lost_tints = if along_x { !tints_x } else { !tints_y };
     let point = |s: f32| if along_x { (lerp(x0, x1, s), lerp(y0, y1, 0.5)) } else { (lerp(x0, x1, 0.5), lerp(y0, y1, s)) };
-    let (out, stop_loss) = function_stops(sp, function, colors, inks, budget, &point)?;
+    let (out, stop_loss) = function_stops(sp, function, colors, inks, budget, &point, false)?;
     let p = |s: f32| {
         let (x, y) = point(s);
         Point::new(x as f64, y as f64)
@@ -646,34 +686,42 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
         return None;
     }
     // The stops of turns `from..to` (as fractions of a turn from the space's x axis; `angle` gives
-    // the angle of a turn), read where each ray enters the domain, or halfway through it outside.
-    let mut read = |from: f32, to: f32, angle: &dyn Fn(f32) -> f32| -> Option<(Vec<GradientStop>, bool)> {
+    // the angle of a turn), read where each ray enters the domain, or halfway through it outside;
+    // `by_color` as for [`function_stops`].
+    let mut read = |from: f32, to: f32, angle: &dyn Fn(f32) -> f32, by_color: bool| -> Option<(Vec<GradientStop>, bool)> {
         let point = |s: f32| {
             let a = angle(from + (to - from) * s);
             let (near, far) = ray(a).unwrap_or((0.0, 0.0));
             let r = if around { near } else { (near + far) / 2.0 };
             (r * a.cos(), r * a.sin())
         };
-        let (mut stops, loss) = function_stops(sp, function, colors, inks, budget, &point)?;
+        let (mut stops, loss) = function_stops(sp, function, colors, inks, budget, &point, by_color)?;
         for s in &mut stops {
             s.offset = from + (to - from) * s.offset;
         }
         Some((stops, loss))
     };
     let (out, stop_loss) = if around {
-        read(0.0, 1.0 - SWEEP_SEAM, &|t| t * TAU)?
+        read(0.0, 1.0 - SWEEP_SEAM, &|t| t * TAU, false)?
     } else {
         let t0 = (a0 / TAU).rem_euclid(1.0);
         let t1 = t0 + (a1 - a0) / TAU;
         let angle = |t: f32| a0 + (t - t0) * TAU;
         if t1 <= 1.0 {
-            read(t0, t1, &angle)?
+            read(t0, t1, &angle, false)?
         } else {
             // The turns it shows run on past the seam: those after it first, then those before.
-            let (mut out, after_loss) = read(0.0, t1 - 1.0, &|t| angle(t + 1.0))?;
-            let (before, before_loss) = read(t0, 1.0 - SWEEP_SEAM, &angle)?;
+            let (mut out, after_loss) = read(0.0, t1 - 1.0, &|t| angle(t + 1.0), false)?;
+            let (before, before_loss) = read(t0, 1.0 - SWEEP_SEAM, &angle, false)?;
             out.extend(before);
-            (out, after_loss || before_loss)
+            if out.len() > MAX_FUNCTION_STOPS {
+                // Together they are too many: read both by color alone.
+                (out, _) = read(0.0, t1 - 1.0, &|t| angle(t + 1.0), true)?;
+                out.extend(read(t0, 1.0 - SWEEP_SEAM, &angle, true)?.0);
+                (out, true)
+            } else {
+                (out, after_loss || before_loss)
+            }
         }
     };
     if out.len() > MAX_FUNCTION_STOPS {
@@ -737,7 +785,7 @@ fn function_diamond(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&
     if !turns {
         return None;
     }
-    let (out, stop_loss) = function_stops(sp, function, colors, inks, budget, &|s: f32| on_square(s * reach))?;
+    let (out, stop_loss) = function_stops(sp, function, colors, inks, budget, &|s: f32| on_square(s * reach), false)?;
     let mut geom = GradientGeom { start: Point::ZERO, end: Point::new(f64::from(reach), 0.0), aspect: 1.0, focal: None };
     geom.transform(sp.matrix * *matrix, GradientKind::Diamond);
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Diamond, out));
@@ -790,7 +838,7 @@ fn ray_in_domain(a: f32, [x0, x1, y0, y1]: [f32; 4]) -> Option<(f32, f32)> {
 /// point of the domain): sampled at [`FUNCTION_SAMPLES`] even steps, each hard color change two
 /// stops at one offset, and the samples between stops left out as [`stop_samples`] does. The
 /// flag says whether ink tints are lost between stops. If the stops exceed the limit in a space
-/// with readable inks, read the axis again using only color. `None` when there would still be
+/// with readable inks, read the axis again using only color (`by_color`: from the start). `None` when there would still be
 /// more than [`MAX_FUNCTION_STOPS`] stops, or `budget` runs out (leaving
 /// [`AVERAGE_EVALUATIONS`]).
 fn function_stops(
@@ -800,6 +848,7 @@ fn function_stops(
     inks: Option<&[String]>,
     budget: &FunctionBudget,
     point: &dyn Fn(f32) -> (f32, f32),
+    by_color: bool,
 ) -> Option<(Vec<GradientStop>, bool)> {
     // A color in the shading's own model.
     let value = |s: f32| {
@@ -811,7 +860,7 @@ fn function_stops(
     let space = colors.find_space(cs, first.len(), inks);
     let seen = std::cell::RefCell::new(colors.ink_tints(space, &first));
     let readable_inks = !seen.borrow().is_empty();
-    let mut lost_tints = false;
+    let mut lost_tints = by_color;
     loop {
         let sample = |s: f32| -> Option<Sample> {
             let v = value(s)?;
@@ -830,7 +879,8 @@ fn function_stops(
         let (kept, exact) = if too_many {
             (Vec::new(), false)
         } else {
-            stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints))
+            // A function of two inputs is not a stitching one: its ends are read exactly.
+            stop_samples(&pieces, &sample, 0.0, &|tints| colors.fits_one_stop(space, tints))
         };
         colors.mark_inks(space, &seen.borrow());
         if readable_inks && budget.left.get() <= AVERAGE_EVALUATIONS {
@@ -847,7 +897,7 @@ fn function_stops(
         colors.count(space);
         let stop = |s: &Sample| {
             let [r, g, b] = s.rgb.map(round3);
-            let comps = s.stop_components(&value);
+            let comps = s.stop_components(value);
             if lost_tints && comps.is_none() {
                 return None;
             }
@@ -878,7 +928,7 @@ fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>) -> Option<(Vec<Vec<Sa
                     hi = mid;
                 }
             }
-            if !lo.same(&hi) {
+            if lo.jumps_to(&hi) {
                 let edge = (lo.offset + hi.offset) / 2.0;
                 (lo.offset, hi.offset) = (edge, edge);
                 pieces.last_mut()?.push(lo);
