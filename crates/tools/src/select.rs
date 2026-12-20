@@ -57,7 +57,7 @@ use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, sc
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{PointSnap, RotationEdges, ShownTargets, Targets, distance_guides, hold_on_path};
+use crate::guides::{ArtWithoutGuides, PointSnap, RotationEdges, ShownTargets, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -1114,12 +1114,14 @@ fn with_object_bounds<R>(cx: &ToolContext, walk: impl FnOnce(&mut dyn FnMut(Node
 pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId> {
     let symbols = cx.doc.symbol_boxes();
     let within = |b: Rect| r.min_x() <= b.min_x() && b.max_x() <= r.max_x() && r.min_y() <= b.min_y() && b.max_y() <= r.max_y();
-    // Locked or hidden guides, which the marquee leaves out, don't count toward a group's box (#8538).
-    let measure = |n: &vectorcraft_doc::Node| match n.without_guides().filter(|_| !cx.guides) {
+    // Locked or hidden guides, which the marquee leaves out, don't count toward the box of the object
+    // that holds them (#8538).
+    let mut without_guides = (!cx.guides).then(|| ArtWithoutGuides::new(cx.doc));
+    let mut measure = |n: &vectorcraft_doc::Node| match without_guides.as_mut().and_then(|art| art.of(n)) {
         Some(art) => art.geometric_bounds_with(&symbols),
         None => n.geometric_bounds_with(&symbols),
     };
-    ids.into_iter().filter(|id| cx.doc.node(*id).and_then(measure).is_some_and(within)).collect()
+    ids.into_iter().filter(|id| cx.doc.node(*id).and_then(&mut measure).is_some_and(within)).collect()
 }
 
 /// What of the bounding box is under the pointer.

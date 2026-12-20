@@ -368,19 +368,22 @@ fn resize_moves_min_edge(handle: Handle, x: bool) -> Option<bool> {
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
 /// visible object on a layer as a whole (a group too), and inside a group holding some of the
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
-/// With `skip_guides`, guide objects are left out, and a group is measured without those in it
-/// ([`Node::without_guides`]).
+/// With `skip_guides`, guide objects are left out, and an object that holds some is measured without
+/// them ([`ArtWithoutGuides`]).
 pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool) -> Vec<Rect> {
-    fn push(nodes: &[Arc<Node>], moving: &HashSet<NodeId>, holders: &HashSet<NodeId>, skip_guides: bool, out: &mut Vec<Rect>) {
-        for n in nodes.iter().filter(|n| n.visible && !moving.contains(&n.id) && !(skip_guides && n.is_guide())) {
+    fn push(nodes: &[Arc<Node>], moving: &HashSet<NodeId>, holders: &HashSet<NodeId>, mut art: Option<&mut ArtWithoutGuides>, out: &mut Vec<Rect>) {
+        for n in nodes.iter().filter(|n| n.visible && !moving.contains(&n.id)) {
+            if art.is_some() && n.is_guide() {
+                continue;
+            }
             if out.len() >= BUDGET {
                 return;
             }
             match n.children() {
                 Some(ch) if n.is_layer() || holders.contains(&n.id) => {
-                    push(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), moving, holders, skip_guides, out)
+                    push(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), moving, holders, art.as_deref_mut(), out)
                 }
-                _ => match skip_guides.then(|| n.without_guides()).flatten() {
+                _ => match art.as_deref_mut().and_then(|art| art.of(n)) {
                     Some(art) => out.extend(art.geometric_bounds()),
                     None => out.extend(n.geometric_bounds()),
                 },
@@ -389,17 +392,77 @@ pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool)
     }
     let holders: HashSet<NodeId> = moving.iter().filter_map(|id| doc.ancestry(*id)).flatten().collect();
     let mut out = vec![];
-    push(&doc.layers, &moving.iter().copied().collect(), &holders, skip_guides, &mut out);
+    let mut art = skip_guides.then(|| ArtWithoutGuides::new(doc));
+    push(&doc.layers, &moving.iter().copied().collect(), &holders, art.as_mut(), &mut out);
     out
+}
+
+/// Whether `nodes` hold a guide at any depth, invisible ones too: an invisible member counts in the
+/// bounds of its group.
+fn holds_guide(nodes: &[Arc<Node>]) -> bool {
+    nodes.iter().any(|n| n.is_guide() || n.children().is_some_and(|ch| holds_guide(ch)))
+}
+
+/// Takes the guide objects out of objects of `doc` ([`Node::without_guides`]), for measuring the art
+/// around them. A blend, envelope or repeat that holds a guide object still draws its other art as
+/// the guide shapes it, such as a blend's steps toward a key made into a guide, so it is replaced by
+/// the art it draws, while the art drawn so far stays within [`BUDGET`] objects. Distort Appearance
+/// is left out: [`Node::geometric_bounds`] counts no strokes or effects of an envelope's contents.
+pub(crate) struct ArtWithoutGuides<'a> {
+    doc: &'a Document,
+    /// The generated objects left to make.
+    left: usize,
+}
+
+impl<'a> ArtWithoutGuides<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, left: BUDGET }
+    }
+
+    /// `n` without the guide objects in it. `None` when `n` holds none to leave out, or only in
+    /// blends, envelopes and repeats that draw more than the budget has left.
+    pub(crate) fn of(&mut self, n: &Node) -> Option<Node> {
+        if !holds_guide(n.children()?) {
+            return None;
+        }
+        match self.drawn_out(n) {
+            Some(art) => Some(art.without_guides().unwrap_or(art)),
+            None => n.without_guides(),
+        }
+    }
+
+    /// `n` with the blends, envelopes and repeats in it that hold guides replaced by the art they
+    /// draw. `None` when there are none, or the budget is spent.
+    fn drawn_out(&mut self, n: &Node) -> Option<Node> {
+        let mut out = if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+            let outline = |n: &Node| vectorcraft_effects::outline_object(Some(self.doc), n);
+            let hooks = vectorcraft_doc::live::Hooks { outline: Some(&outline), symbols: Some(self.doc), ..Default::default() };
+            Some(vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.left)?.0)
+        } else {
+            None
+        };
+        let members = out.as_ref().unwrap_or(n).children()?;
+        let drawn: Vec<(usize, Node)> = members
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.children().is_some_and(|ch| holds_guide(ch)))
+            .filter_map(|(i, c)| Some((i, self.drawn_out(c)?)))
+            .collect();
+        if !drawn.is_empty() {
+            let members = out.get_or_insert_with(|| n.clone()).children_mut()?;
+            for (i, art) in drawn {
+                if let Some(c) = members.get_mut(i) {
+                    *c = Arc::new(art);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// [`object_boxes`] with the guide objects, and what is left of them
 /// while the guides are hidden ([`Targets::boxes_without_guides`]).
 fn spacing_boxes(cx: &ToolContext, moving: &[NodeId]) -> (Vec<Rect>, Option<Vec<Rect>>) {
-    // An invisible member counts in the bounds of its group, so those are looked at too.
-    fn holds_guide(nodes: &[Arc<Node>]) -> bool {
-        nodes.iter().any(|n| n.is_guide() || n.children().is_some_and(|ch| holds_guide(ch)))
-    }
     let without = holds_guide(&cx.doc.layers).then(|| object_boxes(cx.doc, moving, true));
     (object_boxes(cx.doc, moving, false), without)
 }

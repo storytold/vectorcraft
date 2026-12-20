@@ -1739,6 +1739,79 @@ fn spacing_boxes_lose_an_invisible_guide_in_a_group() {
     assert_eq!(t.boxes, [Rect::new(100.0, 100.0, 200.0, 200.0)]);
 }
 
+/// While the guides are hidden, a blend, envelope or repeat that holds a guide object, on a layer or
+/// in a group, is measured by the art it still draws: a blend's steps toward a guide key count, and
+/// the key does not.
+#[test]
+fn spacing_boxes_lose_the_guides_in_live_objects() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatSpec};
+    let blend = |content| NodeKind::Blend { children: content, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() }) };
+    let envelope = |content| NodeKind::Envelope {
+        content,
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        fidelity: 50.0,
+        editing: false,
+        options: EnvelopeOptions::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let repeat = |content| NodeKind::Repeat(RepeatSpec::grid(content, 20.0, 20.0));
+    type Live<'a> = &'a dyn Fn(Vec<Arc<Node>>) -> NodeKind;
+    // The rectangle (100, 100)–(200, 200) and a guide 300 pt to its right: the blend's two steps
+    // are at 100 and 200 pt, and the repeat's three columns are 420 pt apart.
+    let cases: [(&str, Live, Rect, Rect); 3] = [
+        ("blend", &blend, Rect::new(100.0, 100.0, 500.0, 200.0), Rect::new(100.0, 100.0, 400.0, 200.0)),
+        ("envelope", &envelope, Rect::new(100.0, 100.0, 500.0, 200.0), Rect::new(100.0, 100.0, 200.0, 200.0)),
+        ("repeat", &repeat, Rect::new(100.0, 100.0, 1340.0, 440.0), Rect::new(100.0, 100.0, 1040.0, 440.0)),
+    ];
+    let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6);
+    for (name, live, with_guide, art) in cases {
+        for grouped in [false, true] {
+            let (mut d, rect) = doc_with_rect();
+            let guide = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(400.0, 100.0, 500.0, 200.0)));
+            let content = [rect, guide].map(|id| d.remove(id).unwrap()).to_vec();
+            let (l, mut node) = (d.layers[0].id, Node::new(d.alloc_id(), live(content)));
+            if grouped {
+                node = Node::group(d.alloc_id(), vec![Arc::new(node)]);
+            }
+            let id = node.id;
+            d.insert(Some(l), 0, node).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            let shown = cx(&d, &s, &p);
+            let mut t = Targets::for_move(&shown, &[]);
+            assert!(matches!(t.boxes[..], [b] if near(b, with_guide)), "{name}, grouped {grouped}: {:?}", t.boxes);
+            t.forget_hidden_guides(&guides_hidden(&shown));
+            assert!(matches!(t.boxes[..], [b] if near(b, art)), "{name}, grouped {grouped}, hidden: {:?}", t.boxes);
+            // An enclosing marquee round that art takes the object.
+            let marquee = |c: &ToolContext| crate::select::inside(c, art.inflate(1.0, 1.0), vec![id]);
+            assert_eq!(marquee(&shown), [], "{name}, grouped {grouped}: the guide counts");
+            assert_eq!(marquee(&guides_hidden(&shown)), [id], "{name}, grouped {grouped}: the guide does not count");
+        }
+    }
+}
+
+/// A repeat of more copies than are drawn out to measure them keeps its box with the guide in it,
+/// and a group round it still loses the guide that is a member of its own.
+#[test]
+fn spacing_boxes_draw_out_no_huge_repeat() {
+    let (mut d, rect) = doc_with_rect();
+    let guide = Rect::new(400.0, 100.0, 500.0, 200.0);
+    let inner = add_guide_object(&mut d, craft_geom::shapes::rectangle(guide));
+    let outer = add_guide_object(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid([rect, inner].map(|id| d.remove(id).unwrap()).to_vec(), 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (200, 200);
+    }
+    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    let own = repeat.geometric_bounds().unwrap();
+    let group = Node::group(d.alloc_id(), vec![d.remove(outer).unwrap(), Arc::new(repeat)]);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    assert!(own.width() > 200.0 * 399.0);
+    assert_eq!(object_boxes(&d, &[], true), [own]);
+    assert_eq!(object_boxes(&d, &[], false), [own.union(Rect::new(0.0, 0.0, 10.0, 10.0))]);
+}
+
 /// Hidden guide objects with more anchors than the targets gather, in front of the art, take none
 /// of the art's targets.
 #[test]
