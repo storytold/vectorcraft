@@ -306,6 +306,47 @@ fn later_width_edits_keep_the_start_smooth() {
     }
 }
 
+#[test]
+fn setting_or_removing_a_smooth_seam_by_index_resets_both_points() {
+    for remove in [false, true] {
+        let (mut s, id, _) = circle();
+        s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 40, "right": 40})).unwrap();
+        s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.75, "left": 20, "right": 20})).unwrap();
+        let before = profile(&s, id).unwrap();
+        assert!(WidthProfile::has_smooth_seam(&before), "{before:?}");
+        assert_eq!(before, vec![(0.0, 3.0, 3.0), (0.25, 4.0, 4.0), (0.75, 2.0, 2.0), (1.0, 3.0, 3.0)]);
+
+        let factor = if remove {
+            s.execute("stroke.widthPoint.remove", &json!({"id": id.0, "index": 0})).unwrap();
+            1.0
+        } else {
+            s.execute("stroke.widthPoint.set", &json!({"id": id.0, "index": 0, "t": 0.0, "left": 50, "right": 50})).unwrap();
+            5.0
+        };
+        let after = profile(&s, id).unwrap();
+        assert_eq!(after, vec![(0.0, factor, factor), (0.25, 4.0, 4.0), (0.75, 2.0, 2.0), (1.0, factor, factor)]);
+        assert!(!WidthProfile::has_smooth_seam(&after), "{after:?}");
+    }
+}
+
+#[test]
+fn removing_one_of_two_interior_points_keeps_the_other_editable() {
+    let (mut s, id, _) = circle();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.25, "left": 40, "right": 40})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 0.75, "left": 10, "right": 10})).unwrap();
+    let before = profile(&s, id).unwrap();
+    assert!(WidthProfile::has_smooth_seam(&before), "{before:?}");
+    assert_eq!(before, vec![(0.0, 2.5, 2.5), (0.25, 4.0, 4.0), (0.75, 1.0, 1.0), (1.0, 2.5, 2.5)]);
+
+    s.execute("stroke.widthPoint.remove", &json!({"id": id.0, "index": 2})).unwrap();
+    let after = profile(&s, id).unwrap();
+    assert_eq!(after, vec![(0.0, 4.0, 4.0), (0.25, 4.0, 4.0), (1.0, 4.0, 4.0)]);
+    assert!(WidthProfile::has_smooth_seam(&after), "{after:?}");
+
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "index": 1, "t": 0.25, "left": 30, "right": 30})).unwrap();
+    assert_eq!(profile(&s, id).unwrap(), vec![(0.0, 3.0, 3.0), (0.25, 3.0, 3.0), (1.0, 3.0, 3.0)]);
+}
+
 /// `adjustAdjoining` looks for the nearest points round the loop past a smooth start, a point that
 /// is nearest on both sides once.
 #[test]
