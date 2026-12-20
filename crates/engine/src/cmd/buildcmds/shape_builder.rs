@@ -6,6 +6,7 @@ use super::{
 
 pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shapeBuilder.merge";
+    const WINDING_WARNING: &str = "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.";
     let marquee = marquee_param(p, C)?;
     let pts = match points_param(p, "points") {
         Some(pts) => pts,
@@ -43,7 +44,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = s.tool.shape_builder_map().filter(|(_, g)| *g == gap);
     let prepared = s.tool.shape_builder_merge();
     let label = if erase { "Shape Builder Delete" } else { "Shape Builder" };
-    let (ids, merged, touched, split) = s.edit(label, |d, sel| {
+    let (ids, merged, touched, split, winding_limited) = s.edit(label, |d, sel| {
         let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
         let built;
         let map = match &shared {
@@ -93,7 +94,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             sel.set(ids.iter().copied());
             let mut touched = Touched::default();
             touched.add(map.hit(q, Some(tol)));
-            return Ok((ids, None, touched, Some(split)));
+            return Ok((ids, None, touched, Some(split), false));
         }
         let touched = map.merge_touched(&pts, marquee, piece_tol);
         if touched.is_empty() {
@@ -173,7 +174,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let new_ids = replace_leaves(d, &roots, &leaves, outs)?;
         sel.set(new_ids.iter().copied());
-        Ok((new_ids, merged_id, touched, None))
+        Ok((new_ids, merged_id, touched, None, geometry.winding_limited))
     })?;
     let mut out = json!({
         "ids": ids_json(&ids),
@@ -184,6 +185,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     });
     if let Some(e) = split {
         out["split"] = json!(e.0);
+    }
+    if winding_limited {
+        out["warning"] = json!(WINDING_WARNING);
     }
     Ok(out)
 }

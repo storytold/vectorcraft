@@ -1247,8 +1247,17 @@ fn printing_to_an_rgb_profile_rasterizes_a_process_colorized_image_under_other_a
             serde_json::from_value(json!({"advanced": {"flattenerPreset": "low"}, "color": {"profile": profile}})).unwrap();
         let doc = &s.doc().unwrap().doc;
         let saved = s.prefs.flattener_presets.clone();
-        let flat =
-            crate::cmd::printadvanced::prepare_noting("file.print", doc, &set, &saved, false, postscript, &mut Default::default()).unwrap().unwrap();
+        let flat = crate::cmd::printadvanced::prepare_noting(
+            "file.print",
+            doc,
+            &set,
+            &saved,
+            false,
+            postscript,
+            &mut crate::cmd::printadvanced::PreparedNotes::default(),
+        )
+        .unwrap()
+        .unwrap();
         colorized_images(&flat)
     };
     assert_eq!(print(&s, "", false), [(id, true, true)], "cyan kept over black without a printer profile");

@@ -3792,6 +3792,25 @@ fn rebased_brushes_preserve_random_seeds() {
     }
 }
 
+/// Under a working RGB space other than sRGB, Hue Shift turns the hue a color shows and keeps the
+/// saturation and brightness it shows.
+#[test]
+fn hue_shift_turns_the_shown_hue_under_a_wide_working_space() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let (art, key, to) = (Color::rgb(0.5, 0.3, 0.4), Color::rgb(0.6, 0.3, 0.2), Color::rgb(0.3, 0.6, 0.3));
+        let mut n = rect_art(10.0, 4.0);
+        n.appearance.set_fill(Paint::solid(art));
+        colorize(&mut n, Colorization::HueShift { key }, &Paint::solid(to));
+        let [h, s, v] = art.to_hsb();
+        let turned = (h + to.to_hsb()[0] - key.to_hsb()[0]).rem_euclid(360.0);
+        let want = vectorcraft_color::hsb_to_rgb([turned, s, v]);
+        let got = n.appearance.fill_paint().color().unwrap().to_rgb();
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+    });
+}
+
 #[test]
 fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     let d = Document::new(100.0, 100.0);
