@@ -23,6 +23,14 @@ macro_rules! tl {
     };
 }
 
+/// A UI string literal kept in English here, for code that translates it where it is drawn, as
+/// [`i18n::note`] does. The untranslated report lists it with the `tl!` literals.
+macro_rules! tl_later {
+    ($s:literal) => {
+        $s
+    };
+}
+
 pub mod addons;
 /// Agents in the open window, through “Let AI agents use this window” or, with the `AI-MCP` flag,
 /// the ArtCraft Launcher's switch (desktop).
@@ -188,7 +196,8 @@ pub struct VectorcraftApp {
     run_count: u64,
     /// The control channel's requests and their replies, while the host opened one.
     pub(crate) channel: Option<ControlChannel>,
-    /// A `ui.pointer` or `ui.tool.select` held until the synthetic input sent before it reached the tool.
+    /// A control request held for a later frame, such as a `ui.pointer` or `ui.tool.select` held until the synthetic
+    /// input sent before it reached the tool ([`VectorcraftApp::run_control`]).
     deferred_control: Option<ControlRequest>,
     /// The dialog that the request [`control::handle`] answered last set with `action: "confirm"`, when that confirm
     /// filed the dialog's held OK: its reply shows it as `dialog` ([`control::HeldConfirm`]).

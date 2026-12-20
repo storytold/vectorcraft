@@ -492,6 +492,9 @@ impl Session {
                 log::warn!("{warning}");
             }
         });
+        if st.interaction.is_none() {
+            st.history.follow_current(&st.doc);
+        }
     }
 
     /// Lays out again the type of each open document measured before the fonts last changed
@@ -526,7 +529,9 @@ impl Session {
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
             return (false, true);
         }
-        self.measure_type_in_fonts_now(true)
+        let measured = self.measure_type_in_fonts_now(true);
+        self.follow_bookmarks();
+        measured
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
