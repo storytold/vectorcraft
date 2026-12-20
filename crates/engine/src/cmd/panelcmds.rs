@@ -1580,10 +1580,10 @@ fn select_story_range_impl(s: &mut Session, id: NodeId, anchor: usize, caret: us
     let mut found = None;
     for (frame, len) in story_frames(s, id) {
         let span = start..=start + len;
-        if span.contains(&caret) && (!complete || span.contains(&anchor))
+        if span.contains(&caret)
+            && (!complete || span.contains(&anchor))
             && edit_context.as_ref().is_none_or(|(st, locked)| {
-                st.doc.is_editable_with(locked, frame)
-                    && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)))
+                st.doc.is_editable_with(locked, frame) && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)))
             })
         {
             if frame == id {
