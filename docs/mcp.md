@@ -13871,11 +13871,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   stays unselected. Playback restores recorded anchor picks by index, including picks on an object targeted in the
   Layers panel, and leaves additional anchors unselected.
 - `widthToolStartArrow` (Selection & Anchor Display › Show a Start Arrow with the Width Tool, off by default): when on,
-  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a stroke with a width profile, and
-  dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle is not drawn and
-  takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a width point where
-  the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart` works, either way. If
-  the preference is turned off during a drag of the triangle, that drag still finishes.
+  the Width tool shows a triangle outside the stroke's edge on each closed subpath of a selected or hovered stroke with a
+  width profile, and dragging it moves where the profile starts (`stroke.widthProfile.setStart`). When off, the triangle
+  is not drawn and takes no clicks or drags: a press there does what it does elsewhere on the canvas, such as adding a
+  width point where the stroke is in reach. A start already set keeps its effect, and `stroke.widthProfile.setStart`
+  works, either way. If the preference is turned off during a drag of the triangle, the triangle stays until the release
+  and the drag finishes.
 - `selectWidthEditedPaths` (off by default): when on, modifying an unselected path or compound path with the Width tool
   (dragging width points or handles, Alt+Shift-clicking, dragging a closed path's start arrow, or pressing
   Delete/Backspace on a selected width point) or confirming a change / Delete in the Width Point Edit dialog opened from

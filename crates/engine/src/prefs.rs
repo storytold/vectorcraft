@@ -214,9 +214,10 @@ pub struct Prefs {
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
     pub select_width_edited_paths: bool,
-    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a stroke with a
-    /// width profile that drags where the profile starts. Off (the default), the tool does not draw
-    /// it and it takes no clicks or drags; a start already set keeps drawing as it was set.
+    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a selected or
+    /// hovered stroke with a width profile that drags where the profile starts. Off (the default),
+    /// the tool does not draw it and it takes no clicks or drags; a start already set keeps drawing
+    /// as it was set.
     pub width_tool_start_arrow: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a

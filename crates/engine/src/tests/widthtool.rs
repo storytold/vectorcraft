@@ -684,6 +684,10 @@ fn the_start_arrow_shows_and_drags_only_with_its_preference() {
     for on in [false, true] {
         let (mut s, id) = lens(on);
         assert_eq!(start_arrows(&mut s, v).is_empty(), !on);
+        // A double-click there opens Width Point Edit for the stroke, unless the arrow takes it.
+        let requests = s.pointer(&PointerEvent::new(PointerKind::DoubleClick, x, y), v).unwrap();
+        let opens = requests.iter().any(|r| matches!(r, UiRequest::Dialog(name, _) if name == "widthPoint"));
+        assert_eq!(opens, !on, "preference {on}: {requests:?}");
         let (steps, points) = (s.doc().unwrap().history.undo.len(), profile(&s, id));
         drag(&mut s, v, (x, y), quarter);
         let start = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().profile_start_norm();

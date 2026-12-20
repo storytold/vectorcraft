@@ -32,10 +32,11 @@
 //! stroke's own weight, as they do when the first width point creates the profile.
 //!
 //! With Show a Start Arrow with the Width Tool on ([`ToolContext::width_start_arrow`], off by
-//! default), each closed subpath of a stroke with a width profile shows a triangle outside the
-//! stroke's edge where the profile starts. Dragging it previews `stroke.widthProfile.setStart
-//! {id, start}`, and Shift snaps it to anchors and eighths of the subpath. With the preference off
-//! the triangle is not drawn and takes no clicks or drags, and a start set before still applies.
+//! default), each closed subpath of a selected or hovered stroke with a width profile shows a
+//! triangle outside the stroke's edge where the profile starts. Dragging it previews
+//! `stroke.widthProfile.setStart {id, start}`, and Shift snaps it to anchors and eighths of the
+//! subpath. With the preference off the triangle is not drawn and takes no clicks or drags, except
+//! that a drag under way finishes, and a start set before still applies.
 //!
 //! A stroke drawn with a brush is left alone, as a width profile does not change it: a press or a
 //! double-click on it sends no command and shows why in the status bar ([`KEEPS_SIZE`]). Without
@@ -2949,11 +2950,16 @@ mod tests {
         assert_eq!((triangles(&t.overlays(&on)), t.cursor(&on, at, Mods::default())), (1, Cursor::WidthPoint));
         assert_eq!((triangles(&t.overlays(&off)), t.cursor(&off, at, Mods::default())), (0, Cursor::Width));
 
-        // Turned off during a drag, the drag under way still ends in one commit, and the next press
-        // finds no triangle.
+        // Turned off during a drag, the dragged triangle stays until the release, which commits the
+        // drag. Then it is gone, and the next press finds no triangle.
         assert_eq!(t.pointer(&on, &ev(PointerKind::Down, at.x, at.y, Mods::default())), vec![Action::Begin("Width Profile Start".into())]);
-        assert!(matches!(t.pointer(&off, &ev(PointerKind::Drag, at.x + 50.0, at.y, Mods::default())).as_slice(), [Action::Preview(..)]));
+        let acts = t.pointer(&off, &ev(PointerKind::Drag, at.x + 50.0, at.y, Mods::default()));
+        let [Action::Preview(cmd, v)] = acts.as_slice() else { panic!("expected a preview: {acts:?}") };
+        assert_eq!((cmd.as_str(), &v["id"]), ("stroke.widthProfile.setStart", &json!(id.0)));
+        assert!(v["start"].as_f64().unwrap() > 0.0, "{v}");
+        assert_eq!((triangles(&t.overlays(&off)), t.cursor(&off, at, Mods::default())), (1, Cursor::WidthPoint));
         assert_eq!(t.pointer(&off, &ev(PointerKind::Up, at.x + 50.0, at.y, Mods::default())), vec![Action::Commit]);
+        assert_eq!(triangles(&t.overlays(&off)), 0);
         assert!(t.pointer(&off, &ev(PointerKind::Down, at.x, at.y, Mods::default())).is_empty());
     }
 
