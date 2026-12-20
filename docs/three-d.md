@@ -690,8 +690,8 @@ The desktop Materials panel can search the public [ambientCG catalog](https://am
 explicitly. It sends search terms and asset requests only to the material provider. The results offer a preview and
 available JPG/PNG texture archive resolutions within the import size limit. Search, preview and archive decoding
 run in the background. Cancel stops an outstanding request, and an archive is applied only to the drawing that
-started the download. Choose Download and Add to keep an editable document material, and optionally save it to the
-User Library. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
+started the download. Choose Download and Add to keep an editable document material. Select Also save to User Library
+before downloading to keep the package for other drawings. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
 when saved or exported. No provider account is needed. Disconnect stops further requests.
 
 ## Graphics

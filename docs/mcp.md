@@ -9414,7 +9414,7 @@ See [the material library](three-d.md#material-library) for the file and renderi
   source credit. It contacts no network endpoint.
 
 Search, preview and install send requests only after explicit consent and use the public ambientCG material
-source. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
+source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
 
 ## 3D object type
 

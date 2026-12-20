@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use craft::behavior::{Selection, keyed};
 use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Row;
@@ -216,6 +217,11 @@ fn panel(app: &mut VectorcraftApp, ui: &mut Ui, model: &mut Model) {
         return;
     }
     let busy = model.job.is_some();
+    let local_library = app.session.material_library_dir.is_some();
+    if !local_library {
+        model.keep = false;
+    }
+    Checkbox::new(Bind::bound(&mut model.keep)).label(tl!("Also save to User Library")).enabled(local_library && !busy).show(ui);
     TextField::new(tl!("Search materials"), Bind::bound(&mut model.query)).show(ui);
     Row::new().show(ui, |ui, _| {
         if clicked(&Button::new(tl!("Search")).enabled(!busy).show(ui)) {
@@ -305,9 +311,12 @@ mod tests {
         assert!(panel.app().three_d.library.source.keep);
         panel.click("Also save to User Library");
         assert!(!panel.app().three_d.library.source.keep);
+        panel.click("Also save to User Library");
+        assert!(panel.app().three_d.library.source.keep);
         panel.app().session.material_library_dir = None;
         panel.frame();
         assert!(!panel.enabled("Also save to User Library"));
+        assert!(!panel.app().three_d.library.source.keep);
     }
 
     #[test]
