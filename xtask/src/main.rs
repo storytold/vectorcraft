@@ -1352,6 +1352,10 @@ mod tests {
         assert!(has(font_tests, "command: cargo xtask ci font-tests"));
         // A shard of this job would upload its result under the name of the gate's own shard 1.
         assert!(!font_tests.contains("test-shards:"));
+        // With a turn of its own, a job could be canceled after the other job's turn had ended.
+        for job in [gate, font_tests] {
+            assert!(has(job, "needs: turn") && has(job, "main-ci-interval-minutes: 0"), "both jobs wait for the one `turn` job");
+        }
         let fonts = |job: &str| job.lines().find_map(|l| l.trim().strip_prefix("craft-fonts-ref: ").map(str::to_owned));
         assert!(fonts(gate).is_some());
         assert_eq!(fonts(gate), fonts(font_tests), "both jobs read the same craft-fonts commit");

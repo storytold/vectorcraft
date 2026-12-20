@@ -24,16 +24,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # On a push to main, waits until this run may start, or ends it when a newer commit supersedes it.
+  # The two gate calls below share this turn, so a commit's tests run together or not at all. Other
+  # events skip it.
+  turn:
+    permissions:
+      contents: read
+    uses: storytold/craft-common-actions/.github/workflows/main-ci-turn.yml@main
+
   gate:
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
-    # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs, only
-    # `main CI turn` and `cache replace` inherit it; the others set their own permissions.
+    needs: turn
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    # `cache-replace` below needs `actions: write` to delete cache entries. Of gate.yml's jobs that
+    # run here, only `cache replace` inherits it; the others set their own permissions.
     permissions:
       contents: read
       actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # The `turn` job above waits instead.
+      main-ci-interval-minutes: 0
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # A cold build of every shard's tests (the nightly run, or any run after a toolchain or
@@ -110,12 +123,16 @@ jobs:
   # passes the pull request's selection, and the command runs nothing when that selects only some
   # tests and the changes touch no fonts code.
   font-tests:
-    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    needs: turn
+    if: >-
+      ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false'
+      && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
     permissions:
       contents: read
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      main-ci-interval-minutes: 0
       # Same craft-fonts commit as the gate above and release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       timeout-minutes: 120
@@ -127,7 +144,7 @@ jobs:
       # One leg without `test-shards`, whose result artifacts would replace those of the gate above.
       command: cargo xtask ci font-tests
       select-tests: true
-      # Its own main CI turn and dependency cache, apart from the gate above.
+      # Its own dependency cache, apart from the gate above.
       cache-name: font-tests
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
