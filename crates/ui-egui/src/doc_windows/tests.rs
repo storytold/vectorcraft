@@ -855,6 +855,39 @@ fn a_floating_documents_tab_closes_its_window() {
     assert!(app.ui.floating.is_empty(), "its window closed");
 }
 
+/// A Shift-click on the × of a floating document's tab runs File › Close All as the command does: a font preview ends
+/// before the question about the modified document opens.
+#[test]
+fn a_shift_click_on_a_floating_tabs_close_button_runs_close_all() {
+    use craft::behavior::Preview;
+
+    let mut app = app_with(2);
+    app.run("text.create", json!({"x": 20, "y": 50, "text": "Gagaku", "font": "Inter"})).unwrap();
+    let ctx = crate::unsaved::ready_for_test(&mut app);
+    frame(&mut app, &ctx, vec![]);
+    app.run("window.arrange.floatInWindow", json!({"index": 1})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    let out = run_frame(&mut app, &ctx, vec![]);
+    let window = window_of(&app, &ctx, 1);
+    let close = out
+        .platform_output
+        .accesskit_update
+        .iter()
+        .flat_map(|u| &u.nodes)
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label().is_some_and(|l| l.starts_with("Close ")))
+        .filter_map(|(_, n)| n.bounds())
+        .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        .find(|at| window_strip(&ctx, window).contains(*at))
+        .expect("the floating tab's close button");
+    crate::font_menu::apply_preview(&mut app, egui::Id::unique("font-test"), Preview::Shows("Source Serif 4".into()), None);
+    assert!(app.font_preview_owner.is_some(), "a font is previewed");
+    let shift = |pressed| egui::Event::PointerButton { pos: close, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT };
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(close), shift(true)]);
+    frame(&mut app, &ctx, vec![shift(false)]);
+    assert!(app.closing.is_some(), "Close All asks about the modified document");
+    assert!(app.font_preview_owner.is_none(), "the preview ended first");
+}
+
 /// The update prompt, opening on its own, takes the keyboard once from a document's OS window that
 /// has it, and leaves the keyboard alone when none of those windows has it.
 #[test]

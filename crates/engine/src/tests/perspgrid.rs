@@ -614,9 +614,10 @@ fn a_refused_drawing_in_perspective_leaves_the_document_and_its_history_as_they_
     assert!(s.doc().unwrap().doc.as_ref() == &kept.0, "one undo takes the drawing back");
 }
 
-/// A failed projection rolls back the shape and keeps deferred typing as its own edit.
+/// A failed projection rolls back the shape and keeps the typing in progress as its own edit, with Real-time Drawing
+/// and Editing off too.
 #[test]
-fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
+fn a_refused_drawing_in_perspective_keeps_the_typing() {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
     let g = grid(&s);
@@ -632,8 +633,8 @@ fn a_refused_drawing_in_perspective_keeps_deferred_typing() {
     s.select_tool("type", view).unwrap();
     s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": "Original".len()}));
     s.tool_text("Pending", view).unwrap();
-    assert!(s.unapplied_interaction_preview().is_some());
-    assert_eq!(text(&s), "Original");
+    assert!(crate::cmd::typing_in_progress(&s));
+    assert_eq!(text(&s), "Pending");
     let steps = undo_len(&s);
 
     let params = json!({"command": "shape.rectangle", "params": rect, "plane": "left", "snap": false});
@@ -686,9 +687,9 @@ fn a_refused_edit_preflight_preserves_the_outer_journal_notes() {
     assert_eq!(s.journal_note, serde_json::from_value(json!({"outer": true})).unwrap());
 }
 
-/// A malformed drawing request is refused before it commits deferred typing.
+/// A malformed drawing request is refused before it commits the typing in progress.
 #[test]
-fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
+fn a_malformed_drawing_request_leaves_typing_in_progress() {
     let mut s = session();
     run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
     let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Original", "size": 20}))["id"].as_u64().unwrap());
@@ -711,7 +712,7 @@ fn a_malformed_drawing_request_leaves_deferred_typing_pending() {
     ] {
         let params = json!({"command": command, "params": shape, "plane": "left"});
         assert!(s.execute("perspective.draw", &params).is_err(), "{params}");
-        assert!(s.unapplied_interaction_preview().is_some(), "{params}: the typing is still pending");
+        assert!(crate::cmd::typing_in_progress(&s), "{params}: the typing is still in progress");
     }
 
     assert_eq!(undo_len(&s), steps);

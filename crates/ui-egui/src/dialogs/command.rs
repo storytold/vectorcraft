@@ -2,17 +2,35 @@
 //! fixed ones (`__params`, not shown) added. One row per parameter the command takes, its kind from the value the
 //! dialog opens with; the tables below say which are distances, choices and in what order.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
+use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
+
+/// A document's place in its history: its uid, its revert count and its undo step (`History::step`).
+pub(crate) type UndoStep = (u64, u64, (u64, u64));
+
+/// The make Cancel undoes: its document's place in history after the make, the journal entries the make added and
+/// the make's command id, for taking it and Cancel's Undo back out of the journal.
+struct CancelUndo {
+    step: UndoStep,
+    journal: Range<usize>,
+    /// The journal's rewrite count after the make. `journal` names the make's entries only while the count is the same.
+    rewrites: u64,
+    /// The recording in progress when the repeat was made, if any.
+    recording: Option<u64>,
+    /// Stop Playing/Recording put the steps of `recording`, the make among them, in an Action.
+    in_action: bool,
+    command: String,
+}
 
 /// The open parameter dialog and what it keeps between frames.
 #[derive(Default)]
@@ -44,12 +62,17 @@ struct Open {
     preview: LivePreview,
     /// Set Role Swatch: the role the Swatch row was last filled for.
     filled_for: Option<String>,
-    /// The uid of the document whose objects the dialog edits, when its caller supplies `__doc`, and its revert count
-    /// when the dialog opened.
+    /// The uid of the document whose objects the dialog edits and its revert count when the dialog opened.
     doc: Option<(u64, u64)>,
     /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
     /// document for a dialog that previews.
     reverts_of: Option<(u64, u64)>,
+    /// The history restore count when Repeat Options opened.
+    history_restores: Option<u64>,
+    /// The selected repeats and their kinds when Repeat Options opened.
+    repeat_targets: Option<RepeatTargets>,
+    /// The edit Cancel also undoes ([`cancel_undoes`]) and its journal information.
+    undoes: Option<CancelUndo>,
     /// Names this dialog's own open among reopenings of the same command, for its OK and Cancel.
     token: Arc<()>,
 }
@@ -91,30 +114,47 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
-/// whose objects the dialog edits).
+/// whose objects the dialog edits). Repeat Options defaults to the active document, always edits the selected
+/// repeats (it refuses `__params`), and records its history restore count, targets and repeat kinds for Preview and OK.
 pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
     };
-    let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    if let Some(old) = app.command_dialog.open.take()
-        && on_document(app, &old)
-        && !reverted(app, &old)
-    {
-        old.preview.cancel(app);
-    }
     let fixed = match params.remove("__params") {
+        Some(_) if command == "object.repeat.options" => {
+            return Err("Repeat Options edits the selected repeats and takes no `__params`".into());
+        }
         Some(Value::Object(m)) => m,
-        _ => Map::new(),
+        Some(_) => return Err("`__params` must be an object".into()),
+        None => Map::new(),
     };
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
+    if command == "object.repeat.options"
+        && let Some(uid) = doc
+        && app.session.active().is_none_or(|st| st.uid != uid)
+    {
+        return Err(tl!("Activate the target document before opening this dialog.").into());
+    }
+    let repeat_targets = match command {
+        "object.repeat.options" => Some(repeat_targets(app).ok_or_else(|| tl!("Select a repeat to open Repeat Options.").to_owned())?),
+        _ => None,
+    };
+    // Keep the current dialog in place until the new request passes validation.
+    cancel_open_preview(app);
+    app.command_dialog.open = None;
+    let guard_history = repeat_targets.is_some();
+    let doc = doc.or_else(|| app.session.active().filter(|_| guard_history).map(|st| st.uid));
     let doc = doc.map(|uid| {
         let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
         (uid, reverts)
     });
+    let history_restores =
+        doc.filter(|_| guard_history).and_then(|(uid, _)| app.session.documents().iter().find(|st| st.uid == uid)).map(|st| st.history_restores);
     params.retain(|k, _| !k.starts_with("__"));
-    let previews = previews(command, &params);
+    let radial_mirror = app.session.prefs.repeat_preview_radial_mirror;
+    let previews = if repeat_targets.is_some() { first_selected_previews(app, radial_mirror) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
@@ -146,9 +186,54 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         filled_for: None,
         doc,
         reverts_of,
+        history_restores,
+        repeat_targets,
+        undoes: None,
         token,
     });
     Ok(Value::Null)
+}
+
+/// Takes the open dialog's live preview off its document and leaves the dialog open. A make that opens Repeat Options
+/// calls it first: an edit made on that preview would go away with it when the new dialog opens.
+pub(crate) fn cancel_open_preview(app: &mut VectorcraftApp) {
+    let Some(mut open) = app.command_dialog.open.take() else { return };
+    if on_document(app, &open) && !reverted(app, &open) {
+        std::mem::take(&mut open.preview).cancel(app);
+    }
+    app.command_dialog.open = Some(open);
+}
+
+/// The active document's history position outside an undo group. Extending a group's existing
+/// undo step also changes its serial, so a new serial alone would not identify a standalone edit.
+pub(crate) fn standalone_undo_step(app: &VectorcraftApp) -> Option<UndoStep> {
+    app.session.active().filter(|st| st.undo_group.is_none()).map(|st| (st.uid, st.reverts, st.history.step()))
+}
+
+/// Makes Cancel in the open dialog also undo the make that opened it, when the make recorded an undo step of its own
+/// in the same document: `before` and `after` are [`standalone_undo_step`] around the make. Cancel undoes it only while
+/// that document is active and the step is still its last one. A dialog that replaces this one keeps the make.
+pub(crate) fn cancel_undoes(app: &mut VectorcraftApp, before: Option<UndoStep>, after: Option<UndoStep>, journal: Range<usize>, id: &str) {
+    if let (Some((uid, reverts, (previous, _))), Some(step @ (made_uid, made_reverts, (made, _)))) = (before, after)
+        && (uid, reverts) == (made_uid, made_reverts)
+        && made != 0
+        && made != previous
+    {
+        let (rewrites, recording) = (app.session.journal.rewrites(), crate::panels::actions::recording_id(app));
+        let Some(open) = app.command_dialog.open.as_mut() else { return };
+        open.undoes = Some(CancelUndo { step, journal, rewrites, recording, in_action: false, command: id.to_owned() });
+    }
+}
+
+/// After Stop Playing/Recording put the steps of the last recording in an Action: Cancel in the open dialog no longer
+/// undoes a make recorded among them ([`cancel_undoes`]).
+pub(crate) fn recording_kept(app: &mut VectorcraftApp) {
+    let last = app.ui.recording_id;
+    if let Some(undoes) = app.command_dialog.open.as_mut().and_then(|open| open.undoes.as_mut())
+        && undoes.recording == Some(last)
+    {
+        undoes.in_action = true;
+    }
 }
 
 /// One pass of the open dialog, after the shell's: the rules that tie rows together, then the live preview. Never
@@ -203,17 +288,29 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             }
         });
     }
-    if open.previews && !reverted(app, open) {
+    if open.previews && !reverted(app, open) && !history_restored(app, open) {
+        if previewing && repeat_targets_changed(app, open) {
+            let message = repeat_targets_refusal();
+            if app.ui.status != message {
+                app.status(message);
+            }
+            return;
+        }
         let value = call(&open.command, &open.fixed, open.linked, json);
         // The preview reports a refusal in the status bar itself.
         let _ = open.preview.run(app, previewing, &open.label, &open.command, &value);
+        if open.history_restores.is_some() {
+            // Repeat Options keeps edits made outside the dialog.
+            open.preview.keep_outside_edits(app);
+        }
     }
 }
 
 /// OK: runs the command on the dialog's values (keeping a preview as the one undo step) and closes the dialog; an
 /// error keeps it open with the reason under its rows. A dialog opened on one document's objects (`__doc`, its uid)
-/// closes as Cancel does and runs nothing once another document is the active one. That dialog, and a dialog that
+/// closes without applying its values once another document is the active one. That dialog, and a dialog that
 /// previews, stays open and runs nothing once File > Revert replaced the content of the document it opened on.
+/// Repeat Options refuses to run after a history restore or a change to the selected repeats or their kinds.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
     let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
@@ -222,6 +319,14 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     }
     if !on_document(app, &open) {
         return Ok(Value::Null);
+    }
+    if history_restored(app, &open) {
+        app.command_dialog.open = Some(open);
+        return Err(tl!("Reopen this dialog after Undo, Redo or a canceled edit.").into());
+    }
+    if repeat_targets_changed(app, &open) {
+        app.command_dialog.open = Some(open);
+        return Err(repeat_targets_refusal().into());
     }
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
@@ -241,13 +346,81 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     result
 }
 
-/// Cancel: rolls back the preview of the dialog `token` names.
+/// Cancel: rolls back the preview of the dialog `token` names, and then the edit it was opened after
+/// ([`cancel_undoes`]) while that document is active and the make is still its last edit. The status bar explains
+/// when another document is active, the history changed after the make, another edit is in progress, or a
+/// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
+/// needs no free recording step.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
-    if let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token))
-        && on_document(app, &open)
-        && !reverted(app, &open)
-    {
+    let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
+    if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
+    }
+    let Some(CancelUndo { step: (uid, reverts, step), journal, rewrites, recording: _, in_action, command }) = open.undoes else { return };
+    // An edit a tool computes on another thread is applied before the history is checked: Undo would apply it
+    // first and then take it back instead of the make.
+    let requests = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, requests);
+    let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
+        app.status(tl!("Cancel did not undo the repeat because another document is active."));
+        return;
+    };
+    if st.reverts != reverts {
+        return;
+    }
+    if st.history.step() != step {
+        app.status(tl!("Cancel did not undo the repeat because the history changed after it was made."));
+        return;
+    }
+    if st.undo_group.is_some() || st.interaction.is_some() {
+        app.status(tl!("Cancel did not undo the repeat because another edit is in progress."));
+        return;
+    }
+    if in_action {
+        app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+        return;
+    }
+    let undo_at = app.session.journal.len();
+    // Whether the make is still the journal's last command, under the numbers noted after it.
+    let make_is_last = app.session.journal.rewrites() == rewrites
+        && undo_at == journal.end
+        && !journal.is_empty()
+        && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command);
+    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= journal.start);
+    // Neither step belongs in the recording in this case. Suspend its capacity checks during Undo
+    // so a failed Undo can leave the original journal entry in place.
+    let result = if discard_recorded_steps {
+        let recording = app.ui.recording.take();
+        let result = app.run("edit.undo", serde_json::json!({}));
+        app.ui.recording = recording;
+        result
+    } else {
+        app.run("edit.undo", serde_json::json!({}))
+    };
+    if let Err(e) = result {
+        app.status(e);
+        return;
+    }
+    // A recording that started after the make keeps both commands in the journal and records Cancel's Undo as it
+    // records Edit > Undo: taking the make out would number the recording's steps down past its start.
+    if crate::panels::actions::recording_start(app).is_some_and(|start| start > journal.start) {
+        return;
+    }
+    // Remove both commands and the redo entry. The history check above identifies the make. Undo gives it a fresh
+    // serial, so look for a new redo tip.
+    if make_is_last
+        && app.session.journal.len() == undo_at + 1
+        && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
+        && app.session.take_back_journaled(journal.start, &command).is_some()
+    {
+        // Taking back entries preserves the journal's rewrite count. Recount before the next recorded step.
+        app.ui.recording_tail = None;
+        app.ui.recording_checked = None;
+        if let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
+            && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
+        {
+            st.history.redo.pop();
+        }
     }
 }
 
@@ -260,6 +433,38 @@ fn on_document(app: &VectorcraftApp, open: &Open) -> bool {
 /// thrown away.
 fn reverted(app: &VectorcraftApp, open: &Open) -> bool {
     open.reverts_of.is_some_and(|(uid, reverts)| app.session.active().is_some_and(|st| st.uid == uid && st.reverts != reverts))
+}
+
+/// Has an Undo, Redo or canceled edit restored history since Repeat Options opened? The same IDs may
+/// name different objects after a restore.
+fn history_restored(app: &VectorcraftApp, open: &Open) -> bool {
+    open.history_restores.is_some_and(|count| app.session.active().is_some_and(|st| st.history_restores != count))
+}
+
+fn repeat_targets_refusal() -> &'static str {
+    tl!("The selected repeats changed. Reopen this dialog to continue.")
+}
+
+/// The repeats Repeat Options edits, each with its kind.
+type RepeatTargets = Vec<(NodeId, std::mem::Discriminant<RepeatKind>)>;
+
+/// The selected repeats and their kinds in ID order, so changing selection order keeps the same targets. `None` when no
+/// repeat is selected or one of them is a Repeater, which Repeat Options cannot edit.
+fn repeat_targets(app: &VectorcraftApp) -> Option<RepeatTargets> {
+    let doc = &app.session.active()?.doc;
+    let mut targets = Vec::new();
+    for id in vectorcraft_engine::cmd::selected_repeats(&app.session) {
+        match &doc.node(id)?.kind {
+            NodeKind::Repeat(spec) if !matches!(spec.kind, RepeatKind::Repeater(_)) => targets.push((id, std::mem::discriminant(&spec.kind))),
+            _ => return None,
+        }
+    }
+    targets.sort_unstable_by_key(|(id, _)| id.0);
+    (!targets.is_empty()).then_some(targets)
+}
+
+fn repeat_targets_changed(app: &VectorcraftApp, open: &Open) -> bool {
+    open.repeat_targets.as_ref().is_some_and(|opening| repeat_targets(app).as_ref() != Some(opening))
 }
 
 /// The rows of `command`'s dialog: one per value it opens with that the command takes, in `order(command)` first and
@@ -349,26 +554,39 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     tr(lang, label).to_string()
 }
 
-/// Does this dialog show a Preview checkbox? Grid Repeat Options does: the public page for the
-/// grid options lists one, and the radial and mirror pages do not. Type on a Path Options does
-/// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
+/// Does this dialog show a Preview checkbox? Repeat Options is decided by its target
+/// ([`first_selected_previews`]). Type on a Path Options does (#5360), as public tutorials of the
+/// dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
 /// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
-fn previews(command: &str, opening: &Map<String, Value>) -> bool {
-    match command {
-        "object.repeat.options" => opening.contains_key("gridType"),
+fn previews(command: &str) -> bool {
+    matches!(
+        command,
         "type.pathOptions"
-        | crate::addons::typetools::RELEASE
-        | crate::addons::image::REMOVE_BACKGROUND
-        | crate::addons::image::COLOR_MASK
-        | crate::addons::cutting::WEED
-        | crate::addons::cutting::BANNER
-        | crate::addons::cutting::NEST
-        | crate::addons::pathtools::BOUNDING_RECTANGLE
-        | crate::addons::pathtools::CENTERLINE
-        | crate::addons::pathtools::BOUNDING_CIRCLE => true,
-        _ => false,
+            | crate::addons::typetools::RELEASE
+            | crate::addons::image::REMOVE_BACKGROUND
+            | crate::addons::image::COLOR_MASK
+            | crate::addons::cutting::WEED
+            | crate::addons::cutting::BANNER
+            | crate::addons::cutting::NEST
+            | crate::addons::pathtools::BOUNDING_RECTANGLE
+            | crate::addons::pathtools::CENTERLINE
+            | crate::addons::pathtools::BOUNDING_CIRCLE
+    )
+}
+
+/// Does Repeat Options preview, whichever fields the dialog opened with? The first selected repeat decides, as it
+/// decides the dialog's fields ([`crate::panels::pattern_options::repeat_fields`]). A Grid repeat does: the public page
+/// for the grid options lists a Preview checkbox, and the radial and mirror pages do not. A Radial or Mirror repeat
+/// does while `radial_mirror` (Preferences › General › Repeat › Preview in Radial and Mirror Repeat Options) is on.
+fn first_selected_previews(app: &VectorcraftApp, radial_mirror: bool) -> bool {
+    let first = vectorcraft_engine::cmd::selected_repeats(&app.session).first().copied();
+    let Some(NodeKind::Repeat(spec)) = first.and_then(|id| app.session.active()?.doc.node(id)).map(|node| &node.kind) else { return false };
+    match spec.kind {
+        RepeatKind::Grid { .. } => true,
+        RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => radial_mirror,
+        RepeatKind::Repeater(_) => false,
     }
 }
 
@@ -654,7 +872,7 @@ mod tests {
     }
 
     fn cols(app: &VectorcraftApp) -> u64 {
-        crate::panels::pattern_options::repeat_fields(app).unwrap()["cols"].as_u64().unwrap()
+        crate::panels::pattern_options::repeat_fields(app).unwrap().1["cols"].as_u64().unwrap()
     }
 
     #[test]
@@ -775,7 +993,7 @@ mod tests {
                 command: "object.repeat.options",
                 field: "gridType",
                 value: json!("brickByRow"),
-                effect: |app, _| crate::panels::pattern_options::repeat_fields(app).unwrap()["gridType"] == json!("brickByRow"),
+                effect: |app, _| crate::panels::pattern_options::repeat_fields(app).unwrap().1["gridType"] == json!("brickByRow"),
             },
         ];
         for row in rows {
@@ -865,6 +1083,27 @@ mod tests {
         assert_eq!(cols(&app), 2, "one Undo takes the whole change back");
     }
 
+    #[test]
+    fn refused_repeat_options_open_preserves_the_grid_repeat_dialog() {
+        let command = "object.repeat.options";
+        let (mut app, id) = prepared(command);
+        crate::menus::invoke(&mut app, command, json!({}));
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+        set(&mut app, "cols", json!(5));
+
+        app.run("select.set", json!({"ids": []})).unwrap();
+        let error = app.run("ui.paramDialog", json!({"command": command})).unwrap_err();
+        assert!(error.contains("Select a repeat to open Repeat Options."));
+        let open = app.command_dialog.open.as_ref().expect("the original dialog stays open");
+        assert_eq!(open.command, command);
+        assert!(Arc::ptr_eq(&open.token, &token));
+
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        answer_ok(&mut app);
+        assert_eq!(cols(&app), 5);
+        assert!(app.command_dialog.open.is_none());
+    }
+
     /// Once File > Revert replaced the document's content, Grid Repeat Options neither previews its values on the
     /// restored repeat nor applies them on OK, which stays open with the reason; a dialog opened after the revert
     /// applies its values.
@@ -905,21 +1144,1033 @@ mod tests {
         assert_eq!(cols(&app), 5, "a dialog opened after the revert applies its values");
     }
 
-    /// Radial and Mirror Repeat Options have no Preview (their public pages list none): their fields apply on OK
-    /// only.
+    /// Cancel in the Repeat Options that a make opened undoes nothing once File > Revert replaced the document's
+    /// content: the restored document and its history stay as the revert left them.
     #[test]
-    fn radial_repeat_options_have_no_preview() {
+    fn repeat_make_cancel_after_file_revert_leaves_the_restored_document() {
         let mut app = windowed();
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-        app.run("object.repeat.radial", json!({"ids": [id], "instances": 4})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("repeat-make-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        let st = app.session.doc().unwrap();
+        let (restored, undo, redo) = (st.doc.clone(), st.history.undo.len(), st.history.redo.len());
+        answer_cancel(&mut app);
+        let st = app.session.doc().unwrap();
+        assert!(app.command_dialog.open.is_none());
+        assert_eq!(st.doc, restored, "Cancel leaves the restored document");
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, redo), "Cancel leaves the history");
+    }
+
+    /// Radial and Mirror Repeat Options have no Preview (their public pages list none): their fields apply on OK
+    /// only. With Preferences › General › Repeat › Preview in Radial and Mirror Repeat Options on, they preview as
+    /// Grid Repeat Options does: the canvas follows the field, and Cancel puts the repeat back without a step.
+    #[test]
+    fn radial_repeat_options_have_no_preview() {
+        for (make, key, first, next) in
+            [("object.repeat.radial", "instances", json!(4), json!(7)), ("object.repeat.mirror", "angle", json!(90.0), json!(45.0))]
+        {
+            for on in [false, true] {
+                let mut app = windowed();
+                app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+                app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": on})).unwrap();
+                let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+                app.run(make, json!({"ids": [id], key: first})).unwrap();
+                let value = |app: &VectorcraftApp| crate::panels::pattern_options::repeat_fields(app).unwrap().1[key].clone();
+                assert_eq!(value(&app), first, "{make}");
+                let steps = app.session.doc().unwrap().history.undo.len();
+                crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+                let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id_of(&app));
+                let refused = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "preview", json!(true)));
+                pump(&mut app);
+                set(&mut app, key, next.clone());
+                if on {
+                    assert!(refused.is_ok(), "{make}: Preview is offered");
+                    assert_eq!(value(&app), next, "{make}: the canvas follows the field");
+                    assert!(app.session.in_interaction());
+                    answer_cancel(&mut app);
+                    assert_eq!(value(&app), first, "{make}: Cancel puts the repeat back");
+                    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "{make}: without a step");
+                    crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+                    set(&mut app, "preview", json!(true));
+                    set(&mut app, key, next.clone());
+                } else {
+                    assert!(refused.is_err(), "{make}: no Preview checkbox to set");
+                    assert_eq!(value(&app), first, "{make}: nothing previews");
+                }
+                answer_ok(&mut app);
+                assert_eq!(value(&app), next, "{make}: OK applies the field");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "{make}: as one step");
+                assert!(!app.session.in_interaction());
+            }
+        }
+    }
+
+    /// Repeat Options opened with only some of its fields previews by its target's kind: Grid always, Radial and
+    /// Mirror only with Preview in Radial and Mirror Repeat Options on.
+    #[test]
+    fn repeat_options_with_some_fields_preview_by_the_target_kind() {
+        for (make, key, value, needs_pref) in [
+            ("object.repeat.grid", "cols", json!(4), false),
+            ("object.repeat.radial", "radius", json!(40.0), true),
+            ("object.repeat.mirror", "angle", json!(30.0), true),
+        ] {
+            for on in [false, true] {
+                let mut app = windowed();
+                app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+                app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": on})).unwrap();
+                let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                app.run(make, json!({"ids": [id]})).unwrap();
+                app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {key: value}})).unwrap();
+                let previews = app.command_dialog.open.as_ref().unwrap().previews;
+                assert_eq!(previews, on || !needs_pref, "{make} with the preference {on}");
+            }
+        }
+    }
+
+    /// With a Radial repeat selected before an older Grid repeat, Repeat Options shows the Radial repeat's fields
+    /// and previews as Radial Repeat Options does.
+    #[test]
+    fn repeat_options_preview_follows_the_first_selected_repeat() {
+        for on in [false, true] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": on})).unwrap();
+            let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            let grid = app.run("object.repeat.grid", json!({"ids": [a]})).unwrap()["id"].clone();
+            let b = app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].clone();
+            let radial = app.run("object.repeat.radial", json!({"ids": [b]})).unwrap()["id"].clone();
+            assert!(grid.as_u64() < radial.as_u64(), "the Grid repeat is the older one");
+            app.run("select.set", json!({"ids": [radial, grid]})).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            let open = app.command_dialog.open.as_ref().unwrap();
+            assert!(open.opening.contains_key("radius") && !open.opening.contains_key("cols"), "the Radial repeat fills the fields");
+            assert_eq!(open.previews, on, "Radial first with the preference {on}");
+        }
+    }
+
+    /// The selected repeat's option `key`, or `None` with no repeat selected.
+    fn repeat_value(app: &VectorcraftApp, key: &str) -> Option<Value> {
+        crate::panels::pattern_options::repeat_fields(app).and_then(|(_, fields)| fields.get(key).cloned())
+    }
+
+    /// Object › Repeat › Radial, Grid and Mirror make the repeat at once. With Preferences › General › Repeat › Open
+    /// Repeat Options After Making a Repeat on, Repeat Options then opens on the new repeat: OK applies its values
+    /// after the make, and Cancel takes the repeat back when the make was a standalone edit.
+    #[test]
+    fn repeat_options_open_after_making_a_repeat_with_the_preference() {
+        for (make, key, next) in [
+            ("object.repeat.radial", "instances", json!(5)),
+            ("object.repeat.grid", "cols", json!(4)),
+            ("object.repeat.mirror", "angle", json!(30.0)),
+        ] {
+            for on in [false, true] {
+                let mut app = windowed();
+                app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+                app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": on})).unwrap();
+                let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+                app.run("select.set", json!({"ids": [id]})).unwrap();
+                let (before, steps) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+                crate::menus::invoke(&mut app, make, json!({}));
+                assert!(repeat_value(&app, key).is_some(), "{make}: the repeat is made");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "{make}");
+                if !on {
+                    assert!(app.command_dialog.open.is_none(), "{make}: no dialog while the preference is off");
+                    continue;
+                }
+                assert_eq!(app.command_dialog.label(), Some("Repeat Options"), "{make}");
+                answer_cancel(&mut app);
+                assert!(app.command_dialog.open.is_none());
+                assert!(repeat_value(&app, key).is_none(), "{make}: Cancel takes the repeat back");
+                assert_eq!(app.session.doc().unwrap().doc, before, "{make}: the document is as it was");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "{make}");
+
+                app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+                app.run("select.set", json!({"ids": [id]})).unwrap();
+                crate::menus::invoke(&mut app, make, json!({}));
+                set(&mut app, "preview", json!(true));
+                set(&mut app, key, next.clone());
+                assert_eq!(repeat_value(&app, key), Some(next.clone()), "{make}: the canvas follows the field");
+                answer_cancel(&mut app);
+                assert!(!app.session.in_interaction(), "{make}");
+                assert_eq!(app.session.doc().unwrap().doc, before, "{make}: Cancel takes back the preview and the make");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "{make}");
+
+                app.run("select.set", json!({"ids": [id]})).unwrap();
+                crate::menus::invoke(&mut app, make, json!({}));
+                set(&mut app, key, next.clone());
+                answer_ok(&mut app);
+                assert_eq!(repeat_value(&app, key), Some(next.clone()), "{make}: OK applies the dialog's value");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 2, "{make}: the make and the options");
+            }
+        }
+    }
+
+    /// A make inside an open undo group joins the group's step: Cancel in the Repeat Options it opens undoes nothing,
+    /// so the group's earlier edits stay.
+    #[test]
+    fn cancel_repeat_options_keeps_earlier_edits_in_an_open_group() {
+        for make in ["object.repeat.radial", "object.repeat.grid", "object.repeat.mirror"] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            app.run("edit.undoGroup.begin", json!({})).unwrap();
+            let earlier = app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            let steps = app.session.doc().unwrap().history.undo.len();
+            app.run("select.set", json!({"ids": [source]})).unwrap();
+            crate::menus::invoke(&mut app, make, json!({}));
+            assert_eq!(app.command_dialog.label(), Some("Repeat Options"), "{make}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "{make}: the make joined the group");
+            let made = app.session.doc().unwrap().doc.clone();
+
+            answer_cancel(&mut app);
+            let st = app.session.doc().unwrap();
+            assert!(app.command_dialog.open.is_none());
+            assert_eq!(st.doc, made, "{make}: the repeat stays");
+            assert!(st.doc.node(vectorcraft_doc::NodeId(earlier)).is_some(), "{make}: the earlier edit stays");
+            assert_eq!(st.history.undo.len(), steps, "{make}: the group's undo step stays");
+            app.run("edit.undoGroup.end", json!({})).unwrap();
+        }
+    }
+
+    /// Inside an open undo group, the make and the values OK applies are the group's one undo step.
+    #[test]
+    fn repeat_options_ok_after_a_make_joins_the_open_group() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let (before, steps) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+        app.run("edit.undoGroup.begin", json!({})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        set(&mut app, "cols", json!(5));
+        answer_ok(&mut app);
+        app.run("edit.undoGroup.end", json!({})).unwrap();
+        assert_eq!(cols(&app), 5);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "one step for the group");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+
+    /// An undo group opened after the make keeps Cancel from undoing it, and the status bar says why.
+    #[test]
+    fn cancel_repeat_options_reports_an_undo_group_opened_after_the_make() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+        let made = app.session.active().unwrap().history.step();
+        assert!(repeat_value(&app, "cols").is_some(), "the repeat was made before the group opened");
+        app.run("edit.undoGroup.begin", json!({})).unwrap();
+
+        answer_cancel(&mut app);
+
+        assert!(app.command_dialog.open.is_none());
+        assert!(repeat_value(&app, "cols").is_some(), "the repeat stays");
+        assert_eq!(app.session.active().unwrap().history.step(), made);
+        assert_eq!(app.ui.status, "Cancel did not undo the repeat because another edit is in progress.");
+        app.run("edit.undoGroup.end", json!({})).unwrap();
+    }
+
+    /// A Shape Builder merge still computed on another thread when Cancel runs is applied and kept, and the repeat
+    /// stays.
+    #[test]
+    fn cancel_repeat_options_keeps_a_merge_on_another_thread() {
+        use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let shapes: Vec<Value> =
+            (0..40).map(|k| app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone()).collect();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let steps = app.session.doc().unwrap().history.undo.len();
+        app.run("select.set", json!({"ids": shapes})).unwrap();
+        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+        let view = app.view_info();
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
+        app.session.tool_poll(view, true).unwrap();
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+        assert!(app.session.tool_editing(), "the merge is being computed");
+
+        answer_cancel(&mut app);
+        let history = &app.session.doc().unwrap().history;
+        assert_eq!(history.undo.len(), steps + 1, "the merge is a step after the make");
+        assert_eq!(history.undo.last().unwrap().label, "Shape Builder");
+        assert_eq!(app.ui.status, "Cancel did not undo the repeat because the history changed after it was made.");
+    }
+
+    #[test]
+    fn cancel_repeat_options_reports_an_interaction_opened_after_the_make() {
+        let mut app = windowed();
+        app.run("file.new", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert!(repeat_value(&app, "cols").is_some());
+        let made = app.session.active().unwrap().history.step();
+        app.session.begin_interaction("Another edit").unwrap();
+        assert!(app.session.active().unwrap().undo_group.is_none());
+
+        answer_cancel(&mut app);
+
+        assert!(app.command_dialog.open.is_none());
+        assert!(app.session.in_interaction());
+        assert!(repeat_value(&app, "cols").is_some());
+        assert_eq!(app.session.active().unwrap().history.step(), made);
+        assert_eq!(app.ui.status, "Cancel did not undo the repeat because another edit is in progress.");
+    }
+
+    #[test]
+    fn post_make_repeat_options_refuse_a_different_repeat_selection() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let existing = app.run("object.repeat.grid", json!({"cols": 2})).unwrap()["id"].as_u64().unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [source]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let made = app.session.doc().unwrap().selection.objects[0];
+        assert_ne!(made.0, existing);
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+
+        let existing = NodeId(existing);
+        let fields = crate::panels::pattern_options::repeat_fields_for;
+        let before = [fields(&app, made), fields(&app, existing)];
+        app.run("select.set", json!({"ids": [existing]})).unwrap();
+        set(&mut app, "cols", json!(5));
+        set(&mut app, "preview", json!(true));
+        assert_eq!([fields(&app, made), fields(&app, existing)], before, "Preview leaves both repeats unchanged");
+
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!([fields(&app, made), fields(&app, existing)], before, "OK leaves both repeats unchanged");
+    }
+
+    #[test]
+    fn radial_repeat_options_refuse_a_different_repeat_selection() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+        let mut make = |x, instances| {
+            let source = app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 20, "height": 20})).unwrap();
+            let repeat = app.run("object.repeat.radial", json!({"ids": [source["id"]], "instances": instances})).unwrap();
+            vectorcraft_doc::NodeId(repeat["id"].as_u64().unwrap())
+        };
+        let a = make(50, 4);
+        let b = make(200, 6);
+        let fields = crate::panels::pattern_options::repeat_fields_for;
+        let before = [fields(&app, a), fields(&app, b)];
+
+        app.run("select.set", json!({"ids": [a]})).unwrap();
         crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
-        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id_of(&app));
-        let refused = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "preview", json!(true)));
-        assert!(refused.is_err() || !app.command_dialog.open.as_ref().unwrap().previews);
+        set(&mut app, "preview", json!(true));
         set(&mut app, "instances", json!(7));
-        assert_eq!(crate::panels::pattern_options::repeat_fields(&app).unwrap()["instances"], 4);
+        assert_eq!(fields(&app, a).unwrap()["instances"], json!(7), "Preview works before the selection changes");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        set(&mut app, "instances", json!(9));
+        assert_eq!([fields(&app, a), fields(&app, b)], before, "Preview leaves both repeats unchanged after the selection changes");
+
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!([fields(&app, a), fields(&app, b)], before, "OK leaves both repeats unchanged");
+    }
+
+    #[test]
+    fn repeat_options_refuse_a_repeat_converted_in_place() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let radial = app.run("object.repeat.radial", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+
+        let grid = app.run("object.repeat.grid", json!({"cols": 3})).unwrap();
+        assert_eq!(grid["id"], radial["id"], "conversion keeps the repeat ID");
+        let before = app.session.active().unwrap().doc.clone();
+        set(&mut app, "instances", json!(7));
+        set(&mut app, "preview", json!(true));
+        assert!(!app.session.in_interaction(), "Preview does not run after conversion");
+        assert_eq!(app.ui.status, repeat_targets_refusal(), "the status bar says why");
+        assert_eq!(app.session.active().unwrap().doc, before);
+
+        assert_repeat_targets_refused(&mut app);
+        assert_eq!(app.session.active().unwrap().doc, before);
+    }
+
+    fn assert_repeat_targets_refused(app: &mut VectorcraftApp) {
+        let dialog = id_of(app);
+        answer_ok(app);
+        assert_eq!(id_of(app), dialog, "OK keeps the dialog open");
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("The selected repeats changed")
+        ));
+    }
+
+    #[test]
+    fn repeat_options_records_a_selection_based_action_step() {
+        let (mut app, _) = prepared("object.repeat.options");
+        let start = app.session.journal.len();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "cols", json!(5));
+        answer_ok(&mut app);
+
+        let steps = app.session.journal_for_action(start);
+        let options: Vec<_> = steps.iter().filter(|(command, _)| command == "object.repeat.options").collect();
+        assert_eq!(options.len(), 1, "the action records only the confirmed options");
+        assert_eq!(options[0].1["cols"], json!(5));
+        assert!(options[0].1.get("ids").is_none(), "the action follows the playback selection");
+    }
+
+    #[test]
+    fn post_make_repeat_options_refuse_to_edit_a_reused_id() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [source]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let made = app.session.active().unwrap().selection.objects[0];
+        let dialog = id_of(&app);
+
+        app.run("edit.undo", json!({})).unwrap();
+        let replacement = app.run("object.repeat.grid", json!({"ids": [source], "cols": 3})).unwrap();
+        assert_eq!(replacement["id"].as_u64(), Some(made.0), "the replacement reused the target ID");
+        set(&mut app, "cols", json!(5));
+        set(&mut app, "preview", json!(true));
+        assert_eq!(cols(&app), 3, "Preview leaves the replacement alone");
+        answer_ok(&mut app);
+        assert_eq!(cols(&app), 3, "OK leaves the replacement alone");
+        assert!(matches!(app.dialogs().unwrap().with(|h| h.held_state(dialog)), Some(craft::ui::dialog::HeldOk::Refused(_))));
+    }
+
+    #[test]
+    fn cancel_repeat_options_keeps_the_make_when_another_document_is_active() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [source]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert!(repeat_value(&app, "cols").is_some());
+        let opening = app.session.active().unwrap();
+        let (opening_uid, opening_doc, opening_step) = (opening.uid, opening.doc.clone(), opening.history.step());
+
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let other = app.session.active().unwrap();
+        let (other_uid, other_doc, other_step) = (other.uid, other.doc.clone(), other.history.step());
+        let start = app.session.journal.len();
+        answer_cancel(&mut app);
+
+        let opening = app.session.documents().iter().find(|st| st.uid == opening_uid).unwrap();
+        assert_eq!(opening.doc, opening_doc);
+        assert_eq!(opening.history.step(), opening_step);
+        let other = app.session.active().unwrap();
+        assert_eq!(other.uid, other_uid);
+        assert_eq!(other.doc, other_doc);
+        assert_eq!(other.history.step(), other_step);
+        assert_eq!(app.ui.status, "Cancel did not undo the repeat because another document is active.");
+        assert!(app.session.journal_for_action(start).iter().all(|(command, _)| command != "edit.undo"));
+    }
+
+    /// Cancel takes the new repeat back only while the make is still the document's last edit: an edit made while
+    /// the dialog is open stays, and so does the repeat. An edit made after the make was undone stays too, though it
+    /// leaves as many undo steps as the make did.
+    #[test]
+    fn cancel_after_another_edit_keeps_that_edit() {
+        for undo_first in [false, true] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.radial", json!({}));
+            assert!(app.command_dialog.open.is_some());
+            let made = app.session.doc().unwrap().history.undo.len();
+            if undo_first {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            let other = app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            let steps = app.session.doc().unwrap().history.undo.len();
+            assert_eq!(steps == made, undo_first, "the other edit leaves the make's depth only after an undo");
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            answer_cancel(&mut app);
+            assert_eq!(app.ui.status, "Cancel did not undo the repeat because the history changed after it was made.");
+            assert_eq!(repeat_value(&app, "instances").is_some(), !undo_first, "the repeat stays unless it was undone");
+            assert!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(other)).is_some(), "the other edit stays");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "nothing is undone");
+        }
+    }
+
+    /// With the history at its limit, a make trims the oldest step and leaves as many steps as before; Repeat Options
+    /// still opens on the new repeat, and Cancel takes it back.
+    #[test]
+    fn repeat_options_open_after_making_with_a_full_history() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "historyStates", "value": 5})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let mut id = 0;
+        for x in 0..6 {
+            id = app.run("shape.rectangle", json!({"x": 10 + 30 * x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        }
+        let steps = app.session.doc().unwrap().history.undo.len();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "the history was full");
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+        answer_cancel(&mut app);
+        assert!(repeat_value(&app, "cols").is_none(), "Cancel takes the repeat back");
+    }
+
+    /// With Open Repeat Options After Making a Repeat on, a make that fails shows its error and opens no dialog.
+    #[test]
+    fn repeat_make_with_the_preference_reports_a_failed_make() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": []})).unwrap();
+        app.ui.status.clear();
+        let (before, steps) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert!(app.command_dialog.open.is_none(), "no dialog opens");
+        assert!(!app.ui.status.is_empty(), "the status bar shows the error");
+        assert_eq!(app.session.doc().unwrap().doc, before, "no repeat is made");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
+    }
+
+    /// Params that are not an object go to the command as they do with Open Repeat Options After Making a Repeat
+    /// off: the preference opens no dialog for them.
+    #[test]
+    fn repeat_make_with_params_that_are_not_an_object_ignores_the_preference() {
+        let run = |on: bool| {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": on})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.grid", json!([]));
+            let st = app.session.doc().unwrap();
+            (app.command_dialog.open.is_some(), st.doc.clone(), st.history.undo.len())
+        };
+        let (off, on) = (run(false), run(true));
+        assert!(!on.0, "no dialog opens");
+        assert_eq!(on.2, 2, "the command makes the repeat with its defaults");
+        assert_eq!(on, off, "the call does what it does with the preference off");
+    }
+
+    /// Repeat Options refuses to open for a document that is not the active one.
+    #[test]
+    fn repeat_options_refuse_an_inactive_target_document() {
+        let (mut app, _) = prepared("object.repeat.options");
+        let inactive = app.session.active().unwrap().uid;
+        app.run("file.new", json!({})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("object.repeat.grid", json!({"ids": [source["id"]]})).unwrap();
+
+        let error = app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"__doc": inactive, "cols": 4}})).unwrap_err();
+        assert!(error.contains("Activate the target document before opening this dialog."));
+        assert!(app.command_dialog.open.is_none());
+    }
+
+    #[test]
+    fn repeat_options_refuse_a_selection_that_includes_a_repeater() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let boundary = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.set", json!({"ids": [boundary["id"], source["id"]]})).unwrap();
+        let repeater_id = app.run("object.repeater.make", json!({})).unwrap()["id"].clone();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 20, "height": 20})).unwrap();
+        let grid = app.run("object.repeat.grid", json!({"ids": [rect["id"]]})).unwrap();
+        app.run("select.set", json!({"ids": [grid["id"], repeater_id]})).unwrap();
+
+        let error = app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"cols": 3}})).unwrap_err();
+        assert!(error.contains("Select a repeat to open Repeat Options."));
+        assert!(app.command_dialog.open.is_none());
+    }
+
+    /// Repeat Options edits the selection, so it refuses `ids` in `__params` and keeps the dialog already open.
+    #[test]
+    fn repeat_options_refuse_fixed_params_and_keep_the_open_dialog() {
+        let command = "object.repeat.options";
+        let (mut app, id) = prepared(command);
+        crate::menus::invoke(&mut app, command, json!({}));
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+
+        let error = app.run("ui.paramDialog", json!({"command": command, "params": {"__params": {"ids": [id]}, "cols": 4}})).unwrap_err();
+        assert!(error.contains("takes no `__params`"), "{error}");
+        assert!(Arc::ptr_eq(&app.command_dialog.open.as_ref().expect("the original dialog stays open").token, &token));
+    }
+
+    /// Typing in progress that a make ends is an undo step of its own: Cancel takes back the make's step, even when the
+    /// make changed nothing, and leaves the typing in place.
+    #[test]
+    fn repeat_make_cancel_keeps_typing_the_make_ended() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let mirror = app.run("object.repeat.mirror", json!({"ids": [source["id"]]})).unwrap();
+        app.run("select.set", json!({"ids": [mirror["id"]]})).unwrap();
+        let steps = app.session.doc().unwrap().history.undo.len();
+        // The engine ends only a typing interaction before another edit; what it previews does not matter here.
+        app.session.begin_interaction("Typing").unwrap();
+        app.session.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
+        let typed = app.session.doc().unwrap().doc.clone();
+
+        crate::menus::invoke(&mut app, "object.repeat.mirror", json!({}));
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 2, "a step for the typing and one for the make");
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, typed, "Cancel keeps the typing");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+    }
+
+    /// A make while another dialog previews takes that preview off first, so the repeat stays when Repeat Options
+    /// replaces the dialog.
+    #[test]
+    fn a_repeat_made_while_another_dialog_previews_is_kept() {
+        let command = crate::addons::pathtools::BOUNDING_RECTANGLE;
+        let (mut app, _) = prepared(command);
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("ui.paramDialog", json!({"command": command, "params": {"offset": 5}})).unwrap();
+        set(&mut app, "preview", json!(true));
+        assert!(app.session.in_interaction(), "the other dialog previews");
+
+        crate::menus::invoke(&mut app, "object.repeat.radial", json!({}));
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
         assert!(!app.session.in_interaction());
+        assert!(repeat_value(&app, "instances").is_some(), "the repeat stays");
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel undoes the make, and the preview is gone");
+    }
+
+    /// A dialog opened over the Repeat Options of a make replaces it and keeps the repeat.
+    #[test]
+    fn a_dialog_that_replaces_post_make_repeat_options_keeps_the_repeat() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let made = app.session.doc().unwrap().doc.clone();
+
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, made);
+    }
+
+    /// Options chosen again while its dialog previews opens the new dialog at the repeat's own values, not the
+    /// previewed ones: OK without an edit keeps them.
+    #[test]
+    fn repeat_options_chosen_again_during_preview_open_at_the_repeats_own_values() {
+        for (make, key, own, previewed) in [
+            ("object.repeat.radial", "instances", json!(4), json!(7)),
+            ("object.repeat.grid", "cols", json!(2), json!(5)),
+            ("object.repeat.mirror", "angle", json!(90.0), json!(30.0)),
+        ] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run(make, json!({"ids": [source["id"]], key: own})).unwrap();
+            let before = repeat_value(&app, key).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            set(&mut app, "preview", json!(true));
+            set(&mut app, key, previewed);
+            assert_ne!(repeat_value(&app, key).unwrap(), before, "{make}: the first dialog previews");
+
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            assert_eq!(app.command_dialog.open.as_ref().unwrap().opening[key], before, "{make}: the field opens at the repeat's value");
+            answer_ok(&mut app);
+            assert!(app.command_dialog.open.is_none(), "{make}");
+            assert_eq!(repeat_value(&app, key).unwrap(), before, "{make}: OK keeps the repeat's value");
+        }
+    }
+
+    /// Type on a Path Options chosen again while its dialog previews opens at the type's own values too.
+    #[test]
+    fn path_options_chosen_again_during_preview_open_at_the_types_own_values() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        crate::menus::invoke(&mut app, "type.pathOptions", json!({}));
+        let own = app.command_dialog.open.as_ref().unwrap().opening.clone();
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "spacing", json!(12));
+        assert_ne!(app.session.doc().unwrap().doc, before, "the first dialog previews");
+
+        crate::menus::invoke(&mut app, "type.pathOptions", json!({}));
+        assert_eq!(app.command_dialog.open.as_ref().unwrap().opening, own, "the fields open at the type's values");
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+
+    /// Once the recording that holds the make has stopped, its Action keeps the make: Cancel leaves the repeat in the
+    /// document and the status bar says why, also while another recording is in progress.
+    #[test]
+    fn repeat_make_cancel_keeps_a_repeat_whose_recording_stopped() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+
+        for record_again in [false, true] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+            let recording = app.run(START_RECORDING, json!({})).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+            app.run(STOP_RECORDING, json!({})).unwrap();
+            if record_again {
+                app.run(START_RECORDING, json!({})).unwrap();
+            }
+            let made = app.session.doc().unwrap().doc.clone();
+            let journal = app.session.journal.clone();
+
+            answer_cancel(&mut app);
+
+            assert!(app.command_dialog.open.is_none());
+            assert_eq!(app.session.doc().unwrap().doc, made, "the repeat stays");
+            assert_eq!(app.session.journal, journal);
+            assert_eq!(app.ui.status, "Cancel did not undo the repeat because an Action has recorded it.");
+            let name = recording["name"].as_str().unwrap();
+            let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
+            let commands: Vec<&str> = action.steps.iter().map(|step| step.command.as_str()).collect();
+            assert_eq!(commands, ["object.repeat.grid"]);
+        }
+    }
+
+    /// Deleting the set being recorded into drops the recording and its steps, so no Action holds the make: Cancel
+    /// still undoes it.
+    #[test]
+    fn repeat_make_cancel_undoes_a_repeat_whose_recording_was_dropped() {
+        use crate::panels::actions::{DELETE_SETS, START_RECORDING};
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run(START_RECORDING, json!({})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        app.run(DELETE_SETS, json!({})).unwrap();
+        assert!(app.ui.recording.is_none(), "the recording is dropped");
+
+        answer_cancel(&mut app);
+
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel undoes the make");
+    }
+
+    /// A canceled undo group in another document takes its entries out of the journal and numbers the make's entry
+    /// down. Cancel then undoes the make and takes no entry out, so a repeat made in the other document since stays in
+    /// the journal.
+    #[test]
+    fn repeat_make_cancel_keeps_journal_entries_numbered_down_since_the_make() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let other = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let start = app.session.journal.len();
+        app.session.begin_undo_group();
+        app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 20, "height": 20})).unwrap();
+
+        // A click on a document's tab switches to it without a journal entry.
+        assert!(app.session.set_active(0));
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let end = app.session.journal.len();
+        app.session.end_undo_group(true);
+        assert!(app.session.set_active(1));
+        app.run("object.repeat.grid", json!({"ids": [other["id"]]})).unwrap();
+        assert!(app.session.set_active(0));
+        let commands = |app: &VectorcraftApp| app.session.journal.since(start).iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        assert_eq!(commands(&app), ["object.repeat.grid", "object.repeat.grid"]);
+        assert_eq!(app.session.journal.len(), end, "the journal is as long as it was after the make");
+
+        answer_cancel(&mut app);
+
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel undoes the make");
+        assert_eq!(commands(&app), ["object.repeat.grid", "object.repeat.grid", "edit.undo"], "both makes stay in the journal");
+        assert_eq!(app.session.doc().unwrap().history.redo.len(), 1, "the make can be redone");
+    }
+
+    /// After an Undo and a Redo of another edit while Grid Repeat Options is open, Preview and OK leave the document as
+    /// it is and the dialog asks to be reopened.
+    #[test]
+    fn grid_repeat_options_refuse_after_undo_and_redo_of_another_edit() {
+        let (mut app, id) = prepared("object.repeat.options");
+        app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = id_of(&app);
+
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.redo", json!({})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        assert_eq!(cols(&app), 2);
+        set(&mut app, "cols", json!(4));
+        set(&mut app, "preview", json!(true));
+        assert_eq!(app.session.doc().unwrap().doc, before, "Preview leaves the restored document unchanged");
+        answer_ok(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before, "OK leaves the restored document unchanged");
+        assert_eq!(id_of(&app), dialog, "the dialog stays open");
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Reopen this dialog after Undo, Redo or a canceled edit")
+        ));
+    }
+
+    /// After a canceled undo group restored the document while Grid Repeat Options is open, Preview and OK leave the
+    /// document as it is and the dialog asks to be reopened.
+    #[test]
+    fn grid_repeat_options_refuse_after_a_canceled_undo_group() {
+        let (mut app, id) = prepared("object.repeat.options");
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        let dialog = id_of(&app);
+        app.run("edit.undoGroup.begin", json!({})).unwrap();
+        app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let restored = app.session.doc().unwrap().doc.clone();
+
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "cols", json!(4));
+        assert_eq!(app.session.doc().unwrap().doc, restored, "Preview leaves the restored document unchanged");
+        answer_ok(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, restored, "OK leaves the restored document unchanged");
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("Reopen this dialog after Undo, Redo or a canceled edit")
+        ));
+    }
+
+    /// An edit made outside the dialog while Preview is on keeps its own undo step and survives Cancel.
+    #[test]
+    fn repeat_options_preview_keeps_an_outside_edit_on_cancel() {
+        let (mut app, _) = prepared("object.repeat.options");
+        let steps = app.session.doc().unwrap().history.undo.len();
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "cols", json!(3));
+        assert_eq!(cols(&app), 3);
+
+        app.run("object.repeat.options", json!({"cols": 6})).unwrap();
+        set(&mut app, "cols", json!(7));
+        assert_eq!(cols(&app), 7, "Preview goes on after the outside edit");
+        answer_cancel(&mut app);
+        assert_eq!(cols(&app), 6, "Cancel keeps the outside edit");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+    }
+
+    /// Cancel removes the repeat and its redo entry when it leaves no Action step. OK records the make and the options.
+    #[test]
+    fn repeat_make_records_action_steps_only_when_confirmed() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+
+        let start = app.session.journal.len();
+        let st = app.session.doc().unwrap();
+        let before = st.doc.clone();
+        let redo_len = st.history.redo.len();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        answer_cancel(&mut app);
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc, before, "Cancel removes the repeat");
+        assert_eq!(st.history.redo.len(), redo_len, "the canceled make cannot be redone");
+        let canceled = app.session.journal_for_action(start);
+
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let start = app.session.journal.len();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        set(&mut app, "cols", json!(4));
+        answer_ok(&mut app);
+        let confirmed = app.session.journal_for_action(start);
+
+        assert!(canceled.iter().all(|(id, _)| !matches!(id.as_str(), "object.repeat.grid" | "edit.undo")));
+        let commands: Vec<_> = confirmed.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(commands, ["object.repeat.grid", "object.repeat.options"]);
+    }
+
+    /// A selection change journaled between the make and Cancel keeps both commands in the journal: Cancel undoes the
+    /// make and leaves it available to redo.
+    #[test]
+    fn repeat_make_cancel_after_a_selection_change_keeps_the_journal_and_the_redo_entry() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let (before, redo_len) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.redo.len());
+        let start = app.session.journal.len();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        app.run("select.set", json!({"ids": []})).unwrap();
+        answer_cancel(&mut app);
+
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.doc, before, "Cancel undoes the make");
+        assert_eq!(st.history.redo.len(), redo_len + 1, "the make can be redone");
+        let journal: Vec<_> = app.session.journal.since(start).iter().map(|(id, _)| id.clone()).collect();
+        assert_eq!(journal, ["object.repeat.grid", "select.set", "edit.undo"]);
+    }
+
+    /// A recording that starts after the make keeps its own steps when Cancel undoes the make, records Cancel's Undo
+    /// as it records Edit > Undo, and leaves the make available to redo.
+    #[test]
+    fn repeat_make_cancel_keeps_steps_in_a_recording_started_after_the_make() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+
+        let recording = app.run(START_RECORDING, json!({})).unwrap();
+        let redo_len = app.session.doc().unwrap().history.redo.len();
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().history.redo.len(), redo_len + 1, "the make can be redone");
+        app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap();
+        app.run(STOP_RECORDING, json!({})).unwrap();
+
+        let name = recording["name"].as_str().unwrap();
+        let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
+        let commands: Vec<&str> = action.steps.iter().map(|step| step.command.as_str()).collect();
+        assert_eq!(commands, ["edit.undo", "shape.rectangle"], "the Action records Cancel's Undo as it records Edit > Undo");
+    }
+
+    /// Cancel removes the make and its Undo even when the make filled an existing recording.
+    #[test]
+    fn repeat_make_cancel_with_a_full_recording() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+        use vectorcraft_engine::script::actions::MAX_ACTION_STEPS;
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+
+        let recording = app.run(START_RECORDING, json!({})).unwrap();
+        let start = app.session.journal.len();
+        for _ in 0..MAX_ACTION_STEPS - 1 {
+            app.session.journal.push(("object.group".to_string(), json!({})));
+        }
+        let before = app.session.doc().unwrap().doc.clone();
+        let redo_len = app.session.doc().unwrap().history.redo.len();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.session.journal.since(start).len(), MAX_ACTION_STEPS);
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before);
+        assert_eq!(app.session.doc().unwrap().history.redo.len(), redo_len);
+        app.run(STOP_RECORDING, json!({})).unwrap();
+
+        let name = recording["name"].as_str().unwrap();
+        let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
+        assert_eq!(action.steps.len(), MAX_ACTION_STEPS - 1);
+        assert!(action.steps.iter().all(|step| step.command == "object.group"));
+    }
+
+    /// With a full recording and a command journaled after the make, Cancel cannot take the make out of the recording:
+    /// its Undo meets the recording's limit, the repeat stays, and the journal is left as it was.
+    #[test]
+    fn repeat_make_cancel_with_a_full_recording_after_a_selection_change() {
+        use crate::panels::actions::START_RECORDING;
+        use vectorcraft_engine::script::actions::MAX_ACTION_STEPS;
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+
+        app.run(START_RECORDING, json!({})).unwrap();
+        let start = app.session.journal.len();
+        for _ in 0..MAX_ACTION_STEPS - 1 {
+            app.session.journal.push(("object.group".to_string(), json!({})));
+        }
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        assert_eq!(app.session.journal.since(start).len(), MAX_ACTION_STEPS);
+        assert!(repeat_value(&app, "cols").is_some());
+        let step = app.session.doc().unwrap().history.step();
+        // Run through the session because the UI refuses another recorded command when the recording is full.
+        app.session.execute("select.set", &json!({"ids": []})).unwrap();
+        assert_eq!(app.session.doc().unwrap().history.step(), step);
+        assert_eq!(app.session.journal.since(start).len(), MAX_ACTION_STEPS + 1);
+        let before = app.session.doc().unwrap().doc.clone();
+        let journal = app.session.journal.clone();
+        app.ui.status.clear();
+
+        answer_cancel(&mut app);
+        assert!(!app.ui.status.is_empty(), "the status bar shows the recording limit error");
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel leaves the repeat in the document");
+        assert_eq!(app.session.journal, journal);
+    }
+
+    /// The Repeat Options a make opens and Radial Repeat Options with Preview edit the document they opened on: with
+    /// another document active, OK closes the dialog and changes neither document.
+    #[test]
+    fn repeat_dialogs_stay_on_their_opening_document() {
+        for (opens, field) in [("object.repeat.grid", "cols"), ("object.repeat.radial", "instances")] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": opens == "object.repeat.grid"})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            if opens == "object.repeat.radial" {
+                app.run(opens, json!({"instances": 4})).unwrap();
+                crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+                set(&mut app, "preview", json!(true));
+            } else {
+                crate::menus::invoke(&mut app, opens, json!({}));
+            }
+            assert!(app.command_dialog.open.is_some(), "{opens}");
+            let first = app.session.doc().unwrap().doc.clone();
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            app.run("object.repeat.radial", json!({"ids": [id], "instances": 4})).unwrap();
+            let other = app.session.doc().unwrap().doc.clone();
+            set(&mut app, field, json!(3));
+            answer_ok(&mut app);
+            assert!(app.command_dialog.open.is_none(), "{opens}: OK closes the dialog");
+            assert_eq!(app.session.doc().unwrap().doc, other, "{opens}: the other document is unchanged");
+            assert_eq!(app.session.documents()[0].doc, first, "{opens}: the opening document is unchanged");
+        }
     }
 
     /// Text Wrap Options › Offset is a distance, and its range is the one `object.textWrap.options`
@@ -1218,6 +2469,7 @@ mod tests {
             (json!({"command": "no.such", "params": {}}), "unknown command `no.such`"),
             (json!({"command": "gradient.presets.save", "label": 7, "params": {"name": "a"}}), "`label` must be a string"),
             (json!({"command": "gradient.presets.save", "params": ["a"]}), "`params` must be an object"),
+            (json!({"command": "gradient.presets.save", "params": {"__params": ["a"]}}), "`__params` must be an object"),
             (json!({"command": "edit.findReplace", "params": "a"}), "`params` must be an object"),
         ];
         for (params, want) in &refused {

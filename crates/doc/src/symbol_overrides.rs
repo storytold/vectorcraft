@@ -143,6 +143,15 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
     apply_with_plate_strokes(art, overrides, &[]);
 }
 
+/// A copy of each object of symbol art `art` that `overrides` changes, with that change.
+pub(crate) fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
+    overrides.iter().filter_map(|o| {
+        let mut n = part(art, &o.path)?.clone();
+        o.apply(&mut n, None);
+        Some(n)
+    })
+}
+
 fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
     for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {

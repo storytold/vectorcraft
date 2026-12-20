@@ -808,6 +808,34 @@ fn a_canceled_scope_puts_back_the_selection_of_the_steps_it_undid_and_redid() {
     }
 }
 
+/// The other document's entries come first in the journal, so dropping them moves the scope's entries.
+#[test]
+fn a_canceled_scope_drops_its_undos_and_redos_after_another_document_cancels_its_own_scope() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let other = s.begin_undo_scope().unwrap();
+    for _ in 0..2 {
+        s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    }
+    s.execute("file.new", &json!({})).unwrap();
+    let b = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.begin_undo_group();
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    for cmd in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        s.execute(cmd, &json!({})).unwrap();
+    }
+    let entries = s.journal.len();
+    s.end_undo_scope(other, true);
+    assert_eq!(s.journal.len(), entries - 2, "the other document's moves left the journal");
+    s.end_undo_scope(scope, true);
+    s.end_undo_group(false);
+    assert_eq!(top_left(&s, b), (113.0, 100.0));
+    let left: Vec<_> = s.journal.since(0).iter().filter(|(cmd, _)| matches!(cmd.as_str(), "edit.undo" | "edit.redo")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 #[test]
 fn a_canceled_scope_keeps_the_tab_switch_of_a_batch_whose_undo_and_redo_it_drops() {
     let setup = || {

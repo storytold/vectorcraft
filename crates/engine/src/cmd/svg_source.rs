@@ -8,7 +8,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_svg::source::{
-    DECIMALS, MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, project, replay_changes, retain_ids, source_path_data,
+    DECIMALS, MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, check_opacity_projection, project, replay_changes,
+    retain_ids, source_path_data,
 };
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -31,11 +32,14 @@ struct RecordedEdit {
     #[serde(default)]
     peer_paths: PeerPaths,
     #[serde(default)]
+    peer_opacities: PeerOpacities,
+    #[serde(default)]
     global_edit: bool,
 }
 
 /// Paths that Global Edit changed, with their SVG Source path data, or `None` for a removed path.
 type PeerPaths = BTreeMap<NodeId, Option<String>>;
+type PeerOpacities = BTreeMap<NodeId, Option<f32>>;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -45,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes and ordinary path data as one undo step. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, or if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
             has_doc,
             edit
         ),
@@ -106,7 +110,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changes = changes_with_ids(&old.source, source).map_err(|e| bad(EDIT, e))?;
     let SourceChanges { edits, ids, mut patches } = changes;
     let global_edit = st.global_edit.is_some();
-    let (changed, peer_paths) = apply_changes(s, &old, edits, ids, &patches, None)?;
+    let (changed, peer_paths, peer_opacities) = apply_changes(s, &old, edits, ids, &patches, None)?;
     if changed == 0 {
         return Ok(json!({"changed":0}));
     }
@@ -121,6 +125,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|patch| patch.node)
         .chain(peer_paths.keys().copied())
+        .chain(peer_opacities.keys().copied())
         .map(|node| {
             let stamp = *st.svg_source_targets.entry(node).or_insert(st.revision);
             (node, stamp)
@@ -128,7 +133,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let recorded = json!({
         "scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts,
-        "targets": targets, "patches": patches, "peer_paths": peer_paths, "global_edit": global_edit
+        "targets": targets, "patches": patches, "peer_paths": peer_paths, "peer_opacities": peer_opacities, "global_edit": global_edit
     });
     s.note_journal("recorded", recorded);
     Ok(json!({"changed":changed}))
@@ -140,17 +145,19 @@ fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
     if recorded.scope != ACTION_SCOPE.as_str() || recorded.uid != st.uid || recorded.reverts != st.reverts {
         return Err(bad(EDIT, "This SVG Source action belongs to its original open drawing"));
     }
-    if recorded.patches.iter().map(|patch| patch.node).chain(recorded.peer_paths.keys().copied()).any(|node| {
-        let expected = recorded.targets.get(&node);
-        expected.is_none() || st.svg_source_targets.get(&node) != expected
-    }) {
+    if recorded.patches.iter().map(|patch| patch.node).chain(recorded.peer_paths.keys().copied()).chain(recorded.peer_opacities.keys().copied()).any(
+        |node| {
+            let expected = recorded.targets.get(&node);
+            expected.is_none() || st.svg_source_targets.get(&node) != expected
+        },
+    ) {
         return Err(bad(EDIT, "A recorded SVG Source object is missing"));
     }
     let old = encode(st, EDIT)?;
     let changes = replay_changes(&old.source, &recorded.patches).map_err(|e| bad(EDIT, e))?;
     // Keep path validation for patches that replay did not need to write into the draft.
-    let recorded_peers = RecordedPeers { paths: &recorded.peer_paths, global_edit: recorded.global_edit };
-    let (changed, _) = apply_changes(s, &old, changes.edits, changes.ids, &recorded.patches, Some(recorded_peers))?;
+    let recorded_peers = RecordedPeers { paths: &recorded.peer_paths, opacities: &recorded.peer_opacities, global_edit: recorded.global_edit };
+    let (changed, _, _) = apply_changes(s, &old, changes.edits, changes.ids, &recorded.patches, Some(recorded_peers))?;
     Ok(json!({"changed":changed}))
 }
 
@@ -159,6 +166,7 @@ fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
 struct RecordedPeers<'a> {
     /// The paths Global Edit changed in the recording.
     paths: &'a PeerPaths,
+    opacities: &'a PeerOpacities,
     /// Whether Global Edit was on in the recording. Only then must replay change no other path.
     global_edit: bool,
 }
@@ -175,6 +183,34 @@ fn check_recorded_paths(doc: &Document, patches: &[SourcePatch], peer_paths: &Pe
         return Err(recorded_path_mismatch());
     }
     Ok(())
+}
+
+fn check_recorded_opacities(doc: &Document, patches: &[SourcePatch], peer_opacities: &PeerOpacities) -> Result<()> {
+    let targets: HashSet<_> = patches.iter().filter_map(SourcePatch::opacity_target).collect();
+    if targets.is_empty() && peer_opacities.is_empty() {
+        return Ok(());
+    }
+    let actual = opacities_by_id(doc, |id| targets.contains(&id) || peer_opacities.contains_key(&id));
+    if patches.iter().any(|patch| !patch.matches_committed_opacity(actual.get(&patch.node).copied()))
+        || peer_opacities.iter().any(|(id, expected)| actual.get(id).copied() != *expected)
+    {
+        return Err(opacity_mismatch());
+    }
+    Ok(())
+}
+
+fn opacities_by_id(doc: &Document, wanted: impl Fn(NodeId) -> bool) -> HashMap<NodeId, f32> {
+    let mut opacities = HashMap::new();
+    doc.walk(|node| {
+        if wanted(node.id) {
+            opacities.entry(node.id).or_insert(node.opacity);
+        }
+    });
+    opacities
+}
+
+fn opacity_mismatch() -> crate::EngineError {
+    bad(EDIT, "SVG Source would produce a different opacity from the edit or recording")
 }
 
 /// The path data of the `wanted` nodes, from one walk of the drawing. [`Document::node`] walks the
@@ -247,12 +283,14 @@ fn apply_changes(
     ids: Option<HashMap<NodeId, Option<String>>>,
     patches: &[SourcePatch],
     recorded_peers: Option<RecordedPeers<'_>>,
-) -> Result<(usize, PeerPaths)> {
+) -> Result<(usize, PeerPaths, PeerOpacities)> {
     if edits.is_empty() {
         if let Some(recorded) = recorded_peers {
             check_recorded_paths(&s.doc()?.doc, patches, recorded.paths)?;
+            check_recorded_opacities(&s.doc()?.doc, patches, recorded.opacities)?;
+            check_opacity_projection(&old.source, patches).map_err(|error| bad(EDIT, error))?;
         }
-        return Ok((0, BTreeMap::new()));
+        return Ok((0, BTreeMap::new(), BTreeMap::new()));
     }
     let st = s.doc()?;
     let editable = st.doc.editable();
@@ -264,19 +302,29 @@ fn apply_changes(
         {
             return Err(bad(EDIT, "Path data can be edited only on ordinary paths that show their native geometry"));
         }
+        if let Some(edit) = &change.opacity
+            && !edit.matches_native(node.opacity)
+        {
+            return Err(bad(EDIT, "Opacity can be edited only on objects that show their native opacity"));
+        }
     }
     let global_edit = st.global_edit.is_some();
     let explicit_paths = if global_edit { patches.iter().filter_map(SourcePatch::path_target).collect() } else { HashSet::new() };
+    let explicit_opacities: HashSet<_> = patches.iter().filter_map(SourcePatch::opacity_target).collect();
     let explicit_edit = OnceCell::new();
     let count = edits.len();
     let changed = Cell::new(0);
     let peer_paths = OnceCell::new();
+    let peer_opacities = OnceCell::new();
     drop(editable);
     s.edit_validated(
         "Edit SVG Source",
         |doc, selection| {
             for edit in edits {
                 let node = doc.node_mut(edit.node).ok_or_else(|| bad(EDIT, "An edited object disappeared"))?;
+                if let Some(opacity) = edit.opacity {
+                    node.opacity = opacity.value;
+                }
                 if let Some(path) = edit.path {
                     let slot = node.path_data_mut().ok_or_else(|| bad(EDIT, "The edited object is not a path"))?;
                     *slot = path.path;
@@ -296,7 +344,7 @@ fn apply_changes(
             if let Some(ids) = &ids {
                 retain_ids(doc, ids, &old.assigned_ids).map_err(|error| bad(EDIT, error))?;
             }
-            if !explicit_paths.is_empty() {
+            if !explicit_paths.is_empty() || (global_edit && !explicit_opacities.is_empty()) {
                 let _ = explicit_edit.get_or_init(|| (Arc::new(doc.clone()), selection.clone()));
             }
             Ok(())
@@ -320,12 +368,22 @@ fn apply_changes(
                         }
                     }
                 }
-                checked_projection(doc, EDIT)?;
+                let projection = checked_projection(doc, EDIT)?;
+                check_opacity_projection(&projection.source, patches).map_err(|error| bad(EDIT, error))?;
+                let no_peers = PeerOpacities::new();
+                check_recorded_opacities(doc, patches, recorded_peers.map_or(&no_peers, |recorded| recorded.opacities))?;
                 let changed_by_global_edit = || {
                     if global_edit {
                         global_edit_paths(before, expected.as_deref().unwrap_or(before), doc, &explicit_paths)
                     } else {
                         PeerPaths::new()
+                    }
+                };
+                let opacities_changed_by_global_edit = || {
+                    if global_edit && !explicit_opacities.is_empty() {
+                        global_edit_opacities(before, expected.as_deref().unwrap_or(before), doc, &explicit_opacities)
+                    } else {
+                        PeerOpacities::new()
                     }
                 };
                 if let Some(recorded) = recorded_peers {
@@ -334,19 +392,38 @@ fn apply_changes(
                     if recorded.global_edit && changed_by_global_edit().keys().any(|id| !recorded.paths.contains_key(id)) {
                         return Err(recorded_path_mismatch());
                     }
+                    if opacities_changed_by_global_edit().keys().any(|id| !recorded.opacities.contains_key(id)) {
+                        return Err(opacity_mismatch());
+                    }
                 }
                 *commit = doc != before;
                 if *commit {
                     changed.set(count);
                     if recorded_peers.is_none() {
                         let _ = peer_paths.set(changed_by_global_edit());
+                        let _ = peer_opacities.set(opacities_changed_by_global_edit());
                     }
                 }
                 Ok(())
             }
         },
     )?;
-    Ok((changed.get(), peer_paths.into_inner().unwrap_or_default()))
+    Ok((changed.get(), peer_paths.into_inner().unwrap_or_default(), peer_opacities.into_inner().unwrap_or_default()))
+}
+
+fn global_edit_opacities(before: &Document, expected: &Document, doc: &Document, explicit_opacities: &HashSet<NodeId>) -> PeerOpacities {
+    let wanted = |id| !explicit_opacities.contains(&id);
+    let (expected, actual) = (opacities_by_id(expected, wanted), opacities_by_id(doc, wanted));
+    let mut opacities = PeerOpacities::new();
+    before.walk(|node| {
+        if wanted(node.id) {
+            let opacity = actual.get(&node.id).copied();
+            if expected.get(&node.id).copied() != opacity {
+                opacities.insert(node.id, opacity);
+            }
+        }
+    });
+    opacities
 }
 
 /// The paths that existed before the edit and that Global Edit changed or removed: those that differ
@@ -479,6 +556,104 @@ mod tests {
         session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(session.execute(command, params).unwrap()["changed"], 0, "undo restored the original object");
         assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], committed["source"]);
+    }
+
+    #[test]
+    fn svg_source_sets_opacity_and_undoes_without_replacing_the_path() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Opacity Shape", None);
+        let before = session.doc().unwrap().doc.node(id).unwrap().clone();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let marker = format!(r#"data-vc-source-node="{}""#, id.0);
+        let source = original["source"].as_str().unwrap();
+        assert_eq!(source.matches(&marker).count(), 1);
+        let draft = source.replace(&marker, &format!(r#"{marker} opacity="0.375125""#));
+        let applied =
+            session.execute(EDIT, &json!({"uid":original["uid"],"revision":original["revision"],"identity":original["identity"],"source":draft}));
+        assert!(applied.is_ok(), "SVG Source opacity edit: {applied:?}");
+        assert_eq!(applied.unwrap()["changed"], 1);
+        let mut expected = before.clone();
+        expected.opacity = 0.375125;
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &expected);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
+    }
+
+    #[test]
+    fn svg_source_group_opacity_is_atomic_and_keeps_child_opacity() {
+        let mut session = editing_session();
+        let first = add_named_path(&mut session, "First", None);
+        let second = add_named_path(&mut session, "Second", None);
+        session.execute("select.set", &json!({"ids":[first.0,second.0]})).unwrap();
+        let group = NodeId(session.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let marker = |id: NodeId| format!(r#"data-vc-source-node="{}""#, id.0);
+        let source = base["source"].as_str().unwrap();
+        let draft = source
+            .replace(&marker(first), &format!(r#"{} opacity="25%""#, marker(first)))
+            .replace(&marker(group), &format!(r#"{} opacity="0.5""#, marker(group)));
+        let request = |source: String| json!({"uid":base["uid"],"revision":base["revision"],"identity":base["identity"],"source":source});
+        let bad = draft.replace("25%", "invalid");
+        let undo = session.doc().unwrap().history.undo.len();
+        assert!(session.execute(EDIT, &request(bad)).is_err());
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), base);
+        assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+        assert_eq!(session.execute(EDIT, &request(draft)).unwrap()["changed"], 2);
+        let opacity = |session: &Session, id| session.doc().unwrap().doc.node(id).unwrap().opacity;
+        assert_eq!((opacity(&session, first), opacity(&session, second), opacity(&session, group)), (0.25, 1.0, 0.5));
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let restored = current["source"].as_str().unwrap().replace(" opacity=\"0.25\"", "");
+        assert_eq!(apply_source(&mut session, &current, restored)["changed"], 1);
+        assert_eq!((opacity(&session, first), opacity(&session, group)), (1.0, 0.5));
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(opacity(&session, first), 0.25);
+    }
+
+    #[test]
+    fn svg_source_records_precise_opacity_on_global_edit_peers() {
+        let mut session = editing_session();
+        let peer = add_named_path(&mut session, "Peer", None);
+        let model = add_named_path(&mut session, "Model", None);
+        session.execute("select.set", &json!({"ids":[model.0]})).unwrap();
+        assert_eq!(session.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let marker = format!(r#"data-vc-source-node="{}""#, model.0);
+        let draft = base["source"].as_str().unwrap().replace(&marker, &format!(r#"{marker} opacity="0.375125""#));
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        let opacity = |session: &Session, id| session.doc().unwrap().doc.node(id).unwrap().opacity;
+        assert_eq!((opacity(&session, model), opacity(&session, peer)), (0.375125, 0.375125));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        assert_eq!(params["recorded"]["peer_opacities"][peer.0.to_string()].as_f64().unwrap() as f32, 0.375125);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!((opacity(&session, model), opacity(&session, peer)), (0.375125, 0.375125));
+    }
+
+    #[test]
+    fn svg_source_replays_a_new_opacity_with_the_same_projected_spelling() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Opacity", None);
+        session
+            .edit("Set opacity", |doc, _| {
+                doc.node_mut(id).unwrap().opacity = 0.375125;
+                Ok(())
+            })
+            .unwrap();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = base["source"].as_str().unwrap().replace("opacity=\"0.375\"", "opacity=\"0.3752\"");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], base["source"]);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap().opacity, 0.375125);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap().opacity, 0.3752);
     }
 
     #[test]

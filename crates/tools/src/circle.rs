@@ -64,7 +64,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::canvas::coord_limit;
 
 use crate::guides::{DrawSnap, Leave};
-use crate::value_box::{Typed, ValueBox, ValueKind, direction};
+use crate::value_box::{Typed, ValueBox, ValueEdit, ValueKind, direction};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "circle";
@@ -879,6 +879,22 @@ impl Tool for CircleTool {
 
     fn value_box_takes(&self, text: &str) -> bool {
         self.value_box_open() && self.values.takes(text)
+    }
+
+    fn value_box_edit(&mut self, cx: &ToolContext, edit: ValueEdit) -> bool {
+        if !self.value_box_open() {
+            return false;
+        }
+        match edit {
+            ValueEdit::SelectAll => self.values.select_all(),
+            ValueEdit::Clear => {
+                let cleared = self.values.clear_active();
+                if cleared {
+                    self.retype(cx);
+                }
+                cleared
+            }
+        }
     }
 
     fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
