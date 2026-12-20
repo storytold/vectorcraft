@@ -11,10 +11,14 @@
 //!
 //! Output (default `target/cursor-kit`, ignored by git):
 //! - `cursors/cursor-<kebab id>.svg`: one complete vector cursor per drawn variation;
+//! - `raster/1x/cursor-<kebab id>.png`: normal 24 × 24 raster for each drawn variation;
+//! - `raster/2x/cursor-<kebab id>.png`: retina 48 × 48 raster for each drawn variation;
 //! - `map.toml`: a proposed art map with every drawn variation pointing at its icon and hotspot;
 //! - `sheet.svg`: a grouped review sheet showing all variations and their hotspots;
 //! - `index.html`: the same set as a self-contained gallery on a mid-gray ground (inline SVGs,
-//!   no server needed).
+//!   no server needed);
+//! - `action.html`: an interactive page that applies each raster cursor as a real cursor over
+//!   light, mid-gray, dark, gradient and patterned grounds, with 1×/2× resolution switching.
 //!
 //! Each icon carries a white underlay: its strokes and fills are expanded to filled outlines and
 //! offset outward by one final-raster pixel (one unit of the 24-unit box at 24×24), painted under
@@ -43,6 +47,9 @@ const SAFE_MAX: f32 = ICON - SAFE_MIN;
 /// The white underlay extends one final-raster pixel outside the black ink. The final cursor
 /// raster is 24 × 24, matching the 24-unit box, so one raster pixel is one unit here.
 const UNDERLAY_OFFSET: f32 = 1.0;
+/// Raster sizes: the normal 1× cursor at the 24-unit box size, and the retina 2× set at twice it.
+const NORMAL_RASTER: u32 = 24;
+const RETINA_RASTER: u32 = 48;
 /// The stemless arrowhead pointer: the selection arrow with its tail removed, keeping the
 /// original angles — vertical left edge (2, 2)–(2, 18), 45° inner edge to (7, 13), horizontal
 /// right wing to (14, 13), and the slanted edge back to the tip at the hotspot (2, 2). The two
@@ -90,6 +97,12 @@ pub fn run(root: &Path, out: Option<&Path>) -> Result<(), String> {
     add_underlays(&mut specs)?;
     let dir = out.join("cursors");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let raster_1x = out.join("raster/1x");
+    let raster_2x = out.join("raster/2x");
+    for raster_dir in [&raster_1x, &raster_2x] {
+        std::fs::create_dir_all(raster_dir).map_err(|e| format!("{}: {e}", raster_dir.display()))?;
+    }
+    let mut rasters: Vec<RasterCursor> = Vec::new();
     let mut drawn = 0usize;
     let mut map = String::from(
         "# Proposed complete cursor art for every drawn `Cursor` variation.\n\
@@ -102,7 +115,23 @@ pub fn run(root: &Path, out: Option<&Path>) -> Result<(), String> {
         }
         drawn += 1;
         let file = out.join("cursors").join(format!("cursor-{}.svg", kebab(&spec.id)));
-        std::fs::write(&file, cursor_svg(&spec.art)).map_err(|e| format!("{}: {e}", file.display()))?;
+        let svg = cursor_svg(&spec.art);
+        std::fs::write(&file, &svg).map_err(|e| format!("{}: {e}", file.display()))?;
+        let one = rasterize_cursor(&svg, NORMAL_RASTER)?;
+        let two = rasterize_cursor(&svg, RETINA_RASTER)?;
+        let stem = format!("cursor-{}.png", kebab(&spec.id));
+        let path1 = raster_1x.join(&stem);
+        let path2 = raster_2x.join(&stem);
+        let one_png = write_png(&path1, NORMAL_RASTER, &one)?;
+        let two_png = write_png(&path2, RETINA_RASTER, &two)?;
+        rasters.push(RasterCursor {
+            id: spec.id.clone(),
+            group: spec.group.clone(),
+            one: one_png,
+            two: two_png,
+            hotspot1: pixel_hotspot(spec.hotspot, NORMAL_RASTER),
+            hotspot2: pixel_hotspot(spec.hotspot, RETINA_RASTER),
+        });
         let _ = writeln!(
             map,
             "[[cursor]]\nid = \"{}\"\nicon = \"cursor-{}\"\nhotspot = [{}, {}]\n",
@@ -117,11 +146,16 @@ pub fn run(root: &Path, out: Option<&Path>) -> Result<(), String> {
     std::fs::write(out.join("sheet.svg"), sheet).map_err(|e| format!("{}: {e}", out.join("sheet.svg").display()))?;
     let preview = preview_html(&specs);
     std::fs::write(out.join("index.html"), preview).map_err(|e| format!("{}: {e}", out.join("index.html").display()))?;
+    let action = action_html(&rasters);
+    std::fs::write(out.join("action.html"), action).map_err(|e| format!("{}: {e}", out.join("action.html").display()))?;
     println!("cursors-kit: {drawn} vector cursors, {} system, {} variations", specs.len() - drawn, specs.len());
     println!("  {}", out.join("cursors").display());
+    println!("  {} ({}x{} px)", raster_1x.display(), NORMAL_RASTER, NORMAL_RASTER);
+    println!("  {} ({}x{} px)", raster_2x.display(), RETINA_RASTER, RETINA_RASTER);
     println!("  {}", out.join("map.toml").display());
     println!("  {}", out.join("sheet.svg").display());
     println!("  {}", out.join("index.html").display());
+    println!("  {}", out.join("action.html").display());
     Ok(())
 }
 
@@ -1766,6 +1800,203 @@ fn esc_attr(value: &str) -> String {
     value.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+#[derive(Clone)]
+struct RasterCursor {
+    id: String,
+    group: String,
+    one: Vec<u8>,
+    two: Vec<u8>,
+    hotspot1: [u32; 2],
+    hotspot2: [u32; 2],
+}
+
+fn rasterize_cursor(svg: &str, size: u32) -> Result<image::RgbaImage, String> {
+    let tree = craft_svg::tree::parse_text(svg, &craft_svg::tree::Limits::default(), &craft_svg::tree::usvg::Options::default())
+        .map_err(|e| format!("parse cursor SVG: {e}"))?;
+    let scale = size as f32 / ICON;
+    let ts = craft_svg::tree::usvg::Transform::from_scale(scale, scale);
+    let pixmap =
+        craft_svg::tree::draw::render(&tree, ts, size, size, 0, 64 << 20).map_err(|refusal| format!("render cursor SVG: {}", refusal.message))?;
+    let raw = pixmap.take_demultiplied();
+    image::RgbaImage::from_raw(size, size, raw).ok_or_else(|| "cursor raster has the wrong byte length".to_string())
+}
+
+fn write_png(path: &Path, size: u32, image: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    if image.dimensions() != (size, size) {
+        return Err(format!("{}: expected {size}x{size}, got {:?}", path.display(), image.dimensions()));
+    }
+    let mut bytes = Vec::new();
+    image.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
+fn pixel_hotspot(hotspot: [f32; 2], size: u32) -> [u32; 2] {
+    let scale = size as f32 / ICON;
+    let max = size.saturating_sub(1) as i32;
+    hotspot.map(|v| ((v * scale).round() as i32).clamp(0, max) as u32)
+}
+
+fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let a = u32::from(chunk[0]);
+        let b = chunk.get(1).map_or(0, |v| u32::from(*v));
+        let c = chunk.get(2).map_or(0, |v| u32::from(*v));
+        let n = (a << 16) | (b << 8) | c;
+        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((n >> 6) & 63) as usize]));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(n & 63) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn js_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn action_html(rasters: &[RasterCursor]) -> String {
+    let mut data = String::from("const CURSORS=[");
+    for (i, cursor) in rasters.iter().enumerate() {
+        if i > 0 {
+            data.push(',');
+        }
+        let _ = write!(
+            data,
+            "[{},{},\"{}\",\"{}\",[{},{}],[{},{}]]",
+            js_string(&cursor.id),
+            js_string(&cursor.group),
+            base64(&cursor.one),
+            base64(&cursor.two),
+            cursor.hotspot1[0],
+            cursor.hotspot1[1],
+            cursor.hotspot2[0],
+            cursor.hotspot2[1]
+        );
+    }
+    data.push_str("];");
+    let first = rasters.first().map(|c| c.id.as_str()).unwrap_or("cursor");
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+<title>Cursor kit — test in action</title>\n<style>\n\
+* {{ box-sizing: border-box; }}\n\
+body {{ margin: 0; background: #eef0f3; color: #23272e; font: 13px/1.35 system-ui, -apple-system, sans-serif; }}\n\
+header {{ position: sticky; top: 0; z-index: 10; background: #eef0f3; border-bottom: 1px solid #cfd3d9; padding: 12px 18px 10px; }}\n\
+h1 {{ margin: 0 0 3px; font-size: 17px; }}\n\
+header p {{ margin: 0 0 8px; color: #5b6470; }}\n\
+.controls {{ display: flex; gap: 16px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }}\n\
+.controls label {{ display: inline-flex; gap: 5px; align-items: center; cursor: pointer; }}\n\
+#selName {{ color: #3d4651; font-weight: 600; }}\n\
+.stage {{ display: flex; height: 76px; border-radius: 6px; overflow: hidden; border: 1px solid #8c929a; }}\n\
+.band {{ flex: 1; display: flex; align-items: flex-end; justify-content: center; padding: 4px; font-size: 10px; color: #fff; text-shadow: 0 1px 1px #0009; }}\n\
+.b1 {{ background: #ffffff; color: #555c66; text-shadow: none; }}\n\
+.b2 {{ background: #808080; }}\n\
+.b3 {{ background: #17191d; }}\n\
+.b4 {{ background: linear-gradient(135deg, #f4b24f, #d9534f 45%, #3f7fd9); }}\n\
+.b5 {{ background: repeating-linear-gradient(45deg, #e7e9ec 0 8px, #b9bec6 8px 16px); color: #30343a; text-shadow: none; }}\n\
+main {{ padding: 14px 18px 40px; max-width: 1220px; }}\n\
+section {{ margin-top: 18px; }}\n\
+h2 {{ margin: 0 0 8px; font-size: 13px; color: #3d4651; }}\n\
+h2 span {{ font-weight: 400; color: #6c7480; }}\n\
+.grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(166px, 1fr)); gap: 10px; }}\n\
+.card {{ background: #808080; border: 1px solid #62666c; border-radius: 7px; padding: 8px; color: #f2f3f5; cursor: pointer; user-select: none; }}\n\
+.card.sel {{ outline: 3px solid #276ef1; outline-offset: 1px; }}\n\
+.card .id {{ font-weight: 650; font-size: 12px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}\n\
+.card .imgs {{ display: flex; align-items: center; justify-content: center; gap: 10px; height: 52px; margin: 3px 0; }}\n\
+.card img {{ display: block; }}\n\
+.card img.one {{ width: 24px; height: 24px; }}\n\
+.card img.two {{ width: 48px; height: 48px; }}\n\
+.card .meta {{ font-size: 10px; text-align: center; opacity: 0.88; }}\n\
+</style>\n</head>\n<body>\n\
+<header>\n<h1>Cursor kit — test in action</h1>\n\
+<p>Hover any card to try that cursor directly. Click a card to apply it to the test surface. Normal rasters are 24×24; retina rasters are 48×48.</p>\n\
+<div class=\"controls\">\n\
+<label><input type=\"radio\" name=\"res\" value=\"1x\" checked> Normal 24px (1×)</label>\n\
+<label><input type=\"radio\" name=\"res\" value=\"2x\"> Retina 48px (2×)</label>\n\
+<span>Selected: <span id=\"selName\">{}</span></span>\n\
+</div>\n\
+<div id=\"stage\" class=\"stage\">\n\
+<div class=\"band b1\">white</div><div class=\"band b2\">mid gray</div><div class=\"band b3\">dark</div>\n\
+<div class=\"band b4\">gradient</div><div class=\"band b5\">pattern</div>\n\
+</div>\n</header>\n<main id=\"main\"></main>\n\
+<script>\n{}\n\
+const state = {{ res: '1x', sel: 0 }};\n\
+const stage = document.getElementById('stage');\n\
+const selName = document.getElementById('selName');\n\
+const cursorCss = (i) => {{\n\
+  const c = CURSORS[i];\n\
+  const b = state.res === '1x' ? c[2] : c[3];\n\
+  const h = state.res === '1x' ? c[4] : c[5];\n\
+  return 'url(\"data:image/png;base64,' + b + '\") ' + h[0] + ' ' + h[1] + ', crosshair';\n\
+}};\n\
+const cards = [];\n\
+let curGroup = '';\n\
+let grid = null;\n\
+for (let i = 0; i < CURSORS.length; i++) {{\n\
+  const c = CURSORS[i];\n\
+  if (c[1] !== curGroup) {{\n\
+    curGroup = c[1];\n\
+    const section = document.createElement('section');\n\
+    const h2 = document.createElement('h2');\n\
+    h2.textContent = curGroup;\n\
+    grid = document.createElement('div');\n\
+    grid.className = 'grid';\n\
+    section.appendChild(h2);\n\
+    section.appendChild(grid);\n\
+    document.getElementById('main').appendChild(section);\n\
+  }}\n\
+  const card = document.createElement('div');\n\
+  card.className = 'card';\n\
+  card.dataset.i = i;\n\
+  const id = document.createElement('div');\n\
+  id.className = 'id'; id.textContent = c[0];\n\
+  const imgs = document.createElement('div');\n\
+  imgs.className = 'imgs';\n\
+  const one = document.createElement('img'); one.className = 'one'; one.width = 24; one.height = 24;\n\
+  one.src = 'data:image/png;base64,' + c[2]; one.alt = '';\n\
+  const two = document.createElement('img'); two.className = 'two'; two.width = 48; two.height = 48;\n\
+  two.src = 'data:image/png;base64,' + c[3]; two.alt = '';\n\
+  imgs.appendChild(one); imgs.appendChild(two);\n\
+  const meta = document.createElement('div');\n\
+  meta.className = 'meta';\n\
+  meta.textContent = '1x ' + c[4].join(',') + ' · 2x ' + c[5].join(',');\n\
+  card.appendChild(id); card.appendChild(imgs); card.appendChild(meta);\n\
+  card.addEventListener('click', () => {{\n\
+    state.sel = i;\n\
+    cards.forEach((el) => el.classList.remove('sel'));\n\
+    card.classList.add('sel');\n\
+    selName.textContent = c[0];\n\
+    stage.style.cursor = cursorCss(i);\n\
+  }});\n\
+  cards.push(card);\n\
+  grid.appendChild(card);\n\
+}}\n\
+const refresh = () => {{\n\
+  for (let i = 0; i < cards.length; i++) cards[i].style.cursor = cursorCss(i);\n\
+  stage.style.cursor = cursorCss(state.sel);\n\
+  selName.textContent = CURSORS[state.sel][0];\n\
+}};\n\
+document.querySelectorAll('input[name=\"res\"]').forEach((r) => r.addEventListener('change', () => {{\n\
+  if (r.checked) {{ state.res = r.value; refresh(); }}\n\
+}}));\n\
+cards[0].classList.add('sel');\n\
+refresh();\n</script>\n</body>\n</html>\n",
+        esc_attr(first),
+        data
+    )
+}
+
 fn preview_html(specs: &[Spec]) -> String {
     let mut groups: Vec<(String, Vec<&Spec>)> = Vec::new();
     for spec in specs {
@@ -1980,6 +2211,19 @@ mod tests {
         let b = markup_bounds(&underlay).unwrap();
         assert!((b.min_x - 9.0).abs() < 0.05 && (b.max_x - 15.0).abs() < 0.05, "{underlay}");
         assert!((b.min_y - 9.0).abs() < 0.05 && (b.max_y - 15.0).abs() < 0.05, "{underlay}");
+    }
+
+    #[test]
+    fn rasterizes_normal_and_retina_cursor_sizes() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" fill="#000"/></svg>"##;
+        let normal = rasterize_cursor(svg, NORMAL_RASTER).unwrap_or_else(|e| panic!("normal raster: {e}"));
+        let retina = rasterize_cursor(svg, RETINA_RASTER).unwrap_or_else(|e| panic!("retina raster: {e}"));
+        assert_eq!((normal.width(), normal.height()), (24, 24));
+        assert_eq!((retina.width(), retina.height()), (48, 48));
+        let drawn = |img: &image::RgbaImage| img.pixels().filter(|px| px[3] > 128).count();
+        let (one, two) = (drawn(&normal), drawn(&retina));
+        assert!(one > 100, "the normal raster draws the rectangle: {one} opaque pixels");
+        assert!(two >= one * 3 && two <= one * 5, "the retina raster covers four times the area: {one} vs {two}");
     }
 
     #[test]
