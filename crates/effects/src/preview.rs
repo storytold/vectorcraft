@@ -300,6 +300,12 @@ pub fn drawn_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     Drawn::without_3d(symbols).drawn_art(n)
 }
 
+/// Like [`drawn_art`], evaluating members when needed for a container's own effects, live objects
+/// or symbols. Other member evaluation and clipping regions are left to the caller.
+pub fn drawn_own_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    Drawn::without_3d(symbols).own_art(n).map(|(art, _)| art)
+}
+
 /// Whether `n` is measured by art of its own with Use Preview Bounds, or an object in it is: a
 /// geometry or 3D effect or stroke trimming can change what it draws. A symbol instance in `n`
 /// counts when its placed art can have any of those changes.
@@ -1112,7 +1118,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             found = found
                 || self.projects(c)
                 || match &c.kind {
-                    NodeKind::SymbolInstance { symbol, .. } => !geometry_effects(c).is_empty() || self.instance_draws(c, symbol, trim),
+                    NodeKind::SymbolInstance { symbol, .. } => reshapes(c) || self.instance_draws(c, symbol, trim),
                     _ => {
                         let trims_leaf = || {
                             let trimmable = |n: &Node| {
@@ -1230,7 +1236,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             NodeKind::Path { .. } | NodeKind::Compound { .. } if reshapes(n) => required(path_art(n)),
             NodeKind::Path { .. } | NodeKind::Compound { .. } if self.trim => trimmed_path_art(n).map(|art| (art, true)),
             NodeKind::SymbolInstance { symbol, xf } => {
-                let needed = !geometry_effects(n).is_empty() || self.instance_draws(n, symbol, false);
+                let needed = reshapes(n) || self.instance_draws(n, symbol, false);
                 if !(needed || self.trim && self.instance_draws(n, symbol, true)) {
                     return None;
                 }
@@ -1248,10 +1254,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 if needed {
                     return required(reshape(doc, n, Some(&*art)).or_else(|| outline_art(doc, n, Some(&*art))));
                 }
-                // Perspective and row geometry still reshape the placed art before trimming.
-                if (n.projection().is_some() || has_item_geometry(n))
-                    && let Some(art) = reshape(doc, n, Some(&*art))
-                {
+                // Perspective still reshapes the placed art before trimming.
+                if let Some(art) = n.projection().and_then(|_| reshape(doc, n, Some(&*art))) {
                     return Some((art, true));
                 }
                 let placed = self.symbols.document().place_symbol_art(symbol, &art, *xf)?;
@@ -1420,7 +1424,7 @@ fn unstroked(clip: &Node) -> Node {
 }
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
-/// fill's or stroke's (a group or layer: also a Pathfinder effect; a symbol instance: only its own).
+/// fill's or stroke's (a group or layer: also a Pathfinder effect).
 fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
@@ -1472,6 +1476,28 @@ fn path_art(n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_instance_fill_effect_changes_preview_bounds() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let art = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut doc = Document::new(400.0, 300.0);
+        doc.symbols.push(Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
+        let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        instance.appearance.set_fill(Paint::None);
+        instance.appearance.fill_mut().unwrap().effects.push(Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 30}),
+            visible: true,
+        });
+        let symbols = doc.symbol_boxes();
+        assert_eq!(instance.geometric_bounds_with(&symbols), Some(frame));
+        assert_eq!(visual_bounds(&symbols, &instance), Some(Rect::new(30.0, 0.0, 130.0, 100.0)));
+    }
 
     /// Thin curves keep their usual bounds, and wide curves in symbols still leave area text measured by its frame.
     #[test]

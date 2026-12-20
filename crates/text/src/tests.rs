@@ -8,6 +8,7 @@ mod alternates;
 mod axes;
 mod bidi;
 mod bitmaps;
+mod by_run;
 mod char_list;
 mod colr;
 mod combos;

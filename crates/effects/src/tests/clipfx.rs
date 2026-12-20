@@ -610,6 +610,37 @@ fn near_rect(a: Rect, b: Rect) -> bool {
 }
 
 #[test]
+fn perspective_type_clips_where_its_glyphs_paint() {
+    for effects in [vec![], vec![fx("distort.transform", json!({"moveH": 30}))]] {
+        let mut text = painted_type(3, true, false);
+        text.appearance.effects = effects;
+        let flat = bounds(&text);
+        assert!(flat.width() > 0.0 && flat.height() > 0.0, "the test text has glyph contours");
+        let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+        attachment.projection = Some([1.0, 0.2, 40.0, 0.1, 1.0, 12.0, 0.002, 0.001, 1.0]);
+        text.extras_mut().perspective = Some(Box::new(attachment));
+        let painted = crate::reshape::reshape(None, &text, None).unwrap().geometric_bounds().unwrap();
+        assert!(!near_rect(painted, flat), "the projection must visibly move the glyphs");
+        let live = bounds(&text);
+        assert!(near_rect(live, painted), "clipped area {live:?}, painted glyphs {painted:?}");
+        let outlined = crate::reshape::clipping_text_outline(&text).unwrap();
+        assert!(near_rect(bounds(&outlined), painted), "the outlined clipping path must keep the visible projection");
+        let nested = Node::group(NodeId(4), vec![Arc::new(text.clone())]);
+        assert!(near_rect(bounds(&nested), painted), "nested clipping text must project once");
+
+        let mut editing = text.clone();
+        editing.extras_mut().perspective.as_mut().unwrap().editing = true;
+        assert!(near_rect(bounds(&editing), flat), "editing text displays and clips by the flat glyphs");
+
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(2, text)).unwrap();
+        let exported = bounds(&baked_clip(&doc));
+        assert!(near_rect(exported, painted), "exported clip {exported:?}, painted glyphs {painted:?}");
+    }
+}
+
+#[test]
 fn painted_clipping_type_survives_enclosing_geometry_effect() {
     // Type that paints a fill, a stroke, both or neither clips a red square, in a group whose
     // Transform (moving everything 10 pt down, beside other type that stays type in the export) or

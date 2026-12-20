@@ -654,6 +654,7 @@ impl HistoryEntry {
                 + vectorcraft_doc::paint_heap_bytes(&p.stroke)
                 + p.appearance.as_ref().map_or(0, vectorcraft_doc::appearance_heap_bytes)
                 + p.style.as_ref().map_or(0, String::capacity)
+                + p.patterns.heap_bytes()
         };
         let bytes = self.color_mode_paints.as_ref().map_or(0, |(before, after)| owned(before).saturating_add(owned(after)));
         let bytes = bytes
