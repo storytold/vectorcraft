@@ -7,6 +7,10 @@ fn text(session: &mut Session, id: u64) -> String {
 }
 
 fn missing_font_story(family: &str) -> (Session, [u64; 3], String) {
+    missing_font_story_with_middle(family, [300.0, 10.0, 150.0, 60.0])
+}
+
+fn missing_font_story_with_middle(family: &str, middle_rect: [f64; 4]) -> (Session, [u64; 3], String) {
     let mut session = Session::new();
     session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
     let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
@@ -19,7 +23,7 @@ fn missing_font_story(family: &str) -> (Session, [u64; 3], String) {
         .unwrap()["id"]
         .as_u64()
         .unwrap();
-    let b = session.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap()["id"].as_u64().unwrap();
+    let b = session.execute("text.thread.add", &json!({"from": a, "rect": middle_rect})).unwrap()["id"].as_u64().unwrap();
     let c = session.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 380]})).unwrap()["id"].as_u64().unwrap();
     session.execute("select.set", &json!({"ids": [b]})).unwrap();
     session.select_tool("type", Default::default()).unwrap();
@@ -150,6 +154,33 @@ fn refreshing_fonts_keeps_the_caret_at_the_same_character_in_the_story() {
     assert_eq!(options["editing"], c);
     assert_eq!((&options["anchor"], &options["caret"]), (&json!(after), &json!(after)));
     assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
+}
+
+#[test]
+fn refreshing_fonts_keeps_a_boundary_caret_in_the_editable_neighbor() {
+    let measure_family = "Refresh Selection Boundary Measure Sans";
+    supply_font(measure_family);
+    let middle_rect = [300.0, 10.0, 45.0, 18.0];
+    let (mut measure, [first, middle, _], _) = missing_font_story_with_middle(measure_family, middle_rect);
+    let middle_len = text(&mut measure, middle).len();
+    assert!(middle_len > 0, "the middle frame contains text");
+    let boundary = text(&mut measure, first).len() + middle_len;
+
+    let family = "Refresh Selection Boundary Sans";
+    let (mut session, [a, b, c], story) = missing_font_story_with_middle(family, middle_rect);
+    assert!(boundary < text(&mut session, a).len(), "the missing font's first frame contains the future shared boundary");
+    session.execute("object.lock", &json!({"ids": [b]})).unwrap();
+    session.execute("select.set", &json!({"ids": [a]})).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": a, "anchor": boundary, "caret": boundary}));
+
+    let result = refresh(&mut session, family);
+    assert_eq!(text(&mut session, a).len() + text(&mut session, b).len(), boundary);
+    assert_eq!([a, b, c].iter().map(|id| text(&mut session, *id)).collect::<String>(), story);
+    let options = session.tool_options();
+    assert_eq!(options["editing"], c, "the earlier frame at this boundary is locked");
+    assert_eq!((&options["anchor"], &options["caret"]), (&json!(0), &json!(0)));
+    assert_eq!(session.execute("document.inspect", &json!({})).unwrap()["selection"], json!([c]));
+    assert!(result["warning"].is_null());
 }
 
 #[test]

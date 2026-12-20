@@ -1570,11 +1570,22 @@ pub(crate) fn select_story_range(s: &mut Session, id: NodeId, anchor: usize, car
 }
 
 fn select_story_range_impl(s: &mut Session, id: NodeId, anchor: usize, caret: usize, complete: bool) -> Result<bool> {
+    let edit_context = if complete {
+        let Some(st) = s.active() else { return Ok(false) };
+        Some((st, st.doc.locked_artboards()))
+    } else {
+        None
+    };
     let mut start = 0;
     let mut found = None;
     for (frame, len) in story_frames(s, id) {
         let span = start..=start + len;
-        if span.contains(&caret) && (!complete || span.contains(&anchor)) {
+        if span.contains(&caret) && (!complete || span.contains(&anchor))
+            && edit_context.as_ref().is_none_or(|(st, locked)| {
+                st.doc.is_editable_with(locked, frame)
+                    && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)))
+            })
+        {
             if frame == id {
                 found = Some((frame, start, len));
                 break;
@@ -1586,14 +1597,6 @@ fn select_story_range_impl(s: &mut Session, id: NodeId, anchor: usize, caret: us
         start += len;
     }
     let Some((frame, start, len)) = found else { return Ok(false) };
-    if complete {
-        let Some(st) = s.active() else { return Ok(false) };
-        let enterable = st.doc.is_editable_with(&st.doc.locked_artboards(), frame)
-            && st.isolation.is_none_or(|group| st.doc.ancestry(frame).is_some_and(|a| a.contains(&group)));
-        if !enterable {
-            return Ok(false);
-        }
-    }
     let local = |at: usize| at.saturating_sub(start).min(len);
     let selected =
         |s: &Session| s.active().is_some_and(|st| std::iter::successors(Some(frame), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)));

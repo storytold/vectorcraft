@@ -21010,11 +21010,13 @@ the fallback font and is listed as missing, without editing the document. The ty
 symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The
 desktop app looks at the font folders and the metadata of up to 8,192 of the font files it scanned about every 2 seconds,
 and does so by itself when one changed. The Type tool's caret and selected characters follow their position in a
-threaded story when it reflows. Select All keeps the whole story selected. If a partial range can no longer be edited
-in one frame, the selection ends and `text.rescanFonts` and `text.addFontFiles` return a `warning` asking the user to select
-the text again. When another command first notices the change, the warning is logged. A drawing edit's object reply can
-include the pending warning; queries and other reply shapes keep their schemas. The warning remains available for the
-next compatible reply or the desktop status bar.
+threaded story when it reflows. Select All keeps the whole story selected. At a shared frame boundary, the caret can
+follow an editable neighboring frame. If a caret or partial range can no longer be edited in one frame, the selection
+ends and `text.rescanFonts` and `text.addFontFiles` return a `warning` asking the user to select the text again.
+When another command first notices the change, the warning is logged. A drawing edit's object reply can include the
+pending warning; queries and other reply shapes keep their schemas. The warning remains available for the next
+compatible reply or the desktop status bar. A successful batch also shows a font refresh's request to select the text
+again alongside any earlier command warning.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
