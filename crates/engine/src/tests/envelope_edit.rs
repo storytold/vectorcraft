@@ -523,6 +523,24 @@ fn unselected_outline_handles_cannot_move_past_the_canvas() {
     s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [0], "dx": 1, "dy": 0})).unwrap();
 }
 
+/// On an infinite canvas the points of a mesh envelope and of an outline can go past the range of a
+/// standard one, up to the infinite canvas's own limit.
+#[test]
+fn envelope_points_follow_the_canvas_kinds_coordinate_limit() {
+    for top_object in [true, false] {
+        let mut s = session();
+        s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+        let e = if top_object { in_top_object(&mut s) } else { enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1})).1 };
+        s.execute("select.none", &json!({})).unwrap();
+        let to = |x: f64| json!({"id": e.0, "index": 0, "x": x, "y": 100});
+        s.execute("object.mesh.movePoint", &to(-2.0 * MAX_COORD)).unwrap_or_else(|err| panic!("top object {top_object}: {err}"));
+        let before = node(&s, e);
+        let err = s.execute("object.mesh.movePoint", &to(-1.5 * vectorcraft_doc::MAX_COORD_INFINITE)).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "top object {top_object}: {err}");
+        assert_eq!(node(&s, e), before, "top object {top_object}");
+    }
+}
+
 /// An outline can come with a handle end past the canvas's coordinate range, as a path can. Its
 /// other points can still be edited, and that handle can be put back inside.
 #[test]

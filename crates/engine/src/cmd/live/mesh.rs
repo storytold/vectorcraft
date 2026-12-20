@@ -1026,11 +1026,12 @@ pub(super) fn check_edited_mesh_bounds(d: &Document, ids: &[NodeId], cmd: &str) 
 
 /// Is `p` finite and inside the canvas's coordinate range?
 fn in_range(p: Point) -> bool {
-    p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD
+    let limit = crate::coord_limit();
+    p.x.abs() <= limit && p.y.abs() <= limit
 }
 
 fn out_of_range(cmd: &str) -> EngineError {
-    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::MAX_COORD))
+    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::coord_limit()))
 }
 
 /// The anchors and handle ends ([`live::outline_handles`]) of a top object's outline `path` that
