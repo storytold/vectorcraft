@@ -70,19 +70,31 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 fn definitions(m: &[u8], span: Span, fuel: usize) -> Vec<Span> {
     let mut out = vec![];
     add_definitions(m, span, fuel, &mut out);
-    out
+    out.into_iter().map(|(span, _)| span).collect()
 }
 
-fn add_definitions(m: &[u8], (from, to): Span, fuel: usize, out: &mut Vec<Span>) {
+/// Adds each definition once, with the most fuel it was reached with: one reached first at the end
+/// of a long chain is followed again when a shorter one reaches it.
+fn add_definitions(m: &[u8], (from, to): Span, fuel: usize, out: &mut Vec<(Span, usize)>) {
     let Some(fuel) = fuel.checked_sub(1) else { return };
     let mut at = from;
     while at < to {
         let len = m[at..to].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-        if let Some(value) = std::str::from_utf8(&m[at..at + len]).ok().and_then(|name| value_of(m, name, at))
-            && !out.contains(&value)
-        {
-            out.push(value);
-            add_definitions(m, value, fuel, out);
+        if let Some(value) = std::str::from_utf8(&m[at..at + len]).ok().and_then(|name| value_of(m, name, at)) {
+            let more = match out.iter_mut().find(|(span, _)| *span == value) {
+                Some((_, left)) if *left >= fuel => false,
+                Some((_, left)) => {
+                    *left = fuel;
+                    true
+                }
+                None => {
+                    out.push((value, fuel));
+                    true
+                }
+            };
+            if more {
+                add_definitions(m, value, fuel, out);
+            }
         }
         at += len.max(1);
     }
@@ -547,6 +559,18 @@ mod tests {
         let hit = hits.iter().find(|h| h.rule.id() == "clock-step").unwrap();
         let reported: Vec<usize> = (1..=9).filter(|&line| touches(hit, Some(&[line].into()))).collect();
         assert_eq!((hit.line, reported), (8, vec![1, 2, 3, 4, 5, 7, 8]));
+    }
+
+    /// `C` is reached first at the end of the chain from `A`, with no fuel left for `D`, and then
+    /// straight from the sum, which has enough.
+    #[test]
+    fn a_definition_reached_again_with_more_fuel_is_followed_again() {
+        let src = "const A: u64 = B;\nconst B: u64 = C;\nconst C: u64 = D;\nconst D: u64 = 1;\nfn t() { x(A, C) }\n";
+        let from = src.find("x(").unwrap();
+        let spans = super::definitions(src.as_bytes(), (from, from + "x(A, C)".len()), 3);
+        let values: Vec<&str> = spans.iter().map(|&(from, to)| src[from..to].trim()).collect();
+        assert!(values.contains(&"1"), "{values:?}");
+        assert_eq!(values.len(), 4, "each definition once: {values:?}");
     }
 
     #[test]

@@ -43,7 +43,9 @@ fn literal(file: &File, at: usize) -> Option<(String, usize)> {
 /// Whether `t` runs only when someone asks for it, on every target: `#[ignore]`, not a
 /// `cfg_attr` that ignores it on some.
 fn ignored(file: &File, t: &TestFn) -> bool {
-    words(&file.m, b"ignore", t.attr, t.fn_at).into_iter().any(|at| file.m[..at].trim_ascii_end().ends_with(b"#["))
+    words(&file.m, b"ignore", t.attr, t.fn_at)
+        .into_iter()
+        .any(|at| file.m[..at].trim_ascii_end().strip_suffix(b"[").is_some_and(|before| before.trim_ascii_end().ends_with(b"#")))
 }
 
 /// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
@@ -108,15 +110,40 @@ fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
             });
             // `TURN.lock().unwrap()` keeps the guard; `.clone()` after it keeps a copy of the data.
             let kept = matching(m, skip_ws(m, at + 4)).is_some_and(|close| {
-                let rest = norm(&m[close + 1..statement_end(m, close + 1)]);
-                let rest = rest.strip_prefix(".unwrap()").or_else(|| rest.strip_prefix(".expect(").and_then(|r| Some(&r[r.find(')')? + 1..])));
-                rest.is_some_and(|rest| rest.is_empty() || rest == ";")
-                    || ["", ";", "?", "?;"].contains(&norm(&m[close + 1..statement_end(m, close + 1)]).as_str())
+                let end = statement_end(m, close + 1);
+                // `.unwrap()` or `.expect(…)` with its whole argument list.
+                let dot = skip_ws(m, close + 1);
+                let call = skip_ws(m, dot + 1);
+                let unwrapped = (m.get(dot) == Some(&b'.'))
+                    .then(|| {
+                        [&b"unwrap"[..], b"expect"].into_iter().find_map(|name| {
+                            let after = call + name.len();
+                            (m[call..].starts_with(name) && !m.get(after).is_some_and(|&c| is_ident(c)))
+                                .then(|| matching(m, skip_ws(m, after)))
+                                .flatten()
+                        })
+                    })
+                    .flatten();
+                match unwrapped {
+                    Some(call_close) => call_close < end && ["", ";"].contains(&norm(&m[call_close + 1..end]).as_str()),
+                    None => ["", ";", "?", "?;"].contains(&norm(&m[close + 1..end]).as_str()),
+                }
             });
             guard != "_" && kept && !dropped && block_close(m, at) >= last
         })?;
         let owner = m[from..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
         let len = owner.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
+        // `*TURN.lock().unwrap()` copies the data and drops the guard; `&*` and `&mut *` borrow it
+        // and keep it.
+        let before = owner[..owner.len() - len].trim_ascii_end();
+        let borrowed = |rest: &[u8]| {
+            let rest = rest.trim_ascii_end();
+            let rest = rest.strip_suffix(b"mut").filter(|head| !head.last().is_some_and(|&c| is_ident(c))).map_or(rest, <[u8]>::trim_ascii_end);
+            rest.ends_with(b"&")
+        };
+        if before.strip_suffix(b"*").is_some_and(|rest| !borrowed(rest)) {
+            return None;
+        }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
         (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then_some(path)
@@ -572,8 +599,16 @@ mod tests {
             folders(&shared.replace("    let dir", "    let _turn = TURN.lock().expect(\"turn\");\n    let dir")).is_empty(),
             "expect keeps the guard"
         );
+        assert!(
+            folders(&shared.replace("    let dir", "    let _turn = TURN.lock().expect(&message());\n    let dir")).is_empty(),
+            "expect with a call in its message keeps the guard"
+        );
+        let deref =
+            |prefix: &str| folders(&shared.replace("    let dir", &format!("    let turn = {prefix}TURN.lock().unwrap();\n    let dir"))).len();
+        assert_eq!((deref("*"), deref("&*"), deref("&mut *")), (2, 0, 0), "a copy of the data, then borrows of the guard");
         let some = |attr: &str| folders(&shared.replace("#[test]\nfn two", &format!("#[test]\n{attr}\nfn two"))).len();
         assert_eq!((some("#[ignore]"), some("#[cfg_attr(windows, ignore = \"slow\")]")), (0, 2), "ignored on some targets only");
+        assert_eq!((some("# [ignore]"), some("#\n[ ignore ]")), (0, 0), "space inside the attribute");
         assert!(folders(&held.replace("(&dir).unwrap();\n}", "(&dir).unwrap();\n    drop(turn);\n}")).is_empty(), "dropped at the end");
         assert_eq!(folders(&held.replace("    assert_eq!", "    drop(turn);\n    assert_eq!")).len(), 2, "dropped before the folder is removed");
         let own = |name: &str| {
