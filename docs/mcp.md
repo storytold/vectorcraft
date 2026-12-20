@@ -20964,8 +20964,12 @@ reads or writes files, uses the clipboard, changes preferences or the view, runs
 switches documents or undoes is never called; `plugin.install` refuses a manifest that lists one, and `plugin.inspect` lists such ids as
 `refusedCommands` and ids no command has as `unknownCommands`; `plugin.install` also lists the `unknownCommands`. A plug-in
 at API level 2 whose manifest lists the `events` permission and `events` (in its `plugin.list` entry) is given the events
-of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved` and `layer.changed`,
-through `vc_event` once the change has finished. Headless tool gestures deliver events after their actions finish.
+of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved`, `layer.changed` and `document.changed`,
+through `vc_event` once the change has finished. `document.changed` carries only the type and document UID.
+It coalesces persistent content changes in each open document, including content-changing Undo and Redo,
+according to `DocState::same_content`. Artwork, resources and document settings count; transient selection,
+view, active-layer state and save timestamps do not. Pending content events drop when the document closes.
+Older hosts refuse manifests naming the new event. Headless tool gestures deliver events after their actions finish.
 An open drag, including one temporarily set aside by a command, holds events until it ends. Documents created or
 opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
 when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
@@ -21053,9 +21057,13 @@ opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-
 (`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. A panel plug-in has a panel in
 the desktop app (Window › Plug-ins, `window.pluginPanel {id}`); `plugin.panelEvent {id, event, values?, artboard?}` hands it an
 event as its panel does (`{type: "open"}`, `{type: "click", target}`, `{type: "change", target, value}`, `{type:
-"file", target, name, dataBase64}`, or `{type: "selection"}` to one that asks for it) and runs the commands it answers
+"file", target, name, dataBase64}`, or `{type: "selection"}` or `{type: "document"}` to a panel explicitly subscribed to that event) and runs the commands it answers
 with, each one its `commandAllowlist` names, as one undo step with no file access, returning `{plugin, panel,
-results}`. Before any event but a `selection` one, a pending edit (a Shape Builder merge, an edit in progress) is
+results}`. Automatic selection and document events refuse answers containing commands before applying panel state or commands.
+The desktop sends document events for settled content changes as defined above and active document switches,
+including a transition to no document. Both automatic events share the quarter-second refresh budget and wait
+for interactions and text editing to finish. Older hosts refuse unknown event names in `panelEvents`.
+Before any manual event, a pending edit (a Shape Builder merge, an edit in progress) is
 finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
 panel needs a person's approval of the permissions it lists, `ui.panel` among them. A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes

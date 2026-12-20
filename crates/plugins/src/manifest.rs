@@ -256,6 +256,8 @@ pub enum PanelEvent {
     /// The selection changed: another document came to the front, or other objects were selected
     /// ([`crate::panel::Event::Selection`]).
     Selection,
+    /// The active document or its persistent content changed.
+    Document,
 }
 
 impl Kind {
@@ -942,7 +944,7 @@ impl Manifest {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if Event::parse(name).is_none() {
                 return Err(Error::Manifest(format!(
-                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved or layer.changed"
+                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed or document.changed"
                 )));
             }
             if self.events.get(..i).is_some_and(|before| before.contains(name)) {
