@@ -2219,9 +2219,15 @@ designs, pattern tiles, graphic styles and the art of brushes). A replacement co
 `paint` (`{color}`, `{gradient}`, `{swatch}` or `{pattern: name}`) is stored as `swatch.new` stores it;
 `swatch.delete {names, unlink?}` deletes
 swatches and colour groups in one undo step (art using a deleted global swatch keeps its colour, unlinked).
-`swatch.new {color?, mode?, spot?, global?, group?}` saves a colour (into a colour group with `group`), gradient
+`swatch.new {color?, mode?, spot?, global?, group?, paint?}` saves a colour (into a colour group with `group`), gradient
 or pattern (a gradient swatch keeps the gradient's aspect, with or without `start` and `end`, and holds no link to
-the swatch its gradient came from, and a pattern swatch holds the pattern untransformed); `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
+the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
+own `color`, `colors`, `swatch` (with `tint`), `gradient` or `pattern`, or from a `paint` like the one `swatch.edit`
+takes; giving both is an error, as is a `paint` that gives no paint, and with neither it saves the current fill (at
+`tint`, when that fill links to a global or spot swatch). `paint: {swatch, tint}` below 100% saves a tint swatch in
+`swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`, which refuses `paint`
+next to `color`. Both refuse a `tint` in a `paint` that names no swatch. In both
+commands a `keepModel` inside `paint` goes before the command's own; `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
 art's colours (by default as global swatches the art links to).
 `swatch.move {names, to?, group?}` reorders swatches or moves them into or out of a colour group (as dragging
 them in the Swatches panel does); give colour group names instead to reorder the groups. Dropping a swatch on art

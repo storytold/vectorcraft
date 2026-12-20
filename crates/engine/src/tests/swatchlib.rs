@@ -2824,8 +2824,154 @@ fn a_pattern_swatch_takes_a_pattern_by_name() {
     run(&mut s, "swatch.edit", json!({"name": "Dots", "paint": {"pattern": "Bars"}}));
     assert_eq!(doc(&s).swatch("Dots").unwrap().paint, vectorcraft_doc::pattern::pattern_paint("Bars"));
     let before = doc(&s).swatch("Dots").unwrap().paint.clone();
-    assert!(s.execute("swatch.edit", &json!({"name": "Dots", "paint": {"pattern": "Nope"}})).is_err());
+    for (pattern, message) in [(json!("Nope"), "no pattern `Nope`"), (json!(5), "`pattern` must be a string")] {
+        let e = s.execute("swatch.edit", &json!({"name": "Dots", "paint": {"pattern": pattern, "swatch": "Dots"}})).unwrap_err().to_string();
+        assert!(e.contains(message), "{pattern}: {e}");
+    }
     assert_eq!(doc(&s).swatch("Dots").unwrap().paint, before);
+}
+
+/// `swatch.new` saves the color, tint, gradient or pattern that its `paint` gives, as it saves the
+/// same one given directly, and not the current fill.
+#[test]
+fn a_new_swatch_saves_its_paint_param() {
+    let mut s = session();
+    let r = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}));
+    run(&mut s, "select.set", json!({"ids": [r["id"]]}));
+    run(&mut s, "object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20}));
+    run(&mut s, "object.pattern.done", json!({}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#336699", "spot": true}));
+    run(&mut s, "paint.setFill", json!({"color": "#123456"}));
+    let fill = s.paint.fill.clone();
+    for paint in [
+        json!({"color": "#ff0000"}),
+        json!({"swatch": "Ink"}),
+        json!({"swatch": "Ink", "tint": 40}),
+        json!({"gradient": radial_gradient(json!({"aspect": 50}))}),
+        json!({"pattern": "Dots"}),
+    ] {
+        let undo = undo_len(&s);
+        let nested = run(&mut s, "swatch.new", json!({ "paint": paint }))["name"].as_str().unwrap().to_string();
+        assert_eq!(undo_len(&s), undo + 1, "{paint}");
+        let direct = run(&mut s, "swatch.new", paint.clone())["name"].as_str().unwrap().to_string();
+        let saved = doc(&s).swatch(&nested).unwrap().paint.clone();
+        assert_ne!(saved, fill, "{paint}");
+        assert_eq!(saved, doc(&s).swatch(&direct).unwrap().paint, "{paint}");
+    }
+    run(&mut s, "swatch.new", json!({"name": "Half", "paint": {"gradient": radial_gradient(json!({"aspect": 50}))}}));
+    assert_swatch_applies_with_half_aspect(&mut s, "Half");
+    run(&mut s, "swatch.new", json!({"name": "Plate", "spot": true, "group": "Brights", "paint": {"color": "#ff0000"}}));
+    let group = doc(&s).swatch_groups.iter().find(|g| g.name == "Brights").unwrap();
+    assert!(group.swatches.iter().any(|w| w.name == "Plate" && w.spot && w.global), "the other params apply to the paint");
+}
+
+/// A `paint` that gives no paint, one next to another paint param, and a `pattern` or `colors` of
+/// the wrong type are errors that leave the document and its undo history as they were.
+#[test]
+fn a_new_swatch_refuses_a_paint_it_cannot_save() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#336699", "spot": true}));
+    let before = (doc(&s).clone(), undo_len(&s));
+    let red = json!({"color": "#ff0000"});
+    for (p, message) in [
+        (json!({"paint": {}}), "`paint` must give"),
+        (json!({"paint": "#ff0000"}), "`paint` must give"),
+        (json!({"paint": {"tint": 40}}), "`paint` must give"),
+        (json!({"paint": {"none": true}}), "a swatch needs a colour"),
+        (json!({"paint": {"color": "nope"}}), "bad color"),
+        (json!({"paint": {"color": "#ff0000", "tint": 40}}), "`tint` needs"),
+        (json!({"paint": {"pattern": "Nope"}}), "no pattern `Nope`"),
+        (json!({"paint": {"pattern": 5}}), "`pattern` must be a string"),
+        (json!({"paint": {"color": "#ff0000", "keepModel": "yes"}}), "`keepModel` must be true or false"),
+        (json!({"paint": red, "color": "#00ff00"}), "`paint` or `color`"),
+        (json!({"paint": red, "colors": ["#00ff00"]}), "`paint` or `colors`"),
+        (json!({"paint": red, "swatch": "Ink"}), "`paint` or `swatch`"),
+        (json!({"paint": red, "tint": 40}), "`paint` or `tint`"),
+        (json!({"paint": red, "gradient": radial_gradient(json!({}))}), "`paint` or `gradient`"),
+        (json!({"paint": red, "pattern": "Nope"}), "`paint` or `pattern`"),
+        (json!({"paint": red, "none": true}), "`paint` or `none`"),
+        (json!({"paint": {"pattern": "Nope", "none": "true"}}), "`none` must be true or false"),
+        (json!({"paint": {"pattern": "Nope", "tint": "40"}}), "`tint` must be a number"),
+        (json!({"pattern": 5}), "`pattern` must be a string"),
+        (json!({"colors": "#ff0000"}), "`colors` must be a list"),
+    ] {
+        let e = s.execute("swatch.new", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains(message), "{p}: {e}");
+        assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
+    }
+}
+
+/// `swatch.edit` refuses a `paint` next to a `color`, and a `tint` in a `paint` that names no
+/// swatch, as `swatch.new` does, and leaves the swatch and the undo history as they were.
+#[test]
+fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
+    let mut s = session();
+    let before = (doc(&s).clone(), undo_len(&s));
+    for (p, message) in [
+        (json!({"name": "Red", "color": "#00ff00", "paint": {"color": "#0000ff"}}), "give `paint` or `color`, not both"),
+        (json!({"name": "Red", "paint": {"color": "#0000ff", "tint": 40}}), "`tint` needs"),
+    ] {
+        let e = s.execute("swatch.edit", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{p}: {e}");
+        assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
+    }
+}
+
+/// A gradient that replaces a gradient swatch in a CMYK document keeps its RGB stops with the
+/// command's `keepModel`, and converts them without it.
+#[test]
+fn a_gradient_paint_param_keeps_its_stop_models_with_keep_model() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    for keep in [true, false] {
+        let p = json!({"paint": {"gradient": radial_gradient(json!({}))}, "keepModel": keep});
+        let new = run(&mut s, "swatch.new", p.clone())["name"].as_str().unwrap().to_string();
+        let edited = run(&mut s, "swatch.new", json!({"gradient": {"kind": "linear"}}))["name"].as_str().unwrap().to_string();
+        let mut q = p;
+        q["name"] = json!(edited);
+        run(&mut s, "swatch.edit", q);
+        for swatch in [&new, &edited] {
+            let Paint::Gradient(g) = &doc(&s).swatch(swatch).unwrap().paint else { panic!("{swatch}: a gradient swatch") };
+            assert_eq!(matches!(g.gradient.stops[0].color, Color::Rgb { .. }), keep, "{swatch}");
+        }
+    }
+}
+
+/// In a CMYK document an RGB color in the `paint` of `swatch.new` and `swatch.edit` becomes CMYK
+/// unless `keepModel` is true. The `keepModel` in `paint` goes before the command's own, and a
+/// `mode` converts the color as given.
+#[test]
+fn a_paint_param_keeps_its_color_model_with_keep_model() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    let red = Color::from_hex("#ff0000").unwrap();
+    for (extra, own, kept) in [
+        (json!({}), None, false),
+        (json!({"keepModel": true}), None, true),
+        (json!({}), Some(true), true),
+        (json!({"keepModel": true}), Some(false), false),
+        (json!({"mode": "rgb"}), None, true),
+    ] {
+        let mut paint = json!({"color": "#ff0000"});
+        if let Some(own) = own {
+            paint["keepModel"] = json!(own);
+        }
+        let mut p = extra.clone();
+        p["paint"] = paint;
+        let name = run(&mut s, "swatch.new", p.clone())["name"].as_str().unwrap().to_string();
+        let edited = run(&mut s, "swatch.new", json!({"color": {"gray": 40}}))["name"].as_str().unwrap().to_string();
+        let mut q = p.clone();
+        q["name"] = json!(edited);
+        run(&mut s, "swatch.edit", q);
+        for swatch in [&name, &edited] {
+            let color = doc(&s).swatch(swatch).unwrap().paint.color().unwrap();
+            if kept {
+                assert_eq!(color, red, "{swatch} {p}");
+            } else {
+                assert!(matches!(color, Color::Cmyk { .. }), "{swatch} {p}: {color:?}");
+            }
+        }
+    }
 }
 
 #[test]
