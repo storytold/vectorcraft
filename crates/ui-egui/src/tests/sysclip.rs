@@ -290,6 +290,11 @@ pub(super) fn refuse_writes(board: &Arc<Mutex<Board>>, refuse: bool) {
     board.lock().unwrap().refuse = refuse;
 }
 
+/// Another app holds the clipboard open (`true`), so a read of its text is busy, or closes it.
+pub(super) fn set_busy(board: &Arc<Mutex<Board>>, busy: bool) {
+    board.lock().unwrap().busy_text_probe = busy;
+}
+
 /// The app's writes empty the clipboard and then fail, as when one format can't be written; with
 /// `keep_others`, the formats other than text are written.
 pub(super) fn fail_writes_after_emptying(board: &Arc<Mutex<Board>>, keep_others: bool) {
@@ -1404,6 +1409,179 @@ fn a_paste_event_into_text_keeps_a_failed_copy_while_the_clipboard_is_busy() {
         board.lock().unwrap().busy_text_probe = false;
         let free = if delivered == "Old" { "Copied" } else { "New" };
         assert_eq!(pasted(&mut app), [free], "free, {delivered}");
+    }
+}
+
+/// A paste key into type whose editor has the keys, after a Copy whose formats could not be written: the runtime takes
+/// the paste event before the app's pass, and the copy's text still takes the place of the older text the event brought.
+/// While another app holds the clipboard open, the paste types nothing and the status bar says why. Other text is another
+/// app's copy and goes in. A copy without text types nothing. The copy is kept for a second paste, unless other text came.
+#[test]
+fn a_paste_key_into_edited_type_takes_a_failed_copy() {
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    // The text, typing "!" after the paste and pasting "Old" again, and the status the first paste left.
+    let cases = [
+        (Some("Copied"), "Old", false, "Own: Copied!Copied", ""),
+        (Some("Copied"), "Old", true, "Own: !Copied", BUSY),
+        (Some("Copied"), "New", false, "Own: New!Old", ""),
+        (Some("Copied"), "New", true, "Own: New!Old", ""),
+        (None, "Old", false, "Own: !", ""),
+        (None, "Old", true, "Own: !", BUSY),
+    ];
+    let pasted = cases.map(|(copy, delivered, busy, ..)| {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        if let Some(copy) = copy {
+            let copied = run(&mut app, "text.create", json!({"x": 20, "y": 250, "text": copy}))["id"].clone();
+            run(&mut app, "select.set", json!({"ids": [copied]}));
+            run(&mut app, "edit.copy", json!({}));
+        } else {
+            run(&mut app, "prefs.set", json!({"key": "copyAsSvg", "value": false}));
+            copy_rect(&mut app);
+        }
+        background::wait_all(&mut app);
+        let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"id": text, "start": 5, "end": 5}));
+        // The editor appears and takes the keys.
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+
+        if delivered != "Old" {
+            copy_elsewhere(&board, vec![(TEXT, delivered.as_bytes().to_vec())]);
+        }
+        set_busy(&board, busy);
+        app.status("");
+        frame(&mut app, vec![egui::Event::Paste(delivered.into())]);
+        let status = app.ui.status.clone();
+        set_busy(&board, false);
+        // The editor has the keys: typed text goes after what the paste typed.
+        frame(&mut app, vec![egui::Event::Text("!".into())]);
+        frame(&mut app, vec![egui::Event::Paste("Old".into())]);
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind else { panic!() };
+        let typed = t.plain_text();
+        app.select_tool("selection");
+        frame(&mut app, vec![]);
+        (copy, delivered, busy, typed, status)
+    });
+    assert_eq!(pasted, cases.map(|(copy, delivered, busy, typed, status)| (copy, delivered, busy, typed.to_owned(), status.to_owned())));
+}
+
+/// A paste key into type whose editor has the keys, while a Copy's formats are being written: the paste waits for them
+/// and types their text, not the older text its event brought.
+#[test]
+fn a_paste_key_into_edited_type_waits_for_the_formats() {
+    let (mut app, board) = app_with_worker();
+    copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    let copied = run(&mut app, "text.create", json!({"x": 20, "y": 250, "text": "Copied"}))["id"].clone();
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+    let ctx = crate::testing::ui_context();
+    edit_type(&mut app, &ctx, text);
+
+    let hold = hold_worker(&mut app, "");
+    app.select_tool("selection");
+    run(&mut app, "select.set", json!({"ids": [copied]}));
+    run(&mut app, "edit.copy", json!({}));
+    assert!(app.clipboard_publishing.is_pending());
+    drop(hold);
+    // The raw input alone: the rest of a frame waits for the formats too, after the editor has read the paste.
+    let mut raw = egui::RawInput { events: vec![egui::Event::Paste("Old".into())], ..Default::default() };
+    app.raw_input(&ctx, &mut raw);
+    assert_eq!(raw.events, [egui::Event::Paste("Copied".into())]);
+    assert!(!app.clipboard_publishing.is_pending(), "the formats are written");
+}
+
+/// A paste the host adds to the input after the app has seen it, as on Windows, takes a failed Copy's text too; other
+/// text goes in, and the older text goes in after it.
+#[test]
+fn a_paste_the_host_adds_later_takes_a_failed_copy() {
+    /// Adds the paste to the next frame's input.
+    struct AddsPaste(Option<&'static str>);
+    impl egui::Plugin for AddsPaste {
+        fn debug_name(&self) -> &'static str {
+            "adds a paste"
+        }
+        fn input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+            input.events.extend(self.0.take().map(|text| egui::Event::Paste(text.into())));
+        }
+    }
+    // Another app can copy the text of the failed copy too.
+    for (delivered, expected) in [("Old", "Own: CopiedCopied"), ("New", "Own: NewOld"), ("Copied", "Own: CopiedOld")] {
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+        refuse_writes(&board, true);
+        let copied = run(&mut app, "text.create", json!({"x": 20, "y": 250, "text": "Copied"}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [copied]}));
+        run(&mut app, "edit.copy", json!({}));
+        background::wait_all(&mut app);
+        let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+        let ctx = egui::Context::default();
+        ctx.add_plugin(AddsPaste(None));
+        crate::testing::install(&ctx);
+        edit_type(&mut app, &ctx, text);
+
+        for text in [delivered, "Old"] {
+            ctx.with_plugin(|plugin: &mut AddsPaste| plugin.0 = Some(text));
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        }
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind else { panic!() };
+        assert_eq!(t.plain_text(), expected);
+    }
+}
+
+/// The hosts turn the CRLF line ends of a paste event's text into LF: lines the clipboard held before a Copy whose
+/// formats could not be written are still that older text.
+#[test]
+fn a_paste_key_into_edited_type_takes_a_failed_copy_over_lines() {
+    let (mut app, board) = app();
+    copy_elsewhere(&board, vec![(TEXT, b"Two\r\nlines".to_vec())]);
+    refuse_writes(&board, true);
+    let copied = run(&mut app, "text.create", json!({"x": 20, "y": 250, "text": "Copied"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [copied]}));
+    run(&mut app, "edit.copy", json!({}));
+    background::wait_all(&mut app);
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+    let ctx = crate::testing::ui_context();
+    edit_type(&mut app, &ctx, text);
+
+    for (busy, expected) in [(true, "Own: "), (false, "Own: Copied")] {
+        set_busy(&board, busy);
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![egui::Event::Paste("Two\nlines".into())], ..Default::default() });
+        let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind else { panic!() };
+        assert_eq!(t.plain_text(), expected, "busy {busy}");
+    }
+}
+
+/// Text copied in a field after a Copy whose formats could not be written goes in, also when it is the text the
+/// clipboard held before that Copy.
+#[test]
+fn a_paste_key_into_edited_type_takes_text_copied_in_a_field_after_a_failed_copy() {
+    let (mut app, board) = app();
+    copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    refuse_writes(&board, true);
+    let copied = run(&mut app, "text.create", json!({"x": 20, "y": 250, "text": "Copied"}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [copied]}));
+    run(&mut app, "edit.copy", json!({}));
+    background::wait_all(&mut app);
+    let text = run(&mut app, "text.create", json!({"x": 20, "y": 60, "text": "Own: ", "size": 12}))["id"].as_u64().unwrap();
+    let ctx = crate::testing::ui_context();
+    edit_type(&mut app, &ctx, text);
+
+    // The host wrote the field's text after the last frame.
+    crate::sysclip::editor_copy_published(&ctx);
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput { events: vec![egui::Event::Paste("Old".into())], ..Default::default() });
+    let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(text)).unwrap().kind else { panic!() };
+    assert_eq!(t.plain_text(), "Own: Old");
+}
+
+/// Puts the Type tool's caret after the fifth character of `text`, in frames on `ctx`: its editor appears and takes the
+/// keys.
+fn edit_type(app: &mut VectorcraftApp, ctx: &egui::Context, text: u64) {
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"id": text, "start": 5, "end": 5}));
+    for _ in 0..2 {
+        crate::testing::app_frame(app, ctx, egui::RawInput::default());
     }
 }
 
