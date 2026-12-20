@@ -3337,6 +3337,8 @@ mod tests {
         assert_eq!(studio.features.glyph_metric_links.len(), 1);
         panel.click("Update linked metrics");
         panel.frame();
+        panel.click("Save Settings");
+        panel.frame();
         let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
         let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
         assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
