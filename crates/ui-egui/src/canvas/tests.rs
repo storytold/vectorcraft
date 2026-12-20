@@ -5391,9 +5391,9 @@ fn canvas_keeps_print_size_zoom_within_the_window_range() {
     let win = crate::doc_windows::current(&app).unwrap();
     let canvas = app.canvas_of(Some(win));
     let native_ppp = ctx.pixels_per_point() / ctx.zoom_factor();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas);
     let standard_max = canvas.zoom_range().1;
-    let print_max = CanvasView::points_per_unit(scheme.max_device(), native_ppp);
+    // 64,000% with 100% at 96 screen points for a document inch (72 pt).
+    let print_max = 640.0 * 96.0 / 72.0;
     let zoom = (standard_max + print_max) / 2.0;
     assert!(zoom > standard_max && zoom < print_max);
     app.view_mut().unwrap().zoom = zoom;
@@ -5407,9 +5407,8 @@ fn canvas_keeps_print_size_zoom_within_the_window_range() {
 
     app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
     frame(&mut app, &ctx, vec![]);
-    let device_zoom = app.view().unwrap().zoom * f64::from(native_ppp);
-    let size = craft_geom::Size::new(200.0, 100.0);
-    assert!(device_zoom >= scheme.min(size) && device_zoom <= scheme.max_device() + 1e-9, "switching to standard restores the window's zoom range");
+    let shown = app.view().unwrap().zoom;
+    assert!((shown - print_max).abs() < 1e-9, "switching to standard brings the zoom to the window's largest: {shown}");
 
     assert!(app.set_screen_ppi(Some(40.0)));
     let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas);
@@ -5426,6 +5425,8 @@ fn canvas_keeps_print_size_zoom_within_the_window_range() {
 fn a_saved_infinite_view_is_clamped_when_the_canvas_turns_standard_before_its_first_frame() {
     for zoom in [5000.0, 12.0] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
+        app.set_screen_ppi(Some(144.0));
         app.session.execute("file.new", &json!({"width": 200, "height": 100, "canvas": "infinite"})).unwrap();
         let saved = vectorcraft_engine::doc::SavedView { name: "View".into(), center: craft_geom::Point::new(50.0, 50.0), zoom, rotation: 0.0 };
         app.session.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
@@ -5433,10 +5434,8 @@ fn a_saved_infinite_view_is_clamped_when_the_canvas_turns_standard_before_its_fi
         let ctx = crate::testing::ui_context();
         frame(&mut app, &ctx, vec![]);
         let shown = app.view().unwrap().zoom;
-        let win = crate::doc_windows::current(&app);
-        let native_ppp = ctx.pixels_per_point() / ctx.zoom_factor();
-        let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(win), native_ppp, vectorcraft_doc::CanvasKind::Standard);
-        let max = CanvasView::points_per_unit(scheme.max_device(), native_ppp);
+        // 64,000% with 100% at 144 screen points for a document inch (72 pt).
+        let max = 640.0 * 144.0 / 72.0;
         assert!((shown - zoom.min(max)).abs() < 1e-9, "saved at {zoom}, shown at {shown}");
     }
 }
