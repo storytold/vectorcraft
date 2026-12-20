@@ -173,8 +173,8 @@ pub struct DocState {
     /// whether an interaction is among them. A commit adds nothing. It is not saved.
     canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
     /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
-    /// back the entering step, Discard Empty Type taking back the step that made the text, or a command
-    /// that panicked puts back an older document snapshot. A canceled plug-in run advances it
+    /// back the entering step, Discard Empty Type taking back the step that made the text, a failed
+    /// `command.batch`, or a command that panicked puts back an older document snapshot. A canceled plug-in run advances it
     /// when its calls changed the document. A preview advances it when it discards an earlier preview
     /// that allocated node IDs, or fails after discarding an earlier preview's document change.
     /// A command run during a tool interaction advances it when it sets aside a preview that allocated
