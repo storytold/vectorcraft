@@ -271,3 +271,38 @@ pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Ve
     }
     found
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::{ImageBlob, MaterialMap};
+
+    fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: image::RgbaImage) {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let key = format!("{role:?}");
+        doc.images.insert(key.clone(), ImageBlob::png(bytes.into_inner()));
+        surface.maps.insert(role, MaterialMap { key, linear: true });
+    }
+
+    #[test]
+    fn material_combining_respects_the_wrap_of_each_axis() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        map(&mut doc, &mut surface, Role::BaseColor, image::RgbaImage::from_fn(2, 2, |x, y| {
+            image::Rgba([255 * (1 - x) as u8, 255 * (1 - y) as u8, 0, 255])
+        }));
+        map(&mut doc, &mut surface, Role::Opacity, image::RgbaImage::from_pixel(4, 4, image::Rgba([255; 4])));
+        map(&mut doc, &mut surface, Role::Roughness, image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([255 * (1 - x) as u8; 4])));
+        map(&mut doc, &mut surface, Role::Metallic, image::RgbaImage::from_fn(4, 2, |_, y| image::Rgba([255 * (1 - y) as u8; 4])));
+        for (wrap, expected) in [([MaterialWrap::Repeat; 2], [0.75, 0.75]), ([MaterialWrap::Clamp, MaterialWrap::Repeat], [1.0, 0.75]), ([MaterialWrap::Repeat, MaterialWrap::Mirror], [0.75, 1.0]), ([MaterialWrap::Clamp; 2], [1.0, 1.0])] {
+            surface.wrap = wrap;
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let base = textures.pixels[textures.info[slots.base as usize].offset as usize];
+            let mr = textures.pixels[textures.info[slots.mr as usize].offset as usize];
+            assert_eq!([base[0], base[1]], expected, "base color edge for {wrap:?}");
+            assert_eq!(mr[1], expected[0], "roughness edge for {wrap:?}");
+        }
+    }
+}

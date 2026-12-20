@@ -368,3 +368,42 @@ fn an_uncreated_material_library_is_empty_but_an_invalid_library_path_reports_an
     std::fs::write(path, b"not a folder").unwrap();
     assert!(s.execute("material.library.list", &json!({})).is_err());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_library_saves_long_utf8_names_without_losing_the_presets() {
+    let directory = vectorcraft_testkit::TempDir::new("long-material-library-name");
+    let mut s = set_up();
+    s.material_library_dir = Some(directory.to_string_lossy().into_owned());
+    for name in ["a".repeat(241), format!("{}a", "é".repeat(127)), format!("{}b", "é".repeat(127))] {
+        command(&mut s, "material.new", json!({"name": name}));
+        let saved = command(&mut s, "material.library.save", json!({"name": name}));
+        let id = saved["id"].as_str().unwrap();
+        assert!(id.len() <= 255);
+        command(&mut s, "material.delete", json!({"name": name}));
+        let loaded = command(&mut s, "material.library.load", json!({"id": id}));
+        assert_eq!(loaded["name"], name);
+    }
+    assert_eq!(command(&mut s, "material.library.list", json!({}))["materials"].as_array().unwrap().len(), 3);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_gltf_opens_adjacent_texture_images_but_refuses_traversal() {
+    let directory = vectorcraft_testkit::TempDir::new("adjacent-gltf-material");
+    let file = directory.join("material.gltf");
+    std::fs::write(directory.join("color.png"), png()).unwrap();
+    let document = |uri| json!({"asset":{"version":"2.0"},"images":[{"uri":uri}],"textures":[{"source":0}],"materials":[{"name":"Adjacent","pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]});
+    let mut s = set_up();
+    std::fs::write(&file, document("color.png").to_string()).unwrap();
+    let imported = command(&mut s, "material.import", json!({"path": file}));
+    let doc = &s.doc().unwrap().doc;
+    let map = &doc.material(imported["name"].as_str().unwrap()).unwrap().surface.maps[&Role::BaseColor];
+    assert_eq!(doc.images[&map.key].bytes.as_slice(), png());
+    let before = doc.materials.len();
+    for uri in ["../color.png", "missing.png"] {
+        std::fs::write(&file, document(uri).to_string()).unwrap();
+        assert!(s.execute("material.import", &json!({"path": file})).is_err());
+        assert_eq!(s.doc().unwrap().doc.materials.len(), before);
+    }
+}

@@ -475,4 +475,23 @@ mod tests {
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
     }
+
+    #[test]
+    fn clear_material_accepts_a_selection_starting_with_a_plain_shape() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        let plain = app.run("shape.rectangle", json!({"x":10,"y":10,"width":20,"height":20})).unwrap()["id"].clone();
+        let solid = app.run("shape.rectangle", json!({"x":40,"y":40,"width":40,"height":40})).unwrap()["id"].clone();
+        app.run("material.new", json!({"name":"Paint","surface":{"roughness":0.5,"metallic":0.2}})).unwrap();
+        app.run("material.apply", json!({"name":"Paint","ids":[solid]})).unwrap();
+        app.run("select.set", json!({"ids":[plain,solid]})).unwrap();
+        assert!(super::super::target(&app).is_none(), "plain shape starts the selection");
+        select_imported(&mut app, "Paint");
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 2400.0));
+        assert!(panel.enabled("Clear Material"));
+        panel.click("Clear Material");
+        let applied = panel.app().run("effect.list", json!({})).unwrap()["applied"].clone();
+        assert_eq!(applied[0]["effects"][0]["params"]["material"], json!({"roughness":1.0,"metallic":0.0}));
+    }
 }

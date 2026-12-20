@@ -1026,6 +1026,55 @@ fn oversized_freehand_keeps_the_unsaved_drawing() {
     assert_eq!(app.session.doc().unwrap().doc, before);
 }
 
+#[test]
+fn zipped_photocraft_content_opens_as_a_document() {
+    let manifest = r#"{"format_version":1,"generator":"test 0.1.0","document":{"id":1,"name":"Test","size":{"width":2,"height":2},"resolution_dpi":72.0,"mode":"Rgb","depth":"U8","icc_profile":null,"layers":[],"channels":[],"guides":{},"selection":null,"metadata":{},"global_light":{}},"thumbnail":null,"composite":"preview.png","full_composite":"preview.png"}"#;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bytes = fileio::zip::store(&[("manifest.json", manifest.as_bytes()), ("preview.png", png.get_ref().as_slice())]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    assert_eq!(fileio::detect("art.zip", &bytes).unwrap().id, "pcraft");
+    open_bytes(&mut app, "art.zip", &bytes, None).unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.session.active().unwrap().format, "pcraft");
+    let services = crate::Services { read: Some(Box::new(move |_| Ok(bytes.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    open_path(&mut app, "art.zip").unwrap();
+    assert_eq!(app.session.active().unwrap().format, "pcraft");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_file_open_records_only_successful_recent_paths() {
+    let directory = vectorcraft_testkit::TempDir::new("material-open-recent");
+    let path = directory.join("surface.mtlx").to_string_lossy().into_owned();
+    let mtlx = br#"<materialx version="1.39"><standard_surface name="paint" type="surfaceshader"><input name="base_color" type="color3" value="0.1,0.2,0.3"/></standard_surface><surfacematerial name="Paint" type="material"><input name="surfaceshader" type="surfaceshader" nodename="paint"/></surfacematerial></materialx>"#;
+    std::fs::write(&path, mtlx).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({"width":100,"height":100})).unwrap();
+    let imported = open_path(&mut app, &path).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.materials[0].name, imported["name"].as_str().unwrap());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+    let failed = directory.join("missing.mtlx").to_string_lossy().into_owned();
+    assert!(open_path(&mut app, &failed).is_err());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_file_open_in_presentation_reports_the_committed_import_as_success() {
+    let directory = vectorcraft_testkit::TempDir::new("material-open-presentation");
+    let path = directory.join("surface.mtlx").to_string_lossy().into_owned();
+    let mtlx = br#"<materialx version="1.39"><standard_surface name="paint" type="surfaceshader"><input name="base_color" type="color3" value="0.1,0.2,0.3"/></standard_surface><surfacematerial name="Paint" type="material"><input name="surfaceshader" type="surfaceshader" nodename="paint"/></surfacematerial></materialx>"#;
+    std::fs::write(&path, mtlx).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({"width":100,"height":100})).unwrap();
+    app.ui.screen_mode = 3;
+    let imported = open_path(&mut app, &path).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.materials[0].name, imported["name"].as_str().unwrap());
+    assert_eq!(app.ui.screen_mode, 3);
+}
+
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
 /// a path the open dialog starts in the Templates folder. The browser supplies the picked file's
 /// name and bytes for the same template loader.
