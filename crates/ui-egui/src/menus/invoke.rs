@@ -453,6 +453,7 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         && app.session.prefs.repeat_options_on_make
         && (p.is_null() || p.as_object().is_some_and(|o| o.is_empty()))
     {
+        crate::dialogs::command::cancel_open_preview(app);
         let before = crate::dialogs::command::standalone_undo_step(app);
         let journal_start = app.session.journal.len();
         let made = match app.run(id, json!({})) {

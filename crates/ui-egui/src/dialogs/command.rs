@@ -136,12 +136,8 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         _ => None,
     };
     // Keep the current dialog in place until the new request passes validation.
-    if let Some(old) = app.command_dialog.open.take()
-        && on_document(app, &old)
-        && !reverted(app, &old)
-    {
-        old.preview.cancel(app);
-    }
+    cancel_open_preview(app);
+    app.command_dialog.open = None;
     let guard_history = repeat_targets.is_some();
     let doc = doc.or_else(|| app.session.active().filter(|_| guard_history).map(|st| st.uid));
     let doc = doc.map(|uid| {
@@ -190,6 +186,16 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         token,
     });
     Ok(Value::Null)
+}
+
+/// Takes the open dialog's live preview off its document and leaves the dialog open. A make that opens Repeat Options
+/// calls it first: an edit made on that preview would go away with it when the new dialog opens.
+pub(crate) fn cancel_open_preview(app: &mut VectorcraftApp) {
+    let Some(mut open) = app.command_dialog.open.take() else { return };
+    if on_document(app, &open) && !reverted(app, &open) {
+        std::mem::take(&mut open.preview).cancel(app);
+    }
+    app.command_dialog.open = Some(open);
 }
 
 /// The active document's history position outside an undo group. Extending a group's existing
@@ -1717,6 +1723,26 @@ mod tests {
         answer_cancel(&mut app);
         assert_eq!(app.session.doc().unwrap().doc, typed, "Cancel keeps the typing");
         assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+    }
+
+    /// A make while another dialog previews takes that preview off first, so the repeat stays when Repeat Options
+    /// replaces the dialog.
+    #[test]
+    fn a_repeat_made_while_another_dialog_previews_is_kept() {
+        let command = crate::addons::pathtools::BOUNDING_RECTANGLE;
+        let (mut app, _) = prepared(command);
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("ui.paramDialog", json!({"command": command, "params": {"offset": 5}})).unwrap();
+        set(&mut app, "preview", json!(true));
+        assert!(app.session.in_interaction(), "the other dialog previews");
+
+        crate::menus::invoke(&mut app, "object.repeat.radial", json!({}));
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+        assert!(!app.session.in_interaction());
+        assert!(repeat_value(&app, "instances").is_some(), "the repeat stays");
+        answer_cancel(&mut app);
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel undoes the make, and the preview is gone");
     }
 
     /// A dialog opened over the Repeat Options of a make replaces it and keeps the repeat.
