@@ -13,6 +13,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Mutex, OnceLock};
 
 use craft::platform::clipboard::{CRAFT_OBJECTS, ClipCopy, ClipFormat, Clipboard, ClipboardError, ClipboardLimits, CopyPart, Flavor, RGBA8, Written};
+use craft::ui::runtime::overlay::OpenFilter;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
@@ -420,6 +421,8 @@ pub struct PasteOrigin {
     pub(crate) document: Option<u64>,
     /// Whether a drawing tool's open value box had the keyboard.
     pub value_box: bool,
+    /// Whether a modal dialog or a menu had the keys ([`VectorcraftApp::dialog_has_keys`]).
+    pub(crate) dialog: bool,
 }
 
 /// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after
@@ -1418,15 +1421,22 @@ impl VectorcraftApp {
     pub(crate) fn note_paste_origin(&mut self, ctx: &egui::Context) {
         crate::canvas::value_box::note_has_keys(self, ctx);
         let document = crate::menus::shown_document(self);
-        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("clipboard.shown-document"), document));
+        // The layers this pass shows are known only once it has ended, so `paste_origin` looks at them.
+        let dialogs = (self.modal_pending(), crate::panel_docking::panel_layers(self).to_vec());
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::unique("clipboard.shown-document"), document);
+            data.insert_temp(egui::Id::unique("clipboard.dialogs"), dialogs);
+        });
     }
 
     /// Where a paste that comes now goes, as the window's last pass left it, for a host that takes a paste between passes
     /// and reads its file later ([`Self::paste_from_host`]).
     pub fn paste_origin(ctx: &egui::Context) -> PasteOrigin {
+        let (modal, flyouts) = ctx.data(|data| data.get_temp::<(bool, Vec<egui::Id>)>(egui::Id::unique("clipboard.dialogs"))).unwrap_or_default();
         PasteOrigin {
             document: ctx.data(|data| data.get_temp::<Option<u64>>(egui::Id::unique("clipboard.shown-document"))).flatten(),
             value_box: crate::canvas::value_box::had_keys(ctx),
+            dialog: modal || crate::layer_open(ctx, OpenFilter::Modal, &flyouts),
         }
     }
 
@@ -1435,6 +1445,7 @@ impl VectorcraftApp {
     /// unless a field or the Type tool has the keyboard, as with the paste keys. `origin` is [`Self::paste_origin`] as
     /// the paste came. While the Home screen covers the document, nothing is pasted, as with the paste keys
     /// ([`crate::menus::hidden_by_home`]), and a paste that came with no document shown pastes nothing in one shown since.
+    /// While a modal dialog or a menu has the keys, or when one had them as the paste came, nothing is pasted either.
     /// A paste that came in a document that is not the one shown now pastes nothing, and the status bar says so. When a
     /// drawing tool's open value box had the keyboard as the paste came or has it now, Paste and Paste Without Formatting
     /// take no art, as with their keys, even if the box closed while the host read the paste; Paste in Place still pastes.
@@ -1450,6 +1461,10 @@ impl VectorcraftApp {
             .filter(|id| id.starts_with("edit.paste"))
             .unwrap_or_else(|| "edit.paste".to_string());
         if crate::menus::hidden_by_home(self, &command) {
+            return;
+        }
+        // While a run holds the documents, the command below is refused, and the status bar says why.
+        if (origin.dialog || self.dialog_has_keys()) && !crate::plugin_runs::holds_documents(self) {
             return;
         }
         if origin.document != crate::menus::shown_document(self) {
