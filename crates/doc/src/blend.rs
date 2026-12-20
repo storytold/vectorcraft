@@ -1145,7 +1145,7 @@ fn depends_on_start(s: &StrokeLayer) -> bool {
     s.dash.is_some()
         || s.profile.is_some()
         || s.brush.is_some()
-        || s.path_gradient().is_some()
+        || lays_gradient_on_path(s)
         || s.start_arrow.is_some()
         || s.end_arrow.is_some()
         || s.pressure.is_some()
@@ -1154,6 +1154,13 @@ fn depends_on_start(s: &StrokeLayer) -> bool {
         || s.rotation.is_some()
         || s.wheel.is_some()
         || !s.effects.is_empty()
+}
+
+/// Whether stroke `s` lays its gradient along or across its path ([`StrokeLayer::path_gradient`]),
+/// with the paint a separation plate cleared ([`source_paint`]).
+fn lays_gradient_on_path(s: &StrokeLayer) -> bool {
+    matches!(source_paint(s), Paint::Gradient(g)
+        if s.gradient_mode != StrokeGradientMode::Within && !matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour))
 }
 
 /// The key that supplies a step's arrowhead, with that key's stroke's `end_arrow_subpath`.
@@ -10446,6 +10453,25 @@ mod tests {
         assert_eq!(step_gradient(&lerp.at(0.75)).gradient.kind, GradientKind::Contour);
         let points = step_points(&lerp.at(0.25));
         assert!(points[0].at.distance(Point::new(100.0, 50.0)) < 1e-6, "{points:?}");
+    }
+
+    /// A separation plate clears a stroke's paint and keeps its gradient as the plate source, so
+    /// the stroke still needs its contours to start as in its key on that plate.
+    #[test]
+    fn a_plate_cleared_path_gradient_still_depends_on_where_contours_start() {
+        for (mode, kind, depends) in [
+            (StrokeGradientMode::Along, GradientKind::Linear, true),
+            (StrokeGradientMode::Across, GradientKind::Radial, true),
+            (StrokeGradientMode::Within, GradientKind::Linear, false),
+            (StrokeGradientMode::Along, GradientKind::Freeform, false),
+        ] {
+            let mut appearance = Appearance::default();
+            appearance.set_stroke(Paint::Gradient(Box::new(GradientPaint::new(Gradient { kind, ..Gradient::default() }))));
+            let stroke = appearance.stroke_mut().unwrap_or_else(|| panic!("a stroke"));
+            stroke.gradient_mode = mode;
+            stroke.plate_source = Some(Box::new(std::mem::replace(&mut stroke.paint, Paint::None)));
+            assert_eq!(depends_on_start(stroke), depends, "{mode:?} {kind:?}");
+        }
     }
 
     #[test]
