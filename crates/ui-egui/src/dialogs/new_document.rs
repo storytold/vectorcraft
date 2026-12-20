@@ -210,8 +210,8 @@ pub(crate) struct Memory {
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
-    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces: None
-    /// before the first frame, when the settings are still in the units of the entry they were filled from.
+    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces.
+    /// Opening seeds the actual initial units before either a registered edit or the first frame.
     units: Option<Unit>,
 }
 
@@ -805,6 +805,7 @@ pub fn open(app: &mut VectorcraftApp) {
         return;
     };
     let first = offered(app);
+    let memory = Memory { units: Some(first.settings.units), ..Memory::default() };
     let categories: Vec<PresetCategory<DocSettings>> = newdoc::category_names()
         .skip(2)
         .filter_map(|name| Some(PresetCategory::new(name, text(tl!(name)), newdoc::category(&app.session, name)?)))
@@ -819,6 +820,7 @@ pub fn open(app: &mut VectorcraftApp) {
     let mut dialog = HostedNewDocument::<VcNewDocument>::new(&ctx, first, move |options| {
         NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone()).saved_after_recent(true).recent_items(true)
     })
+    .memory(memory)
     .saved(saved)
     .recent(recent);
     if app.session.prefs.recent_new_docs.is_empty() {
@@ -1947,6 +1949,43 @@ mod tests {
             panel.frame();
             let f = fields(&panel.app());
             assert_eq!((f["basedOn"].clone(), f["units"].clone(), f[KEY].clone()), (json!(WEB), json!(units.label()), json!(false)));
+        }
+    }
+
+    /// Actual initial units, not a Recent entry's identity, govern every registered unit edit before the first draw.
+    #[test]
+    fn first_frame_unit_edits_use_the_actual_pixel_grid_units() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        for rendered_first in [true, false] {
+            let mut app = app();
+            app.run("file.new", json!({"units": "Points", "alignNewObjectsToPixelGrid": true})).unwrap();
+            general_units(&mut app, "Pixels");
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1440.0, 1000.0));
+            open(&mut panel.app());
+            let initial = fields(&panel.app());
+            assert_eq!(initial["units"], "Pixels", "the actual initial units come from General");
+            assert_eq!(initial["basedOnUnits"], "Points", "the Recent entry retains its identity units");
+            assert_eq!(initial[KEY], json!(true), "the fixture starts with pixel alignment enabled");
+            if rendered_first {
+                panel.frame();
+            }
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            assert_eq!(
+                fields(&panel.app())[KEY],
+                json!(false),
+                "leaving the actual Pixels units clears pixel alignment, even before a frame (rendered_first={rendered_first})"
+            );
+            set(&panel.app(), KEY, json!(true)).unwrap();
+            set(&panel.app(), "units", json!("Millimeters")).unwrap();
+            assert_eq!(fields(&panel.app())[KEY], json!(true), "a later non-pixel transition preserves an explicit grid choice");
+            set(&panel.app(), "units", json!("Pixels")).unwrap();
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            assert_eq!(fields(&panel.app())[KEY], json!(false), "a second departure from Pixels uses the most recent units");
+            create(&mut panel.app());
+            let app = panel.app();
+            let doc = &app.session.active().expect("Create opens the new document").doc;
+            assert_eq!((doc.units, doc.setup.align_new_objects_to_pixel_grid), (Unit::Inches, false), "Create keeps the corrected grid state");
         }
     }
 
