@@ -1093,6 +1093,8 @@ impl Tool for EyedropperTool {
         Some(&self.mesh_points)
     }
     fn keep_mesh_points(&mut self, picked: MeshPointSelection) {
+        let given: HashSet<_> = self.given_mesh_points.iter().copied().collect();
+        self.given_mesh_points.extend(picked.iter().filter(|point| !given.contains(*point)).copied());
         self.mesh_points = picked;
     }
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
@@ -1420,11 +1422,18 @@ mod tests {
         t.set_option("meshPoints", &json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}]));
         t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
         assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 1}]));
+        t.keep_mesh_points(Arc::new([(mesh, 0), (mesh, 1), (mesh, 2), (mesh, 3)].into()));
+        assert_eq!(
+            t.options()["meshPoints"],
+            json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 2}])
+        );
         t.set_option("meshPoints", &json!([{"id": mesh.0, "index": 4}]));
         assert_eq!(click(&mut t, &s, Mods::default()), copy, "a point the mesh does not have");
         t.set_option("meshPoints", &json!([]));
         assert!(t.options().get("meshPoints").is_none());
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
+        t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
+        assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
     }
 
     /// On a clip group's mask edge, where the art it clips lies over it, the eyedropper copies the

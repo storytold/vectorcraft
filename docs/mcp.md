@@ -6862,10 +6862,11 @@ or unknown id leaves the document unchanged. An empty `ids` array does nothing. 
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
 Without `ids`, `points: [{id, index | points}…]` names points of gradient meshes and envelopes to remove, by default
-those picked with the active tool on a selected one; the object stays selected, while the rest of the selection is
-deleted in the same undo step. A gradient mesh or a mesh or warp envelope loses the mesh lines through the points (see
+those picked with the active tool on a selected one (a saved step without `points` deletes the object whole); the object
+stays selected, while the rest of the selection is deleted in the same undo step. A gradient mesh or a mesh or warp envelope loses the mesh lines through the points (see
 Picking several mesh points), and a top object envelope loses those anchors of its outline (see Editing envelopes).
-`points` together with `ids` is an error, and so is an object in `points` that is inside a selected object.
+`points` together with `ids` is an error, and so is an object in `points` that is hidden, locked or inside a selected
+object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -8278,20 +8279,22 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 7, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 8, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
-  an absent or false flag includes the step. Files with an action whose `automaticAlignTo` is true, or with an
+  an absent or false flag includes the step. Files with an `edit.clear` step whose `points` is a nonempty array
+  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 8 so older builds refuse
+  them instead of deleting the whole envelope. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
   version 7. Other files with View menu steps use version 6, files with Select Path steps and no View menu step use
   version 5, files with Select Object steps and neither use version 4, files with stops and none
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
-  step; other files use version 1, and version 1 to 6 files still load. A file with another `format` or a `version` other than
-  1 to 7, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
+  1 to 8, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -22054,16 +22057,16 @@ and deleting them. These are VectorCraft's own rules: the envelope stays a top o
 stay on their anchors when they lie on anchors, unless one of those anchors is removed or the edit makes another
 subpath of the outline the largest one; otherwise the corners are found from the outline again. A deletion must leave
 at least 3 anchors in the outline, and Delete with every anchor picked deletes the envelope. Each edit is one undo
-step, and an edit that moves nothing records none. While the contents are edited, the outline shows no anchors and
-editing it is an error.
+step, and an edit that moves nothing records none. While the contents are edited, the outline shows no anchors.
+Outline edits are refused while the contents are edited or the object is hidden or locked.
 
 The Control bar shows Edit Envelope / Edit Contents, the warp's
 style, orientation, bend and distortions (or the mesh's rows and columns), Reset (an unbent warp, a flat mesh) and
 Envelope Options.
 
 ```json
-{"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":false}}}
 {"name":"run_command","arguments":{"command":"object.mesh.movePoint","params":{"id":12,"index":4,"x":220,"y":140,"handle":0}}}
+{"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":true}}}
 ```
 
 ## Picking several mesh points

@@ -1169,6 +1169,9 @@ fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit
 /// Remove anchors `points` from the outline of top object envelope `id`, which stays a top object
 /// envelope ([`live::remove_outline_anchors`]).
 fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
+    if !d.is_editable(id) {
+        return Err(bad(cmd, "the object is hidden or locked"));
+    }
     let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
     if points.last().is_some_and(|i| *i >= path.anchor_count()) {
         return Err(bad(cmd, "index out of range"));
@@ -1228,7 +1231,11 @@ pub(super) fn place_outline_point(
             }
         })
     };
-    let mut edited = s.doc()?.doc.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let doc = &s.doc()?.doc;
+    if !doc.is_editable(id) {
+        return Err(bad(cmd, "the object is hidden or locked"));
+    }
+    let mut edited = doc.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let before = edited.kind.clone();
     place(&mut edited)?;
     if edited.kind == before {
@@ -1292,6 +1299,9 @@ fn with_points(
         if let Some(anchors) = anchors
             && let Some(n) = doc.node(*id).filter(|n| is_top_object(n))
         {
+            if !doc.is_editable(*id) {
+                return Err(bad(cmd, "the object is hidden or locked"));
+            }
             let mut edited = n.clone();
             edit_anchors(&mut edited, points, cmd, anchors)?;
             changes |= edited.kind != n.kind;

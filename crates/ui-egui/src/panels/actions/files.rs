@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 7, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 8, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -13,9 +13,11 @@
 //! stop, sets with Select Object steps use version 4, sets with Select Path steps use version 5 and
 //! sets with View menu steps ([`crate::menus::plays_in_app`]), whose params are an object, use
 //! version 6 so older builds refuse them rather than fail at that step. Other sets use version 1, and
-//! earlier version 1 to 6 files still work. Automatic Align playback, whether the action enables it or
+//! earlier files still work. Automatic Align playback, whether the action enables it or
 //! a stored step explicitly uses `object.align` with `to: "auto"`, requires version 7, including in
 //! excluded steps, recorded batches and recorded Batch runs, so older builds cannot silently lose that choice.
+//! An `edit.clear` step with nonempty `points`, including in those same steps and batches, requires
+//! version 8 so older builds cannot delete the whole envelope.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
@@ -217,17 +219,21 @@ fn folder_pref_in(command: &str, params: &Value) -> Option<String> {
     }
 }
 
-/// Whether the raw step stores automatic Align semantics, including in excluded recorded batches and
-/// in the steps of a recorded Batch run (`action.batch`).
-fn automatic_align_in(command: &str, params: &Value) -> bool {
+/// The version required by a raw step's automatic Align or outline anchor removal, including
+/// in excluded recorded batches and in the steps of a recorded Batch run (`action.batch`).
+fn step_version(command: &str, params: &Value) -> u32 {
     match command {
-        "object.align" => params.get("to").and_then(Value::as_str) == Some("auto"),
-        "command.batch" | "action.batch" => params.get("commands").and_then(Value::as_array).is_some_and(|steps| {
-            steps.iter().any(|step| {
-                automatic_align_in(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null))
-            })
-        }),
-        _ => false,
+        "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
+        "edit.clear" if params.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()) => 8,
+        "command.batch" | "action.batch" => params
+            .get("commands")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|step| step_version(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null)))
+            .max()
+            .unwrap_or(1),
+        _ => 1,
     }
 }
 
@@ -253,10 +259,10 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
     let has_select_path = steps().any(|s| !select_paths_in(&s.command, &s.params).is_empty());
     let has_stop = steps().any(|s| !stops_in(&s.command, &s.params).is_empty());
     let has_ui_step = steps().any(|s| !ui_steps_in(&s.command, &s.params).is_empty());
-    let has_automatic_align =
-        actions.iter().any(|a| model::automatic_align_to(a) || a.steps.iter().any(|s| automatic_align_in(&s.command, &s.params)));
+    let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
-        _ if has_automatic_align => 7,
+        _ if step_version == 8 => 8,
+        _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
         _ if has_ui_step => 6,
         (true, ..) => 5,
         (false, true, ..) => 4,
@@ -278,7 +284,7 @@ pub fn read_set(text: &str, name: &str) -> Result<(String, Vec<Action>), String>
     if f.format != ACTIONS_EXT {
         return Err("not an action set file".into());
     }
-    if !matches!(f.version, 1..=7) {
+    if !matches!(f.version, 1..=8) {
         return Err("the action set file needs a later version of VectorCraft".into());
     }
     if f.actions.len() > MAX_SET_ACTIONS {
