@@ -37,7 +37,7 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
         .and_then(Value::as_object)
         .ok_or_else(|| tl!("Select a Repeater.").to_owned())?;
     let fields = fields(row, general_lengths(app));
-    let initial = fields_of(&fields, row);
+    let initial = opening(&fields, row);
     let opened = Arc::new(json_of(&[], &initial));
     let canvas = preview_canvas(app);
     let dialog = HostedParamDialog::new(&ctx, KEY, initial, move |values| {
@@ -106,19 +106,25 @@ fn grid_fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> 
     fields
 }
 
-/// A slider row for the number option `key`, if `values` has it.
+/// A slider row for the option `key`, if `values` has a number for it.
 fn slider(values: &Map<String, Value>, key: &str, text: &'static str, lo: f64, hi: f64, unit: UnitKind) -> Option<Param> {
     let value = values.get(key)?.as_f64()?;
     Some(Param::new(key, text, ParamKind::range(lo, hi, value, SliderScale::Linear)).unit(unit))
 }
 
-/// A check box row for the true-or-false option `key`, if `values` has it.
+/// A check box row for the option `key`, if `values` has true or false for it.
 fn switch(values: &Map<String, Value>, key: &str, text: &'static str) -> Option<Param> {
     Some(Param::new(key, text, ParamKind::bool(values.get(key)?.as_bool()?)))
 }
 
-/// The params that give the Repeater `node` the dialog's values that differ from the `opened` ones. The other options
-/// stay out, so an edit a command makes to them while the dialog is open is kept.
+/// The values of the options `fields` edits. The dialog holds no other option of the Repeater.
+fn opening(fields: &[Param], values: &Map<String, Value>) -> DialogFields {
+    let edited = fields.iter().filter_map(|field| Some((field.key.clone(), values.get(&field.key)?.clone()))).collect();
+    fields_of(fields, &edited)
+}
+
+/// The params that give the Repeater `node` the dialog's values that differ from the `opened` ones. An option at its
+/// opening value stays out, so an edit a command makes to it while the dialog is open is kept.
 fn params_for(node: NodeId, opened: &Map<String, Value>, fields: &DialogFields) -> Value {
     let mut params = json_of(&[], fields);
     params.retain(|key, value| opened.get(key) != Some(value));
@@ -204,6 +210,13 @@ mod tests {
         panel.frame();
     }
 
+    fn cancel(panel: &mut Panel) {
+        let ctx = panel.ctx().clone();
+        panel.app().dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog_id(KEY)));
+        panel.frame();
+        panel.frame();
+    }
+
     #[test]
     fn grid_options_are_offered_only_for_the_grid_layout() {
         let mut row = json!({
@@ -212,9 +225,10 @@ mod tests {
             "flipColumnsHorizontal": false, "flipColumnsVertical": false, "angle": 0.0,
         });
         let grid_only: Vec<String> = row.as_object().unwrap().keys().filter(|key| *key != "angle").cloned().collect();
-        for (geometry, offered) in [("grid", true), ("alongPath", false), ("sunflower", false)] {
+        let points = LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0);
+        for (geometry, offered) in [("grid", true), ("alongPath", false), ("sunflower", false), ("recursion", false)] {
             row["geometry"] = json!(geometry);
-            let keys: Vec<String> = fields(row.as_object().unwrap(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().map(|p| p.key).collect();
+            let keys: Vec<String> = fields(row.as_object().unwrap(), points).into_iter().map(|p| p.key).collect();
             for key in &grid_only {
                 assert_eq!(keys.contains(key), offered, "{geometry} {key}: {keys:?}");
             }
@@ -234,9 +248,12 @@ mod tests {
             ("spaceY", json!(6.0)),
             ("shiftX", json!(50.0)),
             ("shiftY", json!(-25.0)),
+            ("content", json!(80.0)),
             ("fixedTileCount", json!(true)),
             ("verticalFirst", json!(true)),
             ("flipRowsHorizontal", json!(true)),
+            ("flipRowsVertical", json!(true)),
+            ("flipColumnsHorizontal", json!(true)),
             ("flipColumnsVertical", json!(true)),
         ];
         for (key, value) in &changes {
@@ -249,9 +266,6 @@ mod tests {
         for (key, value) in &changes {
             assert_eq!(option(&panel, key), *value, "OK keeps {key}");
         }
-        for key in ["flipRowsVertical", "flipColumnsHorizontal"] {
-            assert_eq!(option(&panel, key), json!(false), "{key} was not edited");
-        }
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(panel.app().session.active().unwrap().doc, before);
     }
@@ -263,24 +277,37 @@ mod tests {
         let undo = steps(&panel);
         set(&mut panel, "spaceX", json!(40.0));
         assert_eq!(option(&panel, "spaceX"), json!(40.0));
-        let ctx = panel.ctx().clone();
-        panel.app().dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog_id(KEY)));
-        panel.frame();
-        panel.frame();
+        cancel(&mut panel);
         assert!(!is_open(&panel));
         assert_eq!(panel.app().session.active().unwrap().doc, before);
         assert_eq!(steps(&panel), undo);
+    }
+
+    #[test]
+    fn cancel_keeps_a_command_run_during_the_preview() {
+        let mut panel = adjusting(json!({}));
+        let (undo, space) = (steps(&panel), option(&panel, "spaceX"));
+        set(&mut panel, "spaceX", json!(40.0));
+        panel.app().run("object.repeater.options", json!({ "shiftY": 25.0 })).unwrap();
+        panel.frame();
+        assert_eq!(option(&panel, "spaceX"), json!(40.0), "the preview runs again over the command's edit");
+        cancel(&mut panel);
+        assert_eq!(option(&panel, "spaceX"), space);
+        assert_eq!(option(&panel, "shiftY"), json!(25.0));
+        assert_eq!(steps(&panel), undo + 1);
     }
 
     /// Values with more places than the fields show stay as they are until they are edited.
     #[test]
     fn ok_without_an_edit_records_nothing() {
         let mut panel = adjusting(json!({ "extentW": 100.0 / 7.0, "spaceY": 10.0 / 3.0, "shiftX": 100.0 / 3.0, "flipRowsVertical": true }));
-        let before = panel.app().session.active().unwrap().doc.clone();
         let undo = steps(&panel);
         ok(&mut panel);
         assert!(!is_open(&panel));
-        assert_eq!(panel.app().session.active().unwrap().doc, before);
+        for (key, value) in [("extentW", 100.0 / 7.0), ("spaceY", 10.0 / 3.0), ("shiftX", 100.0 / 3.0)] {
+            assert_eq!(option(&panel, key), json!(value), "{key}");
+        }
+        assert_eq!(option(&panel, "flipRowsVertical"), json!(true));
         assert_eq!(steps(&panel), undo);
     }
 
@@ -293,13 +320,24 @@ mod tests {
                 panel.click("Preview");
                 panel.frame();
             }
+            assert_eq!(panel.toggled("Preview"), Some(Mixed::Same(preview)));
+            let shift = option(&panel, "shiftX");
             panel.app().run("object.repeater.options", json!({ "spaceX": 12.0 })).unwrap();
             panel.frame();
             set(&mut panel, "shiftX", json!(50.0));
+            panel.app().run("object.repeater.options", json!({ "spaceY": 9.0 })).unwrap();
+            panel.frame();
             ok(&mut panel);
             assert!(!is_open(&panel));
-            assert_eq!(option(&panel, "spaceX"), json!(12.0), "preview {preview}");
             assert_eq!(option(&panel, "shiftX"), json!(50.0), "preview {preview}");
+            for undone in [false, true] {
+                assert_eq!(option(&panel, "spaceX"), json!(12.0), "preview {preview}, undone {undone}");
+                assert_eq!(option(&panel, "spaceY"), json!(9.0), "preview {preview}, undone {undone}");
+                if !undone {
+                    panel.app().run("edit.undo", json!({})).unwrap();
+                    assert_eq!(option(&panel, "shiftX"), shift, "OK is a step of its own");
+                }
+            }
         }
     }
 
@@ -308,7 +346,7 @@ mod tests {
         let mut panel = adjusting(json!({}));
         let before = panel.app().session.active().unwrap().doc.clone();
         let undo = steps(&panel);
-        for (key, refused) in [("extentW", 0.0), ("spaceY", -10.0)] {
+        for (key, refused) in [("extentW", 0.0), ("extentH", -1.0), ("spaceX", -20.0), ("spaceY", -10.0)] {
             let start = option(&panel, key);
             set(&mut panel, key, json!(refused));
             ok(&mut panel);
@@ -328,9 +366,7 @@ mod tests {
     #[test]
     fn the_grid_rows_show_the_options_in_the_general_unit() {
         let mut panel = adjusting(json!({ "spaceX": 72.0, "verticalFirst": true }));
-        let ctx = panel.ctx().clone();
-        panel.app().dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog_id(KEY)));
-        panel.frame();
+        cancel(&mut panel);
         panel.app().run("prefs.set", json!({ "key": "unitsGeneral", "value": "Inches" })).unwrap();
         reopen(&mut panel);
         assert_eq!(panel.value("Space X").as_deref(), Some("1 in"));
