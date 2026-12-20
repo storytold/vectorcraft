@@ -494,22 +494,29 @@ fn select_all_unpicks_the_points_of_the_tool_that_lends_the_selection_tool() {
 }
 
 /// Select All while a preview that dropped the picked points is open leaves them unpicked when the
-/// preview is canceled, so Delete then deletes the mesh.
+/// preview is canceled, so Delete then deletes the mesh. A dialog's preview is set aside while the
+/// command runs; another selection command run in it gives the points back.
 #[test]
 fn select_all_during_a_preview_keeps_the_points_unpicked_after_cancel() {
     let (mut s, m) = mesh_session();
     s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
     s.select_tool("mesh", ViewInfo::default()).unwrap();
-    for select_all in [false, true] {
+    for (dialog, select_all) in [(false, false), (false, true), (true, false), (true, true)] {
         press(&mut s, m, 4, Mods::default());
         s.begin_interaction("Delete Point").unwrap();
+        if dialog {
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.dialog_preview) = (true, true);
+        }
         s.preview("object.mesh.deletePoint", &json!({"id": m.0, "index": 4})).unwrap();
         assert!(s.tool_mesh_points().is_none(), "the preview drops the pick");
         if select_all {
             s.execute("select.all", &json!({})).unwrap();
+        } else {
+            s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
         }
         s.cancel_interaction().unwrap();
-        assert_eq!(s.tool_mesh_points().is_none(), select_all);
+        assert_eq!(s.tool_mesh_points().is_none(), select_all, "dialog {dialog}");
     }
     s.execute("edit.clear", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.node(m).is_none());
