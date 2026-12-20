@@ -49,6 +49,11 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
             let (Some(results), Some(steps)) = (v["results"].as_array(), params["commands"].as_array()) else {
                 return first;
             };
+            // An automatically reported font-selection warning stands beside the batch's first
+            // step warning. A batch's own warning still takes precedence over its steps.
+            let font_reselection = "The selected characters moved to another frame when the fonts changed. Select them again.";
+            let pending_font_warning =
+                first.take_if(|(warnings, _)| v["warning"].as_str() == Some(font_reselection) && warnings.as_slice() == [font_reselection]);
             for (result, step) in results.iter().zip(steps) {
                 let source_id = step["command"].as_str().unwrap_or_default();
                 match &mut first {
@@ -61,6 +66,14 @@ fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) 
                         }
                     }
                     _ => {}
+                }
+            }
+            if let Some((pending, source_id)) = pending_font_warning {
+                let (warnings, _) = first.get_or_insert_with(|| (Vec::new(), source_id));
+                for note in pending {
+                    if !warnings.contains(&note) {
+                        warnings.push(note);
+                    }
                 }
             }
             first
