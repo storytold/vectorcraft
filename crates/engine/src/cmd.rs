@@ -76,6 +76,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -1132,6 +1133,7 @@ pub use pathops::shape_count;
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
+pub use menucmds::transform_each_move_limit;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

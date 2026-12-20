@@ -491,6 +491,11 @@ impl Clipboard {
         }
         d.layers = vec![Arc::new(layer)];
         d.fix_next_id();
+        // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
+        // standard one, which older versions read.
+        if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
+            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        }
         d
     }
 

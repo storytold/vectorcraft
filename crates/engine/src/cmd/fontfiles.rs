@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Font Files",
             [],
             None,
-            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?}",
+            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?, warning? (as text.rescanFonts reports)}",
             always,
             add
         ),
@@ -362,10 +362,41 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if !report.copied.is_empty() || !report.kept.is_empty() {
         // The fonts are cataloged and type set in them redraws, as Refresh Font List does it.
         let r = super::fonts::rescan(s, &Value::Null)?;
-        out["families"] = r["families"].clone();
-        out["faces"] = r["faces"].clone();
+        include_rescan_result(&mut out, &r);
     }
     Ok(out)
+}
+
+/// Include the font scan's counts and any selection warning in the copy report.
+fn include_rescan_result(out: &mut Value, r: &Value) {
+    out["families"] = r["families"].clone();
+    out["faces"] = r["faces"].clone();
+    if let Some(warning) = r["warning"].as_str().filter(|w| !w.is_empty()) {
+        out["warning"] = json!(warning);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
+    let report = json!({
+        "folder": "Fonts", "copied": [{"from": "A.ttf", "to": "Fonts/A.ttf"}],
+        "kept": [], "skipped": [{"file": "B.ttf", "reason": "not a file"}],
+    });
+    let mut out = report.clone();
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    include_rescan_result(&mut out, &json!({"families": 5, "faces": 8, "warning": warning}));
+    assert_eq!(out["warning"], warning);
+    assert_eq!(out["families"], 5);
+    assert_eq!(out["faces"], 8);
+    for key in ["folder", "copied", "kept", "skipped"] {
+        assert_eq!(out[key], report[key]);
+    }
+    for scan in [json!({"families": 5, "faces": 8}), json!({"families": 5, "faces": 8, "warning": ""})] {
+        let mut out = report.clone();
+        include_rescan_result(&mut out, &scan);
+        assert!(out.get("warning").is_none());
+    }
 }
 
 /// Copy `files` into `dir`, never replacing a file there ([`super::fileio::copy_new`]): the names
