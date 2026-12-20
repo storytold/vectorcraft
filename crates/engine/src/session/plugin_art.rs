@@ -48,14 +48,11 @@ impl Session {
         (active_changed, waits)
     }
 
-    /// After a batch ran command `id`, evaluates every open document at once, the one the batch holds
-    /// an interaction on included, so that its next steps read the Repeaters as the installed
-    /// plug-ins give them. Only a step that can install or remove a plug-in, or bring back an earlier
-    /// state, leaves something to evaluate.
-    pub(super) fn evaluate_plugin_art_after_step(&mut self, id: &str) {
-        if !id.starts_with("plugin.") && !matches!(id, "edit.undo" | "edit.redo") {
-            return;
-        }
+    /// After a step of a batch, evaluates every open document at once, the one the batch holds an
+    /// interaction on included, so that its next steps read the Repeaters as the installed plug-ins
+    /// give them. Most steps leave nothing to evaluate. A step that installs or removes a plug-in (a
+    /// preference that names the folder to load included) or brings back an earlier state does.
+    pub(super) fn evaluate_plugin_art_after_step(&mut self) {
         for index in 0..self.docs.len() {
             self.evaluate_plugin_art(index);
         }

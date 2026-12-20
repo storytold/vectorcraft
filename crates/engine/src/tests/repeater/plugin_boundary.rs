@@ -191,6 +191,22 @@ fn the_next_steps_of_a_batch_read_repeaters_evaluated_with_the_plugins_now() {
 }
 
 #[test]
+fn the_next_steps_of_a_batch_follow_plugins_a_preference_loads() {
+    const ID: &str = "test.engine.repeater.folder";
+    let _folder = crate::tests::plugins::PREFS_FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = crate::tests_links::Folder::new("repeater-plugin-folder");
+    std::fs::write(dir.0.join("square.wasm"), wasm(ID)).unwrap();
+    let mut s = session();
+    let r = sampled(&mut s, Some(ID));
+    let info = json!({"command": "object.repeater.info", "params": {"ids": [r.0]}});
+    let all = s.execute("object.repeater.info", &info["params"]).unwrap()["repeaters"][0]["copies"].as_u64().unwrap();
+    let loads = json!({"command": "prefs.set", "params": {"key": "pluginsFolder", "value": dir.0.display().to_string()}});
+    let loaded = s.execute("command.batch", &json!({"commands": [loads, info]})).unwrap();
+    remove(&mut s, ID);
+    assert!(loaded["results"][1]["repeaters"][0]["copies"].as_u64().unwrap() < all, "{loaded}");
+}
+
+#[test]
 fn a_plugin_effect_in_a_boundarys_pattern_refreshes_its_backdrop_alone() {
     const ID: &str = "test.engine.repeater.pattern";
     let mut s = session();

@@ -451,7 +451,7 @@ impl Session {
             // The next batch step can measure/outline definitions this step adopted.
             cmd::compositefonts::sync(self);
             // It can read Repeaters whose boundary draws a plug-in effect too.
-            self.evaluate_plugin_art_after_step(id);
+            self.evaluate_plugin_art_after_step();
         }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
