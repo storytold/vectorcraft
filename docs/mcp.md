@@ -11878,11 +11878,12 @@ canvas shows the object. The key keeps the turn it had before the edit, and its 
 unless the edit also changes the direction of the spine at the key. One call moves points of objects turned differently
 by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
-`path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
+`path.curvatureEdit`, `path.quickPen`, `path.quickPenLength`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`,
+`text.reshapeArea`, `text.reshapePath`,
 `text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
-the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
-Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools use the stored coordinates
 and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
@@ -12685,17 +12686,20 @@ removes the selected anchors, or the selected objects (`edit.clear {}`). While a
 adds a piece as before. Which presses select, which move, and the drag snapping only an anchor are VectorCraft's own
 rules.
 
-`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?}` draws such a path and selects it, as one
+`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, drawn?}` draws such a path and selects it, as one
 undo step, and answers `{id}`. With `start`, it makes a new path with the current paint (a black stroke when the paint
 has neither fill nor stroke). With `id`, it draws on the open subpath `subpath` (0 when left out) of that path: its
 first `keep` points stay (all of them when left out) and the pieces follow. Each piece is
 `{x, y, action?, turn?, flip?}`: it ends at `x`, `y`, `action` is `"line"` when left out, `turn` is 180 when left out,
 and `flip` puts a sharp-corner arc on the right of the direction drawn. A piece that ends where the path does adds
 nothing. With `closed: true`, a last piece that ends on the first point joins it; otherwise a straight segment closes
-the path. The command returns an error and changes nothing when both or neither of `start` and `id` are given
+the path. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
+place in a blend key that Align to Path turns. On such a key the tool draws from the end the canvas shows, and an edit
+that makes the blend show the path elsewhere ends the path being drawn. These are VectorCraft's own rules.
+The command returns an error and changes nothing when both or neither of `start` and `id` are given
 (`` give either `start` for a new path or `id`, not both ``), when `subpath` or `keep` comes without `id`, when
 `pieces` is not a list of at most 10000 pieces, when a point's x or y is not a number or is 1e9 or more in size, for
-an unknown `action`, a `turn` outside 1 to 359, a `flip` or `closed` that is not true or false, a `keep` outside 1 to
+an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` that is not true or false, a `keep` outside 1 to
 the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
@@ -12713,12 +12717,14 @@ end goes where the pointer is let go. A click on a handle that does not drag is 
 click: it adds a point, closes the path or starts a new one. The handle's place, the 359° limit, the 1° minimum,
 Escape during a drag, the handles on a selected path and the dragged end not snapping are VectorCraft's own rules.
 
-`path.quickPenLength {id, subpath?, end?, length}` does the same for scripts and agents: it makes the line or arc at
+`path.quickPenLength {id, subpath?, end?, length, drawn?}` does the same for scripts and agents: it makes the line or arc at
 `end` (`"end"`, the default, or `"start"`) of the open subpath `subpath` (0 when left out) `length` points long,
 selects the path, as one undo step, and answers `{id, kind, length}`, where `kind` is `"line"` or `"arc"`. The arc at an
 end is the run of segments before it that lie on one circle and turn the same way, as the Quick Pen draws them. A
-`length` the line or arc already has changes nothing and records no undo step. The command returns an error and
-changes nothing when `id` or `length` is missing, when `length` is not a number, is under 0.001, or is over 1000000
+`length` the line or arc already has changes nothing and records no undo step. With `drawn: true`, a blend key that
+Align to Path turns keeps its turn, so the rest of its path stays where the canvas shows it. The command returns an
+error and changes nothing when `drawn` is not true or false, when `id` or `length` is missing, when `length` is not a
+number, is under 0.001, or is over 1000000
 for a line or over 359° of its circle for an arc, for an `end` other than `"start"` or `"end"`, an end that is neither
 a straight line nor a circular arc (`the end is not a straight line or a circular arc`), a result that would reach past
 the canvas, a closed subpath, a locked or hidden path, and an `id` that is not a path. For an arc, the error gives the
