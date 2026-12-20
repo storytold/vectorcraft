@@ -9294,7 +9294,7 @@ mod tests {
     }
 
     /// A 100 by 100 square centered at (`x`, 50) with `fill` and no stroke.
-    fn filled_square(x: f64, fill: Paint) -> Node {
+    fn shaded_square(x: f64, fill: Paint) -> Node {
         smooth_key((x, 50.0), (100.0, 100.0), fill, Paint::None, 0.0)
     }
 
@@ -9306,13 +9306,13 @@ mod tests {
         Paint::Gradient(Box::new(g))
     }
 
-    /// `g` placed as it fits a [`filled_square`] at `x`.
+    /// `g` placed as it fits a [`shaded_square`] at `x`.
     fn placed_at(x: f64, mut g: GradientPaint) -> Paint {
         g.pin(Rect::new(x - 50.0, 0.0, x + 50.0, 100.0));
         gradient_fill(g)
     }
 
-    /// A freeform gradient of `colors` in a row across the middle of a [`filled_square`] at `x`.
+    /// A freeform gradient of `colors` in a row across the middle of a [`shaded_square`] at `x`.
     fn freeform_fill(x: f64, colors: &[Color]) -> Paint {
         let mut g = red_to_blue(GradientKind::Freeform);
         let n = colors.len() as f64;
@@ -9341,7 +9341,7 @@ mod tests {
 
     #[test]
     fn unplaced_gradient_angles_turn_the_shorter_way_round() {
-        let at = |angle: f64| filled_square(50.0, gradient_fill(GradientPaint { angle, ..red_to_blue(GradientKind::Linear) }));
+        let at = |angle: f64| shaded_square(50.0, gradient_fill(GradientPaint { angle, ..red_to_blue(GradientKind::Linear) }));
         let step = Lerp::new(&at(90.0), &at(-180.0), (None, None)).at(0.5);
         let g = step_gradient(&step);
         assert!(g.geom.is_none() && turn_between(g.angle, 135.0) < 1e-9, "{g:?}");
@@ -9353,10 +9353,10 @@ mod tests {
 
     #[test]
     fn a_reflected_gradient_key_blends_from_the_way_it_runs() {
-        let mut reflected = filled_square(50.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        let mut reflected = shaded_square(50.0, gradient_fill(red_to_blue(GradientKind::Linear)));
         reflected.transform(Affine::new([-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]), false);
         let key = step_geom(&reflected);
-        let plain = filled_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        let plain = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
         let lerp = Lerp::new(&reflected, &plain, (None, None));
         let near = step_geom(&lerp.at(0.05));
         assert!(turn_between(near.angle_deg(), key.angle_deg()) < 20.0, "{near:?} against {key:?}");
@@ -9368,17 +9368,17 @@ mod tests {
 
     #[test]
     fn opposite_placed_gradients_keep_their_length() {
-        let a = filled_square(50.0, placed_at(50.0, red_to_blue(GradientKind::Linear)));
-        let b = filled_square(350.0, placed_at(350.0, GradientPaint { angle: 180.0, ..red_to_blue(GradientKind::Linear) }));
+        let a = shaded_square(50.0, placed_at(50.0, red_to_blue(GradientKind::Linear)));
+        let b = shaded_square(350.0, placed_at(350.0, GradientPaint { angle: 180.0, ..red_to_blue(GradientKind::Linear) }));
         let geom = step_geom(&Lerp::new(&a, &b, (None, None)).at(0.5));
         assert!((geom.length() - 100.0).abs() < 1e-6, "{geom:?}");
     }
 
     #[test]
     fn a_color_shift_leaves_a_placed_gradient_on_its_step() {
-        let a = filled_square(50.0, placed_at(50.0, red_to_blue(GradientKind::Radial)));
+        let a = shaded_square(50.0, placed_at(50.0, red_to_blue(GradientKind::Radial)));
         let green = Gradient::new(GradientKind::Radial, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]);
-        let b = filled_square(450.0, placed_at(450.0, GradientPaint::new(green)));
+        let b = shaded_square(450.0, placed_at(450.0, GradientPaint::new(green)));
         let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
         assert!(step_geom(&step).start.distance(center_of(&step)) < 1e-6, "{:?}", step_geom(&step));
     }
@@ -9413,9 +9413,9 @@ mod tests {
 
     #[test]
     fn a_placed_gradient_moves_with_the_steps_against_a_solid_or_no_paint() {
-        let placed = filled_square(350.0, placed_at(350.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
-        let solid = filled_square(50.0, Paint::solid(Color::BLACK));
-        let bare = filled_square(50.0, Paint::None);
+        let placed = shaded_square(350.0, placed_at(350.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
+        let solid = shaded_square(50.0, Paint::solid(Color::BLACK));
+        let bare = shaded_square(50.0, Paint::None);
         for step in [Lerp::new(&solid, &placed, (None, None)).at(0.5), Lerp::new(&placed, &bare, (None, None)).at(0.5)] {
             let geom = step_geom(&step);
             assert!(geom.start.midpoint(geom.end).distance(Point::new(200.0, 50.0)) < 1e-6, "{geom:?}");
@@ -9428,7 +9428,7 @@ mod tests {
         let mut g = red_to_blue(GradientKind::Linear);
         g.pin(Rect::new(295.0, -5.0, 405.0, 105.0));
         let stroked = smooth_key((350.0, 50.0), (100.0, 100.0), Paint::None, gradient_fill(g), 10.0);
-        let step = Lerp::new(&filled_square(50.0, Paint::None), &stroked, (None, None)).at(0.5);
+        let step = Lerp::new(&shaded_square(50.0, Paint::None), &stroked, (None, None)).at(0.5);
         let Paint::Gradient(g) = step.appearance.stroke_paint() else { panic!("a gradient stroke") };
         let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
         // It spans the box of a 5 pt stroke about the step.
@@ -9439,21 +9439,21 @@ mod tests {
     fn keys_with_one_placed_gradient_keep_its_swatch_and_place() {
         let mut g = red_to_blue(GradientKind::Linear);
         g.swatch = Some("Shading".into());
-        let a = filled_square(50.0, placed_at(50.0, g));
+        let a = shaded_square(50.0, placed_at(50.0, g));
         let mut b = a.clone();
         b.transform(Affine::translate((300.0, 0.0)), false);
         let step = Lerp::new(&a, &b, (None, None)).at(0.5);
         assert_eq!(step_gradient(&step).swatch.as_deref(), Some("Shading"));
         assert!(step_geom(&step).start.distance(Point::new(150.0, 50.0)) < 1e-6, "{:?}", step_geom(&step));
         // One gradient laid across both keys is laid across the step too.
-        let across = filled_square(350.0, a.appearance.fill_paint());
+        let across = shaded_square(350.0, a.appearance.fill_paint());
         let step = Lerp::new(&a, &across, (None, None)).at(0.5);
         assert!(step_geom(&step).start.distance(step_geom(&a).start) < 1e-6, "{:?}", step_geom(&step));
     }
 
     #[test]
     fn a_point_key_takes_a_placed_gradient_onto_itself() {
-        let shape = filled_square(50.0, placed_at(50.0, GradientPaint { angle: 45.0, ..red_to_blue(GradientKind::Linear) }));
+        let shape = shaded_square(50.0, placed_at(50.0, GradientPaint { angle: 45.0, ..red_to_blue(GradientKind::Linear) }));
         let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(350.0, 50.0)], false)), Appearance::default());
         for step in [Lerp::new(&shape, &point, (None, None)).at(0.5), Lerp::new(&point, &shape, (None, None)).at(0.5)] {
             let geom = step_geom(&step);
@@ -9467,8 +9467,8 @@ mod tests {
     #[test]
     fn a_placed_gradient_moves_with_each_member_of_a_group_blended_to_its_path() {
         let xs = [50.0, 250.0];
-        let group = Node::group(NodeId(1), xs.iter().map(|&x| Arc::new(filled_square(x, Paint::solid(Color::BLACK)))).collect());
-        let path = filled_square(650.0, placed_at(650.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
+        let group = Node::group(NodeId(1), xs.iter().map(|&x| Arc::new(shaded_square(x, Paint::solid(Color::BLACK)))).collect());
+        let path = shaded_square(650.0, placed_at(650.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
         for (a, b, t) in [(&group, &path, 0.25), (&path, &group, 0.75)] {
             let step = Lerp::new(a, b, (None, None)).at(t);
             let NodeKind::Group { children, .. } = &step.kind else { panic!("the step is a group") };
@@ -9484,10 +9484,10 @@ mod tests {
 
     #[test]
     fn a_copied_lower_row_moves_its_gradient_onto_the_step() {
-        let mut two_fills = filled_square(50.0, Paint::solid(Color::BLACK));
+        let mut two_fills = shaded_square(50.0, Paint::solid(Color::BLACK));
         let lower = crate::appearance::FillLayer::new(placed_at(50.0, red_to_blue(GradientKind::Linear)));
         two_fills.appearance.items.insert(0, AppearanceItem::Fill(lower));
-        let step = Lerp::new(&two_fills, &filled_square(450.0, Paint::solid(Color::WHITE)), (None, None)).at(0.25);
+        let step = Lerp::new(&two_fills, &shaded_square(450.0, Paint::solid(Color::WHITE)), (None, None)).at(0.25);
         let Some(AppearanceItem::Fill(f)) = step.appearance.items.first() else { panic!("the lower fill") };
         let Paint::Gradient(g) = &f.paint else { panic!("a gradient") };
         assert!(g.geom.is_some_and(|g| g.start.distance(Point::new(100.0, 50.0)) < 1e-6), "{g:?}");
@@ -9495,8 +9495,8 @@ mod tests {
 
     #[test]
     fn freeform_gradients_interpolate_point_by_point() {
-        let a = filled_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::BLACK]));
-        let b = filled_square(450.0, freeform_fill(450.0, &[Color::WHITE, Color::WHITE]));
+        let a = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::BLACK]));
+        let b = shaded_square(450.0, freeform_fill(450.0, &[Color::WHITE, Color::WHITE]));
         let points = step_points(&Lerp::new(&a, &b, (None, None)).at(0.25));
         assert_eq!(points.len(), 2);
         assert!(points[0].at.distance(Point::new(125.0, 50.0)) < 1e-6 && points[1].at.distance(Point::new(175.0, 50.0)) < 1e-6, "{points:?}");
@@ -9520,7 +9520,7 @@ mod tests {
         let mut other = g.clone();
         other.gradient.stops[0].color = Color::WHITE;
         other.swatch = None;
-        let other_square = filled_square(450.0, gradient_fill(other));
+        let other_square = shaded_square(450.0, gradient_fill(other));
         let different_colors = Lerp::new(&other_square, &wide, (None, None));
         for t in [0.25, 0.5, 0.75] {
             let step = lerp.at(t);
@@ -9557,8 +9557,8 @@ mod tests {
 
     #[test]
     fn freeform_gradients_of_other_point_counts_switch_halfway_on_the_step() {
-        let a = filled_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::BLACK]));
-        let b = filled_square(450.0, freeform_fill(450.0, &[Color::WHITE, Color::WHITE, Color::WHITE]));
+        let a = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::BLACK]));
+        let b = shaded_square(450.0, freeform_fill(450.0, &[Color::WHITE, Color::WHITE, Color::WHITE]));
         let lerp = Lerp::new(&a, &b, (None, None));
         for (t, count) in [(0.25, 2), (0.75, 3)] {
             let step = lerp.at(t);
@@ -9570,8 +9570,8 @@ mod tests {
 
     #[test]
     fn a_solid_colors_the_points_of_a_freeform_gradient() {
-        let solid = filled_square(50.0, Paint::solid(Color::BLACK));
-        let free = filled_square(350.0, freeform_fill(350.0, &[Color::WHITE, Color::WHITE]));
+        let solid = shaded_square(50.0, Paint::solid(Color::BLACK));
+        let free = shaded_square(350.0, freeform_fill(350.0, &[Color::WHITE, Color::WHITE]));
         // Both steps are a quarter of the way from the solid to the freeform gradient.
         for (lerp, t) in [(Lerp::new(&solid, &free, (None, None)), 0.25), (Lerp::new(&free, &solid, (None, None)), 0.75)] {
             let points = step_points(&lerp.at(t));
@@ -9583,8 +9583,8 @@ mod tests {
     #[test]
     fn a_linear_gradient_is_sampled_at_a_freeform_gradients_points() {
         let green = Color::rgb8(0, 255, 0);
-        let free = filled_square(50.0, freeform_fill(50.0, &[green, green]));
-        let linear = filled_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        let free = shaded_square(50.0, freeform_fill(50.0, &[green, green]));
+        let linear = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
         for (lerp, t) in [(Lerp::new(&free, &linear, (None, None)), 0.75), (Lerp::new(&linear, &free, (None, None)), 0.25)] {
             let step = lerp.at(t);
             let (points, bounds) = (step_points(&step), step.geometric_bounds().unwrap_or(Rect::ZERO));
@@ -9605,8 +9605,8 @@ mod tests {
 
     #[test]
     fn a_contour_gradient_still_switches_with_a_freeform_one() {
-        let free = filled_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
-        let contour = filled_square(350.0, gradient_fill(red_to_blue(GradientKind::Contour)));
+        let free = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
+        let contour = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Contour)));
         let lerp = Lerp::new(&free, &contour, (None, None));
         assert_eq!(step_gradient(&lerp.at(0.75)).gradient.kind, GradientKind::Contour);
         let points = step_points(&lerp.at(0.25));
@@ -9634,12 +9634,12 @@ mod tests {
 
     #[test]
     fn a_linked_gradient_still_switches_with_a_freeform_one() {
-        let free = filled_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
+        let free = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
         let mut g = red_to_blue(GradientKind::Linear);
         g.gradient.stops[0].swatch = Some("Ink".into());
         g.gradient.stops[0].tint = 0.5;
         g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
-        let linear = filled_square(350.0, placed_at(350.0, g));
+        let linear = shaded_square(350.0, placed_at(350.0, g));
         let step = Lerp::new(&free, &linear, (None, None)).at(0.75);
         let gradient = step_gradient(&step);
         assert_eq!(gradient.gradient.kind, GradientKind::Linear);
@@ -9653,8 +9653,8 @@ mod tests {
         g.gradient.stops[0].swatch = Some("Ink".into());
         g.gradient.stops[0].tint = 0.5;
         g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
-        let free = filled_square(50.0, gradient_fill(g));
-        let linear = filled_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        let free = shaded_square(50.0, gradient_fill(g));
+        let linear = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
         for (lerp, t) in [(Lerp::new(&free, &linear, (None, None)), 0.25), (Lerp::new(&linear, &free, (None, None)), 0.75)] {
             let gradient = step_gradient(&lerp.at(t));
             assert_eq!(gradient.gradient.kind, GradientKind::Freeform);
@@ -9694,7 +9694,7 @@ mod tests {
     #[test]
     fn fill_plate_source_gradients_fit_the_step() {
         let key = |x: f64, paints: bool, drawn: bool| {
-            let mut n = filled_square(x, if paints && drawn { Paint::solid(Color::BLACK) } else { Paint::None });
+            let mut n = shaded_square(x, if paints && drawn { Paint::solid(Color::BLACK) } else { Paint::None });
             let fill = n.appearance.fill_mut().unwrap_or_else(|| panic!("a fill"));
             fill.plate_source = paints.then(|| Box::new(placed_at(x, red_to_blue(GradientKind::Linear))));
             n
