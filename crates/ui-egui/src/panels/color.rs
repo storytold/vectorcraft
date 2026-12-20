@@ -17,6 +17,9 @@
 //! The panel also shows in pop-ups ([`Place::Popup`]), which keep their own Hide Options and Show
 //! Recent Colors. The mode and the RGB units are the same in every place.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
     ColorPanelState, Gamut, PanelTarget, PickedColor, TintRow, Well,
@@ -199,6 +202,11 @@ fn whole_percents(c: Color) -> Color {
 /// document's assigned profile or else the working one) and back, when it is out of that gamut.
 /// It reads the active colour management when called, so a settings or profile change follows.
 pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
+    active_gamut()
+}
+
+/// [`gamut`] for a painter without the app.
+fn active_gamut() -> Gamut<'static> {
     Gamut::new(|c: Srgba| {
         let cms = cms::active();
         // The panel tests display sRGB: the same color in the working RGB space.
@@ -231,14 +239,56 @@ pub(crate) fn cmyk_document(app: &VectorcraftApp) -> bool {
 }
 
 /// The nearest CMYK reproduction of `c` as a display colour for a colour indicator, or `c` itself
-/// when it is in gamut or not an RGB colour. This is display only: the colour stored in the document
-/// keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
+/// when the active document is not in CMYK colour mode, or `c` is in gamut or neither an RGB nor a
+/// Lab colour. This is display only: the colour stored in the document keeps its own values, so the
+/// sliders still reach colours outside the CMYK gamut.
 pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
-    if !cmyk_document(app) || !matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
-        return c;
-    }
+    printable_color(cmyk_document(app), c)
+}
+
+/// The most colors [`PRINTABLE`] holds before it starts over, about 2 MB: more than a document's swatches, which the
+/// Swatch Strip asks for on every frame.
+const PRINTABLE_MAX: usize = 1 << 16;
+
+/// A color [`PRINTABLE`] is asked for: whether it is Lab, and the bits of its components.
+type PrintableKey = (bool, [u32; 3]);
+
+thread_local! {
+    /// The colors [`printable_color`] mapped under the color settings of the key ([`super::color_key`]): the gamut test
+    /// separates a color, and the panels ask for the same swatches on every frame.
+    static PRINTABLE: RefCell<(u64, HashMap<PrintableKey, Color>)> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many colors [`map_to_gamut`] mapped on this thread.
+    static GAMUT_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`indicator_color`] for a painter without the app: `cmyk` is whether the document it shows the colour for is in CMYK
+/// colour mode.
+pub(crate) fn printable_color(cmyk: bool, c: Color) -> Color {
+    let key = match c {
+        Color::Rgb { r, g, b } if cmyk => (false, [r, g, b].map(f32::to_bits)),
+        Color::Lab { l, a, b } if cmyk => (true, [l, a, b].map(f32::to_bits)),
+        _ => return c,
+    };
+    let settings = super::color_key();
+    PRINTABLE.with_borrow_mut(|(of, mapped)| {
+        if *of != settings || mapped.len() >= PRINTABLE_MAX {
+            *of = settings;
+            mapped.clear();
+        }
+        *mapped.entry(key).or_insert_with(|| map_to_gamut(c))
+    })
+}
+
+/// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
+fn map_to_gamut(c: Color) -> Color {
+    #[cfg(test)]
+    GAMUT_MAPS.set(GAMUT_MAPS.get() + 1);
     let display = srgba(&c);
-    let Some(mapped) = gamut(app).nearest(display) else { return c };
+    let Some(mapped) = active_gamut().nearest(display) else { return c };
     // Keep this as Lab so `to_rgb` shows the mapped sRGB directly: converting it into a working RGB
     // profile narrower than sRGB would clamp it before it reaches the indicator.
     let lab = cms::lab::srgb_to_lab([mapped.r, mapped.g, mapped.b]);
@@ -248,13 +298,18 @@ pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
 /// A gradient shown in a CMYK document's colour indicators: each stop and freeform point shows
 /// the nearest CMYK reproduction, while the stored gradient keeps its colours.
 pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint) -> GradientPaint {
+    printable_gradient(cmyk_document(app), gradient)
+}
+
+/// [`indicator_gradient`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
     let mut gradient = gradient.clone();
     for stop in &mut gradient.gradient.stops {
-        stop.color = indicator_color(app, stop.color);
+        stop.color = printable_color(cmyk, stop.color);
     }
     if let Some(freeform) = &mut gradient.freeform {
         for point in &mut freeform.points {
-            point.color = indicator_color(app, point.color);
+            point.color = printable_color(cmyk, point.color);
         }
     }
     gradient
@@ -264,9 +319,14 @@ pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint)
 /// CMYK document shows its nearest CMYK reproduction, gradients map each stop or point, and the
 /// stored paint stays as it is.
 pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
+    printable_paint(cmyk_document(app), paint)
+}
+
+/// [`indicator_paint`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+pub(crate) fn printable_paint(cmyk: bool, paint: &Paint) -> Paint {
     match paint {
-        Paint::Solid { color, .. } => Paint::solid(indicator_color(app, *color)),
-        Paint::Gradient(gradient) => Paint::Gradient(Box::new(indicator_gradient(app, gradient))),
+        Paint::Solid { color, .. } => Paint::solid(printable_color(cmyk, *color)),
+        Paint::Gradient(gradient) => Paint::Gradient(Box::new(printable_gradient(cmyk, gradient))),
         _ => paint.clone(),
     }
 }
@@ -839,6 +899,8 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     };
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
+    // The panel marks the chip of the edited color by comparing the two, so a chip gives its stored color, not its
+    // printable one.
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
     // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
     // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.

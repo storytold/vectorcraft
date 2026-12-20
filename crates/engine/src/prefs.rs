@@ -82,6 +82,13 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
+    /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
+    /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
+    /// a standalone make only while it is still the document's last edit.
+    pub repeat_options_on_make: bool,
+    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
+    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
+    pub repeat_preview_radial_mirror: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -104,6 +111,9 @@ pub struct Prefs {
     /// The Align panel, the Control bar and the Properties panel show the outside-edge align
     /// buttons (`object.align` with `outsideLeft`, `outsideRight`, `outsideTop` and `outsideBottom`).
     pub align_outside_edges: bool,
+    /// The Align panel shows the Push Together buttons (`object.pushTogether`), which send the
+    /// Distribute Spacing value.
+    pub align_push_together: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -762,6 +772,8 @@ impl Default for Prefs {
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
             paintbrush_click_draws_dot: false,
+            repeat_options_on_make: false,
+            repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -774,6 +786,7 @@ impl Default for Prefs {
             use_preview_bounds: false,
             align_optical_centers: false,
             align_outside_edges: false,
+            align_push_together: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,

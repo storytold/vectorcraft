@@ -223,7 +223,9 @@ fn actual_text_survives_reader_windows() {
     assert_eq!(plain(&open(&content)), "ABC");
 }
 
-fn custom_pdf(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+/// A 600 × 800 pt page that shows `content` in font dictionary `font` (object 3) at 20 pt, with
+/// `resources` beside the font and the objects `extra` from object 6 on.
+pub(super) fn custom_pdf(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
