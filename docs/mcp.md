@@ -11126,9 +11126,9 @@ type, with the image under it. A group's or layer's own fills and strokes become
 members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
 geometry effects are baked into that region, and what it paints becomes art beside it, with its raster effects, the fill
 under the clipped art and the stroke over it. A clipping path that paints nothing, as after Make Clipping Mask, loses its
-raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path made
-a clipping path keeps its effects, unless a group that clips expands with it. Expanding a clipping path on its own leaves
-the art it clips as it is. A symbol instance whose topmost fill or topmost stroke is visible, has an opacity above 0 and
+raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
+that is the clipping path itself keeps its effects; a path in a group or compound path that clips has them baked into
+the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost fill or topmost stroke is visible, has an opacity above 0 and
 has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke

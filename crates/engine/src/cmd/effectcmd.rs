@@ -1805,7 +1805,9 @@ fn expand_node_except(
 }
 
 /// Clip group `group` of `d` with only its clipping path expanded ([`expanded_node`]): the art it
-/// clips and its own fills, strokes and effects stay as they are.
+/// clips and its own fills, strokes and effects stay as they are. When the clipping path's paint
+/// makes a group around the clip group, the effects go on that group, which holds all they applied
+/// to, and the fills and strokes stay on the clip group, inside its region.
 fn expanded_clip_alone(
     d: &mut Document,
     group: NodeId,
@@ -1824,6 +1826,18 @@ fn expanded_clip_alone(
     }
     let mut m = m?;
     m.appearance = appearance;
+    if !m.clips()
+        && !m.appearance.items.is_empty()
+        && let Some(i) = m.children().and_then(|ch| ch.iter().position(|c| c.clips()))
+    {
+        let mut own = m.appearance.clone();
+        own.effects.clear();
+        m.appearance.items.clear();
+        m.appearance.contents_index = None;
+        if let Some(inner) = m.children_mut().and_then(|ch| ch.get_mut(i)) {
+            Arc::make_mut(inner).appearance = own;
+        }
+    }
     Some(m)
 }
 
@@ -2257,9 +2271,12 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         if !in_art && (keep.contains(&c.id) || !expandable(c)) {
             return;
         }
-        // A clipping path that expands bakes the effects of the paths in it as well.
-        if let Some(clip) = c.children().and_then(|ch| ch.first()).filter(|first| c.clips() && clip_expandable(first, &|id| keep.contains(id))) {
-            clip.walk(&mut |part| holds |= has_own_plugin_effect(part));
+        // A clipping path that expands bakes the effects of the paths in it as well. In a symbol's
+        // art this walk reaches them all.
+        if !in_art
+            && let Some(clip) = c.children().and_then(|ch| ch.first()).filter(|first| c.clips() && clip_expandable(first, &|id| keep.contains(id)))
+        {
+            holds |= clip_holds_plugin_effect(d, clip, seen, keep);
         }
         holds |= has_own_plugin_effect(c);
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
@@ -2271,6 +2288,33 @@ fn holds_plugin_effect(d: &Document, n: &Node, in_art: bool, seen: &mut HashSet<
         || symbols.into_iter().any(|name| {
             seen.insert(name.clone()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| holds_plugin_effect(d, &s.art, true, seen, keep))
         })
+}
+
+/// [`holds_plugin_effect`] of target `id` of `d` where it is: one that is a clipping path, or in
+/// one, expands by [`clip_expandable`].
+fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
+    d.node(id).is_some_and(|n| match clip_place(d, id) {
+        Some(_) => clip_expandable(n, &|id| keep.contains(id)) && clip_holds_plugin_effect(d, n, seen, keep),
+        None => holds_plugin_effect(d, n, false, seen, keep),
+    })
+}
+
+/// Painted clipping paths expand as ordinary art, including hidden members.
+fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
+    if effects::clip_paints(clip) {
+        return holds_plugin_effect(d, clip, true, seen, keep);
+    }
+    clip_region_holds_plugin_effect(d, clip, seen, keep)
+}
+
+/// Does a clipping region hold a plug-in effect? Everything in a group or layer with a geometry
+/// effect counts, the art that a clip group in it clips included, as that effect is baked into each
+/// member. A group that clips by the overlap of its members has the overlap reshaped instead.
+fn clip_region_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
+    if is_container(clip) && effects::has_geometry(&clip.appearance.effects) && !clip.clips_by_overlap() {
+        return holds_plugin_effect(d, clip, true, seen, keep);
+    }
+    has_own_plugin_effect(clip) || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, seen, keep))
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?
@@ -2363,7 +2407,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         }
         let d = &*d;
         let mut seen = std::collections::HashSet::new();
-        if roots.iter().filter_map(|id| d.node(*id)).any(|n| holds_plugin_effect(d, n, false, &mut seen, &keep)) {
+        if roots.iter().any(|id| target_holds_plugin_effect(d, *id, &mut seen, &keep)) {
             return Err(EngineError::Other("Expand Appearance: a plug-in effect in the selection can't be expanded in Safe Mode".into()));
         }
     }

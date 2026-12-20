@@ -1850,6 +1850,33 @@ fn a_clipping_path_selected_on_its_own_expands_in_its_clip_group() {
     }
 }
 
+/// The clip group's own fill paints inside the clip, and still does once a clipping type with a
+/// stroke, which is drawn outside it, expands on its own.
+#[test]
+fn a_clip_groups_own_fill_stays_inside_the_region() {
+    let mut s = session();
+    let (art, t) = (small_square(&mut s, 70.0), type_at(&mut s, 120.0, "HI"));
+    let g = clip(&mut s, t, art);
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "stroke.set", json!({"width": 6}));
+    apply(&mut s, t, OFFSET);
+    s.edit("Fill the clip group", |d, _| {
+        use vectorcraft_color::{Color, Paint};
+        let n = d.node_mut(g).unwrap();
+        n.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex("#00ff00").unwrap()), Paint::None, 0.0).into();
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({"ids": [t.0]}));
+    let after = render(&s);
+    assert!(differing(&before, &after, 24) < 60, "{} pixels differ", differing(&before, &after, 24));
+    let n = node(&s, g);
+    assert!(!n.clips() && n.appearance.items.is_empty());
+    assert!(!first_clip(&n).unwrap().appearance.items.is_empty());
+}
+
 /// Type with no outline hides the art it clips. The art is still there, and still hidden, once the
 /// type expands, whether or not the type has paint.
 #[test]

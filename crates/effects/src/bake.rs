@@ -1111,6 +1111,8 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
     {
         *n = m;
     }
+    // Type that clips in this art is outlined, with its paint and its frame beside it, before it
+    // gets here ([`crate::reshape::outline_nested_text`]).
     let expands = |clip: &Node| {
         !matches!(clip.kind, NodeKind::Path { clipping: true, .. })
             && (crate::clip_has_effects(clip)

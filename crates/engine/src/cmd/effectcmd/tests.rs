@@ -1516,7 +1516,51 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
     let d = Document::new(100.0, 100.0);
     let holds = |n: &Node| super::holds_plugin_effect(&d, n, false, &mut Default::default(), &Default::default());
     assert!(!holds(&clipped_by(path.clone())));
-    assert!(holds(&clipped_by(Node::group(NodeId(103), vec![Arc::new(path)]))));
+    assert!(holds(&clipped_by(Node::group(NodeId(103), vec![Arc::new(path.clone())]))));
+
+    let target_holds = |mask: Node| {
+        let (id, mut d) = (mask.id, Document::new(100.0, 100.0));
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(clipped_by(mask)));
+        super::target_holds_plugin_effect(&d, id, &mut Default::default(), &Default::default())
+    };
+
+    // A clip group that clips another, or a group around it that does, targeted on its own: the
+    // effect of its clipping path counts, and that of the art it clips only when an effect of
+    // either group reshapes that art as well.
+    let mask = |effect: &str, clip: &Node, art: &Node| {
+        let with_effect = |mut n: Node| {
+            n.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+            n
+        };
+        let inner = Node::new(NodeId(103), NodeKind::Group { children: vec![Arc::new(clip.clone()), Arc::new(art.clone())], clip: true });
+        let alone = target_holds(with_effect(inner.clone()));
+        assert_eq!(target_holds(with_effect(Node::group(NodeId(106), vec![Arc::new(inner)]))), alone, "{effect}: in a group");
+        alone
+    };
+    let mut plain = path.clone();
+    plain.appearance.effects.clear();
+    let mut affected = plain.clone();
+    (affected.id, plain.id) = (NodeId(105), NodeId(105));
+    affected.appearance.effects = path.appearance.effects.clone();
+    assert!(mask("stylize.dropShadow", &path, &plain));
+    plain.id = NodeId(101);
+    assert!(!mask("stylize.dropShadow", &plain, &affected));
+    assert!(mask("path.offsetPath", &plain, &affected));
+
+    let mut hidden = Node::path(NodeId(105), shape(), Appearance::default_art());
+    hidden.visible = false;
+    hidden.appearance.effects = path.appearance.effects.clone();
+    let visible = Node::path(NodeId(101), shape(), Appearance::default_art());
+    let mut pieces = Node::group(NodeId(103), vec![Arc::new(visible), Arc::new(hidden)]);
+    pieces.extras_mut().clip_pieces = true;
+    assert!(effects::clip_paints(&pieces));
+    assert!(target_holds(pieces.clone()));
+
+    pieces.extras_mut().clip_pieces = false;
+    pieces.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    assert!(!effects::clip_paints(&pieces));
+    assert!(super::clip_expandable(&pieces, &|_| false));
+    assert!(!target_holds(pieces));
 }
 
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.

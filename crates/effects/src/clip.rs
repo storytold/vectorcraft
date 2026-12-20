@@ -91,7 +91,7 @@ pub(crate) fn with_clip_effects_applied_while(n: &Node, take: fn() -> bool) -> O
 /// The members of `n` that shape the region it clips to, with their places among its children: a
 /// group or layer clips by its visible members after its shaper, a compound path by all of its
 /// paths, and a nested clip group by its clipping path, shown or hidden ([`Node::clip_shapes`]).
-fn clip_members(n: &Node) -> impl Iterator<Item = (usize, &std::sync::Arc<Node>)> {
+pub fn clip_members(n: &Node) -> impl Iterator<Item = (usize, &std::sync::Arc<Node>)> {
     let members: &[std::sync::Arc<Node>] = match &n.kind {
         NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => children,
