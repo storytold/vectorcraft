@@ -618,16 +618,23 @@ pub(crate) fn is_blend_key(d: &Document, id: NodeId) -> bool {
     d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Blend { .. }))
 }
 
-/// `nodes`, which go in place of object `id`. When there are several and `id` is a key of a blend
-/// ([`is_blend_key`]), they become one object. The pieces of a path that look alike become one
-/// path with the contours of all, so the blend still steps between paths, and it takes `id` and
-/// the name and axes of that object. Others become a group.
-pub(crate) fn as_one_key(d: &mut Document, id: NodeId, nodes: Vec<Node>) -> Vec<Node> {
-    if nodes.len() < 2 || !is_blend_key(d, id) {
+/// `nodes`, which go in place of object `id`. When `id` is a key of a blend ([`is_blend_key`]),
+/// they become one object. The pieces of a path that look alike become one path with the contours
+/// of all, so the blend still steps between paths, and it takes `id` and the name and axes of
+/// that object, as a piece on its own does. Others become a group.
+pub(crate) fn as_one_key(d: &mut Document, id: NodeId, mut nodes: Vec<Node>) -> Vec<Node> {
+    if nodes.is_empty() || !is_blend_key(d, id) {
         return nodes;
     }
-    if let Some(key) = d.node(id)
-        && matches!(key.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+    let is_path = |n: &&Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let key = d.node(id).filter(is_path);
+    if let [one] = &mut nodes[..] {
+        if let Some(key) = key.filter(|_| is_path(&&*one)) {
+            (one.id, one.name, one.bbox_angle) = (id, key.name.clone(), key.bbox_angle);
+        }
+        return nodes;
+    }
+    if let Some(key) = key
         && let Some(parts) = nodes.iter().map(contours_and_rest).collect::<Option<Vec<_>>>()
         && let Some((_, first)) = parts.first()
         && parts.iter().all(|(_, n)| n == first)

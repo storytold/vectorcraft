@@ -304,6 +304,40 @@ fn pieces_of_a_key_that_look_alike_become_one_path() {
     assert_eq!(node(&s, keys[1]).path_data().unwrap().subpaths.len(), 3);
 }
 
+/// A key of which one piece is left keeps its id and its name too.
+#[test]
+fn a_key_with_one_piece_left_keeps_its_id() {
+    let named = |s: &mut Session, id: NodeId| {
+        s.edit("Name", |d, _| {
+            d.node_mut(id).unwrap().name = Some("Key".into());
+            Ok(())
+        })
+        .unwrap();
+    };
+    // A path shorter than its dash.
+    let mut s = session();
+    let (g, keys) = blend_of_three(&mut s, "M320 100 L328 100");
+    named(&mut s, keys[1]);
+    select(&mut s, &[keys[1]]);
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2, "dash": [10, 5]})).unwrap();
+    let r = s.execute("addon.pathtools.expandDashes", &json!({})).unwrap();
+    assert_eq!((&r["ids"], &r["dashes"]), (&json!([keys[1].0]), &json!(1)));
+    assert_eq!(keys_of(&s, g), keys);
+    assert_eq!(node(&s, keys[1]).name.as_deref(), Some("Key"));
+
+    // One half of a key deleted with the Shape Builder.
+    let mut s = session();
+    let (g, keys) = blend_of_three(&mut s, BOX);
+    named(&mut s, keys[1]);
+    let line = path(&mut s, "M350 50 L350 150");
+    select(&mut s, &[keys[1], line]);
+    s.execute("shapeBuilder.merge", &json!({"points": [[335, 110]], "erase": true})).unwrap();
+    assert_eq!(keys_of(&s, g), keys);
+    let key = node(&s, keys[1]);
+    assert_eq!((key.name.as_deref(), key.geometric_bounds()), (Some("Key"), Some(Rect::new(350.0, 90.0, 380.0, 130.0))));
+}
+
 /// A merge with the Shape Builder inside a key leaves it one path, which the response names.
 #[test]
 fn merging_a_region_of_a_key_with_the_shape_builder_keeps_one_key() {
