@@ -595,7 +595,7 @@ fn refreshing_fonts_resamples_a_repeater_stored_only_in_brush_art() {
     s.doc_mut().unwrap().mark_saved();
     let undo = s.doc().unwrap().history.undo.len();
     install(&mut s, FAMILY);
-    assert_ne!(*sample(&s), *fallback, "the stored brush samples the newly installed type face");
+    assert!(*sample(&s) != *fallback, "the stored brush samples the newly installed type face");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "font arrival adds no undo step");
     assert!(!s.doc().unwrap().is_dirty(), "font arrival leaves the saved document unmodified");
 }
