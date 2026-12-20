@@ -1,10 +1,10 @@
 //! Imported colours keep their model: CMYK, Gray, spot inks (Separation, DeviceN) at a tint, in
 //! solid paints and shading stops; a CMYK file opens as a CMYK document.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind};
+use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
 
 use crate::import_color::{Colors, Space};
@@ -363,12 +363,42 @@ fn a_little_of_a_second_spot_ink_at_the_ends_of_a_gradient_is_not_dropped_withou
     let long = ink_ramp_at(&[1000.0 / 64.0], &[[0.995, 0.005], [0.0, 1.0], [0.0, 1.0]]);
     let long = format!("/Domain [0 1000] {}", long.replace("/FunctionType 3 /Domain [0 1]", "/FunctionType 3 /Domain [0 1000]"));
     let short = ink_ramp_at(&[1.0 / 64.0], &[[0.99, 0.01], [0.0, 1.0], [0.0, 1.0]]);
-    for ramp in [ink_ramp(&[[1.0, 0.015], [0.5, 0.015]]), short, long] {
+    // An exponential function's ends are read exactly, along however short a domain: 1 % of the
+    // other ink here too, at 0 of 0 to 0.001.
+    let exact = "/Domain [0 0.001] /Function << /FunctionType 2 /Domain [0 0.001] /Range [0 1 0 1] /C0 [0.99 0.01] /C1 [-989.01 990.01] /N 1 >>";
+    for ramp in [ink_ramp(&[[1.0, 0.015], [0.5, 0.015]]), short, long, exact.into()] {
         let r = harbor_berry(&format!("{AXIAL} {ramp}"), CYAN_MAGENTA);
         let stops = gradient_stops(&r.document);
         assert!(stops.first().is_some_and(|s| s.swatch.is_none()), "{stops:?}");
         assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
     }
+}
+
+#[test]
+fn a_gradient_in_spot_inks_folds_a_mask_into_its_stops_only_where_it_has_them() {
+    use crate::import_shading::fold_stop_opacity;
+    let ink = |offset: f32, name: &str, color: Color| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) };
+    let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let painted = |stops: Vec<GradientStop>| {
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+        let mut fill = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+        fill.items.retain(|i| matches!(i, AppearanceItem::Fill(_)));
+        Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), fill)
+    };
+    let mask = |offsets: &[f32]| OpacityMask::new(painted(offsets.iter().map(|&t| GradientStop::new(t, Color::gray(t))).collect()), true);
+    let inks = painted(vec![ink(0.0, "Harbor", cyan), ink(0.5, "Harbor", cyan), ink(0.5, "Berry", magenta), ink(1.0, "Berry", magenta)]);
+    // Every stop keeps its ink, the two at the hard change too.
+    let folded = fold_stop_opacity(&inks, &mask(&[0.0, 1.0])).unwrap();
+    let [AppearanceItem::Fill(f)] = folded.appearance.items.as_slice() else { panic!("{folded:?}") };
+    let Paint::Gradient(g) = &f.paint else { panic!("{f:?}") };
+    let names: Vec<_> = g.gradient.stops.iter().map(|s| (s.offset, s.swatch.as_deref())).collect();
+    assert_eq!(names, [(0.0, Some("Harbor")), (0.5, Some("Harbor")), (0.5, Some("Berry")), (1.0, Some("Berry"))]);
+    assert!(g.gradient.stops[0].opacity > 0.99 && g.gradient.stops[3].opacity < 0.01, "{:?}", g.gradient.stops);
+    // A mask with a stop of its own stays a mask, unless the gradient is in no spot ink.
+    assert!(fold_stop_opacity(&inks, &mask(&[0.0, 0.3, 1.0])).is_none());
+    let plain = painted(vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
+    assert!(fold_stop_opacity(&plain, &mask(&[0.0, 0.3, 1.0])).is_some());
 }
 
 #[test]

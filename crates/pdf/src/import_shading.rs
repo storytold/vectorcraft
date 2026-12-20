@@ -56,7 +56,7 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         pts.push(s);
     }
     let pieces = [pts];
-    let inset = END_INSET / (domain[1] - domain[0]).abs().max(END_INSET);
+    let inset = if stitching(function) { END_INSET / (domain[1] - domain[0]).abs().max(END_INSET) } else { 0.0 };
     let (kept, exact) = stop_samples(&pieces, &sample, inset, &|tints| colors.fits_one_stop(space, tints));
     colors.lost_tints |= !exact;
     // An ink that paints only at samples dropped is still a spot swatch.
@@ -266,6 +266,16 @@ fn corner(sample: &dyn Fn(f32) -> Option<Sample>, mut lo: Sample, mut hi: Sample
 /// How far past each end of its domain the interpreter lays out a stitching function, in the units
 /// of its input, with a little room for rounding: its ends are read that far inside its pieces.
 const END_INSET: f32 = 1.1e-4;
+
+/// Whether an axial or radial shading's `function` is a stitching one (type 3), or one of those
+/// for each colorant. The interpreter tells a function's type in its `Debug` text only.
+fn stitching(function: &ShadingFunction) -> bool {
+    let is = |f| crate::import_color::debug_starts_with(f, "Function(Type3(");
+    match function {
+        ShadingFunction::Single(f) => is(f),
+        ShadingFunction::Multiple(all) => all.iter().all(is),
+    }
+}
 
 /// The end `s` of a piece of an axis when its tints `fit` one stop. A steep ramp between two inks
 /// already has some of the other ink where the end is read (`inset` of the axis inside the ramp,
@@ -1114,7 +1124,8 @@ fn same_geom(a: &GradientGeom, b: &GradientGeom) -> bool {
 
 /// `content` (a path painting one gradient) drawn through `mask` (clipped, not inverted, the same
 /// gradient in shades of grey: how gradient stop opacity is written) as one gradient with the
-/// mask's luminance as stop opacity.
+/// mask's luminance as stop opacity. `None` too when the mask needs a stop where a gradient in
+/// spot inks has none: a stop there would be RGB, and the gradient would lose its inks.
 pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<Node> {
     if !mask.clip || mask.invert || mask.disabled || content.is_container() {
         return None;
@@ -1126,25 +1137,24 @@ pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<No
     if mg.gradient.kind != g.gradient.kind || !opaque(leaf) || !same_geom(g.geom.as_ref()?, mg.geom.as_ref()?) {
         return None;
     }
-    let mut offsets: Vec<f32> = g.gradient.stops.iter().chain(&mg.gradient.stops).map(|s| s.offset).collect();
-    offsets.sort_by(f32::total_cmp);
-    offsets.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-    let stops = offsets
-        .iter()
-        .map(|&t| {
-            let (mc, mo) = mg.gradient.sample(t);
-            let alpha = round3(luminance(&mc) * mo);
-            let mut s = match g.gradient.stops.iter().find(|s| (s.offset - t).abs() < 1e-4) {
-                Some(s) => s.clone(),
-                None => {
-                    let (c, o) = g.gradient.sample_with(t, lerp_color);
-                    GradientStop { opacity: o, ..GradientStop::new(t, c) }
-                }
-            };
-            s.opacity = round3(s.opacity * alpha);
-            s
-        })
-        .collect();
+    // Its own stops, both of two at a hard change, and one where only the mask has any.
+    let linked = g.gradient.stops.iter().any(|s| s.swatch.is_some());
+    let mut stops = g.gradient.stops.clone();
+    for t in mg.gradient.stops.iter().map(|s| s.offset) {
+        if stops.iter().any(|s| (s.offset - t).abs() < 1e-4) {
+            continue;
+        }
+        if linked {
+            return None;
+        }
+        let (c, o) = g.gradient.sample_with(t, lerp_color);
+        stops.push(GradientStop { opacity: o, ..GradientStop::new(t, c) });
+    }
+    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    for s in &mut stops {
+        let (mc, mo) = mg.gradient.sample(s.offset);
+        s.opacity = round3(s.opacity * round3(luminance(&mc) * mo));
+    }
     let mut out = content.clone();
     let mut paint = (*g).clone();
     paint.gradient.stops = stops;

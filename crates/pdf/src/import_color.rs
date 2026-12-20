@@ -285,6 +285,25 @@ fn debug_text(v: &impl Debug) -> Option<String> {
     Some(w.0)
 }
 
+/// Whether `v`'s `Debug` text starts with `start` (formatting stops after it).
+pub(crate) fn debug_starts_with(v: &impl Debug, start: &str) -> bool {
+    struct Rest<'a>(&'a str);
+    impl fmt::Write for Rest<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = match (self.0.strip_prefix(s), s.starts_with(self.0)) {
+                (Some(rest), _) => rest,
+                (None, true) => "",
+                (None, false) => return Err(fmt::Error),
+            };
+            if self.0.is_empty() { Err(fmt::Error) } else { Ok(()) }
+        }
+    }
+    let mut w = Rest(start);
+    // The error that ends the formatting says nothing: what is left of `start` does.
+    let _ = write!(w, "{v:?}");
+    w.0.is_empty()
+}
+
 /// A colour's `Debug` text (`Color { color_space: …, components: [..], opacity: .. }`) split into
 /// its space's text and its components.
 pub(crate) fn split_color(t: &str) -> Option<(&str, Vec<f32>)> {
