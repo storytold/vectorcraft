@@ -673,6 +673,21 @@ fn a_step_with_no_label_is_left_out() {
     assert_eq!(r["leftOut"], 2);
 }
 
+/// The steps left out are listed under the names Load Actions… and Replace Actions… give their
+/// actions, also when the file repeats a name.
+#[test]
+fn left_out_steps_are_listed_under_the_names_their_actions_get() {
+    let action = |n: usize, step: &str| format!("/action-{n} {{ /name [ 5 4e75646765 ] /event-1 {{ /internalName ({step}) /parameterCount 0 }} }} ");
+    let set = format!("/version 3 /name [ 3 426967 ] {}{}", action(1, "first"), action(2, "second"));
+    let mut app = app_with_sets();
+    let r = app.run(LOAD_SET, json!({ "data": set })).unwrap();
+    assert_eq!(action_names(&app, 3), ["Nudge 2", "Nudge 3"]);
+    assert_eq!(r["skipped"], json!([{"action": "Nudge 2", "step": "first"}, {"action": "Nudge 3", "step": "second"}]));
+    let r = app.run(REPLACE_SET, json!({ "data": set })).unwrap();
+    assert_eq!(action_names(&app, 0), ["Nudge", "Nudge 2"]);
+    assert_eq!(r["skipped"], json!([{"action": "Nudge", "step": "first"}, {"action": "Nudge 2", "step": "second"}]));
+}
+
 /// A Set Selection step written from scratch, as `/event-N` text: its label (none when empty),
 /// whether it is on, and its recorded values, each the text inside a `/parameter-N` block.
 fn set_selection_event(n: usize, label: &str, on: bool, values: &[String]) -> String {
