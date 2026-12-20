@@ -11918,8 +11918,11 @@ the same canvas offset. `path.join` takes no `drawn`: it always joins the ends w
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
 nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
-the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
-its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+the path where it is drawn. A path or compound path that is itself a key of a blend, with or without Align to Path,
+stays one key when a command cuts it into pieces: the pieces become subpaths of the key, or a group in its place when
+they look different (the fill and the dashes from Expand Dashes into Paths, or the run that takes its own paint with
+`splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no steps between the pieces.
+`object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
