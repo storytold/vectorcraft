@@ -596,7 +596,7 @@ pub(crate) fn outlined_text_in_place(doc: &Document, n: &Node) -> Option<Node> {
 }
 
 /// Whether object `id` of `d` is the clipping path of a clip group or clipping layer, or in it.
-fn in_clipping_path(d: &Document, id: NodeId) -> bool {
+pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
     let mut nodes = &d.layers;
     let mut clips = false;
     for i in d.index_path(id).unwrap_or_default() {

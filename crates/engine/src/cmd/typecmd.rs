@@ -6,7 +6,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, TextObject,
+    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan,
+    TextObject,
 };
 
 use super::edit::selected_roots;
@@ -41,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (in a clipping path: its flat outlines, by which it clips; with a visible 3D effect: its flat outlines, the effect live); a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -737,6 +738,81 @@ fn type_piece(d: &mut Document, t: &TextObject, bounds: kurbo::Rect, run: usize,
     out
 }
 
+/// `outlines`, the flat outlines of type `n`, reshaped on its perspective plane
+/// ([`vectorcraft_render::effects::reshape`]). The group keeps the type's name, transparency,
+/// opacity mask, raster effects and plane attachment. With geometry effects, the run outlines
+/// are reshaped as on the canvas. A second pass places inline graphics using the letters'
+/// reference box. `None` when reshaping fails.
+fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Option<Node> {
+    use vectorcraft_render::effects;
+
+    let runs = effects::has_geometry(&n.appearance.effects).then(|| effects::outline_text(n)).flatten();
+    let mut g = if let Some(mut runs) = runs {
+        let mut letters = effects::reshape(Some(d), n, Some(&runs))?;
+        let instances: Vec<_> =
+            outlines.children().into_iter().flatten().filter(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).cloned().collect();
+        if !instances.is_empty() {
+            let children = runs.children_mut()?;
+            // The upper appearance rows paint over the inline graphics.
+            let upper = !n.appearance.split_contents().1.is_empty() && children.last().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. }));
+            let at = children.len() - usize::from(upper);
+            children.splice(at..at, instances);
+            let placed = effects::reshape(Some(d), n, Some(&runs))?;
+            take_instances(&mut letters, &placed);
+        }
+        letters
+    } else {
+        effects::reshape(Some(d), n, Some(outlines))?
+    };
+    g.extras_mut().type_outlines = true;
+    // Every piece has the id of the type, which seeds a random Transform effect left on its fills
+    // and strokes.
+    bake_random_transforms(d, &mut g);
+    effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
+    let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
+    g.extras_mut().perspective = plane.map(|a| Box::new(PerspectiveAttachment::new(&a.plane, a.depth)));
+    d.adopt_pixels(&mut g);
+    Some(g)
+}
+
+/// Insert the reshaped instances among matching siblings. When copies join into one path,
+/// append the instances in walk order.
+fn take_instances(letters: &mut Node, placed: &Node) {
+    let (Some(children), Some(placed_children)) = (letters.children_mut(), placed.children()) else { return };
+    if placed_children.iter().filter(|c| !matches!(c.kind, NodeKind::SymbolInstance { .. })).count() == children.len() {
+        for (i, c) in placed_children.iter().enumerate() {
+            if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                children.insert(i, c.clone());
+            } else if matches!(children[i].kind, NodeKind::Group { .. }) && matches!(c.kind, NodeKind::Group { .. }) {
+                take_instances(Arc::make_mut(&mut children[i]), c);
+            }
+        }
+    } else {
+        placed.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+                children.push(Arc::new(c.clone()));
+            }
+        });
+    }
+}
+
+/// Apply the geometry effects of each path in `n` whose fills or strokes have a visible random
+/// Transform effect, which draws the path by its id.
+fn bake_random_transforms(d: &mut Document, n: &mut Node) {
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        let random = |e: &vectorcraft_doc::Effect| e.visible && e.id == "distort.transform" && e.params["random"].as_bool() == Some(true);
+        if n.appearance.items.iter().any(|i| i.effects().iter().any(random))
+            && let Some(baked) = vectorcraft_render::effects::bake_art(d, n)
+        {
+            *n = baked;
+        }
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        bake_random_transforms(d, Arc::make_mut(c));
+    }
+}
+
 fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
     with_trim_param(s, p, "type.createOutlines", create_text_outlines)
 }
@@ -754,7 +830,16 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
         let mut out = vec![];
         let threaded = super::threads::frames(d);
         for tid in texts {
-            let Some(n) = d.node(tid).cloned() else { continue };
+            let Some(mut n) = d.node(tid).cloned() else { continue };
+            // Edit Text shows type in perspective flat; its outlines go on the plane.
+            if let Some(a) = n.extras_if_any().and_then(|e| e.perspective.as_deref_mut()) {
+                a.editing = false;
+            }
+            // Clipping paths and visible 3D effects use the flat outlines of type.
+            let on_plane = n.projection().is_some()
+                && !super::flatten::in_clipping_path(d, tid)
+                && !vectorcraft_render::effects::has_solid(&n)
+                && !vectorcraft_render::effects::has_revolve(&n);
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             require_complete_ruby_layout(&lay)?;
@@ -851,9 +936,15 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             // apply to the type as a whole: once, not to each glyph. It is marked as type's
             // outlines, so geometry effects move its placed gradients with the whole outline, as
             // they do on the type.
-            let gid = d.alloc_id();
-            let mut g = super::flatten::carry(&n, Node::group(gid, children));
+            let mut g = Node::group(d.alloc_id(), children);
             g.extras_mut().type_outlines = true;
+            let g = if on_plane {
+                outlines_on_plane(d, &n, &g)
+                    .ok_or_else(|| EngineError::Other("Create Outlines: the type could not be drawn in perspective".into()))?
+            } else {
+                super::flatten::carry(&n, g)
+            };
+            let gid = g.id;
             d.insert(par, idx, g)?;
             out.push(gid);
             if roots.contains(&tid) {
