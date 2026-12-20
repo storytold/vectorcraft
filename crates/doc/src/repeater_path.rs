@@ -172,7 +172,11 @@ pub(crate) fn visit_path_placements(
         if !(length > MIN_LENGTH && length.is_finite()) {
             continue;
         }
-        let mut add = |distance| place(sample(&arc, distance));
+        let mut add = |distance: f64| {
+            // A closed guide ends where it starts, so a distance that misses its end only by rounding is 0.
+            let wraps = closed && arc.last().is_some_and(|last| length - distance <= node_slack(last, distance));
+            place(sample(&arc, if wraps { 0.0 } else { distance }))
+        };
         match spacing {
             PathSpacing::Distance(step) if step.is_finite() && step > MIN_LENGTH && closed => {
                 // Shift the unshifted positions around the seam, so Shift never drops a copy.
@@ -251,16 +255,20 @@ thread_local! {
     pub(crate) static SAMPLED_PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How far a `distance` along a guide can miss a node of `segment` by rounding. It is a quarter of the
+/// segment at most, so that a short segment keeps its nodes and its middle.
+fn node_slack(segment: &ArcSegment, distance: f64) -> f64 {
+    (distance * POSITION_SLACK).min(segment.length / 4.0)
+}
+
 fn sample(arc: &[ArcSegment], distance: f64) -> PathPlacement {
     #[cfg(test)]
     SAMPLED_PLACEMENTS.with(|n| n.set(n.get() + 1));
     // A distance that misses a node only by rounding sits on it, at the start of the next segment. The
     // inverse is far coarser than that.
-    // A quarter of a segment at most, so that a short segment keeps its nodes and its middle.
-    let slack = |segment: &ArcSegment| (distance * POSITION_SLACK).min(segment.length / 4.0);
-    let index = arc.partition_point(|segment| segment.end <= distance + slack(segment)).min(arc.len() - 1);
+    let index = arc.partition_point(|segment| segment.end <= distance + node_slack(segment, distance)).min(arc.len() - 1);
     let segment = &arc[index];
-    let slack = slack(segment);
+    let slack = node_slack(segment, distance);
     let into = (distance - (segment.end - segment.length)).clamp(0.0, segment.length);
     let t = if into <= slack {
         0.0
@@ -590,6 +598,24 @@ mod tests {
         let long = [line((0.0, 0.0), (1e8, 0.0), 0.0)];
         for distance in [0.0, 0.01, 0.02, 0.1] {
             assert!((sample(&long, distance).at.x - distance).abs() < 1e-6, "{distance}");
+        }
+    }
+
+    #[test]
+    fn a_distance_short_of_a_closed_guides_seam_by_rounding_is_at_its_start() {
+        let mut guide = BezPath::new();
+        guide.move_to((0.0, 0.0));
+        for corner in [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0)] {
+            guide.line_to(corner);
+        }
+        guide.close_path();
+        for spacing in [PathSpacing::Count(4), PathSpacing::Distance(10.0)] {
+            let exact = path_placements(&guide, spacing, 0.0, 10);
+            assert_eq!(exact.len(), 4);
+            // The shift wraps the first copy to just before the seam.
+            for (got, want) in path_placements(&guide, spacing, -1e-12, 10).iter().zip(&exact) {
+                assert_eq!((got.at, got.angle), (want.at, want.angle));
+            }
         }
     }
 

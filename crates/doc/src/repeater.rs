@@ -1153,12 +1153,14 @@ fn guide_instances(
 ) -> Option<Vec<RepeatInstance>> {
     let p = &grid.path_options;
     let around_boundary = grid.geometry == RepeaterGeometry::AlongPath && p.shape == GuideShape::Default;
-    // Wider than the nudge, so that a probe from a right or bottom edge lands inside.
-    let reach = (index.edge.slack * 16.0).max(1e-6);
+    let nudge = index.edge.nudge;
+    let reach = index.edge.slack.max(1e-6);
+    // Accept points on the edge, where winding alone reports only one side. Each probe replaces the
+    // nudge along one axis, so a point farther outside than `reach` stays out.
+    let probes = [nudge, Vec2::new(reach, nudge.y), Vec2::new(-reach, nudge.y), Vec2::new(nudge.x, reach), Vec2::new(nudge.x, -reach)];
     let on_boundary = |at: Point, work_left: &mut LayoutWork<'_>| {
-        // Accept points on the exact edge, where winding alone reports only one side.
-        for probe in [Vec2::ZERO, Vec2::new(reach, 0.0), Vec2::new(-reach, 0.0), Vec2::new(0.0, reach), Vec2::new(0.0, -reach)] {
-            if index.holds_center(at + probe, work_left)? {
+        for probe in probes {
+            if index.inside_limited(index.rule, at + probe, work_left)? {
                 return Some(true);
             }
         }
@@ -1652,6 +1654,41 @@ mod tests {
     }
 
     #[test]
+    fn guide_nodes_just_outside_the_boundary_stay_out_far_from_the_origin() {
+        // The zigzag's nodes are 0.0008 pt above and below the boundary.
+        let source = Rect::new(0.0, 0.0, 4.0, 4.0);
+        let mut grid = RepeaterGrid::for_source(source);
+        grid.geometry = RepeaterGeometry::ZigZag;
+        grid.clipped = false;
+        grid.path_options.mode = PathMode::Nodes;
+        (grid.path_options.fixed_segments, grid.path_options.frequency, grid.path_options.amplitude) = (1, 1.0, 10.0008);
+        let count = |x: f64| {
+            let boundary = square(Rect::from_center_size((x, 0.0), (60.0, 20.0)));
+            centers(&repeater_transforms(&grid, source, &boundary, FillRule::NonZero), source).len()
+        };
+        assert_eq!(count(1_000_000.0), count(0.0));
+    }
+
+    #[test]
+    fn a_narrow_strip_keeps_the_column_on_its_left_edge() {
+        // The strip starts at the column 9.9 pt left of the center. The two corner squares give the
+        // boundary its bounds.
+        let left = -99.0 * 0.1;
+        for vertical_first in [false, true] {
+            let mut boundary = square(Rect::new(-10.0, -10.0, -9.95, -9.95));
+            boundary.extend(square(Rect::new(9.95, 9.95, 10.0, 10.0)));
+            boundary.extend(square(Rect::new(left, -1.0, left + 0.03, 1.0)));
+            let g = RepeaterGrid { clipped: false, vertical_first, extent_w: 0.1, extent_h: 0.1, ..grid(0.1, 0.0) };
+            let source = Rect::new(0.0, 0.0, 0.1, 0.1);
+            let column = centers(&repeater_transforms(&g, source, &boundary, FillRule::NonZero), source)
+                .iter()
+                .filter(|p| (p.x + 9.9).abs() < 1e-6 && p.y.abs() < 0.95)
+                .count();
+            assert_eq!(column, 19, "vertical first {vertical_first}");
+        }
+    }
+
+    #[test]
     fn repeater_revision_rejected_boxes_spend_work() {
         let path = square(Rect::new(0.0, 0.0, 10.0, 10.0));
         let index = BoundaryIndex::new(path.segments().collect(), FillRule::NonZero);
@@ -1948,12 +1985,14 @@ mod tests {
         assert!(!v.is_empty());
         assert!(centers(&v, src).iter().all(|p| (0.0..=10.0).contains(&p.y)));
         // Nor do strips that end at a column, closer to it than the rounding the edge rule allows.
-        let mut strips = square(Rect::new(0.0, 0.0, 10.0, 10.0));
-        strips.extend(square(Rect::new(5.2, -3_000_000.0, 5.999_999, -1_500_000.0)));
-        strips.extend(square(Rect::new(5.2, 1_500_000.0, 5.999_999, 3_000_000.0)));
-        let v = repeater_transforms(&g, src, &strips, FillRule::NonZero);
-        assert!(!v.is_empty());
-        assert!(centers(&v, src).iter().all(|p| (0.0..=10.0).contains(&p.y)));
+        for right in [5.999_999, 6.0, 6.000_2] {
+            let mut strips = square(Rect::new(0.0, 0.0, 10.0, 10.0));
+            strips.extend(square(Rect::new(5.2, -3_000_000.0, right, -1_500_000.0)));
+            strips.extend(square(Rect::new(5.2, 1_500_000.0, right, 3_000_000.0)));
+            let v = repeater_transforms(&g, src, &strips, FillRule::NonZero);
+            assert!(!v.is_empty(), "{right}");
+            assert!(centers(&v, src).iter().all(|p| (0.0..=10.0).contains(&p.y)), "{right}");
+        }
     }
 
     #[test]
