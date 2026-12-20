@@ -918,10 +918,12 @@ pub(crate) fn proof_instance(
 /// its color.
 pub(crate) type Placed = (ttf_parser::GlyphId, f32, f32, vectorcraft_color::Paint);
 
+type ProofLayers<'a> = BTreeMap<u16, (char, &'a [(char, [u8; 3])])>;
+
 /// The font-wide data shared by the shapers for a face's instances.
 pub(crate) struct ShapeData<'a> {
     data: harfrust::ShaperData,
-    layers: BTreeMap<u16, (char, &'a [(char, [u8; 3])])>,
+    layers: ProofLayers<'a>,
 }
 
 #[cfg(test)]
@@ -992,7 +994,7 @@ impl harfrust::font::FontFuncs for ProofMetrics {
     }
 }
 
-fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> std::collections::BTreeMap<u16, (char, &'a [(char, [u8; 3])])> {
+fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> ProofLayers<'a> {
     letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, (*ch, colors.as_slice())))).collect()
 }
 
