@@ -16,7 +16,7 @@ pub trait ColorVisitor {
     /// The colour of one gradient-mesh point that isn't linked to a swatch.
     fn color(&mut self, c: Color) -> Color;
     /// The key of embedded image `key` recoloured, `None` when it stays as it is.
-    fn image(&mut self, key: &str) -> Option<String>;
+    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String>;
     /// Whether the pass recolors child `n` of a container: false leaves `n` and everything inside
     /// it as they are.
     fn enters(&mut self, _n: &Node) -> bool {
@@ -58,6 +58,7 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
             _ => {}
         }
     }
+    let embedded_profile = n.extras().embedded_profile;
     match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
@@ -89,7 +90,7 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         // An image holding its own pixels is a glyph's (emoji in outlined type): it keeps its
         // colours, as the glyph does in type.
         NodeKind::Image(im) if reach.images && !colorized && im.link.is_none() && im.pixels.is_none() => {
-            if let Some(k) = v.image(&im.key) {
+            if let Some(k) = v.image(&im.key, embedded_profile) {
                 im.key = k;
                 changed += 1;
             }

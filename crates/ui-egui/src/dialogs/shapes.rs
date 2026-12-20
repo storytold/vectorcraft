@@ -7,7 +7,7 @@
 // PLAN: `mod tool_options;` in dialogs.rs and the `shapes::open` arms of `open_tool_dialog` in dialogs/tools.rs
 // belong to object-dialogs-w5.
 use craft::behavior::Mixed;
-use craft::ui::contract::{Bind, Show as _, SideLabel};
+use craft::ui::contract::{Bind, Politeness, Show as _, SideLabel, announce};
 use craft::ui::dialog::dialog_id;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::{ThumbAspect, ThumbSize};
@@ -104,7 +104,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
         values.insert(CLICK_REVERTS.into(), json!(reverts.to_string()));
         values.insert(CLICK_ALT.into(), json!(click.alt));
     }
-    let ink = (kind == "arc" && click.is_none()).then(|| ArcInk::of(&app.session));
+    let ink = (kind == "arc" && click.is_none()).then(|| {
+        ArcPreviewPrefs::sync(&ctx, &app.session, None);
+        ArcInk::of(&app.session)
+    });
     let params = shape_params(kind, &values, lengths, ink);
     let fields = form::fields_of(&params, &values);
     let (key, title) = (kind.to_owned(), title(kind, click.is_none()));
@@ -334,14 +337,18 @@ const ARC_PREVIEW_MARGIN: f32 = 12.0;
 /// The arc the Arc tool draws with the options OK sets from `fields` ([`arc_options`]; a slope past -100
 /// or 100, which OK refuses, is drawn at that end, and a Base Along other than Y along X), as `shape.arc` draws it
 /// with its reference point at the origin and General › Constrain Angle `constrain` (degrees)
-/// turning it about that point. `None` when a length or the slope is not finite.
-fn arc_preview_path(fields: &DialogFields, constrain: f64) -> Option<craft_geom::path::PathData> {
+/// turning it about that point, its ends eased toward the chord when `ease_ends` (General › Ease Arc
+/// Ends Toward the Chord) is on. `None` when a length or the slope is not finite.
+fn arc_preview_path(fields: &DialogFields, constrain: f64, ease_ends: bool) -> Option<craft_geom::path::PathData> {
     let o = arc_options(fields);
     let num = |key: &str| o[key].as_f64().filter(|v| v.is_finite());
     let (lx, ly, slope) = (num("lengthX")?, num("lengthY")?, num("slope")?.clamp(-100.0, 100.0));
     let base_x = !o["baseAlong"].as_str().is_some_and(|b| b.eq_ignore_ascii_case("y"));
     let closed = o["closed"].as_bool().unwrap_or(false);
-    let path = craft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
+    let mut path = craft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
+    if ease_ends {
+        vectorcraft_engine::ease_arc_ends(&mut path, slope);
+    }
     Some(match craft_geom::constrain_rotation(constrain) {
         Some(rotation) => path.transformed(craft_geom::rotate_deg(rotation)),
         None => path,
@@ -356,11 +363,24 @@ struct ArcPreview {
     reference: egui::Pos2,
 }
 
+impl ArcPreview {
+    /// Does `other` paint the same picture: the same reference mark and the same outline, in either
+    /// direction (a straight arc turned half a turn), within a hundredth of a point?
+    fn looks_like(&self, other: &ArcPreview) -> bool {
+        let near = |a: &egui::Pos2, b: &egui::Pos2| a.distance(*b) < 0.01;
+        let same = |points: &mut dyn Iterator<Item = &egui::Pos2>| points.zip(&other.outline).all(|(a, b)| near(a, b));
+        self.closed == other.closed
+            && near(&self.reference, &other.reference)
+            && self.outline.len() == other.outline.len()
+            && (same(&mut self.outline.iter()) || same(&mut self.outline.iter().rev()))
+    }
+}
+
 /// The arc of [`arc_preview_path`] fitted into `rect` with [`ARC_PREVIEW_MARGIN`] around it,
 /// keeping its proportions. `None` when the fields describe no arc or the fitted points are not
 /// finite.
-fn arc_preview_shape(fields: &DialogFields, constrain: f64, rect: egui::Rect) -> Option<ArcPreview> {
-    let path = arc_preview_path(fields, constrain)?;
+fn arc_preview_shape(fields: &DialogFields, constrain: f64, ease_ends: bool, rect: egui::Rect) -> Option<ArcPreview> {
+    let path = arc_preview_path(fields, constrain, ease_ends)?;
     let b = path.bounds()?.union_pt(Point::ZERO);
     let (room_w, room_h) = (f64::from(rect.width() - 2.0 * ARC_PREVIEW_MARGIN), f64::from(rect.height() - 2.0 * ARC_PREVIEW_MARGIN));
     // A side far thinner than the other (a length of 0) does not limit the scale.
@@ -400,34 +420,67 @@ fn arc_preview_color(paint: &vectorcraft_color::Paint) -> Option<egui::Color32> 
 }
 
 /// What the arc picture draws in, read when the dialog opens: the current fill and stroke (black when there is
-/// no stroke, as `shape.arc` draws it) and General › Constrain Angle, which turns the arc.
+/// no stroke, as `shape.arc` draws it).
 #[derive(Clone, Copy)]
 struct ArcInk {
     fill: Option<egui::Color32>,
     stroke: egui::Color32,
-    constrain: f64,
 }
 
 impl ArcInk {
     fn of(session: &vectorcraft_engine::Session) -> Self {
-        ArcInk {
-            fill: arc_preview_color(&session.paint.fill),
-            stroke: arc_preview_color(&session.paint.stroke).unwrap_or(egui::Color32::BLACK),
-            constrain: session.prefs.constrain_angle,
+        ArcInk { fill: arc_preview_color(&session.paint.fill), stroke: arc_preview_color(&session.paint.stroke).unwrap_or(egui::Color32::BLACK) }
+    }
+}
+
+/// The General preferences that shape the open dialog's arc picture.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct ArcPreviewPrefs {
+    constrain: f64,
+    ease_ends: bool,
+}
+
+impl ArcPreviewPrefs {
+    fn id() -> egui::Id {
+        egui::Id::unique("arc.toolOptions.previewPrefs")
+    }
+
+    /// Stores the session's values for the picture. When `shown` supplies the open dialog's fields,
+    /// a visible change to the preview is announced politely, since it happens away from the dialog's focus.
+    fn sync(ctx: &egui::Context, session: &vectorcraft_engine::Session, shown: Option<&DialogFields>) {
+        let prefs = Self { constrain: session.prefs.constrain_angle, ease_ends: session.prefs.ease_arc_ends };
+        let old = ctx.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default::<Self>(Self::id()), prefs));
+        if old == prefs {
+            return;
         }
+        let redrawn = |fields: &&DialogFields| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(160.0, 120.0));
+            let (before, after) =
+                (arc_preview_shape(fields, old.constrain, old.ease_ends, rect), arc_preview_shape(fields, prefs.constrain, prefs.ease_ends, rect));
+            match (before, after) {
+                (Some(a), Some(b)) => !a.looks_like(&b),
+                (None, None) => false,
+                _ => true,
+            }
+        };
+        if shown.filter(redrawn).is_some() {
+            announce(ctx, tl!("The arc preview now follows the changed General preferences."), Politeness::Polite);
+        }
+        ctx.request_repaint();
     }
 }
 
 /// The arc Arc Segment Tool Options sets, drawn below its fields on white and redrawn on every pass from the
 /// fields as they are then: in the current stroke, filled with the current fill when Fill Arc is on, turned by
-/// General › Constrain Angle, with a mark on its reference point.
+/// General › Constrain Angle, eased by General › Ease Arc Ends Toward the Chord, with a mark on its reference point.
 fn arc_picture(ui: &mut egui::Ui, fields: &DialogFields, ink: ArcInk) -> egui::Response {
     let filled = fields.bool("fillArc").unwrap_or(false);
+    let prefs = ui.data(|data| data.get_temp::<ArcPreviewPrefs>(ArcPreviewPrefs::id())).unwrap_or_default();
     Picture::painter(tl!("Preview"), ThumbAspect::new(4, 3), |cx, rect| {
         cx.with_draw(|draw| {
             let data = DataColor::new;
             draw.data_fill(&PaintShape::Rect(rect, egui::CornerRadius::ZERO), data(egui::Color32::WHITE));
-            let Some(arc) = arc_preview_shape(fields, ink.constrain, rect) else { return };
+            let Some(arc) = arc_preview_shape(fields, prefs.constrain, prefs.ease_ends, rect) else { return };
             // A closed arc is seen whole from its corner (its last point), and an open arc closed by its chord.
             if let Some(fill) = ink.fill.filter(|_| filled) {
                 draw.data_fill(&PaintShape::Polygon(arc.outline.clone()), data(fill));
@@ -599,6 +652,11 @@ fn confirm(app: &mut VectorcraftApp, kind: &str, fields: &DialogFields) -> Resul
     if let Some(options) = &options {
         vectorcraft_tools::option_check::check_values(vectorcraft_tools::create(kind).as_ref(), options)?;
     }
+    if !app.session.prefs.select_newly_drawn_objects
+        && (vectorcraft_engine::DRAWS_SHAPE.contains(&id) || vectorcraft_engine::DRAWS_NEW_ART.contains(&id))
+    {
+        params["select"] = json!(false);
+    }
     // On the active plane while the perspective grid shows, sized in plane units from the click; else along
     // General › Constrain Angle, turned about the click (a grid's reference point, the other shapes' anchor).
     let (id, params) = vectorcraft_engine::perspective_click(&app.session, id, &params, click.at)
@@ -622,13 +680,20 @@ fn rounded_radius(app: &VectorcraftApp, fields: &DialogFields) -> Result<f64, St
     Ok(r)
 }
 
-/// Keeps the link of the next size dialog as the open one leaves it: copies the open Rectangle, Rounded
-/// Rectangle or Ellipse dialog's `constrain` into `ObjectDialogs::shape_link` each frame, so the link carries
-/// over also when the dialog is cancelled.
-pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
+/// Refreshes an open Arc Options picture's preferences and keeps a size dialog's link for the next opening,
+/// also when the dialog is canceled.
+pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    let link =
-        dialogs.with(|host| SIZE_KINDS.iter().find_map(|kind| host.get_by_id::<HostedParamDialog>(dialog_id(*kind))?.fields().bool("constrain")));
+    let (arc_picture_fields, link) = dialogs.with(|host| {
+        // A click dialog (its fields carry the click's placement) has no picture.
+        let arc_picture_fields =
+            host.get_by_id::<HostedParamDialog>(dialog_id("arc")).map(|d| d.fields().clone()).filter(|f| f.text(CLICK_REVERTS).is_none());
+        let link = SIZE_KINDS.iter().find_map(|kind| host.get_by_id::<HostedParamDialog>(dialog_id(*kind))?.fields().bool("constrain"));
+        (arc_picture_fields, link)
+    });
+    if let Some(fields) = &arc_picture_fields {
+        ArcPreviewPrefs::sync(ctx, &app.session, Some(fields));
+    }
     if let Some(link) = link {
         app.object_dialogs.shape_link = link;
     }
@@ -693,6 +758,39 @@ mod tests {
 
     fn drawn(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().doc.layers[0].children().unwrap().len()
+    }
+
+    #[test]
+    fn rectangle_click_respects_the_new_shape_selection_preference() {
+        let (mut app, mut fx) = shown();
+        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 40.0, "y": 60.0}));
+        press_ok(&mut app, &mut fx, "rectangle");
+        assert_eq!(drawn(&app), 1);
+        let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+        assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "selected by default");
+
+        app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+        super::super::open_tool_dialog(&mut app, "rectangle", json!({"x": 180.0, "y": 60.0}));
+        press_ok(&mut app, &mut fx, "rectangle");
+        assert!(!is_open(&app, "rectangle"));
+        assert_eq!(drawn(&app), 2);
+        assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "the dialog keeps the prior selection");
+    }
+
+    /// The Spiral and Rectangular Grid size dialogs follow Select Newly Drawn Objects as well.
+    #[test]
+    fn spiral_and_grid_clicks_respect_the_new_object_selection_preference() {
+        for kind in ["spiral", "rectangularGrid"] {
+            let (mut app, mut fx) = shown();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let seed = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+            app.run("prefs.set", json!({"key": "selectNewlyDrawnObjects", "value": false})).unwrap();
+            super::super::open_tool_dialog(&mut app, kind, json!({"x": 180.0, "y": 60.0}));
+            press_ok(&mut app, &mut fx, kind);
+            assert!(!is_open(&app, kind), "{kind}");
+            assert_eq!(drawn(&app), 2, "{kind}: the dialog draws");
+            assert_eq!(app.session.doc().unwrap().selection.objects, [seed], "{kind}: the dialog keeps the prior selection");
+        }
     }
 
     #[test]
@@ -851,24 +949,25 @@ mod tests {
     fn the_arc_preview_is_the_arc_shape_arc_draws() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-        for constrain in [0.0, 30.0] {
+        for (constrain, ease) in [(0.0, false), (30.0, false), (0.0, true), (30.0, true)] {
             app.run("prefs.set", json!({"key": "constrainAngle", "value": constrain})).unwrap();
+            app.run("prefs.set", json!({"key": "easeArcEnds", "value": ease})).unwrap();
             for (closed, base, reference, slope) in
                 [(false, "x", 0, 50.0), (true, "x", 4, 100.0), (false, "y", 8, -100.0), (true, "y", 2, 0.0), (false, "x", 6, -40.0)]
             {
                 let d =
                     arc_dialog(json!({"arcType": if closed { "closed" } else { "open" }, "baseAlong": base, "reference": reference, "slope": slope}));
-                let preview = arc_preview_path(&d, app.session.prefs.constrain_angle).expect("an arc");
+                let preview = arc_preview_path(&d, constrain, ease).expect("an arc");
                 let params = json!({"x": 0.0, "y": 0.0, "lengthX": 100.0, "lengthY": 60.0, "reference": reference, "baseAlong": base, "slope": slope, "closed": closed});
                 let params = vectorcraft_engine::constrain_click(&app.session, "shape.arc", params, Point::ZERO);
                 app.run("shape.arc", params).unwrap();
                 let doc = &app.session.doc().unwrap().doc;
                 let drawn = doc.layers[0].children().unwrap().last().unwrap().path_data().unwrap().clone();
                 let (a, b) = (anchor_points(&preview), anchor_points(&drawn));
-                assert_eq!(a.len(), b.len(), "{constrain} {closed} {base} {reference} {slope}");
+                assert_eq!(a.len(), b.len(), "{constrain} {ease} {closed} {base} {reference} {slope}");
                 for (p, q) in a.iter().zip(&b) {
                     let close = [(p.0, q.0), (p.1, q.1), (p.2, q.2), (p.3, q.3), (p.4, q.4), (p.5, q.5)].iter().all(|(u, v)| (u - v).abs() < 1e-6);
-                    assert!(close, "{constrain} {closed} {base} {reference} {slope}: {a:?} {b:?}");
+                    assert!(close, "{constrain} {ease} {closed} {base} {reference} {slope}: {a:?} {b:?}");
                 }
                 assert_eq!(preview.is_closed(), closed);
             }
@@ -880,7 +979,7 @@ mod tests {
     #[test]
     fn the_arc_preview_follows_the_fields_and_fits_its_frame() {
         let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(160.0, 120.0));
-        let shape = |fields: Value| arc_preview_shape(&arc_dialog(fields), 0.0, rect).expect("an arc");
+        let shape = |fields: Value| arc_preview_shape(&arc_dialog(fields), 0.0, false, rect).expect("an arc");
         let inside = |s: &ArcPreview| {
             let room = rect.shrink(ARC_PREVIEW_MARGIN - 0.01);
             s.outline.iter().chain([&s.reference]).all(|p| room.contains(*p))
@@ -922,7 +1021,7 @@ mod tests {
 
         set(&app, &fx, "arc", "slope", json!(-40.0)).unwrap();
         set(&app, &fx, "arc", "reference", json!(6)).unwrap();
-        let shown_arc = arc_preview_path(&open_fields(&app, "arc"), 0.0).expect("an arc");
+        let shown_arc = arc_preview_path(&open_fields(&app, "arc"), 0.0, false).expect("an arc");
         press_ok(&mut app, &mut fx, "arc");
 
         let kept = app.session.tool_options_of("arc");
@@ -934,7 +1033,7 @@ mod tests {
             "reference": kept["reference"],
             "arcType": if kept["closed"].as_bool() == Some(true) { "closed" } else { "open" },
         }));
-        let want = arc_preview_path(&fields, 0.0).expect("an arc");
+        let want = arc_preview_path(&fields, 0.0, false).expect("an arc");
         assert_eq!(anchor_points(&shown_arc), anchor_points(&want), "kept {kept}");
     }
 
@@ -959,6 +1058,68 @@ mod tests {
         open(&mut app, "arc", Some(Click { at: Point::new(40.0, 60.0), alt: false }));
         settle(&mut app, &mut fx);
         assert!(fx.by_label("Preview").is_none(), "a click dialog has no picture");
+    }
+
+    /// The picture follows the General preferences while Arc Segment Tool Options stays open.
+    #[test]
+    fn the_open_arc_preview_follows_general_preferences() {
+        let (mut app, mut fx) = shown();
+        app.session.paint.stroke = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(74, 120, 53));
+        let ink = ArcInk::of(&app.session).stroke;
+        open_options(&mut app, "arc").unwrap();
+        set(&app, &fx, "arc", "lengthY", json!(60.0)).unwrap();
+        set(&app, &fx, "arc", "slope", json!(50.0)).unwrap();
+
+        let directions = |app: &mut VectorcraftApp, fx: &mut Fixture| {
+            settle(app, fx);
+            let points = fx
+                .frame_shapes()
+                .into_iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Path(path) if path.stroke.color == egui::epaint::ColorMode::Solid(ink) => Some(path.points),
+                    _ => None,
+                })
+                .expect("the arc picture's outline");
+            let chord = (*points.last().unwrap() - points[0]).normalized();
+            let start = (points[1] - points[0]).normalized();
+            (chord, start.dot(chord))
+        };
+
+        let message = tl!("The arc preview now follows the changed General preferences.");
+        let announces = |fx: &Fixture| {
+            let tree = fx.tree();
+            tree.keys().into_iter().any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message))
+        };
+
+        let (_, plain) = directions(&mut app, &mut fx);
+        assert!(!announces(&fx), "opening the dialog announces nothing");
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
+        let (chord, eased) = directions(&mut app, &mut fx);
+        assert!(eased > plain, "the arc now leaves closer to the chord");
+        assert!(announces(&fx), "the changed picture is announced");
+
+        app.run("prefs.set", json!({"key": "constrainAngle", "value": 90})).unwrap();
+        let (turned, _) = directions(&mut app, &mut fx);
+        assert!(turned.dot(chord).abs() < 1e-3, "the chord turned a quarter turn");
+        assert!(is_open(&app, "arc"));
+
+        // A closed arc is not eased, so turning the preference off leaves its picture as it was.
+        set(&app, &fx, "arc", "arcType", json!("closed")).unwrap();
+        fx.advance(0.5);
+        settle(&mut app, &mut fx);
+        assert!(!announces(&fx), "the earlier announcement has ended");
+        app.run("prefs.set", json!({"key": "easeArcEnds", "value": false})).unwrap();
+        settle(&mut app, &mut fx);
+        assert!(!announces(&fx), "an unchanged picture is not announced");
+
+        // A straight arc turned half a turn about its center paints the same line.
+        set(&app, &fx, "arc", "arcType", json!("open")).unwrap();
+        set(&app, &fx, "arc", "slope", json!(0.0)).unwrap();
+        set(&app, &fx, "arc", "reference", json!(4)).unwrap();
+        settle(&mut app, &mut fx);
+        app.run("prefs.set", json!({"key": "constrainAngle", "value": 270})).unwrap();
+        settle(&mut app, &mut fx);
+        assert!(!announces(&fx), "the same line is not announced");
     }
 
     /// The Rounded Rectangle click dialog opens on General › Corner Radius, and OK makes the radius

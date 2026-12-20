@@ -1,5 +1,6 @@
 //! Panel menus: every command row shows a name of its own, never its command id.
 
+use craft::ui::menu::PanelMenu;
 use craft::ui::runtime::commands;
 
 use super::tests_appearance::app_with_rect;

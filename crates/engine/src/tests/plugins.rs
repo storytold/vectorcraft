@@ -727,6 +727,41 @@ fn a_painted_effect_on_a_fill_and_refused_results() {
     }
 }
 
+/// A failed object effect must not disappear when projected type is outlined.
+#[test]
+fn outlining_projected_type_refuses_failed_object_plugins() {
+    let (mut s, _) = crate::tests_persp_select::persp_session();
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))["id"].as_u64().unwrap());
+    run(&mut s, "perspective.attach", json!({"ids": [t.0], "plane": "right"}));
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    let painted = "test.engine.outlinepaint";
+    let plain = "test.engine.outlineplain";
+    install_wat(&mut s, &tpl::returning(&painting(painted, true), &leaf_square()));
+    install_wat(&mut s, &tpl::returning(&painting(plain, false), "invalid JSON"));
+    for plugin in [painted, plain, "test.engine.outlineabsent"] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(t).unwrap().appearance.effects =
+            vec![vectorcraft_doc::Effect { id: format!("plugin.{plugin}"), params: json!({}), visible: true }];
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let redo = s.doc().unwrap().history.redo.len();
+        let selection = s.doc().unwrap().selection.objects.clone();
+        for command in ["type.createOutlines", "object.expand"] {
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(
+                matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+                "{command}: {plugin}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+            assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+            assert_eq!(s.doc().unwrap().selection.objects, selection);
+        }
+    }
+    run(&mut s, "plugin.remove", json!({"id": painted}));
+    run(&mut s, "plugin.remove", json!({"id": plain}));
+}
+
 /// A fill's Drop Shadow before a painted effect that returns two fills, and a 200% Transform effect
 /// after it: the shadow of each returned fill follows the Transform effect. The square the effect
 /// returns spans 30 to 70 pt once scaled, so both half-opaque shadows, 20 pt to the right, cover
@@ -5439,9 +5474,9 @@ fn the_document_context_is_capped_and_its_rows_cost_instructions() {
 }
 
 /// A filter that writes type, run while typing is in progress: the plug-in is given the typed
-/// text, so an echo keeps it, with Real-time Drawing on and off. An output that is refused leaves
-/// the document and the history as they were; with Real-time Drawing on the typing stays in
-/// progress, and off it is kept as its own step before the plug-in is given its input.
+/// text, so an echo keeps it, also where the typing's edit is not in the document yet. An output
+/// that is refused leaves the document and the history as they were and the typing in progress;
+/// typing not in the document yet is kept as its own step before the plug-in is given its input.
 #[test]
 fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
     use vectorcraft_doc::NodeKind;
@@ -5460,9 +5495,8 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         _ => panic!("type"),
     };
     let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
-    let typing = |real_time: bool| {
+    let typing = |applied: bool| {
         let mut s = session();
-        s.prefs.real_time_drawing = real_time;
         let v = ViewInfo::default();
         let t = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 20}))["id"].as_u64().unwrap());
         s.select_tool("type", v).unwrap();
@@ -5471,14 +5505,17 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
             s.pointer(&PointerEvent::new(k, b.x1 - 1.0, b.center().y), v).unwrap();
         }
         s.tool_text("B", v).unwrap();
-        assert_eq!(plain(&s, t), if real_time { "AB" } else { "A" }, "real time {real_time}");
+        if !applied {
+            super::unapply_typing(&mut s);
+        }
+        assert_eq!(plain(&s, t), if applied { "AB" } else { "A" });
         (s, t)
     };
     let bang = "test.engine.writes.typing.bang";
     let bad = "test.engine.writes.typing.bad";
-    for real_time in [false, true] {
+    for applied in [false, true] {
         // The plug-in adds "!" to the text it is given: "AB" or, given only "A", "A".
-        let (mut s, t) = typing(real_time);
+        let (mut s, t) = typing(applied);
         let style = match &node(&s, t).kind {
             NodeKind::Text(x) => serde_json::to_value(&x.runs[0].style).unwrap(),
             _ => panic!("type"),
@@ -5486,17 +5523,17 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         let retyped = |text: &str| json!({"objects": [{"id": t.0, "text": {"runs": [{"text": text, "style": style}]}}]}).to_string();
         put(&mut s, &tpl::when_given_else(&manifest(bang), tpl::Given::Input, r#""AB""#, &retyped("AB!"), &retyped("A!")));
         run(&mut s, "plugin.run", json!({"id": bang, "ids": [t.0]}));
-        assert_eq!(plain(&s, t), "AB!", "real time {real_time}: the plug-in is given the typed text");
+        assert_eq!(plain(&s, t), "AB!", "applied {applied}: the plug-in is given the typed text");
         let steps = labels(&s);
-        assert_eq!(steps[steps.len() - 2..], ["Typing", "Retype"], "real time {real_time}");
+        assert_eq!(steps[steps.len() - 2..], ["Typing", "Retype"], "applied {applied}");
 
-        let (mut s, t) = typing(real_time);
+        let (mut s, t) = typing(applied);
         put(&mut s, &tpl::returning(&manifest(bad), &json!({"objects": [{"id": t.0, "transform": [0, 0, 0, 0, 0, 0]}]}).to_string()));
         let undo = labels(&s);
         let e = s.execute("plugin.run", &json!({"id": bad, "ids": [t.0]})).unwrap_err().to_string();
         assert!(e.contains("transform: flattens the object to a line or a point"), "{e}");
-        assert_eq!(plain(&s, t), "AB", "real time {real_time}");
-        if real_time {
+        assert_eq!(plain(&s, t), "AB", "applied {applied}");
+        if applied {
             assert_eq!(labels(&s), undo, "the refused output leaves the history as it was");
             assert!(s.in_interaction(), "and the typing in progress");
         } else {
@@ -8453,8 +8490,8 @@ fn a_held_run_applies_only_with_the_params_it_was_started_with() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
-/// A clipboard import is refused while a run holds the documents: the run's end would put back the
-/// clipboard it started with.
+/// A clipboard import and a copy of Repeater geometry are refused while a run holds the documents:
+/// the run's end would put back the clipboard it started with.
 #[test]
 fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     use cmd::plugin::FilterRun;
@@ -8463,7 +8500,9 @@ fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     install_select_all_then_remove(&mut s, id);
     rect(&mut s, 10.0, "#ff0000");
     FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
-    assert!(matches!(s.execute("clipboard.importText", &json!({"text": "Hello"})), Err(EngineError::PluginBusy)));
+    for (command, params) in [("clipboard.importText", json!({"text": "Hello"})), ("object.repeater.geometry.copy", json!({}))] {
+        assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
+    }
     s.end_plugin_calls();
     run(&mut s, "clipboard.importText", json!({"text": "Hello"}));
     run(&mut s, "plugin.remove", json!({"id": id}));

@@ -125,7 +125,7 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::edit_history::{EditHistory, Step};
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, IconId, Mixed, Selection, SelectionChange, keyed};
-use craft::color_ui::ui::{ChannelRow, ChannelUnit, ColorPanelMode, DiscRadius, patch_at};
+use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, DiscRadius, patch_at};
 use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::{IconButton, ToggleButton};
@@ -152,9 +152,10 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{HexField, TextField};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
 use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method};
-use vectorcraft_color::{Color, keep_model};
+use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::builtin_open_filters;
@@ -166,7 +167,7 @@ use crate::VectorcraftApp;
 use crate::panels::color::{color_of_values, working_rgb};
 use crate::panels::library_panel;
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries, limit_key};
-use crate::panels::{c32, srgba, whole_steps};
+use crate::panels::{c32, ink_steps, srgba, whole_steps};
 
 /// The dialog kind of Recolor Artwork.
 pub const KIND: &str = "recolor";
@@ -3204,6 +3205,12 @@ fn global_sliders(ui: &mut Ui, d: &mut Fields, sample: Color) {
     }
 }
 
+/// The rule of a `mode` slider over `lo..=hi`: CMYK percents take the scope's ink decimals, the other channels whole
+/// steps.
+fn slider_rule(ui: &Ui, mode: ColorPanelMode, lo: f64, hi: f64) -> ChannelRule {
+    if mode == ColorPanelMode::CmykSliders { ink_steps(ui, lo..=hi) } else { whole_steps(lo..=hi) }
+}
+
 /// The color sliders, two to a line: they edit row `row`'s new color (the others keep theirs) in
 /// the mode of [`mode_menu`], or its tint of a spot color of the library. Without a row they are
 /// disabled. Returns true when they changed a row.
@@ -3218,7 +3225,7 @@ fn sliders(ui: &mut Ui, feed: &Feed, d: &mut Fields, rows: &mut [Value], row: Op
                 Row::new().show(ui, |ui, _| {
                     for &(name, lo, hi, unit) in pair {
                         // A disabled row edits nothing: its output has no edit to read.
-                        let _ = ChannelRow::new(name, Bind::given(lo), whole_steps(lo..=hi)).short(name).unit(unit).show(ui);
+                        let _ = ChannelRow::new(name, Bind::given(lo), slider_rule(ui, mode, lo, hi)).short(name).unit(unit).show(ui);
                     }
                 });
             }
@@ -3253,7 +3260,7 @@ fn sliders(ui: &mut Ui, feed: &Feed, d: &mut Fields, rows: &mut [Value], row: Op
                 for (k, &(name, lo, hi, unit)) in pair.iter().enumerate() {
                     let n = line * 2 + k;
                     let value = f64::from(comps.get(n).copied().unwrap_or(0.0));
-                    let Some(out) = ChannelRow::new(name, Bind::given(value), whole_steps(lo..=hi))
+                    let Some(out) = ChannelRow::new(name, Bind::given(value), slider_rule(ui, mode, lo, hi))
                         .short(name)
                         .unit(unit)
                         .track(track(mode, &comps, n, lo, hi))
@@ -3414,11 +3421,11 @@ fn wheel_axes(d: &Fields) -> DiscRadius {
 fn added_color(base: Option<Color>, h: f32, t: f32, segmented: bool, radius: DiscRadius) -> Color {
     let [_, s, v] = base.map_or([0.0, 1.0, 1.0], |b| b.to_hsb());
     let (h, t) = if segmented { patch_at(h, t) } else { (h, t) };
-    let c = match radius {
-        DiscRadius::Brightness => Color::from_hsb(h, s, t),
-        _ => Color::from_hsb(h, t, v),
+    let hsb = match radius {
+        DiscRadius::Brightness => [h, s, t],
+        _ => [h, t, v],
     };
-    base.map_or(c, |b| keep_model(b, c))
+    Color::from_display_rgb_in(hsb_to_rgb(hsb), base.map_or(Model::Rgb, |b| b.model()))
 }
 
 /// Add new color `c` as a row with no current colors, marked `added`, after the others. Returns
@@ -4281,6 +4288,25 @@ mod tests {
         assert!(near(added_color(None, 7.0, 0.95, true, sat).to_hsb(), [0.0, 0.9, 1.0]), "the patch's color");
         let cmyk = color_value(&json!("cmyk 0 100 100 0")).unwrap();
         assert!(matches!(added_color(Some(cmyk), 120.0, 0.5, false, sat), Color::Cmyk { .. }));
+    }
+
+    /// In a working RGB space other than sRGB an added color shows as the wheel's color where the
+    /// click was, with and without a base color.
+    #[test]
+    fn an_added_color_shows_as_clicked_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            for base in [None, Some(Color::rgb(0.5, 0.3, 0.4)), Some(Color::lab(60.0, 30.0, 20.0))] {
+                let [_, s, v] = base.map_or([0.0, 1.0, 1.0], |b| b.to_hsb());
+                for (radius, want) in [(DiscRadius::Saturation, [200.0, 0.3, v]), (DiscRadius::Brightness, [200.0, s, 0.3])] {
+                    let (got, want) = (added_color(base, 200.0, 0.3, false, radius).to_rgb(), hsb_to_rgb(want));
+                    assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{base:?}: {got:?}, not {want:?}");
+                }
+            }
+            let cell = edit_tab::shade_color(200.0, [0.3, 0.6]);
+            assert_eq!([cell.r, cell.g, cell.b], hsb_to_rgb([200.0, 0.3, 0.6]), "Select Shade's cell shows the shade it picks");
+        });
     }
 
     /// On the hue and brightness wheel an added color is the hue and brightness clicked at the base

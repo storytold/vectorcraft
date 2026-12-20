@@ -152,6 +152,9 @@ enum Pasted {
     Image(&'static str, Result<ImageRead, String>),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
+    /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects, with what the
+    /// paste drops.
+    Copy(Box<vectorcraft_engine::cmd::clipboard::Clipboard>, vectorcraft_engine::cmd::clipboard::Report),
 }
 
 /// Files being read for Place.
@@ -277,13 +280,11 @@ pub struct Placing {
     pub(crate) reading: std::sync::Arc<Reading>,
 }
 
-/// Unit tests: how many reads run now and the most that ran at once, and a signal each time a read
-/// starts or ends.
+/// Unit tests: how many reads run now and the most that ran at once.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Reading {
     counts: std::sync::Mutex<[usize; 2]>,
-    changed: std::sync::Condvar,
 }
 
 #[cfg(test)]
@@ -296,12 +297,10 @@ impl Reading {
         let mut counts = self.counts();
         counts[0] += 1;
         counts[1] = counts[1].max(counts[0]);
-        self.changed.notify_all();
     }
 
     fn ended(&self) {
         self.counts()[0] -= 1;
-        self.changed.notify_all();
     }
 
     /// The most reads that ran at once.
@@ -309,17 +308,18 @@ impl Reading {
         self.counts()[1]
     }
 
-    /// Waits until a read has run and none runs now.
-    pub(crate) fn wait_ended(&self) {
-        let mut counts = self.counts();
-        while !(counts[1] >= 1 && counts[0] == 0) {
-            counts = self.changed.wait(counts).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+    /// Waits until a read has run and none runs now. Fails if the lane stops before that happens.
+    pub(crate) fn wait_ended(&self, lane: &Lane) {
+        let ended = lane.wait_for(|| {
+            let counts = self.counts();
+            (counts[1] >= 1 && counts[0] == 0).then_some(())
+        });
+        assert!(ended.is_some(), "the Place worker stopped before a read completed");
     }
 }
 
-/// Unit tests: waits until the first file read for Place has been read, and leaves the result for
-/// [`poll`].
+/// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
+/// A stopped lane leaves a closed result channel.
 #[cfg(test)]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
@@ -328,7 +328,10 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
     }
     let (tx, done) = channel();
     // A read that stopped without a result leaves the new channel closed too.
-    if let Ok(r) = p.done.recv() {
+    if let Some(Ok(r)) = app.placing.lane.wait_for(|| match p.done.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        result => Some(result),
+    }) {
         let _ = tx.send(r);
     }
     p.done = done;
@@ -435,13 +438,13 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
         let pasted = flavour.map(|flavour| {
-            flavour.map(|f| {
-                if crate::sysclip::imports_as_image(f.mime) {
+            flavour.map(|f| match f {
+                crate::sysclip::SystemPaste::Copy(clip, report) => Pasted::Copy(clip, report),
+                crate::sysclip::SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
                     let (mime, read) = crate::sysclip::read_bitmap(f);
                     Pasted::Image(mime, read)
-                } else {
-                    Pasted::Flavour(f)
                 }
+                crate::sysclip::SystemPaste::Flavour(f) => Pasted::Flavour(f),
             })
         });
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
@@ -487,7 +490,7 @@ fn spawn_labeled(
     let reading = app.placing.reading.clone();
     let token = CancelToken::new();
     let raised = token.clone();
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+    let job = Box::new(move |lane: &Lane| {
         #[cfg(test)]
         reading.started();
         let r = scope
@@ -497,6 +500,7 @@ fn spawn_labeled(
         reading.ended();
         // The app may have quit meanwhile: nothing to hand it to.
         let _ = tx.send(r);
+        lane.notify();
     });
     let jobs = app.jobs();
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
@@ -523,6 +527,11 @@ fn spawn_labeled(
     let status = format!("{label}…");
     app.status(status.clone());
     Ok(json!({ "background": true, "status": status }))
+}
+
+fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held())
 }
 
 /// Place the files that are ready (each frame), in the order they were started: a file read
@@ -559,7 +568,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 Err(TryRecvError::Disconnected) => Some(Err("the file stopped being read (please report this bug)".to_string())),
             };
         }
-        if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+        if app.asking_dialog_open() || edit_in_progress(app) {
             let paste = app.placing.pending.first().filter(|p| p.paste && p.ready.as_ref().is_some_and(pastes)).map(|p| format!("{}…", p.label));
             if paste.is_some_and(|label| app.ui.status == label) {
                 app.status(WAITING);
@@ -570,7 +579,10 @@ pub fn poll(app: &mut VectorcraftApp) {
         let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
         // The status bar no longer says it is placing.
         clear_status(app, &p);
+        // A file placed into the document the Home screen covers shows the document again.
+        let covered = crate::menus::covered_document(app);
         p.scope.clone().run(|| finish(app, &p, r));
+        crate::menus::reveal_changed(app, covered);
         if let Some(chain) = p.chain
             && !app.placing.swatch_paste.as_ref().is_some_and(|waiting| waiting.chain == chain)
         {
@@ -585,7 +597,7 @@ pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag end
 
 /// Whether the paste read completed without a clipboard or bitmap error.
 fn pastes(r: &Result<Read, String>) -> bool {
-    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_)))))
+    matches!(r, Ok(Read::Paste(paste)) if matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(..)))))
 }
 
 /// Clears the status bar when it still shows that `p` is being read, or that its paste waits.
@@ -797,9 +809,15 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// made since the paste started keeps the internal clipboard it made.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    // What another app copied replaces the internal clipboard; the formats of the app's last copy then
+    // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
         Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
         Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(Some(Pasted::Copy(clip, report))) => {
+            app.adopt_copy(*clip, &report);
+            Ok(())
+        }
         Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
@@ -1110,6 +1128,10 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
 
 /// The progress window's entry for the first file being read for Place; it can only be cancelled.
 pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
+    // A ready placement waits for the edit. Its modal would block the input that ends the edit.
+    if edit_in_progress(app) {
+        return None;
+    }
     let waiting: Vec<&Pending> = app.placing.pending.iter().filter(|p| !p.paste && !p.hidden).collect();
     let first = *waiting.first()?;
     let more = waiting.len() - 1;

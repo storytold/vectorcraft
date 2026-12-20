@@ -800,6 +800,21 @@ fn select_all_and_styled_paste() {
 }
 
 #[test]
+fn a_styled_paste_over_the_same_text_takes_its_formatting() {
+    let (d, _, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let big = TextRun { text: "b".into(), style: CharStyle { size: 40.0, ..Default::default() }, inline: None };
+    tool.set_option("copy", &json!(vec![big.clone()]));
+    let acts = tool.text_input(&c, "b");
+    let Action::Preview(_, params) = acts.last().unwrap() else { panic!() };
+    assert_eq!((params["start"].as_u64(), params["end"].as_u64()), (Some(1), Some(2)));
+    assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
+}
+
+#[test]
 fn insert_font_applies_only_to_the_next_text_input() {
     let (mut d, id, mut tool) = editing("abc");
     let snapshot = d.clone();
@@ -1783,6 +1798,79 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (v, vectorcraft_text::test_fonts::layouts_on_this_thread() - before)
 }
 
+/// A way an edit ends, and its name.
+type End = (&'static str, fn(&mut TypeTool, &ToolContext));
+
+/// The Type tool keeps the edited text's layout while it edits, and lets it go however the edit
+/// ends.
+#[test]
+fn the_edited_layout_goes_with_the_edit() {
+    let (d, id) = doc_with_text("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let ends: [End; 4] = [
+        ("Escape", |tool, c| drop(tool.key(c, ToolKey::Escape, Mods::default()))),
+        ("another tool", |tool, c| drop(tool.deactivate(c))),
+        ("the stopEditing option", |tool, _| tool.set_option("stopEditing", &json!(true))),
+        ("the type deleted", |tool, c| {
+            let empty = Document::new(500.0, 500.0);
+            drop(tool.overlays(&ToolContext { doc: &empty, ..cx(&empty, c.selection, c.paint) }));
+        }),
+    ];
+    for (name, end) in ends {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        tool.overlays(&c);
+        assert!(tool.cache.lock().unwrap().is_some(), "{name}: kept while editing");
+        end(&mut tool, &c);
+        assert!(tool.cache.lock().unwrap().is_none(), "{name}");
+    }
+}
+
+/// The question about missing fonts edits nothing, so the clicked type's layout is not kept, and the
+/// edit in progress keeps its own.
+#[test]
+fn the_missing_font_question_keeps_no_layout_of_the_clicked_type() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let mut d = Document::new(500.0, 500.0);
+    let edited = add_styled_text(&mut d, 100.0, &[("Edited", "Source Sans 3", "Regular")]);
+    let missing = add_styled_text(&mut d, 300.0, &[("Missing", NO_SUCH_FAMILY, "Regular")]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let at = caret_at(&c, missing, 2);
+
+    let mut tool = TypeTool::new("type");
+    let (token, _) = asked(&click(&mut tool, &c, at.x, at.y));
+    assert!(tool.cache.lock().unwrap().is_none(), "while the question is open");
+    tool.set_option("missingFontEdit", &json!({"token": token, "ok": false}));
+    assert!(tool.cache.lock().unwrap().is_none(), "after Cancel");
+
+    tool.start_editing(edited, 0);
+    tool.overlays(&c);
+    asked(&click(&mut tool, &c, at.x, at.y));
+    let (_, laid_out) = counted(|| tool.overlays(&c));
+    assert_eq!((tool.editing, laid_out), (Some(edited), 0), "the edit in progress");
+}
+
+/// A click that moves the edit to other type lays that type out once: the overlays read the layout
+/// the click was placed with.
+#[test]
+fn a_click_into_other_type_lays_it_out_once() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let (d, ids) = area_frames(&["One", "Two"]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(ids[0], 0);
+    tool.overlays(&c);
+    let (_, laid_out) = counted(|| {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 55.0, 115.0));
+        tool.overlays(&c)
+    });
+    assert_eq!(tool.editing, Some(ids[1]));
+    assert_eq!(laid_out, 1);
+}
+
 /// A document with area type frames of `texts` (each 120 × 40 pt, one under the other) and their ids.
 fn area_frames(texts: &[&str]) -> (Document, Vec<NodeId>) {
     let mut d = Document::new(500.0, 2000.0);
@@ -2229,6 +2317,26 @@ fn caret_at(c: &ToolContext, id: NodeId, b: usize) -> Point {
     Point::new(at.x + 0.1, at.y)
 }
 
+/// A click on type that is a blend key, drawn a quarter turn from where it is stored, puts the
+/// caret at the character drawn under the pointer.
+#[test]
+fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let mut tool = TypeTool::new("type");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!((tool.editing, tool.caret), (Some(id), byte));
+    }
+}
+
 /// The question a click asked → its token and fields.
 fn asked(acts: &[Action]) -> (u64, Value) {
     match acts {
@@ -2387,6 +2495,37 @@ fn generic_families_and_a_dropped_press_ask_nothing_more() {
     assert_eq!(tool.editing, Some(generic));
 }
 
+/// A deferred paste whose runs match the document still owns its paragraphs and ruby.
+#[test]
+fn deferred_paste_keeps_attributes_for_typing_and_deletion() {
+    for delete in [false, true] {
+        let (d, id, mut tool) = editing("ab");
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..t.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let fragment = TypeFragment { runs: t.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        tool.anchor = 0;
+        tool.caret = 2;
+        tool.replace(&c, "", Some(fragment));
+        assert_eq!(tool.current(&c).unwrap().para_at(0), &para);
+        assert_eq!(tool.current(&c).unwrap().ruby.as_slice(), std::slice::from_ref(&ruby));
+        let actions = if delete { tool.delete_ranges(&c, &[(1, 2)]) } else { tool.replace(&c, "!", None) };
+        let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::ParaStyle>>(params["paras"].clone()).unwrap(), [para]);
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), [ruby]);
+        // An external text edit invalidates the session.
+        let mut changed = d.clone();
+        let NodeKind::Text(t) = &mut changed.node_mut(id).unwrap().kind else { panic!("text") };
+        t.runs[0].text = "external".into();
+        let changed_cx = cx(&changed, &sel, &p);
+        tool.replace(&changed_cx, "?", None);
+        assert!(!tool.typing.as_ref().unwrap().pasted);
+        assert!(tool.current(&changed_cx).unwrap().ruby.is_empty());
+    }
+}
+
 /// Pending runs remain authoritative until their preview is applied; an outside edit still wins.
 #[test]
 fn deferred_typing_uses_pending_runs_but_rejects_stale_text() {
@@ -2461,4 +2600,128 @@ fn insert_font_does_not_survive_rejected_or_malformed_input() {
         let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
         assert_eq!(text.runs, [TextRun::new("!abc", own)]);
     }
+}
+
+#[test]
+fn ordinary_same_text_replacement_replays_paragraphs_and_ruby() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![
+        vectorcraft_doc::ParaStyle { left_indent: 10.0, ..Default::default() },
+        vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() },
+    ]);
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let ruby = t.ruby.clone();
+    let (sel, p) = (Selection::default(), paint());
+    tool.anchor = 1;
+    tool.caret = 2;
+    let actions = tool.replace(&cx(&d, &sel, &p), "\n", None);
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert!(params["end"].as_u64().unwrap() > params["start"].as_u64().unwrap(), "the repeated newline remains in the edit");
+    let paras: Vec<vectorcraft_doc::ParaStyle> = serde_json::from_value(params["paras"].clone()).unwrap();
+    assert_eq!(paras, tool.current(&cx(&d, &sel, &p)).unwrap().paragraph_styles());
+    assert_eq!(paras[0], paras[1]);
+    assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), ruby);
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle::default(), vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() }]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 1;
+    tool.caret = 2;
+    tool.replace(&c, "\n", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
+}
+
+/// Retyping the selected characters as they are is no step, and the Undo of the step before it still puts the caret where
+/// that step changed the text.
+#[test]
+fn undo_after_retyped_text_puts_the_caret_where_the_text_changed() {
+    let (mut d, id, mut tool) = editing("abc def");
+    let mut before = d.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(id).unwrap().kind else { panic!("text") };
+    edit::replace_range(&mut t.runs, 0, 4, "");
+    tool.start_editing(id, 4);
+    tool.caret = 7;
+    type_in(&mut tool, &mut d, "def");
+    assert_eq!((plain_of(&d, id).as_str(), tool.anchor, tool.caret), ("abc def", 7, 7));
+    assert!(tool.typing.is_none());
+    history_step(&mut tool, &before, id, "edit.undo");
+    assert_eq!((tool.anchor, tool.caret), (0, 0));
+}
+
+/// Marking the selected characters as they are begins no typing session. Type laid out again in other fonts keeps that
+/// marking while the text stays as it was, and ends it when the text flowed, so the commit replaces no other characters.
+#[test]
+fn a_relayout_that_changes_the_text_ends_the_marking_of_unchanged_text() {
+    for flowed in [false, true] {
+        let (mut d, id, mut tool) = editing("one two");
+        let (mut sel, p) = (Selection::default(), paint());
+        sel.set([id]);
+        tool.anchor = 4;
+        tool.caret = 7;
+        assert_eq!(tool.ime_preedit(&cx(&d, &sel, &p), "two", None), vec![]);
+        assert!(tool.composing());
+        if flowed {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+            edit::replace_range(&mut t.runs, 0, 4, "");
+            assert_eq!(t.plain_text(), "two");
+        }
+        tool.notify(&cx(&d, &sel, &p), "text.relayout");
+        assert_eq!(tool.composing(), !flowed);
+        let snap = d.clone();
+        let acts = tool.text_input(&cx(&d, &sel, &p), "!");
+        apply(&mut d, &snap, &acts);
+        assert_eq!(plain_of(&d, id), if flowed { "two!" } else { "one !" });
+    }
+}
+
+#[test]
+fn canceling_composition_keeps_story_deletions() {
+    let (mut d, id, mut tool) = editing("abc");
+    let frame = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    let NodeKind::Text(first) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    first.kind = frame.clone();
+    let other = d.alloc_id();
+    let mut second = TextObject::point(Point::ZERO, "def", CharStyle::default());
+    second.kind = frame;
+    d.insert(Some(d.layers[0].id), 1, Node::new(other, NodeKind::Text(Box::new(second)))).unwrap();
+    d.text_threads = vec![vec![id, other]];
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.set_option("selectAll", &json!({"story": [id.0, other.0]}));
+    tool.replace(&c, "abc", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert_eq!(params["clear"], json!([other.0]));
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_ruby_edit() {
+    let (mut d, id, mut tool) = editing("ab");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let runs = t.runs.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 0;
+    tool.caret = 1;
+    tool.replace(&c, "", None);
+    tool.replace(&c, "a", None);
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
 }

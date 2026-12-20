@@ -42,6 +42,9 @@ pub(crate) struct HeldOptions {
 /// Rolls back what a held dialog did, when it is cancelled.
 pub(crate) type Cancel = Box<dyn FnOnce(&mut VectorcraftApp)>;
 
+/// What a held dialog's OK runs with its answer; an `Err` keeps the dialog open with the reason under its rows.
+pub(crate) type HeldOk<A> = Box<dyn FnMut(&mut VectorcraftApp, &A) -> Result<(), String>>;
+
 /// Runs one held dialog's pass; `Some(cancelled)` once the dialog is gone.
 type Drain = Box<dyn FnMut(&mut VectorcraftApp) -> Option<bool>>;
 
@@ -244,6 +247,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::save_pdf::pump,
         super::flatten::pump,
         super::preset_manager::pump,
+        super::repeater_style::pump,
         super::print::pump,
         super::javascript_files::pump,
         super::script_check::pump,
@@ -272,6 +276,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::para_style_options::pump,
         super::new_text_style::pump,
         super::justification::pump,
+        super::warichu::pump,
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
         super::bullets_numbering::pump,

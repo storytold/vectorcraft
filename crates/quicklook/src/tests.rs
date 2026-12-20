@@ -59,6 +59,57 @@ fn thumbnails_are_the_embedded_preview_scaled() {
 }
 
 #[test]
+fn finder_refuses_a_document_past_the_json_budget() {
+    use std::io::Write as _;
+
+    let dir = std::env::temp_dir().join(format!("vc-finder-budget-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("preview.vectorcraft");
+    let valid = saved(Some(png(64, 32)), false);
+    std::fs::write(&path, saved(Some(png(64, 32)), true)).unwrap();
+    let compressed = finder_preview(&path).unwrap();
+    assert_eq!((compressed.width, compressed.height), (64, 32));
+    assert_eq!(compressed.png, png(64, 32));
+    std::fs::write(&path, &valid).unwrap();
+    let image = finder_thumbnail(&path, 64.0, 64.0).unwrap();
+    assert_eq!((image.width, image.height), (64, 32));
+    assert_eq!(image.rgba[..4], [200, 30, 60, 255]);
+
+    // Keep the same valid preview under an envelope larger than the Finder budget.
+    let mut file = File::create(&path).unwrap();
+    file.write_all(b"{\"padding\":\"").unwrap();
+    std::io::copy(&mut std::io::repeat(b'x').take(FINDER_CAPS.json), &mut file).unwrap();
+    file.write_all(b"\",").unwrap();
+    file.write_all(valid.strip_prefix(b"{").unwrap()).unwrap();
+    drop(file);
+    assert!(matches!(finder_thumbnail(&path, 64.0, 64.0), Err(QuickLookError::FinderReadLimit)));
+    assert!(matches!(finder_preview(&path), Err(QuickLookError::FinderReadLimit)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streaming_preview_stops_at_the_end_of_the_requested_blob() {
+    use std::io::Cursor;
+    use vectorcraft_format::{BLOB_MAGIC, preview_from_reader};
+
+    let png = png(64, 32);
+    let native = saved(None, false);
+    let document = std::str::from_utf8(native.strip_prefix(b"{").unwrap()).unwrap();
+    let json = format!("{{\"preview\":{{\"mime\":\"image/png\",\"blob\":[50,{}]}},{document}", png.len());
+    let caps = ReadCaps { json: json.len() as u64, blobs: 50 + png.len() as u64 };
+    let mut bytes = json.into_bytes();
+    bytes.extend_from_slice(BLOB_MAGIC);
+    bytes.extend_from_slice(&[0; 50]);
+    bytes.extend_from_slice(&png);
+    let end = bytes.len();
+    bytes.extend_from_slice(&[3; 128]);
+    let mut input = Cursor::new(&bytes);
+    assert_eq!(preview_from_reader(&mut input, caps).unwrap(), Some(png));
+    assert_eq!(input.position() as usize, end);
+    assert!(matches!(preview_from_reader(Cursor::new(&bytes), ReadCaps { blobs: caps.blobs - 1, ..caps }), Err(FormatError::TooBig)));
+}
+
+#[test]
 fn files_from_before_the_rename_and_older_versions_have_thumbnails() {
     let text = String::from_utf8(saved(Some(png(64, 32)), false)).unwrap();
     let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);

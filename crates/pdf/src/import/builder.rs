@@ -84,6 +84,7 @@ impl<'p> Builder<'p> {
             jpeg_keys: HashSet::new(),
             intent_cmyk: None,
             separation_paints: HashMap::new(),
+            mixed_raster_declines: HashSet::new(),
             fill_overprint: (false, 0),
             opaque: HashSet::new(),
             warnings: vec![],
@@ -106,7 +107,6 @@ impl<'p> Builder<'p> {
             function_paints: HashMap::new(),
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
-            taken: vec![],
             scan: Scan::default(),
             tag_at: 0,
             paint_at: 0,
@@ -115,6 +115,7 @@ impl<'p> Builder<'p> {
             unsure: false,
             marked: vec![],
             nested: 0,
+            image_scope: None,
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
@@ -172,6 +173,9 @@ impl<'p> Builder<'p> {
         (self.scan, self.tag_at, self.aligned, self.paint_at) = (scan, 0, true, 0);
         if self.scan.incomplete_indexed_images {
             self.warn(crate::import_image::INCOMPLETE_INDEXED);
+        }
+        if self.scan.unbound_type3_mixed_images {
+            self.warn("mixed DeviceN plates in Type 3 glyph images could not be preserved");
         }
         if self.scan.overprints && self.scan.zero_mode {
             self.warn(OVERPRINT_ZERO_MODE);
@@ -945,20 +949,26 @@ impl<'p> Builder<'p> {
                         },
                     }
                 }
-                Pattern::Tiling(t) => match self.tiling(t, stroke) {
-                    Some(paint) => (paint, 1.0),
-                    None => {
+                Pattern::Tiling(t) => {
+                    let paint = self.tiling(t, stroke).unwrap_or_else(|| {
                         self.warn("tiling patterns nested too deeply are imported as a flat grey");
-                        (Paint::solid(Color::rgb(0.5, 0.5, 0.5)), 1.0)
-                    }
-                },
+                        Paint::solid(Color::rgb(0.5, 0.5, 0.5))
+                    });
+                    (paint, t.opacity)
+                }
             },
         }
     }
 
     /// Read a soft mask, pattern cell or type 3 glyph (`read`) on its own: its art, in the
     /// coordinates `page` has. `None` when nested too deeply.
-    pub(super) fn nested(&mut self, page: Rect, blend: BlendMode, read: impl FnOnce(&mut Self)) -> Option<Vec<Arc<Node>>> {
+    pub(super) fn nested(
+        &mut self,
+        page: Rect,
+        blend: BlendMode,
+        scope: Option<crate::import_scan::ImageScope>,
+        read: impl FnOnce(&mut Self),
+    ) -> Option<Vec<Arc<Node>>> {
         if self.nested >= MAX_NESTED {
             return None;
         }
@@ -972,10 +982,12 @@ impl<'p> Builder<'p> {
             page: std::mem::replace(&mut self.page, page),
             type3_run: outer_type3,
         };
+        let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         self.nested += 1;
         read(self);
         let art = self.close_frames();
         self.nested -= 1;
+        self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run);
         Some(art)
@@ -989,7 +1001,8 @@ impl<'p> Builder<'p> {
         }
         let page = self.page;
         let saved = std::mem::replace(&mut self.white_images, m.mask_type() == MaskType::Alpha);
-        let art = self.nested(page, BlendMode::Normal, |b| m.interpret(b));
+        let scope = (m.mask_type() == MaskType::Luminosity).then(|| crate::import_scan::ImageScope::Mask(m.id()));
+        let art = self.nested(page, BlendMode::Normal, scope, |b| m.interpret(b));
         self.white_images = saved;
         let spec = match art {
             Some(art) => {
@@ -1053,7 +1066,8 @@ impl<'p> Builder<'p> {
         // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
         // colours there: its images are read as they are.
         let white = std::mem::take(&mut self.white_images);
-        let art = self.nested(Rect::ZERO, BlendMode::Normal, |b| {
+        let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
@@ -1065,8 +1079,7 @@ impl<'p> Builder<'p> {
         let name = match entry.1.iter().find(|(s, _)| *s == sig) {
             Some((_, name)) => name.clone(),
             None => {
-                let name = (self.patterns.len() + 1..).map(|i| format!("Pattern {i}")).find(|n| !self.taken.contains(n)).unwrap_or_default();
-                self.taken.push(name.clone());
+                let name = self.colors.take_pattern_name(self.patterns.len() + 1);
                 let mut def = PatternDef::new(&name, art);
                 def.tile = tile;
                 self.patterns.push(def);
@@ -1096,6 +1109,112 @@ impl<'p> Builder<'p> {
         Some((self.colors.native(space, &[1.0])?.paint(), gray))
     }
 
+    /// Place a DeviceN image that mixes spot inks with other colorants as one native separated TIFF,
+    /// a plate per ink in source order ([`crate::import_color::Colors::mixed_raster_inks`] says
+    /// which images it keeps). `false` when the image's space doesn't mix a spot ink with
+    /// other colorants, and, with a warning, when such an image can't be kept that way: the caller
+    /// then draws its alternate appearance. A drawing context
+    /// that can't keep it (overprint, blending, opacity, masks, groups) is decided apart from
+    /// a plain one, so the same image drawn plainly elsewhere still keeps its plates.
+    pub(super) fn draw_mixed_raster(
+        &mut self,
+        key: u128,
+        r: &craft::pdf::interpret::RasterImage<'_>,
+        transform: Affine,
+        space: Option<&craft::pdf::syntax::object::Object<'_>>,
+    ) -> bool {
+        use crate::import_image::{mixed_ink_pixels, mixed_ink_samples, mixed_ink_space};
+        use vectorcraft_doc::separated::Separated;
+
+        let key = key ^ 0xf183_5fd4_52cf_a495_d59b_ea39_86e3_1c79;
+        let mkey = key ^ 0x5_3a5c;
+        // The interpreter wraps each draw in a group for the image's fill opacity and blend.
+        // Check that group and any enclosing transparency groups before consulting the cache.
+        let plain = self.nested == 0
+            // The overprint mode only matters while overprint is on.
+            && !self.fill_overprint.0
+            && self.blend == BlendMode::Normal
+            && self.mask.is_none()
+            && self.stack.iter().all(|f| match &f.kind {
+                FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
+                    *opacity == 1.0 && *blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout
+                }
+                _ => true,
+            });
+        let color_override = self.scan.cmyk_defaults.get(&r.stream().dict().obj_id()) != Some(&false);
+        let plain = plain && !color_override;
+        let (w, h) = (r.width(), r.height());
+        if plain && let Some(&(sx, sy)) = self.raster_scales.get(&key) {
+            let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+            let mask = self.placed_alpha_mask(mkey, w, h, xf);
+            self.add_image_masked(key, || None, xf, mask, None, false);
+            return true;
+        }
+        if self.mixed_raster_declines.contains(&(key, plain)) {
+            return false;
+        }
+        let Some((space, names)) = mixed_ink_space(space) else { return false };
+        let read = (|| {
+            if color_override {
+                return Err(
+                    "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance",
+                );
+            }
+            if !plain {
+                return Err("mixed DeviceN images with unsupported graphics state use their alternate appearance");
+            }
+            let bad_samples = "mixed DeviceN images with unsupported or unreadable samples or masks use their alternate appearance";
+            let pixels = mixed_ink_pixels(r, names.len()).ok_or(bad_samples)?;
+            let unsupported =
+                "mixed DeviceN images with unsupported ink definitions, tint transforms, or color overrides use their alternate appearance";
+            let inks = self.colors.mixed_raster_inks(&space, &names).ok_or(unsupported)?;
+            let img = mixed_ink_samples(r, &names, pixels).ok_or(bad_samples)?;
+            if !inks.shows(&img.samples) {
+                return Err(unsupported);
+            }
+            let crate::import_color::RasterInks { mut plates, spots, .. } = inks;
+            for plate in &mut plates {
+                plate.data.reserve_exact(pixels);
+            }
+            for px in img.samples.chunks_exact(names.len()) {
+                for (plate, &v) in plates.iter_mut().zip(px) {
+                    plate.data.push(v);
+                }
+            }
+            let unread = "mixed DeviceN images whose separated image could not be stored use their alternate appearance";
+            let separated = Separated::new(w, h, plates).ok_or(unread)?;
+            let blob = ImageBlob::separated_tiff(&separated, None, &[]).ok_or(unread)?;
+            let alpha = match img.alpha {
+                Some(a) if a.data.iter().any(|&v| v != 255) => {
+                    Some(ImageBlob::new("image/png", super::state::gray_png(a.data, a.width, a.height).ok_or(unread)?))
+                }
+                _ => None,
+            };
+            Ok((blob, alpha, spots, img.scale_factors))
+        })();
+        let (blob, alpha, spots, (sx, sy)) = match read {
+            Ok(image) => image,
+            Err(why) => {
+                self.mixed_raster_declines.insert((key, plain));
+                self.warn(why);
+                return false;
+            }
+        };
+        if let Some(alpha) = alpha {
+            let k = alpha.content_key();
+            self.images.insert(k.clone(), alpha);
+            self.image_keys.insert(mkey, (k, w, h));
+        }
+        let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
+        let mask = self.placed_alpha_mask(mkey, w, h, xf);
+        for (source, name, color) in spots {
+            self.colors.mark_raster_ink(&source, &name, color);
+        }
+        self.add_image_masked(key, || Some((blob, w, h)), xf, mask, None, false);
+        self.raster_scales.insert(key, (sx, sy));
+        true
+    }
+
     pub(super) fn add_image(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, xf: Affine) {
         self.add_image_masked(key, make, xf, None, None, false);
     }
@@ -1115,9 +1234,7 @@ impl<'p> Builder<'p> {
         if self.opaque.contains(&mkey) {
             return Ok(None);
         }
-        let (k, mw, mh) = if let Some(v) = self.image_keys.get(&mkey).cloned() {
-            v
-        } else {
+        if !self.image_keys.contains_key(&mkey) {
             let mut alpha = None;
             r.with_rgba(|_, a| alpha = Some(a), None);
             let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
@@ -1138,15 +1255,19 @@ impl<'p> Builder<'p> {
             let blob = ImageBlob::new("image/png", png);
             let k = blob.content_key();
             self.images.insert(k.clone(), blob);
-            self.image_keys.insert(mkey, (k.clone(), a.width, a.height));
-            (k, a.width, a.height)
-        };
+            self.image_keys.insert(mkey, (k, a.width, a.height));
+        }
+        Ok(self.placed_alpha_mask(mkey, w, h, transform))
+    }
+
+    fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
+        let (k, mw, mh) = self.image_keys.get(&mkey).cloned()?;
         let xf = transform * Affine::scale_non_uniform(f64::from(w) / f64::from(mw.max(1)), f64::from(h) / f64::from(mh.max(1)));
         let art = Node::new(
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
-        Ok(Some(OpacityMask::new(art, true)))
+        Some(OpacityMask::new(art, true))
     }
 
     /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity

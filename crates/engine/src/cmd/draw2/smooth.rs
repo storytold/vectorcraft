@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use craft_pathops::addons::pathtools as pt;
+#[cfg(test)]
 use craft_pathops::start_nearest;
+use kurbo::ParamCurveCurvature;
 
 use super::common::{dist_to_polyline, ids_json, path_mut, path_of, points_param, poly_bounds, ranged, subpath_len, target_paths};
 use super::{
@@ -12,11 +14,64 @@ use super::{
 // ---------- Smooth ----------
 
 /// The spread (points) of the Gaussian the Smooth tool smooths a path along its length with before
-/// refitting it at the default Smoothness ([`SMOOTH_SMOOTHNESS`]), as a share of the tool's reach: a
-/// third, so each point is averaged with the stretch of path within the reach on either side of it.
-/// The spread grows in proportion to the Smoothness, from none at 0% to twice this at 100%.
-/// VectorCraft's own value.
+/// refitting it, at the default Smoothness ([`SMOOTH_SMOOTHNESS`]) and a Fidelity of
+/// [`SPREAD_FIDELITY`], as a share of the tool's reach: a third, so each point is averaged with the
+/// stretch of path within the reach on either side of it ([`smooth_spread`]). VectorCraft's own value.
 const SMOOTH_SPREAD: f64 = 1.0 / 3.0;
+
+/// The Fidelity that smooths with a spread of [`SMOOTH_SPREAD`], as a share of the tool's reach: 2.5 px
+/// with the tool's reach of 12 px. VectorCraft's own value.
+const SPREAD_FIDELITY: f64 = 2.5 / 12.0;
+
+/// How many times [`SPREAD_FIDELITY`] the Fidelity is when the spread stops growing: 20 px with the
+/// tool's reach of 12 px, the smooth end of the Fidelity slider. VectorCraft's own value.
+const SPREAD_FIDELITY_MAX: f64 = 8.0;
+
+/// The spread (points) `path.smoothRegion` smooths a path with before refitting it, for a reach of
+/// `radius`, a Fidelity of `tol` points and a Smoothness of `smoothness` percent. Above
+/// [`SPREAD_FIDELITY`] it grows with the square root of the Fidelity, up to [`SPREAD_FIDELITY_MAX`]
+/// times it. It is in proportion to the Smoothness, from none at 0% to twice the default's at 100%.
+/// With the Fidelity, the reach and the path scaled alike, so is the spread, so a drag smooths as much
+/// on screen at any zoom.
+fn smooth_spread(radius: f64, tol: f64, smoothness: f64) -> f64 {
+    let strength = (tol / (radius * SPREAD_FIDELITY)).clamp(1.0, SPREAD_FIDELITY_MAX).sqrt();
+    radius * SMOOTH_SPREAD * strength * smoothness / SMOOTH_SMOOTHNESS
+}
+
+/// How many times the Fidelity the refit of a stretch with few anchors may run from the smoothed path,
+/// tried in order after the Fidelity itself ([`Refit::tries`]). VectorCraft's own value.
+const WIDER_TRIES: [f64; 2] = [2.0, 4.0];
+
+/// How one Smooth drag refits the path under it.
+#[derive(Clone, Copy, Debug)]
+struct Refit {
+    /// The farthest the refit runs from the smoothed path (points).
+    tol: f64,
+    /// The spread of the Gaussian the path is smoothed with first (points), none at 0.
+    sigma: f64,
+    /// Whether the refit also stays within twice the distance the smoothing moved the path.
+    close: bool,
+}
+
+impl Refit {
+    /// The refit for a reach of `radius`, a Fidelity of `tol` points and a Smoothness of `smoothness`
+    /// percent. Up to [`SPREAD_FIDELITY`] it stays close to the path the smoothing moved, so drags
+    /// repeated over one place do not drift from it; above it the Fidelity alone limits the refit.
+    fn new(radius: f64, tol: f64, smoothness: f64) -> Self {
+        let close = tol <= radius * SPREAD_FIDELITY * (1.0 + 1e-9);
+        Self { tol, sigma: smooth_spread(radius, tol, smoothness), close }
+    }
+
+    /// The refits tried in order until one is used: this one, then the [`WIDER_TRIES`], which are tried
+    /// only on a stretch with a wide corner ([`has_wide_corner`]) and used only where they straighten out
+    /// a turn ([`LEAST_TURN`]). At the default Fidelity a polygon's wide
+    /// corners need more room than the Fidelity to become one curve with no more anchors. With no
+    /// smoothing (a Smoothness of 0) only this one is tried, so the refit stays within the Fidelity.
+    fn tries(self) -> impl Iterator<Item = (Self, bool)> {
+        let wider = if self.sigma > 0.0 { &WIDER_TRIES[..] } else { &[] };
+        std::iter::once((self, false)).chain(wider.iter().map(move |&k| (Self { tol: self.tol * k, close: false, ..self }, true)))
+    }
+}
 
 /// The Smoothness (percent) `path.smoothRegion` smooths with when the drag leaves it out. VectorCraft's
 /// own value.
@@ -107,6 +162,14 @@ fn turn_between(u: kurbo::Vec2, v: kurbo::Vec2) -> Option<f64> {
     deg.is_finite().then_some(deg)
 }
 
+/// The degrees the path turns by at `a`, between the direction it arrives from `prev` along and the one
+/// it leaves for `next` along, as [`turn_between`] gives them.
+fn anchor_turn(prev: Anchor, a: Anchor, next: Anchor) -> Option<f64> {
+    let arrive = [a.p - a.h_in, a.p - prev.h_out, a.p - prev.p].into_iter().find(|d| d.hypot() > 1e-12).unwrap_or_default();
+    let leave = [a.h_out - a.p, next.h_in - a.p, next.p - a.p].into_iter().find(|d| d.hypot() > 1e-12).unwrap_or_default();
+    turn_between(arrive, leave)
+}
+
 /// Which anchors of `anchors` (a closed path when `closed`) the Smooth tool keeps as corners: those
 /// where the path turns by more than [`SMOOTH_CORNER_DEG`] at the anchor itself, between the
 /// direction it arrives along and the one it leaves along, and also over `reach` and over twice
@@ -140,9 +203,7 @@ fn smooth_corners(anchors: &[Anchor], closed: bool, reach: f64) -> Vec<bool> {
             continue;
         }
         let (prev, a, next) = (anchors[(i + n - 1) % n], anchors[i], anchors[(i + 1) % n]);
-        let arrive = [a.p - a.h_in, a.p - prev.h_out, a.p - prev.p].into_iter().find(|d| d.hypot() > 1e-12).unwrap_or_default();
-        let leave = [a.h_out - a.p, next.h_in - a.p, next.p - a.p].into_iter().find(|d| d.hypot() > 1e-12).unwrap_or_default();
-        if !turn_between(arrive, leave).is_some_and(|t| t > SMOOTH_CORNER_DEG) {
+        if !anchor_turn(prev, a, next).is_some_and(|t| t > SMOOTH_CORNER_DEG) {
             continue;
         }
         let back = back.get_or_insert_with(|| walk_blocks(anchors, closed, false, reach));
@@ -264,62 +325,274 @@ fn same_anchors(a: &[Anchor], b: &[Anchor]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| near(x.p, y.p) && near(x.h_in, y.h_in) && near(x.h_out, y.h_out))
 }
 
-/// [`refit_run`] of the open run `anchors` cut at its anchors marked in `corners`: each part between
-/// two corners is smoothed and refitted on its own, so each corner keeps its place and the direction
-/// the path arrives and leaves along. `free` applies to the run's first and last anchors only.
-fn refit_split(anchors: &[Anchor], corners: &[bool], tol: f64, sigma: f64, free: [bool; 2]) -> Vec<Anchor> {
-    let last = anchors.len().saturating_sub(1);
+/// An anchor of a path under a Smooth drag, and whether the drag split it off a segment without
+/// changing the outline there. A split that no refit used is taken out again ([`without_splits`]).
+#[derive(Clone, Copy, Debug)]
+struct Knot {
+    anchor: Anchor,
+    split: bool,
+}
+
+/// The candidate indices in ascending order, paired with their slots in `keys`.
+fn sorted_keys(keys: &[Option<usize>]) -> Vec<(usize, usize)> {
+    let mut sorted: Vec<_> = keys.iter().enumerate().filter_map(|(slot, key)| key.map(|i| (i, slot))).collect();
+    sorted.sort_unstable();
+    sorted
+}
+
+/// The least a refit must lessen how far a stretch turns (radians, with each turn at an anchor counted
+/// twice, as [`roughness`] measures it) to count as straightening out a turn. VectorCraft's own value.
+const LEAST_TURN: f64 = 0.05;
+
+/// The least share of a stretch's bending ([`roughness`]) a refit within the Fidelity must take away to
+/// count as smoothing a stretch that keeps its turns. VectorCraft's own value.
+const LEAST_BEND: f64 = 0.01;
+
+/// The degrees a path must turn by at an anchor for a refit wider than the Fidelity to round it
+/// ([`Refit::tries`]). A path smoothed before has no such anchor, so drags repeated over one place do not
+/// drift from it. VectorCraft's own value.
+const WIDE_CORNER_DEG: f64 = 10.0;
+
+/// Whether the path `anchors` (closed when `closed`) turns by more than [`WIDE_CORNER_DEG`] at an anchor
+/// other than an open path's ends, with the segments on both sides of it longer than `radius`, the tool's
+/// reach. Short segments, such as those of a noisy line, are left to the refit within the Fidelity.
+fn has_wide_corner(anchors: &[Anchor], closed: bool, radius: f64) -> bool {
+    let n = anchors.len();
+    let inner = if closed { 0..n } else { 1..n.saturating_sub(1) };
+    inner.into_iter().any(|i| {
+        let (prev, a, next) = (anchors[(i + n - 1) % n], anchors[i], anchors[(i + 1) % n]);
+        let long = |p: Anchor, q: Anchor| polygon_len(CubicBez::new(p.p, p.h_out, q.h_in, q.p)) > radius;
+        long(prev, a) && long(a, next) && anchor_turn(prev, a, next).is_some_and(|t| t > WIDE_CORNER_DEG)
+    })
+}
+
+/// How many times the tool's reach the radius of the tightest bend of a segment must be under for a drag
+/// over the segment's middle alone to add anchors to smooth it ([`refit_part`]). VectorCraft's own value.
+const TIGHT_BEND: f64 = 4.0;
+
+/// Pieces [`bends_tightly`] looks at each segment at the ends of.
+const TIGHT_PIECES: usize = 64;
+
+/// Whether the open run `anchors` bends somewhere along a segment round a circle of radius less than
+/// `radius`.
+fn bends_tightly(anchors: &[Anchor], radius: f64) -> bool {
+    anchors.windows(2).any(|w| {
+        let c = CubicBez::new(w[0].p, w[0].h_out, w[1].h_in, w[1].p);
+        (0..=TIGHT_PIECES).any(|k| c.curvature(k as f64 / TIGHT_PIECES as f64).abs() * radius > 1.0)
+    })
+}
+
+/// The refit of `part`, a run of knots with no kept corner between its ends, `None` when it stays as it
+/// was. `free` is as in [`refit_options`], and `radius` is the tool's reach.
+///
+/// A refit is used only when it and the splits at the part's ends have no more anchors than the part had
+/// between its ends before the drag. A refit with more is used only where it turns or bends less and
+/// either the part had one anchor there, a corner turning by more than [`WIDE_CORNER_DEG`], and the
+/// refit is one curve, or the part is the middle of a segment the drag split at both ends that bends
+/// tighter than [`TIGHT_BEND`] times the reach and the refit is no more than two curves (VectorCraft's
+/// own rule). So a drag over several anchors leaves no more of
+/// them than it found, one over a lone corner can still round it between two new anchors, one over the
+/// middle of a segment can smooth a bump or a cusp there, and drags repeated over a curve already
+/// smoothed add no anchors to it.
+fn refit_part(part: &[Knot], refit: Refit, radius: f64, free: [bool; 2], keys: &mut [Option<usize>]) -> Option<Vec<Knot>> {
+    let rough = |part: &[Anchor]| roughness(&SubPath::new(part.to_vec(), false), radius / 8.0);
+    let before: Vec<Anchor> = part.iter().map(|k| k.anchor).collect();
+    let between = part.get(1..part.len().saturating_sub(1)).unwrap_or(&[]).iter().filter(|k| !k.split).count();
+    let at_ends = [part.first(), part.last()].into_iter().flatten().filter(|k| k.split).count();
+    let wide = has_wide_corner(&before, false, radius);
+    // The part's one anchor between its ends, when it has one and the path turns there by more than
+    // [`WIDE_CORNER_DEG`].
+    let corner = between == 1
+        && (1..part.len().saturating_sub(1))
+            .any(|i| !part[i].split && anchor_turn(before[i - 1], before[i], before[i + 1]).is_some_and(|t| t > WIDE_CORNER_DEG));
+    let tight = between == 0 && bends_tightly(&before, TIGHT_BEND * radius);
+    refit.tries().find_map(|(refit, wider)| {
+        if wider && !wide {
+            return None;
+        }
+        let mut mapped = keys.to_vec();
+        let after = refit_run(&before, refit, free, &mut mapped);
+        if same_anchors(&after, &before) {
+            return None;
+        }
+        let fewer = after.len().saturating_sub(2) + at_ends <= between;
+        let lone = (corner && after.len() == 2) || (between == 0 && at_ends == 2 && after.len() <= 3 && tight);
+        if !(fewer || lone) {
+            return None;
+        }
+        let smoother = || {
+            let (Some((t0, b0)), Some((t1, b1))) = (rough(&before), rough(&after)) else { return false };
+            t0 - t1 >= LEAST_TURN || !wider && t1 <= t0 + 1e-6 && b0 - b1 >= LEAST_BEND * b0
+        };
+        (fewer && !wider || smoother()).then(|| {
+            keys.copy_from_slice(&mapped);
+            after.into_iter().map(|anchor| Knot { anchor, split: false }).collect()
+        })
+    })
+}
+
+/// [`refit_part`] of each part of the open run `knots` between its anchors marked in `corners`, so each
+/// corner keeps its place and the direction the path arrives and leaves along. `free` applies to the
+/// run's first and last anchors only. `None` when no part changes. `radius` is the tool's reach.
+fn refit_split(knots: &[Knot], corners: &[bool], refit: Refit, radius: f64, free: [bool; 2], keys: &mut [Option<usize>]) -> Option<Vec<Knot>> {
+    let last = knots.len().saturating_sub(1);
     let mut cuts: Vec<usize> = (1..last).filter(|&i| corners.get(i).copied().unwrap_or(false)).collect();
-    if cuts.is_empty() {
-        return refit_run(anchors, tol, sigma, free);
-    }
     cuts.insert(0, 0);
     cuts.push(last);
-    let mut out: Vec<Anchor> = Vec::with_capacity(anchors.len());
+    let mut out: Vec<Knot> = Vec::with_capacity(knots.len());
+    let candidates = sorted_keys(keys);
+    let mut mapped = vec![None; keys.len()];
+    let mut changed = false;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let part = refit_run(&anchors[a..=b], tol, sigma, [free[0] && a == 0, free[1] && b == last]);
+        let part = &knots[a..=b];
+        let start = candidates.partition_point(|&(i, _)| i < a);
+        let end = candidates.partition_point(|&(i, _)| i <= b);
+        let span = &candidates[start..end];
+        let mut local: Vec<_> = span.iter().map(|&(i, _)| Some(i - a)).collect();
+        let refitted = refit_part(part, refit, radius, [free[0] && a == 0, free[1] && b == last], &mut local);
+        for (&(_, slot), local) in span.iter().zip(local) {
+            if let Some(i) = local {
+                mapped[slot] = Some(out.len().saturating_sub(usize::from(a > 0)) + i);
+            }
+        }
+        changed |= refitted.is_some();
+        let new = refitted.unwrap_or_else(|| part.to_vec());
         match out.pop() {
             // The corner ends one part and starts the next: it keeps its place, and takes the handle
             // in from the part before and the handle out from the part after.
             Some(end) => {
-                let mut rest = part.into_iter();
+                let mut rest = new.into_iter();
                 if let Some(start) = rest.next() {
-                    out.push(Anchor::with_handles(anchors[a].p, end.h_in, start.h_out));
+                    out.push(Knot { anchor: Anchor::with_handles(knots[a].anchor.p, end.anchor.h_in, start.anchor.h_out), split: false });
                 }
                 out.extend(rest);
             }
-            None => out.extend(part),
+            None => out.extend(new),
         }
     }
-    out
+    if changed {
+        keys.copy_from_slice(&mapped);
+    }
+    changed.then_some(out)
 }
 
-/// The options the Smooth tool refits with: the path smoothed along its length by a Gaussian of
-/// spread `sigma` (none at 0), then refitted within `tol` of that and within twice the distance the
-/// smoothing moved it. The tool cuts the path at its corners first ([`smooth_corners`]), so within a
-/// part the refit keeps a corner only where the path turns back on itself. `free` says whether
-/// the start and the end of the stretch refitted are ends of an open path, whose direction then
-/// follows the smoothed path within the reach rather than the first or last segment.
-fn refit_options(tol: f64, sigma: f64, free: [bool; 2]) -> SimplifyOptions {
+/// The anchors of the open run `knots` without the splits between its ends that no refit used: the
+/// two segments at such a split become the segment they were split off.
+fn without_splits(knots: &[Knot], keys: &mut [Option<usize>]) -> Vec<Anchor> {
+    let mut out: Vec<(usize, Knot)> = Vec::with_capacity(knots.len());
+    let mut removed = vec![];
+    for (i, &knot) in knots.iter().enumerate() {
+        let mut next = knot;
+        while let [.., (_, before), (index, at)] = out.as_mut_slice()
+            && at.split
+            && let Some((h_out, h_in)) = joined_handles(before.anchor, at.anchor, next.anchor)
+        {
+            before.anchor.h_out = h_out;
+            next.anchor.h_in = h_in;
+            if !keys.is_empty() {
+                removed.push(*index);
+            }
+            out.pop();
+        }
+        out.push((i, next));
+    }
+    removed.sort_unstable();
+    for key in keys {
+        *key = key.and_then(|i| removed.binary_search(&i).err().map(|before| i - before));
+    }
+    out.into_iter().map(|(_, k)| k.anchor).collect()
+}
+
+/// The handles out of `a` and into `b` of the one segment that the segments from `a` to `at` and from
+/// `at` to `b` are the two parts of, `None` when they are not the parts of one segment.
+fn joined_handles(a: Anchor, at: Anchor, b: Anchor) -> Option<(Point, Point)> {
+    if a.h_out == a.p && at.h_in == at.p && at.h_out == at.p && b.h_in == b.p {
+        return Some((a.p, b.p));
+    }
+    // At the join the left and right derivatives of order k have lengths in the ratio
+    // t^k : (1 - t)^k. At a stationary point the first derivative cannot recover t.
+    let delta_in = at.p - at.h_in;
+    let delta_out = at.h_out - at.p;
+    let second_in = delta_in - (at.h_in - a.h_out);
+    let second_out = (b.h_in - at.h_out) - delta_out;
+    let third_in = second_in - ((at.h_in - a.h_out) - (a.h_out - a.p));
+    let third_out = ((b.p - b.h_in) - (b.h_in - at.h_out)) - second_out;
+    [
+        (delta_in.hypot(), delta_out.hypot()),
+        (second_in.hypot().sqrt(), second_out.hypot().sqrt()),
+        (third_in.hypot().cbrt(), third_out.hypot().cbrt()),
+    ]
+    .into_iter()
+    .find_map(|(before, after)| {
+        let t = before / (before + after);
+        if !(t > 0.0 && t < 1.0) {
+            return None;
+        }
+        let whole = CubicBez::new(a.p, a.p + (a.h_out - a.p) / t, b.p + (b.h_in - b.p) / (1.0 - t), b.p);
+        let (first, second) = (whole.subsegment(0.0..t), whole.subsegment(t..1.0));
+        let near = |p: Point, q: Point| p.distance(q) <= 1e-9 * polygon_len(whole).max(1.0);
+        (near(first.p3, at.p) && near(first.p2, at.h_in) && near(second.p1, at.h_out)).then_some((whole.p1, whole.p2))
+    })
+}
+
+/// The options the Smooth tool refits with for `refit`. The tool cuts the path at its
+/// corners first ([`smooth_corners`]), so within a part the refit keeps a corner only where the path
+/// turns back on itself. `free` says whether the start and the end of the stretch refitted are ends of
+/// an open path, whose direction then follows the smoothed path within the reach rather than the first
+/// or last segment.
+fn refit_options(refit: Refit, free: [bool; 2]) -> SimplifyOptions {
     SimplifyOptions {
-        tolerance: tol,
+        tolerance: refit.tol,
         corner_angle_deg: 179.0,
         straight_lines: false,
-        smooth: sigma,
-        smooth_moved_only: true,
+        smooth: refit.sigma,
+        smooth_moved_only: refit.close,
         free_start: free[0],
         free_end: free[1],
+    }
+}
+
+/// Map local candidates through a single-subpath refit, reusing the coincident fallback while the source point stays the same.
+fn refitted_keys(piece: &PathData, fitted: &po::SimplifiedPart, keys: &mut [Option<usize>]) {
+    let mut cached: Option<(Point, Option<usize>)> = None;
+    for key in keys {
+        *key = key.and_then(|i| {
+            if let Some(&(_, mapped)) = fitted.anchors.get(&(0, i)) {
+                return Some(mapped);
+            }
+            let point = piece.subpaths.first()?.anchors.get(i)?.p;
+            if let Some((source, mapped)) = cached
+                && source == point
+            {
+                return mapped;
+            }
+            let mapped = po::refitted_key_anchor(piece, fitted, (0, i)).map(|(_, i)| i);
+            cached = Some((point, mapped));
+            mapped
+        });
+    }
+}
+
+fn fit_with_keys(piece: &PathData, options: &SimplifyOptions, keys: &mut [Option<usize>]) -> PathData {
+    if keys.iter().any(Option::is_some) {
+        let fitted = po::simplify_with_origin(piece, options);
+        refitted_keys(piece, &fitted, keys);
+        fitted.path
+    } else {
+        po::simplify_with(piece, options)
     }
 }
 
 /// Smooth and refit the anchors of an open run `a[lo..=hi]` keeping its end points and outer handles.
 /// `free` says whether its first and last anchors are ends of an open path: the curve leaving or
 /// arriving at such an end can turn.
-fn refit_run(anchors: &[Anchor], tol: f64, sigma: f64, free: [bool; 2]) -> Vec<Anchor> {
+fn refit_run(anchors: &[Anchor], refit: Refit, free: [bool; 2], keys: &mut [Option<usize>]) -> Vec<Anchor> {
     let piece = PathData::single(SubPath::new(anchors.to_vec(), false));
-    let fitted = po::simplify_with(&piece, &refit_options(tol, sigma, free));
+    let mut mapped = keys.to_vec();
+    let fitted = fit_with_keys(&piece, &refit_options(refit, free), &mut mapped);
     let Some(mut out) = fitted.subpaths.into_iter().next().map(|s| s.anchors).filter(|a| a.len() >= 2) else { return anchors.to_vec() };
+    keys.copy_from_slice(&mapped);
     let (f, l) = (anchors[0], anchors[anchors.len() - 1]);
     let last = out.len() - 1;
     out[0].p = f.p;
@@ -579,8 +852,8 @@ fn reach_samples(
     reach_samples(c, (mid, t1), (pts, &near), radius, (budget, shared), out);
 }
 
-/// `sp` cut where the reach of the drag crosses its curved segments, and whether each
-/// anchor of the result is in reach. An anchor in reach is added in the middle of each stretch of a
+/// `sp` cut where the reach of the drag crosses its curved segments, whether each anchor of the
+/// result is in reach, and whether each one was added. An anchor in reach is added in the middle of each stretch of a
 /// segment in reach that does not run on from one of the segment's anchors in reach, and an anchor
 /// out of reach in the middle of each stretch out of reach between two stretches in reach, so that a
 /// stretch in reach is smoothed even when the segment's anchors are not, and the stretches between
@@ -589,7 +862,17 @@ fn reach_samples(
 /// to `share` more pieces of it are measured while the drag's `shared` pieces last, so the segments
 /// in reach share the search equally whatever order they come in, and a segment searched after
 /// the pieces run out is still found where its middle or its place nearest the drag is in reach.
-fn mark_reached(sp: &SubPath, reach: &DragReach, (share, shared): (usize, &mut usize)) -> (SubPath, Vec<bool>) {
+#[cfg(test)]
+fn mark_reached(sp: &SubPath, reach: &DragReach, search: (usize, &mut usize)) -> (SubPath, Vec<bool>, Vec<bool>) {
+    mark_reached_with_keys(sp, reach, search, &mut [])
+}
+
+fn mark_reached_with_keys(
+    sp: &SubPath,
+    reach: &DragReach,
+    (share, shared): (usize, &mut usize),
+    keys: &mut [Option<usize>],
+) -> (SubPath, Vec<bool>, Vec<bool>) {
     let (pts, radius) = (reach.pts, reach.radius);
     let n = sp.anchors.len();
     let marked: Vec<bool> = sp.anchors.iter().map(|a| reach.in_reach(a.p, 0.0)).collect();
@@ -629,9 +912,17 @@ fn mark_reached(sp: &SubPath, reach: &DragReach, (share, shared): (usize, &mut u
     // A place on one of the segment's ends would name that anchor rather than add one.
     places.retain(|(_, t)| (1e-5..=1.0 - 1e-5).contains(t));
     if places.is_empty() {
-        return (sp.clone(), marked);
+        return (sp.clone(), marked, vec![false; n]);
     }
-    let (out, added) = pt::insert_at(sp, &places);
+    let (out, added) = if keys.iter().any(Option::is_some) {
+        let (out, added, moved) = pt::insert_at_mapped(sp, &places);
+        for key in keys {
+            *key = key.and_then(|i| moved.get(i).copied());
+        }
+        (out, added)
+    } else {
+        pt::insert_at(sp, &places)
+    };
     // The anchors already there keep their marks. A new anchor split off at a sample in reach can
     // land a rounding error farther away than the sample.
     let mut kept = marked.into_iter();
@@ -641,76 +932,178 @@ fn mark_reached(sp: &SubPath, reach: &DragReach, (share, shared): (usize, &mut u
         .enumerate()
         .map(|(j, a)| if added.contains(&j) { reach.in_reach(a.p, 1e-9 * radius.max(1.0)) } else { kept.next().unwrap_or(false) })
         .collect();
-    (out, marked)
+    let mut new = vec![false; out.anchors.len()];
+    for j in added {
+        if let Some(flag) = new.get_mut(j) {
+            *flag = true;
+        }
+    }
+    (out, marked, new)
 }
 
 /// `sp` with the anchors in the drag's reach smoothed and refitted, `None` when none are in reach.
 /// A closed path whose first anchor is in reach starts at the point of the refitted path nearest
-/// that anchor's place (VectorCraft's own rule). `search` is each curved segment's share of the
+/// that anchor's place, or at its anchor nearest there when that point would add one ([`start_within`];
+/// VectorCraft's own rule). `search` is each curved segment's share of the
 /// drag's search and the pieces the drag has left ([`mark_reached`]).
-fn smooth_subpath(sp: &SubPath, reach: &DragReach, search: (usize, &mut usize), tol: f64, sigma: f64) -> Option<SubPath> {
+#[cfg(test)]
+fn smooth_subpath(sp: &SubPath, reach: &DragReach, search: (usize, &mut usize), refit: Refit) -> Option<SubPath> {
+    smooth_subpath_with_keys(sp, reach, search, refit, &mut [])
+}
+
+fn smooth_subpath_with_key(sp: &SubPath, reach: &DragReach, search: (usize, &mut usize), refit: Refit, key: &mut Option<usize>) -> Option<SubPath> {
+    let Some(i) = *key else { return smooth_subpath_with_keys(sp, reach, search, refit, &mut []) };
+    let point = sp.anchors.get(i)?.p;
+    let sources: Vec<_> = sp.anchors.iter().enumerate().filter_map(|(j, a)| (j == i || a.p == point).then_some(j)).collect();
+    let mut keys: Vec<_> = sources.iter().copied().map(Some).collect();
+    let out = smooth_subpath_with_keys(sp, reach, search, refit, &mut keys)?;
+    let anchors = sources.into_iter().zip(keys).filter_map(|(old, new)| new.map(|new| ((0, old), (0, new)))).collect();
+    let fitted = po::SimplifiedPart { path: PathData::single(out), segments: Default::default(), anchors };
+    *key = po::refitted_key_anchor(&PathData::single(sp.clone()), &fitted, (0, i)).map(|(_, i)| i);
+    // Map a removed key at the original start to the start restored by the refit.
+    if key.is_none()
+        && sp.closed
+        && sp.anchors.first().is_some_and(|a| a.p == point)
+        && fitted.path.subpaths.first().and_then(|s| s.anchors.first()).is_some_and(|a| a.p == point)
+    {
+        *key = Some(0);
+    }
+    fitted.path.subpaths.into_iter().next()
+}
+
+/// Smooth a subpath while carrying the key and its coincident source candidates through each index change.
+fn smooth_subpath_with_keys(
+    sp: &SubPath,
+    reach: &DragReach,
+    search: (usize, &mut usize),
+    refit: Refit,
+    keys: &mut [Option<usize>],
+) -> Option<SubPath> {
     if sp.anchors.len() < 2 {
         return None;
     }
     let radius = reach.radius;
     let near = &|q: Point| reach.in_reach(q, 0.0);
     // A drag along a segment smooths it even when its anchors are out of reach.
-    let (sp, marked) = mark_reached(sp, reach, search);
+    let before = sp.anchors.len();
+    let (sp, marked, added) = mark_reached_with_keys(sp, reach, search, keys);
     let sp = &sp;
     if !marked.iter().any(|m| *m) {
         return None;
     }
+    let knots: Vec<Knot> = sp.anchors.iter().zip(&added).map(|(&anchor, &split)| Knot { anchor, split }).collect();
     if sp.closed {
         let start = sp.anchors[0].p;
-        let Some(k) = marked.iter().position(|m| !m) else {
+        // An anchor out of reach, one of the path's own where there is one.
+        let outside = || marked.iter().zip(&added).position(|(m, a)| !m && !a).or_else(|| marked.iter().position(|m| !m));
+        let Some(k) = outside() else {
             let corners = smooth_corners(&sp.anchors.contiguous(), true, radius);
             let Some(c) = corners.iter().position(|c| *c) else {
                 // Everything is in range and nothing is a corner: smooth the whole closed path,
-                // across its start too.
-                let f = po::simplify_with(&PathData::single(sp.clone()), &refit_options(tol, sigma, [false; 2]));
-                return f.subpaths.into_iter().next().map(|r| start_nearest(r, start, sp));
+                // across its start too, unless that takes more anchors than the path had. A wider refit
+                // is tried only where the path has a wide corner and must also straighten out a turn.
+                let path = PathData::single(sp.clone());
+                let turns = |sp: &SubPath| roughness(sp, radius / 8.0).map_or(f64::NAN, |r| r.0);
+                let wide = has_wide_corner(&sp.anchors.contiguous(), true, radius);
+                return refit.tries().filter(|(_, wider)| !wider || wide).find_map(|(refit, wider)| {
+                    let mut mapped = keys.to_vec();
+                    let fitted = fit_with_keys(&path, &refit_options(refit, [false; 2]), &mut mapped).subpaths.into_iter().next()?;
+                    let fitted = start_within(fitted, start, sp, before, &mut mapped);
+                    let changed = !same_anchors(&fitted.anchors.contiguous(), &sp.anchors.contiguous());
+                    let used = changed && fitted.anchors.len() <= before && (!wider || turns(sp) - turns(&fitted) >= LEAST_TURN);
+                    used.then(|| {
+                        keys.copy_from_slice(&mapped);
+                        fitted
+                    })
+                });
             };
             // Cut the path open at a corner, which then ends the last part as well as starting the first.
-            let mut open = sp.anchors.to_vec();
+            let mut open = knots;
             open.rotate_left(c);
+            rotate_keys(keys, open.len(), c);
             let mut cut = corners;
             cut.rotate_left(c);
             open.push(open[0]);
             cut.push(true);
-            let mut res = refit_split(&open, &cut, tol, sigma, [false; 2]);
-            if same_anchors(&res, &open) {
-                return None;
-            }
+            let refitted = refit_split(&open, &cut, refit, radius, [false; 2], keys)?;
+            let mut res = without_splits(&refitted, keys);
             let l = res.pop()?;
             if let Some(r0) = res.first_mut() {
                 *r0 = Anchor::with_handles(r0.p, l.h_in, r0.h_out);
             }
             // The path starts where it did when the refit keeps an anchor there, and otherwise at its
-            // point nearest there.
-            return Some(start_nearest(SubPath::new(res, true), start, sp));
+            // point nearest there ([`start_within`]).
+            close_keys(keys, res.len());
+            return Some(start_within(SubPath::new(res, true), start, sp, before, keys));
         };
         // Rotate so an untouched anchor comes first, duplicate it at the end and treat as open.
-        let mut open = sp.anchors.to_vec();
+        let mut open = knots;
         open.rotate_left(k);
+        rotate_keys(keys, open.len(), k);
         let mut m = marked.clone();
         m.rotate_left(k);
         open.push(open[0]);
         m.push(false);
-        let mut res = smooth_open(&open, &m, near, tol, sigma, radius, false);
-        if same_anchors(&res, &open) {
-            return None;
-        }
+        let mut res = smooth_open(&open, &m, near, refit, radius, (false, keys))?;
         let l = res.pop()?;
         if let Some(r0) = res.first_mut() {
             r0.h_in = l.h_in;
         }
+        // The anchor the open run started and ended at is taken out again when the drag split it off a
+        // segment and no refit changed the segment there ([`without_splits`]).
+        close_keys(keys, res.len());
+        let mut joined = false;
+        if added[k]
+            && res.len() >= 3
+            && let Some((h_out, h_in)) = joined_handles(res[res.len() - 1], res[0], res[1])
+        {
+            let last = res.len() - 1;
+            res[last].h_out = h_out;
+            res[1].h_in = h_in;
+            res.remove(0);
+            for key in keys.iter_mut() {
+                *key = key.and_then(|i| i.checked_sub(1));
+            }
+            joined = true;
+        }
         // With k = 0 the first anchor is out of reach and still starts the result.
         let res = SubPath::new(res, true);
-        return Some(if k == 0 { res } else { start_nearest(res, start, sp) });
+        return Some(if k == 0 && !joined { res } else { start_within(res, start, sp, before, keys) });
     }
-    let anchors = sp.anchors.contiguous();
-    let res = smooth_open(&anchors, &marked, near, tol, sigma, radius, true);
-    (!same_anchors(&res, &anchors)).then(|| SubPath::new(res, false))
+    smooth_open(&knots, &marked, near, refit, radius, (true, keys)).map(|res| SubPath::new(res, false))
+}
+
+fn rotate_keys(keys: &mut [Option<usize>], count: usize, offset: usize) {
+    for key in keys {
+        *key = key.map(|i| (i + count - offset) % count);
+    }
+}
+
+fn close_keys(keys: &mut [Option<usize>], count: usize) {
+    for key in keys {
+        // The duplicated open end names the first anchor after the loop closes.
+        if *key == Some(count) {
+            *key = Some(0);
+        }
+    }
+}
+
+/// Start the closed path at its point nearest `start`, or at its nearest existing anchor if
+/// splitting there would exceed both its current anchor count and the original budget.
+fn start_within(mut path: SubPath, start: Point, orig: &SubPath, budget: usize, keys: &mut [Option<usize>]) -> SubPath {
+    let count = path.anchors.len();
+    let mut mapped = keys.to_vec();
+    let started = po::start_nearest_with_anchors(path.clone(), start, orig, &mut mapped);
+    if started.anchors.len() <= count.max(budget) {
+        keys.copy_from_slice(&mapped);
+        return started;
+    }
+    let nearest = (0..count).min_by(|&i, &j| path.anchors[i].p.distance(start).total_cmp(&path.anchors[j].p.distance(start)));
+    if let Some(i) = nearest {
+        path.anchors.rotate_left(i);
+        rotate_keys(keys, count, i);
+    }
+    path
 }
 
 /// How much of a segment that ends in the drag's reach is in reach ([`split_at_reach`]).
@@ -757,16 +1150,24 @@ fn split_at_reach(c: CubicBez, near: &dyn Fn(Point) -> bool, radius: f64) -> Rea
     if polygon_len(reach) <= REACH_SLIVER * radius { Reach::End } else { Reach::Split(far, reach) }
 }
 
-/// `anchors` with each run of `marked` ones smoothed by a Gaussian of spread `sigma` and refitted
-/// within `tol`, together with the stretch of the segments leading into the run that is in the
+/// The anchors of `knots` with each run of `marked` ones smoothed and refitted as `refit` says,
+/// together with the stretch of the segments leading into the run that is in the
 /// drag's reach (`near`): a short drag smooths what is under it, and the rest of a long segment next
-/// to it stays as it was (#1512). With `open`, `anchors` are an open path, and the curve at its first
+/// to it stays as it was (#1512). With `open`, `knots` are an open path, and the curve at its first
 /// or last anchor turns with the smoothing when a run's refit reaches that anchor; a run's other ends,
 /// and those of the open run a closed path is cut into, keep their direction. Each run keeps its
 /// corners ([`smooth_corners`] within `radius`, the tool's reach, measured within the run), and a run
-/// whose refit changes nothing stays as it was.
-fn smooth_open(anchors: &[Anchor], marked: &[bool], near: &dyn Fn(Point) -> bool, tol: f64, sigma: f64, radius: f64, open: bool) -> Vec<Anchor> {
-    let n = anchors.len();
+/// whose refit changes nothing stays as it was. `None` when no run changes.
+fn smooth_open(
+    knots: &[Knot],
+    marked: &[bool],
+    near: &dyn Fn(Point) -> bool,
+    refit: Refit,
+    radius: f64,
+    (open, keys): (bool, &mut [Option<usize>]),
+) -> Option<Vec<Anchor>> {
+    let n = knots.len();
+    let mut changed = false;
     let mut runs = vec![];
     let mut i = 0;
     while i < n {
@@ -779,14 +1180,17 @@ fn smooth_open(anchors: &[Anchor], marked: &[bool], near: &dyn Fn(Point) -> bool
         }
         i += 1;
     }
-    let mut out = EditsFromEnd::new(anchors.to_vec());
+    let mut out = EditsFromEnd::new(knots.to_vec());
+    let mut candidates = sorted_keys(keys);
+    let mut finished = Vec::with_capacity(candidates.len());
+    let mut len = n;
     for (a, b) in runs.into_iter().rev() {
         let (mut lo, mut hi) = (a.saturating_sub(1), (b + 1).min(n - 1));
         // How much of the segments leading out of the run is in reach. A segment that is in reach
         // only at the run's anchor stays out of the piece, so the piece ends at that anchor rather
         // than in a sliver of a segment, which would leave the refit no direction to end along.
         let Some(span) = out.get(lo, hi) else { continue };
-        let (first, start, end, last) = (span[0], span[a - lo], span[b - lo], span[hi - lo]);
+        let [first, start, end, last] = [0, a - lo, b - lo, hi - lo].map(|i| span[i].anchor);
         let after = if hi > b { split_at_reach(CubicBez::new(last.p, last.h_in, end.h_out, end.p), near, radius) } else { Reach::Whole };
         let before = if lo < a { split_at_reach(CubicBez::new(first.p, first.h_out, start.h_in, start.p), near, radius) } else { Reach::Whole };
         if matches!(after, Reach::End) {
@@ -805,26 +1209,70 @@ fn smooth_open(anchors: &[Anchor], marked: &[bool], near: &dyn Fn(Point) -> bool
         if let Reach::Split(far, reach) = after
             && let [.., inner, outer] = piece.as_mut_slice()
         {
-            inner.h_out = reach.p2;
-            tail = Some(Anchor { h_in: far.p1, ..*outer });
-            *outer = Anchor::with_handles(far.p3, reach.p1, far.p2);
+            inner.anchor.h_out = reach.p2;
+            tail = Some(Knot { anchor: Anchor { h_in: far.p1, ..outer.anchor }, split: outer.split });
+            *outer = Knot { anchor: Anchor::with_handles(far.p3, reach.p1, far.p2), split: true };
         }
         if let Reach::Split(far, reach) = before
             && let [outer, inner, ..] = piece.as_mut_slice()
         {
-            inner.h_in = reach.p2;
-            head = Some(Anchor { h_out: far.p1, ..*outer });
-            *outer = Anchor::with_handles(far.p3, far.p2, reach.p1);
+            inner.anchor.h_in = reach.p2;
+            head = Some(Knot { anchor: Anchor { h_out: far.p1, ..outer.anchor }, split: outer.split });
+            *outer = Knot { anchor: Anchor::with_handles(far.p3, far.p2, reach.p1), split: true };
         }
         let free = [open && lo == 0 && head.is_none(), open && hi == n - 1 && tail.is_none()];
-        let corners = smooth_corners(&piece, false, radius);
-        let new = refit_split(&piece, &corners, tol, sigma, free);
-        if same_anchors(&new, &piece) {
-            continue;
+        let anchors: Vec<Anchor> = piece.iter().map(|k| k.anchor).collect();
+        let corners = smooth_corners(&anchors, false, radius);
+        let start = candidates.partition_point(|&(i, _)| i < lo);
+        let end = candidates.partition_point(|&(i, _)| i <= hi);
+        // A retained head is added only to the output. The input piece still has its split
+        // boundary at slot zero, so original interior indices are relative to lo.
+        let mut local: Vec<_> =
+            candidates[start..end].iter().map(|&(i, _)| (!(i == lo && head.is_some() || i == hi && tail.is_some())).then_some(i - lo)).collect();
+        let Some(new) = refit_split(&piece, &corners, refit, radius, free, &mut local) else { continue };
+        changed = true;
+        let count = new.len() + usize::from(head.is_some()) + usize::from(tail.is_some());
+        // Candidates past the run keep their distance from the end through all remaining edits.
+        finished.extend(candidates.drain(end..).map(|(i, slot)| (slot, len - i)));
+        len = len - (hi - lo + 1) + count;
+        let span = candidates.split_off(start);
+        for ((i, slot), local) in span.into_iter().zip(local) {
+            let retained = (i == lo && head.is_some(), i == hi && tail.is_some());
+            if let Some(i) = replaced_key(Some(i), (lo, hi), count, retained, local.map(|i| usize::from(head.is_some()) + i)) {
+                if i == lo {
+                    // The preceding run can also replace the shared boundary anchor.
+                    candidates.push((i, slot));
+                } else {
+                    finished.push((slot, len - i));
+                }
+            }
         }
         out.replace(lo, hi, head.into_iter().chain(new).chain(tail));
     }
-    out.finish()
+    keys.fill(None);
+    for (i, slot) in candidates {
+        keys[slot] = Some(i);
+    }
+    for (slot, from_end) in finished {
+        keys[slot] = Some(len - from_end);
+    }
+    changed.then(|| without_splits(&out.finish(), keys))
+}
+
+/// Map a key through one run replacement, keeping anchors outside the run and its retained ends.
+fn replaced_key(key: Option<usize>, (lo, hi): (usize, usize), count: usize, (head, tail): (bool, bool), local: Option<usize>) -> Option<usize> {
+    let i = key?;
+    if i < lo {
+        Some(i)
+    } else if i > hi {
+        Some(i - (hi - lo + 1) + count)
+    } else if head {
+        Some(lo)
+    } else if tail {
+        Some(lo + count - 1)
+    } else {
+        local.map(|i| lo + i)
+    }
 }
 
 /// A list edited by replacing stretches of it, each one ending no later than where the one before
@@ -963,7 +1411,7 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
     if !(0.0..=100.0).contains(&smoothness) {
         return Err(bad(C, "`smoothness` must be from 0 to 100"));
     }
-    let sigma = radius * SMOOTH_SPREAD * smoothness / SMOOTH_SMOOTHNESS;
+    let refit = Refit::new(radius, tol, smoothness);
     let st = s.doc()?;
     let mut plan = vec![];
     let (mut before, mut after) = (0, 0);
@@ -979,38 +1427,45 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
     let mut shared = MAX_REACH_PIECES;
     for (id, pd) in paths {
         let mut changed = false;
+        let mut key = st.selection.key_anchor.filter(|(k, _)| *k == id).map(|(_, r)| r);
         let subs: Vec<SubPath> = pd
             .subpaths
             .iter()
-            .map(|sp| match smooth_subpath(sp, &reach, (share, &mut shared), tol, sigma) {
-                Some(n) if n != *sp && n.anchors.len() >= 2 => {
-                    changed = true;
-                    n
+            .enumerate()
+            .map(|(si, sp)| {
+                let old_key = key.filter(|&(sub, _)| sub == si).map(|(_, i)| i);
+                let mut mapped = old_key;
+                match smooth_subpath_with_key(sp, &reach, (share, &mut shared), refit, &mut mapped) {
+                    Some(n) if n != *sp && n.anchors.len() >= 2 && smoother(sp, &n, radius) => {
+                        changed = true;
+                        if old_key.is_some() {
+                            key = mapped.map(|i| (si, i));
+                        }
+                        n
+                    }
+                    _ => sp.clone(),
                 }
-                _ => sp.clone(),
             })
             .collect();
-        // A subpath whose result would not be smoother stays as it was.
-        let subs: Vec<SubPath> =
-            subs.into_iter().zip(&pd.subpaths).map(|(n, sp)| if n == *sp || smoother(sp, &n, radius) { n } else { sp.clone() }).collect();
         if changed && subs != pd.subpaths {
             let np = PathData::new(subs);
             before += pd.anchor_count();
             after += np.anchor_count();
-            plan.push((id, np));
+            plan.push((id, np, key));
         }
     }
     if plan.is_empty() {
         return Ok(json!({ "ids": [], "before": 0, "after": 0 }));
     }
-    let ids: Vec<NodeId> = plan.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<NodeId> = plan.iter().map(|(id, _, _)| *id).collect();
     s.edit("Smooth", |d, sel| {
-        for (id, np) in plan {
+        for (id, np, key) in plan {
             *path_mut(d, id)? = np;
             // The smoothed path has new anchors, so the old anchor and segment indices are
             // dropped and the path stays selected whole.
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |_| key);
         }
         Ok(())
     })?;
@@ -1253,6 +1708,44 @@ mod tests {
         SubPath::new(vec![a(150.0, 100.0, 0.0, k), a(100.0, 150.0, -k, 0.0), a(50.0, 100.0, 0.0, -k), a(100.0, 50.0, k, 0.0)], true)
     }
 
+    #[test]
+    fn a_closed_refit_with_no_anchor_to_spare_rotates_to_a_surviving_start() {
+        let original = ring();
+        let start = original.segment(1).eval(0.7);
+        let mut keys = [Some(0), Some(2)];
+        let out = start_within(original.clone(), start, &original, original.anchors.len(), &mut keys);
+        assert_eq!(out.anchors.len(), original.anchors.len());
+        assert_eq!(out.anchors[0].p, original.anchors[2].p);
+        for (index, mapped) in [0, 2].into_iter().zip(keys) {
+            assert_eq!(out.anchors[mapped.unwrap()].p, original.anchors[index].p);
+        }
+    }
+
+    #[test]
+    fn removing_unused_stationary_splits_recovers_the_source_curve_and_key_indices() {
+        // Both cubics have a stationary midpoint. Only the second also has zero second derivative.
+        for controls in [[(3.0, 0.0), (-1.0, 2.0), (-1.0, -4.0), (3.0, 6.0)], [(0.0, 0.0), (4.0, 0.0), (0.0, 0.0), (4.0, 0.0)]] {
+            let [a, b, c, d] = controls.map(Point::from);
+            let curve = CubicBez::new(a, b, c, d);
+            let (l, r) = (curve.subsegment(0.0..0.5), curve.subsegment(0.5..1.0));
+            let knots = [
+                Knot { anchor: Anchor::with_handles(l.p0, l.p0, l.p1), split: false },
+                Knot { anchor: Anchor::with_handles(l.p3, l.p2, r.p1), split: true },
+                Knot { anchor: Anchor::with_handles(r.p3, r.p2, r.p3), split: false },
+            ];
+            let mut keys = [Some(0), Some(2)];
+            let restored = without_splits(&knots, &mut keys);
+            assert_eq!(keys, [Some(0), Some(1)]);
+            let restored = SubPath::new(restored, false);
+            assert_eq!(restored.segment_count(), 1);
+            let rejoined = restored.segment(0);
+            for sample in 0..=8 {
+                let t = f64::from(sample) / 8.0;
+                assert!(rejoined.eval(t).distance(curve.eval(t)) < 1e-9, "{curve:?} at {t}");
+            }
+        }
+    }
+
     /// A start between two anchors of a curve splits that curve there into two that trace it, and the
     /// new anchor comes first.
     #[test]
@@ -1327,6 +1820,20 @@ mod tests {
         let open = SubPath { closed: false, ..ring() };
         assert_eq!(start_nearest(open.clone(), Point::new(100.0, 50.0), &ring()), open);
         assert_eq!(start_nearest(ring(), Point::new(f64::NAN, 0.0), &ring()), ring());
+    }
+
+    #[test]
+    fn retained_head_keeps_piece_key_indices_before_the_output_offset() {
+        let points = [(0.0, 0.0), (80.0, 0.0), (100.0, 0.0), (100.0, 100.0), (200.0, 100.0)].map(Point::from);
+        let sp = SubPath::polyline(&points, false);
+        let near = |p: Point| p.distance(points[2]) <= 30.0;
+        let mut keys = [Some(0), Some(2), Some(3), Some(4)];
+        let knots: Vec<_> = sp.anchors.iter().map(|&anchor| Knot { anchor, split: false }).collect();
+        let out = smooth_open(&knots, &[false, true, true, false, false], &near, Refit::new(30.0, 0.1, 0.0), 30.0, (true, &mut keys)).unwrap();
+        assert!(out.iter().any(|a| !points.contains(&a.p)), "boundary segments split");
+        for (source, key) in [points[0], points[2], points[3], points[4]].iter().zip(keys) {
+            assert_eq!(out[key.expect("original corner survives")].p, *source);
+        }
     }
 
     /// How many pieces `f` makes [`reach_samples`] measure on this thread.
@@ -1425,9 +1932,9 @@ mod tests {
         let hit = [arch.eval(0.25)];
         assert!(dist_to_polyline(&hit, arch.eval(0.5)) > 12.0, "the arch's middle is out of reach");
         let mut spent = 0;
-        let (out, marked) = mark_reached(&sp, &DragReach::new(&hit, 12.0), (MAX_REACH_PIECES, &mut spent));
+        let (out, marked, added) = mark_reached(&sp, &DragReach::new(&hit, 12.0), (MAX_REACH_PIECES, &mut spent));
         assert_eq!(out.anchors.len(), 3, "{out:?}");
-        assert_eq!(marked, vec![false, true, false]);
+        assert_eq!((marked, added), (vec![false, true, false], vec![false, true, false]));
         assert!(out.anchors[1].p.distance(hit[0]) <= 12.0, "{out:?}");
     }
 
@@ -1498,12 +2005,68 @@ mod tests {
         let mut got = None;
         let marks = stretch_tests(|| got = Some(mark_reached(&sp, &reach, (share, &mut { MAX_REACH_PIECES }))));
         assert!(marks < 100_000, "{marks} measures");
-        let smoothed = smooth_subpath(&sp, &reach, (share, &mut { MAX_REACH_PIECES }), 2.5, 4.0);
+        let refit = Refit::new(12.0, 2.5, SMOOTH_SMOOTHNESS);
+        let smoothed = smooth_subpath(&sp, &reach, (share, &mut { MAX_REACH_PIECES }), refit);
         assert!(smoothed.is_some());
         let all = linear(&pts, 12.0);
         assert_eq!(segments_in_reach(&pd, &all), in_reach);
         assert_eq!(Some(mark_reached(&sp, &all, (share, &mut { MAX_REACH_PIECES }))), got);
-        assert_eq!(smooth_subpath(&sp, &all, (share, &mut { MAX_REACH_PIECES }), 2.5, 4.0), smoothed);
+        assert_eq!(smooth_subpath(&sp, &all, (share, &mut { MAX_REACH_PIECES }), refit), smoothed);
+    }
+
+    /// A drag smooths farther along the path as the Fidelity goes up from its default to the smooth end
+    /// of the slider, no farther past it, and as far as at the default below it; it smooths in
+    /// proportion to the Smoothness, and as much on screen at any zoom.
+    #[test]
+    fn the_spread_grows_with_the_fidelity() {
+        let at = |fidelity: f64| smooth_spread(12.0, fidelity, SMOOTH_SMOOTHNESS);
+        assert!(at(5.0) > at(2.5) && at(10.0) > at(5.0) && at(20.0) > at(10.0));
+        assert_eq!((at(0.05), at(100.0)), (at(2.5), at(20.0)));
+        assert_eq!(smooth_spread(12.0, 10.0, 0.0), 0.0);
+        assert!((smooth_spread(12.0, 10.0, 2.0 * SMOOTH_SMOOTHNESS) - 2.0 * at(10.0)).abs() < 1e-9);
+        assert!((smooth_spread(12.0 / 8.0, 10.0 / 8.0, SMOOTH_SMOOTHNESS) - at(10.0) / 8.0).abs() < 1e-9);
+    }
+
+    /// The middle of a segment that bends nowhere as tightly as [`TIGHT_BEND`] times the reach, split off
+    /// at both ends, is left as it was, at the default and at the strongest smoothing, so the splits at
+    /// its ends are taken out again and the drag adds no anchors.
+    #[test]
+    fn the_middle_of_a_gentle_curve_gets_no_anchors() {
+        let shapes = [
+            bow((0.0, 0.0), 300.0, 80.0),
+            CubicBez::new((0.0, 0.0), (150.0, -70.0), (250.0, 70.0), (400.0, 0.0)),
+            CubicBez::new((0.0, 0.0), (60.0, -40.0), (120.0, 40.0), (180.0, 0.0)),
+        ];
+        for (k, c) in shapes.into_iter().enumerate() {
+            assert!(!bends_tightly(&chain(&[c]).anchors.contiguous(), TIGHT_BEND * 12.0), "shape {k} bends tightly");
+            let middle = c.subsegment(0.3..0.7);
+            let part = [
+                Knot { anchor: Anchor::with_handles(middle.p0, middle.p0, middle.p1), split: true },
+                Knot { anchor: Anchor::with_handles(middle.p3, middle.p2, middle.p3), split: true },
+            ];
+            for (fidelity, smoothness) in [(2.5, 50.0), (20.0, 100.0)] {
+                let refit = Refit::new(12.0, fidelity, smoothness);
+                let got = refit_part(&part, refit, 12.0, [false; 2], &mut []);
+                assert!(got.is_none(), "shape {k}, Fidelity {fidelity}, Smoothness {smoothness}: {got:?}");
+            }
+        }
+    }
+
+    /// Splits of a curve and of a line that no refit used are taken out, two on one segment included,
+    /// and the segments are what they were. A split where a refit changed the curve next to it stays.
+    #[test]
+    fn splits_no_refit_used_are_taken_out() {
+        let sp = chain(&[bow((0.0, 0.0), 90.0, 60.0), CubicBez::new((90.0, 0.0), (90.0, 0.0), (150.0, 20.0), (150.0, 20.0))]);
+        let (cut, added) = pt::insert_at(&sp, &[(0, 0.2), (0, 0.7), (1, 0.4)]);
+        let mut knots: Vec<Knot> = cut.anchors.iter().enumerate().map(|(i, &anchor)| Knot { anchor, split: added.contains(&i) }).collect();
+        let back = without_splits(&knots, &mut []);
+        assert_eq!(back.len(), sp.anchors.len(), "{back:?}");
+        for (a, b) in back.iter().zip(sp.anchors.iter()) {
+            assert!(a.p == b.p && a.h_in.distance(b.h_in) < 1e-9 && a.h_out.distance(b.h_out) < 1e-9, "{a:?} {b:?}");
+        }
+        knots[1].anchor.h_out += kurbo::Vec2::new(0.0, 5.0);
+        let kept = without_splits(&knots, &mut []);
+        assert!(kept.iter().any(|a| a.p == knots[1].anchor.p), "{kept:?}");
     }
 
     /// Paths and drags of many shapes, a drag of one point, one far away, one with a stretch longer
@@ -1562,10 +2125,10 @@ mod tests {
                         "path {k}, reach {radius}, drag {:?}",
                         pts.first()
                     );
-                    let sigma = radius * SMOOTH_SPREAD;
-                    let want = smooth_subpath(sp, &all, (share, &mut { MAX_REACH_PIECES }), 2.5, sigma);
+                    let refit = Refit::new(radius, 2.5, SMOOTH_SMOOTHNESS);
+                    let want = smooth_subpath(sp, &all, (share, &mut { MAX_REACH_PIECES }), refit);
                     assert_eq!(
-                        smooth_subpath(sp, &grid, (share, &mut { MAX_REACH_PIECES }), 2.5, sigma),
+                        smooth_subpath(sp, &grid, (share, &mut { MAX_REACH_PIECES }), refit),
                         want,
                         "path {k}, reach {radius}, drag {:?}",
                         pts.first()

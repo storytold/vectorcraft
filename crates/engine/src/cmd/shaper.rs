@@ -67,7 +67,8 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn source_group(n: &Node) -> Option<&Node> {
+/// The Shaper group's child that keeps its original art.
+pub(super) fn source_group(n: &Node) -> Option<&Node> {
     n.extras().shaper.as_ref()?;
     n.children()?.first().map(AsRef::as_ref).filter(|g| g.name.as_deref() == Some(SOURCES))
 }
@@ -114,7 +115,7 @@ fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
             Some((r, path, bounds))
         })
         .collect();
-    let map = BuilderMap { shapes, regions, edges: bounded(arrangement.edges), lines: bounded(arrangement.lines) };
+    let map = BuilderMap { shapes, regions, edges: bounded(arrangement.edges), lines: bounded(arrangement.lines), ..Default::default() };
     if map.regions.is_empty() && map.lines.is_empty() && map.edges.is_empty() {
         return Err(bad("shaper.scribble", "these paths are too degenerate for Shaper"));
     }

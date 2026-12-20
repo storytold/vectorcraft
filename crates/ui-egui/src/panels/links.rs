@@ -175,7 +175,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     let stale = c.key != key || now - c.at > RECHECK;
     if stale {
         let same_doc = c.key == key;
-        let list = app.session.execute("links.list", &json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
+        let list = app.session.links_view_list(&json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
         // One pass over the stored art for the rows outside the layer tree and the objects whose
         // opacity masks hold them, not one per frame. An object in the layer tree is looked up by
         // its index when drawn.
@@ -203,7 +203,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     }
     let want = first.filter(|_| o.info);
     if stale || c.info.as_ref().map(|(id, _)| *id) != want {
-        let info = want.and_then(|id| Some((id, app.session.execute("links.info", &json!({ "id": id })).ok()?)));
+        let info = want.and_then(|id| Some((id, app.session.links_view_info(&json!({ "id": id })).ok()?)));
         Arc::make_mut(&mut c).info = info;
         app.ui.links.cache = Arc::clone(&c);
     }
@@ -339,6 +339,12 @@ pub(crate) fn updated_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Updated {n} image", "Updated {n} images", &[])
 }
 
+pub(crate) fn update_reply_status(reply: &Value) -> String {
+    let count = updated_status(reply["updated"].as_array().map_or(0, Vec::len));
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
+    if warnings.is_empty() { count } else { format!("{count}. {warnings}") }
+}
+
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
 pub(crate) fn relinked_status_missed(n: usize, missed: &[&str]) -> String {
     if missed.is_empty() {
@@ -405,6 +411,10 @@ fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// Select image `id` and scroll it into view; one outside the layer tree only says that it has no
 /// place on the canvas.
 pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
+    // The Home screen covers the document: the selection and the view it would change are not shown.
+    if crate::menus::home_covers_document(app) {
+        return;
+    }
     let Ok(r) = app.run("links.goTo", json!({ "id": id })) else { return };
     if r["onCanvas"] == false {
         app.status("The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
@@ -695,16 +705,29 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
     let any = !f.rows.is_empty();
     let editable = f.rows.iter().any(|r| r["linked"] == true && !status_is(r, "missing"));
     match act {
-        Act::Relink => any && file_asks::can(app, PickKind::Open),
+        Act::Relink => any && crate::dialogs::relink::can_ask(app),
         Act::RelinkToFolder => (any || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::FindInFolder => (!f.linked().is_empty() || f.missing_any) && file_asks::can(app, PickKind::Folder),
-        Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
+        Act::GoTo => !crate::menus::home_covers_document(app) && row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
         Act::Update => !f.modified().is_empty(),
-        Act::Edit | Act::Reveal => editable,
+        Act::Edit => editable && !crate::menus::home_covers_document(app),
+        Act::Reveal => editable,
         Act::Embed | Act::BreakLink => !f.embeddable().is_empty(),
         Act::Unembed => can_unembed(app, f.embedded().len()),
         Act::Placement | Act::CopyInfo => any,
     }
+}
+
+/// Whether the panel's Edit Original can act on the selected rows of `list`.
+#[cfg(test)]
+pub(crate) fn can_edit_original(app: &VectorcraftApp, list: &Value) -> bool {
+    can(app, Act::Edit, &Facts::of(list, &selected_links(app)), None)
+}
+
+/// Whether the panel's Go To Link can act on the selected rows of `list`.
+#[cfg(test)]
+pub(crate) fn can_go_to(app: &VectorcraftApp, list: &Value) -> bool {
+    can(app, Act::GoTo, &Facts::of(list, &selected_links(app)), None)
 }
 
 /// Runs `act` on the selected rows; `target` is the row a menu opened on, which Go To, Edit
@@ -729,7 +752,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Update => {
             let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
+            report(app, r, update_reply_status);
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),

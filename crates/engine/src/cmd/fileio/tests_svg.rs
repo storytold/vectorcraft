@@ -314,8 +314,8 @@ fn save_writes_svg_and_remembers_its_options() {
     assert!(vectorcraft_format::sniff(&std::fs::read(&native).unwrap()));
     assert_eq!(
         Value::Object(s.doc().unwrap().save_options.clone()),
-        json!({"pdfCompatible":true}),
-        "a native save retains its PDF choice without SVG options"
+        json!({"pdfCompatible":true, "preview": true}),
+        "a native save retains its PDF and preview choices without SVG options"
     );
     let _ = std::fs::remove_dir_all(dir);
 }

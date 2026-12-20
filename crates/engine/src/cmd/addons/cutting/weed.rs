@@ -19,7 +19,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
 use super::super::super::edit::selected_roots;
 use super::super::super::object::choice;
 use super::super::super::paint::swatch_solid;
-use super::super::super::pathops::{length_given, number_given};
+use super::super::super::pathops::{length_given, number_given, with_trim_param};
 use super::super::super::{CommandSpec, bad, cmd, has_selection, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Weed Box and Lines…",
         ["Object", "Plug-ins", "Cutting Tools"],
         None,
-        "{margin?: pt 0..100000 (9: from the art to the weed box), box?: true (false: the weeding lines only), direction?: \"horizontal\" | \"vertical\" | \"both\" (\"both\"), count?: whole number 0..1000 of lines each way (1), spacing?: pt more than 0 and at most 100000 (instead of count, never with it: as few lines as keep them at most this far apart, up to 1000 each way), gap?: pt 0..100000 (0: the lines stop at the art's outlines), weight?: pt 0.01..1000 (0.3), swatch?: a color swatch the lines are stroked in (\"[Registration]\")} add a weed box around the selected art and weeding lines across it that divide it evenly, each running from one side of the box to the other and left out over the art and within `gap` of its outlines, so the waste lifts off in pieces. The art is measured by the outlines a cutter cuts: closed paths enclose their area by their fill rule and open paths are lines, compound paths by all their subpaths, type by its glyph outlines, a clip group by what shows inside its clipping path, images by their frames, placed files by the art they show (by their boxes when the file can't be read), symbol instances by their art and live objects by the art they draw; strokes, effects and hidden objects are left out. One group named Weeding, stroked with no fill, on top of the current layer (outside the clip groups around a group edited in isolation), selected, as one undo step → {id: the group, box: its weed box or null, lines (pieces of weeding line)}",
+        "{margin?: pt 0..100000 (9: from the art to the weed box), box?: true (false: the weeding lines only), direction?: \"horizontal\" | \"vertical\" | \"both\" (\"both\"), count?: whole number 0..1000 of lines each way (1), spacing?: pt more than 0 and at most 100000 (instead of count, never with it: as few lines as keep them at most this far apart, up to 1000 each way), gap?: pt 0..100000 (0: the lines stop at the art's outlines), weight?: pt 0.01..1000 (0.3), swatch?: a color swatch the lines are stroked in (\"[Registration]\"), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} add a weed box around the selected art and weeding lines across it that divide it evenly, each running from one side of the box to the other and left out over the art and within `gap` of its outlines, so the waste lifts off in pieces. The art is measured by the outlines a cutter cuts: closed paths enclose their area by their fill rule and open paths are lines, compound paths by all their subpaths, type by its glyph outlines, a clip group by what shows inside its clipping path, images by their frames, placed files by the art they show (by their boxes when the file can't be read), symbol instances by their art and live objects by the art they draw; strokes, effects and hidden objects are left out. One group named Weeding, stroked with no fill, on top of the current layer (outside the clip groups around a group edited in isolation), selected, as one undo step → {id: the group, box: its weed box or null, lines (pieces of weeding line), warning?: a stroke outline was too complex to trim}",
         has_selection,
         weed
     )]
@@ -89,6 +89,11 @@ pub(super) fn outside_clips(d: &Document, parent: Option<NodeId>) -> Option<Node
 }
 
 fn weed(s: &mut Session, p: &Value) -> Result<Value> {
+    with_trim_param(s, p, WEED, |s| weed_with_trim(s, p))
+}
+
+/// Add the weed box and lines using the current trimming setting for clipping paths.
+fn weed_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let margin = distance(p, "margin", 9.0)?;
     let gap = distance(p, "gap", 0.0)?;
     let with_box = switch_or(p, "box", true, WEED)?;

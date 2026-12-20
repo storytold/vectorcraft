@@ -2,7 +2,7 @@
 //! attachment bookkeeping (copy, paste, duplicate, Selection-tool moves, release) and drawing in
 //! perspective (flare, spiral, polar grid, click-to-size dialogs).
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Homography, Point, Rect, Shape};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::Mods;
@@ -59,6 +59,198 @@ fn type_in_perspective_is_projected_and_stays_type() {
     let _ = h;
 }
 
+/// A Type click and drag use the caret and range shown on the perspective plane.
+#[test]
+fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, 520, 0]})).unwrap();
+    // The grid uses highlight quads for its own controls.
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let h = projected.projection().unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let page = |p| h.apply(t.xf * p).unwrap();
+    let caret = |byte| {
+        let (a, b) = vectorcraft_text::caret_position(&layout, byte);
+        (page(a), page(b))
+    };
+    let at = |byte| {
+        let (a, b) = caret(byte);
+        Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+    };
+    let start = at(0);
+    assert!(start.x > t.bounds().unwrap().x1, "the projected start is beyond the end of the flat label");
+
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, start.x, start.y), v).unwrap();
+    }
+    assert_eq!(s.tool_options()["editing"], id.0);
+    assert_eq!(s.tool_options()["caret"], 0, "the projected start places the caret before the first character");
+    let (a, b) = caret(0);
+    let (ime_a, ime_b) = s.tool_ime_caret(v).unwrap();
+    assert!(ime_a.distance(a) < 1e-6 && ime_b.distance(b) < 1e-6, "the system text editor follows the projected caret");
+    assert!(
+        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
+        "the caret is drawn where the projected text is edited"
+    );
+
+    for (kind, p) in [(PointerKind::Down, at(1)), (PointerKind::Drag, at(3)), (PointerKind::Up, at(3))] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    let options = s.tool_options();
+    assert_eq!((options["start"].as_u64(), options["end"].as_u64()), (Some(1), Some(3)));
+    let expected = vectorcraft_text::selection_quads(&layout, 1, 3);
+    let shown: Vec<_> = s
+        .overlays(v)
+        .into_iter()
+        .filter_map(|mark| match mark {
+            Overlay::Highlight { quad, .. } => Some(quad),
+            _ => None,
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(shown, expected.iter().map(|quad| quad.map(page)).collect::<Vec<_>>());
+    s.tool_typed_text("X", v).unwrap();
+    let after = node(&s, id);
+    let NodeKind::Text(t) = &after.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "HXLO");
+    assert!(after.projection().is_some());
+}
+
+fn editing_projected_point_type() -> (Session, NodeId, Homography, ViewInfo) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let h = projected.projection().unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (a, b) = vectorcraft_text::caret_position(&layout, 0);
+    let p = h.apply(t.xf * a.midpoint(b)).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    (s, id, h, v)
+}
+
+#[test]
+fn projected_point_type_draws_the_marked_text_and_active_clause_on_the_plane() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, id, h, v) = editing_projected_point_type();
+    s.tool_preedit("AB", Some(1..2), v).unwrap();
+    let preview = node(&s, id);
+    let NodeKind::Text(t) = &preview.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "ABHELLO");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let page = |p| h.apply(t.xf * p).unwrap();
+    let (a, b) = vectorcraft_text::caret_position(&layout, 1);
+    assert_eq!(s.tool_ime_caret(v), Some((page(a), page(b))));
+    let marks = s.overlays(v);
+    let underline_width = |start| {
+        let quads = vectorcraft_text::selection_quads(&layout, start, 2);
+        let [q] = quads.as_slice() else { panic!("one underline for this range") };
+        let expected = craft_geom::Line::new(page(q[3]), page(q[2])).to_path(0.1);
+        marks
+            .iter()
+            .find_map(|mark| match mark {
+                Overlay::Path { path, width, .. } if *path == expected => Some(*width),
+                _ => None,
+            })
+            .expect("underline follows the projected text range")
+    };
+    assert!(underline_width(1) > underline_width(0), "the active clause has a thicker underline");
+}
+
+#[test]
+fn projected_point_type_places_a_collapsed_ime_caret_inside_marked_text() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, id, h, v) = editing_projected_point_type();
+    s.tool_preedit("AB", Some(1..1), v).unwrap();
+    let preview = node(&s, id);
+    let NodeKind::Text(t) = &preview.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "ABHELLO");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let caret = |byte| {
+        let (a, b) = vectorcraft_text::caret_position(&layout, byte);
+        (h.apply(t.xf * a).unwrap(), h.apply(t.xf * b).unwrap())
+    };
+    let (a, b) = caret(1);
+    assert_ne!((a, b), caret(2), "the interior caret is distinct from the end of the marked text");
+    assert_eq!(s.tool_ime_caret(v), Some((a, b)));
+    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if *p == a && *q == b)));
+}
+
+#[test]
+fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    // This projection has its inverse horizon at canvas x = 2048.
+    let h = Homography([[1.0, 0.0, 512.0], [0.0, 1.0, 0.0], [1.0 / 2048.0, 0.0, 1.0]]);
+    let set_projection = |s: &mut Session, h: Homography| {
+        let doc = &mut s.doc_mut().unwrap().doc;
+        let mut extras = std::sync::Arc::make_mut(doc).node_mut(id).unwrap().extras_mut();
+        extras.perspective.as_deref_mut().unwrap().projection = Some(h.to_array());
+    };
+    set_projection(&mut s, h);
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (a, b) = vectorcraft_text::caret_position(&layout, 0);
+    let p = h.apply(t.xf * a.midpoint(b)).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, p.x, p.y), v).unwrap();
+    assert_eq!(s.tool_options()["editing"], id.0);
+    assert_eq!(s.tool_options()["caret"], 0);
+    let horizon = Point::new(2048.0, p.y);
+    assert!(h.inverse().unwrap().apply(horizon).is_none());
+    s.pointer(&PointerEvent::new(PointerKind::Drag, horizon.x, horizon.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, horizon.x, horizon.y), v).unwrap();
+    assert_eq!(s.tool_options()["caret"], 0, "an unmappable drag leaves the caret at its last valid position");
+
+    let end = t.plain_text().len();
+    let (a, _) = vectorcraft_text::caret_position(&layout, end);
+    let x = (t.xf * a).x;
+    let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, -x]]);
+    assert!(h.apply(t.xf * a).is_none());
+    set_projection(&mut s, h);
+    s.set_tool_option("select", &json!({"start": end, "end": end}));
+    assert!(s.tool_ime_caret(v).is_none(), "there is no finite caret for the system text editor");
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { color: [0, 0, 0], .. })));
+    s.set_tool_option("select", &json!({"start": 0, "end": end}));
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Highlight { .. })));
+    s.tool_preedit("AB", Some(0..2), v).unwrap();
+    assert!(s.tool_composing());
+    let preview = node(&s, id);
+    let NodeKind::Text(t) = &preview.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "AB");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let quads = vectorcraft_text::selection_quads(&layout, 0, 2);
+    let [q] = quads.as_slice() else { panic!("one underline for the marked text") };
+    let (left, right) = (t.xf * q[3], t.xf * q[2]);
+    for (on_horizon, finite, slope) in [(left, right, 1.0), (right, left, -1.0)] {
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [slope, 0.0, -slope * on_horizon.x]]);
+        assert!(h.apply(on_horizon).is_none() && h.apply(finite).is_some(), "exactly one underline endpoint is on the horizon");
+        set_projection(&mut s, h);
+        assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Path { color: [0, 0, 0], .. })));
+    }
+}
+
 #[test]
 fn type_in_perspective_exports_projected_outlines() {
     let (mut s, _) = persp_session();
@@ -87,6 +279,439 @@ fn type_in_perspective_in_a_group_with_a_geometry_effect_exports_projected() {
     let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
     let bb = baked.node(id).unwrap().geometric_bounds().unwrap();
     assert!((bb.x0 - b.x0).abs() < 1e-6 && (bb.y1 - b.y1).abs() < 1e-6, "{bb:?} {b:?}");
+}
+
+/// Convert All Text to Outlines outlines type on a perspective plane as it is drawn there, not flat.
+#[test]
+fn flattening_type_in_perspective_to_outlines_keeps_it_on_its_plane() {
+    let (mut s, rect) = persp_session();
+    s.execute("edit.clear", &json!({"ids": [rect.0]})).unwrap();
+    let id = persp_text(&mut s);
+    let baked = vectorcraft_render::effects::bake_document(&s.doc().unwrap().doc).unwrap();
+    let drawn = baked.node(id).unwrap().geometric_bounds().unwrap();
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{r}");
+    let out = node(&s, NodeId(ids[0].as_u64().unwrap()));
+    let mut text = false;
+    out.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    assert!(!text, "outlined");
+    let got = out.geometric_bounds().unwrap();
+    let near =
+        (got.x0 - drawn.x0).abs() < 1e-6 && (got.y0 - drawn.y0).abs() < 1e-6 && (got.x1 - drawn.x1).abs() < 1e-6 && (got.y1 - drawn.y1).abs() < 1e-6;
+    assert!(near, "{got:?} drawn {drawn:?}");
+}
+
+/// Type on a perspective plane that clips keeps clipping by the region the canvas clips by once its
+/// outlines replace it; in a group that clips, too, where the art is opaque and stays objects.
+#[test]
+fn flattening_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
+    use vectorcraft_render::effects::clip_outline;
+
+    for (nested, opacity) in [(false, 100), (true, 100), (false, 50)] {
+        let (mut s, rect) = persp_session();
+        s.execute("edit.clear", &json!({"ids": [rect.0]})).unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 400, "y": 250, "width": 300, "height": 250})).unwrap()["id"].as_u64().unwrap();
+        let mut clip = persp_text(&mut s).0;
+        if nested {
+            s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+            clip = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        let mask = s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [art], "opacity": opacity})).unwrap();
+        let want = clip_outline(&node(&s, NodeId(clip))).unwrap().0.bounding_box();
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [mask], "textToOutlines": true})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        out.walk(&mut |c| assert!(!matches!(c.kind, NodeKind::Text(_)), "outlined"));
+        // Opaque art keeps its clip group; transparent art becomes the regions inside the clip.
+        let got = if opacity == 100 { clip_outline(&out).unwrap().0.bounding_box() } else { out.geometric_bounds().unwrap() };
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 0.01), "nested {nested}, opacity {opacity}: {got:?}, clipped to {want:?}");
+    }
+}
+
+/// The anchors of the paths under `n`, in paint order.
+fn path_points(n: &vectorcraft_doc::Node) -> Vec<Point> {
+    let mut pts = vec![];
+    n.walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            pts.extend(path.anchors().map(|(_, _, a)| a.p));
+        }
+    });
+    pts
+}
+
+/// The art the canvas draws for `id`, then `command` on it alone: the anchors of both are at the
+/// same places. Returns the group of outlines.
+fn outlined_as_drawn(s: &mut Session, id: NodeId, command: &str) -> vectorcraft_doc::Node {
+    let drawn = path_points(&vectorcraft_render::effects::reshape(None, &node(s, id), None).unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute(command, &json!({})).unwrap();
+    let selected = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(selected.len(), 1, "{command}");
+    let out = node(s, selected[0]);
+    out.walk(&mut |c| assert!(!matches!(c.kind, NodeKind::Text(_)), "{command}: outlined"));
+    let got = path_points(&out);
+    assert_eq!(got.len(), drawn.len(), "{command}");
+    assert!(got.iter().zip(&drawn).all(|(a, b)| a.distance(*b) < 1e-6), "{command}: the outlines are where the type was drawn");
+    out
+}
+
+/// Create Outlines and Expand put the outlines where the type is drawn, a path for each glyph, on
+/// the plane the type was attached to, in one undo step.
+#[test]
+fn outlining_type_in_perspective_keeps_it_on_its_plane() {
+    for command in ["type.createOutlines", "object.expand"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        let before = node(&s, id);
+        let undo = undo_len(&s);
+        let out = outlined_as_drawn(&mut s, id, command);
+        assert_eq!(out.children().unwrap().len(), "HELLO".len(), "{command}: a path for each glyph");
+        assert_eq!(attached(&s, out.id), Some((Plane::Right, 0.0)), "{command}");
+        assert_eq!(undo_len(&s), undo + 1, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, id), before, "{command}");
+    }
+}
+
+/// Type released from the grid is still drawn in perspective: its outlines are too, on no plane.
+#[test]
+fn outlining_type_released_from_the_grid_keeps_its_look() {
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.release", &json!({"ids": [id.0]})).unwrap();
+    let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
+    assert!(out.extras().perspective.is_none());
+}
+
+/// Geometry effects of type in perspective reshape the flat type before the projection: the outlines
+/// have them applied, and the group keeps the raster effects. Roughen draws each glyph by its place
+/// in the run's path.
+#[test]
+fn outlining_type_in_perspective_applies_its_geometry_effects_before_the_projection() {
+    for (effect, params) in [("warp.arc", json!({"bend": 60})), ("distort.roughen", json!({"size": 5}))] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": {}})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.zigZag", "params": {}})).unwrap();
+        s.execute("effect.setParams", &json!({"ids": [id.0], "index": 2, "params": {}, "visible": false})).unwrap();
+        let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
+        let effects: Vec<_> = out.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(effects, ["stylize.dropShadow"], "{effect} is applied, the hidden effect dropped, the shadow stays live");
+    }
+}
+
+/// Both commands refuse incomplete geometry baking and keep the editable type and its history.
+#[test]
+fn outlining_type_in_perspective_refuses_geometry_over_budget() {
+    for command in ["type.createOutlines", "object.expand"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        // Each effect can request 1000 copies. Scaling the second set exhausts the line budget
+        // well before building the million copies that the two effects request together.
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(id).unwrap();
+        for params in [json!({"copies": 1000, "moveH": 1}), json!({"copies": 1000, "scaleH": 10000, "scaleV": 10000})] {
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        let before = (node(&s, id), undo_len(&s));
+        let error = s.execute(command, &json!({})).unwrap_err();
+        assert!(
+            matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+            "{command} must refuse incomplete geometry"
+        );
+        assert_eq!((node(&s, id), undo_len(&s)), before, "{command}: the document and history are unchanged");
+    }
+}
+
+/// A 3D effect is drawn from flat outlines, which type in perspective keeps with the live effect.
+#[test]
+fn outlining_type_in_perspective_keeps_its_flat_3d_profile() {
+    for (effect, params) in [("threeD.extrude", json!({"depth": 20.0})), ("threeD.revolve", json!({}))] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params})).unwrap();
+        let span = |n: &vectorcraft_doc::Node| path_points(n).into_iter().map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b)).unwrap();
+        let flat = span(&vectorcraft_render::effects::outline_text(&node(&s, id)).unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        let got = span(&out);
+        let off = [got.x0 - flat.x0, got.y0 - flat.y0, got.x1 - flat.x1, got.y1 - flat.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{effect}: {got:?}, flat {flat:?}");
+        let effects: Vec<_> = out.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(effects, [effect]);
+    }
+}
+
+/// A glyph drawn as a bitmap becomes an image whose pixels the document holds, under a key of its
+/// own when other pixels have that key.
+#[test]
+fn outlining_warped_bitmap_glyphs_in_perspective_keeps_their_pixels() {
+    let _fonts = crate::adding_fonts();
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, COLOUR_PPEM, colour_bitmap_family, colour_bitmap_font, solid_png};
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+    let (mut s, _) = persp_session();
+    let glyph = vectorcraft_doc::ImageBlob::png(solid_png(COLOUR_PPEM.into(), COLOUR_LARGE));
+    let taken = glyph.content_key();
+    let other = vectorcraft_doc::ImageBlob::png(solid_png(4, [0, 255, 0, 255]));
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).images.insert(taken.clone(), other.clone());
+    let r = s
+        .execute("text.create", &json!({"x": 430, "y": 400, "text": format!("{COLOUR_CHAR}F"), "size": 32, "font": colour_bitmap_family(false)}))
+        .unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let mut images = 0;
+    d.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if let NodeKind::Image(im) = &n.kind {
+            images += 1;
+            assert!(im.pixels.is_none(), "the document holds the pixels");
+            assert_ne!(im.key, taken);
+            assert_eq!(d.images[&im.key].bytes, glyph.bytes);
+        }
+    });
+    assert!(images > 0, "the outlined bitmap glyph");
+    assert_eq!(d.images[&taken].bytes, other.bytes);
+}
+
+/// The effect of an own fill of type in perspective keeps its place: a random Transform with its
+/// options moves the fill as the canvas draws it, and Offset Path stays live on the projected path.
+#[test]
+fn outlining_type_in_perspective_keeps_the_effects_of_its_own_fills_as_drawn() {
+    let transform = json!({"moveH": 40, "random": true, "patterns": true});
+    for (effect, params, live) in [("distort.transform", transform, false), ("path.offsetPath", json!({"offset": 3}), true)] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+        let item = node(&s, id).appearance.items.len() - 1;
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": item})).unwrap();
+        assert!(vectorcraft_render::effects::has_geometry(node(&s, id).appearance.items[item].effects()), "the fill has {effect}");
+        let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
+        let mut stays = false;
+        out.walk(&mut |c| stays |= c.appearance.items.iter().any(|i| vectorcraft_render::effects::has_geometry(i.effects())));
+        assert_eq!(stays, live, "{effect}");
+    }
+}
+
+/// A random Transform that only moves the fill of type in perspective moves it by the type's id,
+/// with its flag stored as a boolean or as a number.
+#[test]
+fn outlining_type_in_perspective_keeps_where_a_random_transform_moved_its_fill() {
+    use vectorcraft_render::effects::preview::bounds_of;
+
+    for random in [json!(true), json!(1)] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let params = json!({"moveH": 400, "moveV": 400, "random": random});
+        let fill = doc.node_mut(id).unwrap().appearance.items.last_mut().unwrap();
+        fill.effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let drawn = bounds_of(&s.doc().unwrap().doc, &[id], true).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = NodeId(r["ids"][0].as_u64().unwrap());
+        let got = bounds_of(&s.doc().unwrap().doc, &[out], true).unwrap();
+        let off = (got.origin() - drawn.origin()).hypot() + (got.size() - drawn.size()).to_vec2().hypot();
+        assert!(off < 0.01, "random {random}: {got:?}, drawn {drawn:?}");
+    }
+}
+
+/// An inline graphic in type in perspective becomes an instance of its symbol drawn on the plane.
+#[test]
+fn outlining_type_in_perspective_puts_its_inline_graphics_on_the_plane() {
+    let span = |n: &vectorcraft_doc::Node| path_points(n).into_iter().map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b)).unwrap();
+    // Where the instances are on the plane, without and with a Transform effect that moves, copies
+    // or turns the type (the canvas turns it about the center of its letters).
+    let cases = [None, Some(json!({"moveH": 10})), Some(json!({"moveH": 10, "copies": 1})), Some(json!({"rotate": 30}))];
+    let placed = cases.map(|params| {
+        let (mut s, rect) = persp_session();
+        s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+        let id = persp_text(&mut s);
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 0, "symbol": "Box"})).unwrap();
+        if let Some(params) = &params {
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": params})).unwrap();
+        }
+        let center = vectorcraft_render::effects::outline_text(&node(&s, id)).unwrap().geometric_bounds().unwrap().center();
+        let h = node(&s, id).projection().unwrap();
+        let letters = span(&vectorcraft_render::effects::reshape(None, &node(&s, id), None).unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        let got = span(&out);
+        let off = (got.origin() - letters.origin()).hypot() + (got.size() - letters.size()).to_vec2().hypot();
+        assert!(off < 0.01, "{params:?}: {got:?}, drawn {letters:?}");
+        let mut instances = vec![];
+        out.walk(&mut |c| {
+            if let NodeKind::SymbolInstance { xf, .. } = &c.kind {
+                assert_eq!(c.projection(), Some(h), "{params:?}: drawn on the plane");
+                instances.push(xf.translation());
+            }
+        });
+        (instances, center)
+    });
+    let [(still, _), (moved, _), (copied, _), (turned, center)] = &placed;
+    assert_eq!([still.len(), moved.len(), copied.len(), turned.len()], [1, 1, 2, 1]);
+    for (at, want) in [(moved[0], 10.0), (copied[0], 10.0), (copied[1], 0.0)] {
+        let by = at - still[0];
+        assert!((by - craft_geom::Vec2::new(want, 0.0)).hypot() < 1e-6, "the instances move with the type: {placed:?}");
+    }
+    let turn = craft_geom::Affine::rotate_about(-30f64.to_radians(), *center);
+    assert!(turned[0].to_point().distance(turn * still[0].to_point()) < 1e-6, "the instance turns with the letters");
+}
+
+/// Letters beside an inline graphic, in one run or two, are copied and roughened as the canvas draws
+/// them, and each copy has the graphic.
+#[test]
+fn outlining_type_in_perspective_roughens_copied_letters_with_inline_graphics_as_drawn() {
+    for at in [0, 2] {
+        let (mut s, rect) = persp_session();
+        s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+        let id = persp_text(&mut s);
+        s.execute("text.insertInline", &json!({"id": id.0, "at": at, "symbol": "Box"})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 10, "copies": 1}})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.roughen", "params": {"size": 5}})).unwrap();
+        let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
+        let mut instances = 0;
+        out.walk(&mut |c| instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(instances, 2, "graphic at {at}");
+    }
+}
+
+/// Expand keeps the inline graphic of warped type on the plane beside its reshaped letters.
+#[test]
+fn expanding_warped_type_in_perspective_keeps_its_inline_graphic() {
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Box", "shift": 80})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    let h = node(&s, id).projection().unwrap();
+    let out = outlined_as_drawn(&mut s, id, "object.expand");
+    let mut instances = 0;
+    out.walk(&mut |c| {
+        if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Box") {
+            assert_eq!(c.projection(), Some(h));
+            instances += 1;
+        }
+    });
+    assert_eq!(instances, 1);
+}
+
+/// Type in perspective that holds only an inline graphic turns it with its Transform effect.
+#[test]
+fn outlining_type_of_one_inline_graphic_in_perspective_turns_it() {
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 0, "symbol": "Box"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+    t.runs.retain(|r| r.inline.is_some());
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"rotate": 90}})).unwrap();
+    let h = node(&s, id).projection().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    let [instance] = out.children().unwrap().as_slice() else { panic!("one graphic: {out:?}") };
+    let NodeKind::SymbolInstance { xf, .. } = &instance.kind else { panic!("an instance: {:?}", instance.kind) };
+    assert_eq!(instance.projection(), Some(h));
+    let [a, b, ..] = xf.as_coeffs();
+    assert!(a.abs() < 1e-9 && b < 0.0, "turned a quarter: {xf:?}");
+}
+
+/// The gradients of warped letters are placed by the letters alone, not by an inline graphic too.
+#[test]
+fn outlining_warped_type_in_perspective_keeps_gradients_with_inline_graphics() {
+    use vectorcraft_color::{Gradient, GradientPaint, Paint};
+
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    // The raised graphic stays outside the warped letters.
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Box", "shift": 80})).unwrap();
+    let mut gradient = GradientPaint::new(Gradient::default());
+    gradient.angle = 45.0;
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("type") };
+    for run in t.runs.iter_mut().filter(|r| r.inline.is_none()) {
+        run.style.fill = Paint::Gradient(Box::new(gradient.clone()));
+    }
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    let placements = |art: &vectorcraft_doc::Node| {
+        let mut gradients = vec![];
+        art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                && let Paint::Gradient(g) = n.appearance.fill_paint()
+            {
+                gradients.push(g.geom.expect("placed gradient"));
+            }
+        });
+        gradients
+    };
+    let drawn = placements(&vectorcraft_render::effects::reshape(None, &node(&s, id), None).unwrap());
+    assert_eq!(drawn.len(), 2);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    assert_eq!(placements(&out), drawn);
+}
+
+/// The type's own stroke, above its characters, stays above its inline graphics.
+#[test]
+fn outlining_type_in_perspective_keeps_inline_graphics_below_own_stroke() {
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 0, "symbol": "Box"})).unwrap();
+    s.execute("appearance.addStroke", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "item": 0, "color": "#ff0000"})).unwrap();
+    assert!(matches!(node(&s, id).appearance.split_contents().1, [vectorcraft_doc::AppearanceItem::Stroke(_)]));
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    let (last, before) = out.children().unwrap().split_last().unwrap();
+    assert!(last.appearance.stroke().is_some(), "the stroke is on top: {:?}", last.kind);
+    assert!(before.iter().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })));
+}
+
+/// Type in perspective that clips is outlined on its plane, where it clips on the canvas.
+#[test]
+fn outlining_clipping_type_in_perspective_keeps_the_region_it_clips_to() {
+    use vectorcraft_render::effects::clip_outline;
+
+    let (mut s, rect) = persp_session();
+    let clip = persp_text(&mut s);
+    let mask = s.execute("object.clippingMask.make", &json!({"ids": [rect.0, clip.0]})).unwrap()["id"].as_u64().unwrap();
+    let want = clip_outline(&node(&s, clip)).unwrap().0.bounding_box();
+    s.execute("select.set", &json!({"ids": [mask]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(mask)).children().unwrap()[0].clone();
+    assert!(out.is_clipping_path() && matches!(out.kind, NodeKind::Group { .. }), "the outlines clip");
+    let got = clip_outline(&out).unwrap().0.bounding_box();
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 1e-6), "{got:?}, clipped to {want:?}");
+}
+
+/// Outlining type while Edit Text shows it flat puts the outlines where leaving Edit Text draws it.
+#[test]
+fn outlining_type_during_edit_text_puts_it_on_its_plane() {
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    let drawn = drawn_bounds(&s, id);
+    s.execute("perspective.editText", &json!({"id": id.0})).unwrap();
+    assert!(node(&s, id).projection().is_none(), "shown flat");
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let got = node(&s, NodeId(r["ids"][0].as_u64().unwrap())).geometric_bounds().unwrap();
+    assert!((got.origin() - drawn.origin()).hypot() < 1e-6 && (got.size() - drawn.size()).to_vec2().hypot() < 1e-6, "{got:?} drawn {drawn:?}");
 }
 
 #[test]
@@ -150,6 +775,8 @@ fn moving_type_whose_projection_would_overflow_is_refused() {
 
 #[test]
 fn edit_text_shows_it_flat_in_isolation_then_projects_it_again() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
     let (mut s, _) = persp_session();
     let id = persp_text(&mut s);
     let drawn = node(&s, id).geometric_bounds().unwrap();
@@ -161,6 +788,17 @@ fn edit_text_shows_it_flat_in_isolation_then_projects_it_again() {
     assert!(n.projection().is_none(), "flat while editing");
     // Shown where it is drawn in perspective.
     assert!(n.geometric_bounds().unwrap().center().distance(drawn.center()) < 1e-6);
+    let NodeKind::Text(t) = &n.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (a, b) = vectorcraft_text::caret_position(&layout, 2);
+    let p = t.xf * a.midpoint(b);
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    assert_eq!(s.tool_options()["caret"], 2);
+    assert_eq!(s.tool_ime_caret(v), Some((t.xf * a, t.xf * b)));
     s.execute("text.setText", &json!({"id": id.0, "text": "HELLO WORLD"})).unwrap();
     s.execute("object.exitIsolation", &json!({})).unwrap();
     let n = node(&s, id);
@@ -246,6 +884,25 @@ fn isolating_ancestor_after_undo_clears_editing_from_redo_history() {
             assert!(!p.editing, "redo entry must not retain editing=true");
         }
     }
+}
+
+#[test]
+fn ending_text_editing_keeps_the_bookmarks_of_the_steps_it_rewrites() {
+    let (mut s, rect) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0, rect.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("perspective.editText", &json!({})).unwrap();
+    s.execute("text.editRange", &json!({"id": id.0, "start": 0, "end": 0, "insert": "Hello "})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let redo = s.doc().unwrap().history.undo.len() + 1;
+    let mark = s.execute("history.addBookmark", &json!({"index": redo, "name": "Edited"})).unwrap()["id"].clone();
+
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"].as_array().unwrap().len(), 1);
+    assert_eq!((&r["bookmarks"][0]["id"], &r["bookmarks"][0]["index"]), (&mark, &json!(redo)));
 }
 
 #[test]
