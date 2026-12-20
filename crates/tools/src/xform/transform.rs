@@ -12,8 +12,10 @@
 //! own width and height, turned with rotated objects until Reset Bounding Box; Reflect's default
 //! axis is the box's vertical one, and Shift constrains a drawn axis to 45° steps from the box.
 //! With the Reflect tool, a click also sets the first point of an axis, and a second click
-//! reflects the selection across the line through both points (Alt on it reflects a copy); a
-//! drag from there draws the axis from that first point.
+//! reflects the selection across the line through both points (Alt on it reflects a copy, and Shift
+//! turns the line to the nearest 45° step, as the dashed line shows while hovering); a drag from
+//! there draws the axis from that first point. The dashed line of a Rotate or Reflect drag follows
+//! the turn or the axis the preview uses.
 //!
 //! A drag that starts on the reference point moves the point instead of transforming the
 //! selection (#11020): the pointer shows a move cursor over it, the dragged point snaps as a drawn
@@ -81,13 +83,7 @@ struct Drag {
     /// Alt was down at the press: a click opens the dialog, a drag transforms a copy.
     alt: bool,
     bounds: Rect,
-    /// The angle of the selection's bounding box: Scale and Reflect act along its axes
-    /// ([`TransformTool::matrix_in`]).
-    angle: f64,
-    /// Anchors are selected with Direct Selection: they transform alone along the page's axes,
-    /// and a copy or a pattern-only drag transforms the whole objects along the box
-    /// ([`Drag::angle_for`]).
-    anchors: bool,
+    axes: BoxAxes,
     /// The snapped pointer and Shift at the last drag event, to work out the transform again
     /// when the Alt state at the release changes what it transforms.
     pointer: Point,
@@ -114,15 +110,37 @@ impl Drag {
     fn transforming(&self) -> bool {
         self.began && !self.pivot
     }
+}
 
-    /// The angle Scale and Reflect act along, for a drag that copies (`copy`) or not, and that
-    /// transforms only pattern tiles (`patterns_only`, the backquote key) or not.
+/// The axes Scale and Reflect act along.
+#[derive(Clone, Copy, Debug)]
+struct BoxAxes {
+    /// The angle of the selection's bounding box ([`TransformTool::matrix_in`]).
+    angle: f64,
+    /// Anchors are selected with Direct Selection: they transform alone along the page's axes,
+    /// and a copy or a pattern-only transform takes the whole objects along the box
+    /// ([`BoxAxes::angle_for`]).
+    anchors: bool,
+}
+
+impl BoxAxes {
+    /// The axes for the current selection.
+    fn of(cx: &ToolContext) -> Self {
+        Self {
+            angle: selection_box(cx).map_or(0.0, |b| b.angle),
+            anchors: vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).is_some(),
+        }
+    }
+
+    /// The angle Scale and Reflect act along, for a drag or click that copies (`copy`) or not, and
+    /// that transforms only pattern tiles (`patterns_only`, the backquote key) or not.
     fn angle_for(&self, copy: bool, patterns_only: bool) -> f64 {
         if self.anchors && !copy && !patterns_only { 0.0 } else { self.angle }
     }
 }
 
 /// The pointer drag [`TransformTool::solve`] turns into a transform.
+#[derive(Clone, Copy)]
 struct SolveDrag {
     start: Point,
     p: Point,
@@ -150,9 +168,13 @@ pub struct TransformTool {
     origin: Option<(Point, Vec<NodeId>)>,
     /// Reflect: the axis whose second point the next click sets.
     axis: Option<Axis>,
-    /// The snapped pointer while hovering with an axis waiting, where its dashed line ends.
+    /// Where the dashed line of an axis waiting for its second point ends while hovering: the snapped
+    /// pointer, or with Shift its place on the nearest 45° step ([`axis_vector`]).
     axis_to: Option<Point>,
     drag: Option<Drag>,
+    /// Where the dashed line from the reference point ends during a Rotate or Reflect drag
+    /// ([`TransformTool::guide_end`]).
+    guide: Option<Point>,
     measure: Option<(Point, String)>,
     /// What the Info panel shows for the drag in progress.
     readout: Option<Readout>,
@@ -187,9 +209,21 @@ pub fn reflect_matrix(o: Point, theta: f64) -> Affine {
     about(o, Affine::rotate(theta) * Affine::scale_non_uniform(1.0, -1.0) * Affine::rotate(-theta))
 }
 
+/// The Reflect axis drawn along `v` (from its first point to the pointer). With `shift` it turns, at
+/// the same length, to the nearest 45° step from the axes of a bounding box turned by `angle`
+/// (counter-clockwise degrees).
+fn axis_vector(angle: f64, v: Vec2, shift: bool) -> Vec2 {
+    if !shift {
+        return v;
+    }
+    let to_doc = OrientedBox { angle, rect: Rect::ZERO }.to_doc();
+    let local = (to_doc.inverse() * v.to_point()).to_vec2();
+    (to_doc * craft_geom::constrain_angle(local, 45.0).to_point()).to_vec2()
+}
+
 impl TransformTool {
     pub fn new(kind: TransformKind) -> Self {
-        Self { kind, origin: None, axis: None, axis_to: None, drag: None, measure: None, readout: None, hover: vec![], snap: None }
+        Self { kind, origin: None, axis: None, axis_to: None, drag: None, guide: None, measure: None, readout: None, hover: vec![], snap: None }
     }
 
     /// The first point of the Reflect axis waiting for its second point, when it was set for the
@@ -304,11 +338,9 @@ impl TransformTool {
                 (a, deg, 0.0)
             }
             TransformKind::Reflect => {
-                let mut v = p - o;
+                let mut v = axis_vector(angle, p - o, shift);
                 if v.hypot() < 1e-9 {
                     v = (frame.to_doc() * Point::new(0.0, 1.0)).to_vec2();
-                } else if shift {
-                    v = (frame.to_doc() * craft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
                 }
                 let theta = v.y.atan2(v.x);
                 (reflect_matrix(o, theta), craft_geom::normalize_deg(-theta.to_degrees()), 0.0)
@@ -381,8 +413,22 @@ impl TransformTool {
         }
     }
 
+    /// Where the dashed line from the reference point `o` ends for the drag `d`, where `a` is the
+    /// first of the two readout values [`Self::solve`] gives for it: as far from `o` as the pointer,
+    /// along the axis the selection reflects across (Reflect), or along the pressed direction turned
+    /// as the selection turns (Rotate). With the pointer on `o` the line has no length. Scale and
+    /// Shear draw no such line.
+    fn guide_end(&self, angle: f64, o: Point, d: SolveDrag, a: f64) -> Option<Point> {
+        match self.kind {
+            TransformKind::Reflect => Some(o + axis_vector(angle, d.p - o, d.shift)),
+            TransformKind::Rotate => Some(o + Vec2::from_angle((d.start - o).atan2() - a.to_radians()) * d.p.distance(o)),
+            TransformKind::Scale | TransformKind::Shear => None,
+        }
+    }
+
     /// Ends the drag, its snapping and readouts with it.
     fn end_drag(&mut self) -> Option<Drag> {
+        self.guide = None;
         self.measure = None;
         self.readout = None;
         self.snap = None;
@@ -426,8 +472,6 @@ impl Tool for TransformTool {
                 self.axis_to = None;
                 let pivot = self.on_reference_point(cx, p);
                 let origin = self.axis_first(cx).or_else(|| self.reference_point(cx)).unwrap_or(bounds.center());
-                let anchors = vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).is_some();
-                let angle = selection_box(cx).map_or(0.0, |b| b.angle);
                 self.drag = Some(Drag {
                     start: p,
                     pick,
@@ -435,8 +479,7 @@ impl Tool for TransformTool {
                     began: false,
                     alt: ev.mods.alt,
                     bounds,
-                    angle,
-                    anchors,
+                    axes: BoxAxes::of(cx),
                     pointer: p,
                     shift: false,
                     moved: Vec2::ZERO,
@@ -488,13 +531,12 @@ impl Tool for TransformTool {
                 // A pointer on a point, a pixel or the grid keeps that place: the angle ticks pull
                 // only a pointer nothing else has.
                 let ticks = if hit { TickSnap::NONE } else { TickSnap::rotation(cx) };
-                let (m, a, b) = self.solve(
-                    d.angle_for(ev.mods.alt, ev.backquote),
-                    d.origin,
-                    SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds, ticks },
-                );
+                let angle = d.axes.angle_for(ev.mods.alt, ev.backquote);
+                let drag = SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds, ticks };
+                let (m, a, b) = self.solve(angle, d.origin, drag);
                 (d.last, d.pointer, d.shift, d.moved, d.ticks) = (m, p, ev.mods.shift, moved, ticks);
                 self.drag = Some(d);
+                self.guide = self.guide_end(angle, d.origin, drag, a);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
                 out.push(preview(m, ev.mods.alt, ev.backquote));
@@ -520,9 +562,9 @@ impl Tool for TransformTool {
                     // The Alt and backquote states at release decide whether the result is a copy
                     // or moves only pattern tiles, and with anchors selected, whether it acts
                     // along the box or the page.
-                    let m = if d.anchors {
+                    let m = if d.axes.anchors {
                         self.solve(
-                            d.angle_for(ev.mods.alt, ev.backquote),
+                            d.axes.angle_for(ev.mods.alt, ev.backquote),
                             d.origin,
                             SolveDrag { start: d.pick, p: d.pointer, moved: d.moved, shift: d.shift, bounds: d.bounds, ticks: d.ticks },
                         )
@@ -549,9 +591,9 @@ impl Tool for TransformTool {
                     self.drop_axis();
                     let copy = ev.mods.alt;
                     let (m, _, _) = self.solve(
-                        d.angle_for(copy, ev.backquote),
+                        d.axes.angle_for(copy, ev.backquote),
                         first,
-                        SolveDrag { start: first, p: d.pick, moved: d.pick - first, shift: false, bounds: d.bounds, ticks: TickSnap::NONE },
+                        SolveDrag { start: first, p: d.pick, moved: d.pick - first, shift: ev.mods.shift, bounds: d.bounds, ticks: TickSnap::NONE },
                     );
                     vec![Action::Begin(self.kind.label().into()), preview(m, copy, ev.backquote), Action::Commit]
                 } else {
@@ -587,7 +629,11 @@ impl Tool for TransformTool {
                 if self.drag.is_none() {
                     let (pick, hover) = if self.has_target(cx) { snap_pick(cx, p) } else { (p, vec![]) };
                     self.hover = hover;
-                    self.axis_to = self.axis_first(cx).map(|_| pick);
+                    // The line shown is the one a click here reflects across.
+                    self.axis_to = self.axis_first(cx).map(|first| {
+                        let angle = if ev.mods.shift { BoxAxes::of(cx).angle_for(ev.mods.alt, ev.backquote) } else { 0.0 };
+                        first + axis_vector(angle, pick - first, ev.mods.shift)
+                    });
                 }
                 vec![]
             }
@@ -650,14 +696,11 @@ impl Tool for TransformTool {
         {
             o.extend(rotation_ticks(cx, d.origin, d.pick, d.pointer));
         }
-        if let (Some(d), TransformKind::Reflect | TransformKind::Rotate) = (self.drag, self.kind)
-            && d.began
-            && let Some((p, _)) = &self.measure
-        {
-            o.push(Overlay::Line { a: d.origin, b: *p, color: super::CYAN, dashed: true });
+        if let (Some(d), Some(b)) = (self.drag, self.guide) {
+            o.push(Overlay::Line { a: d.origin, b, color: super::CYAN, dashed: true });
         }
-        // A Reflect axis waiting for its second point: a dashed line from its first point to the
-        // pointer.
+        // A Reflect axis waiting for its second point: a dashed line from its first point along the
+        // axis a click would set.
         if self.drag.is_none()
             && let (Some(a), Some(b)) = (self.axis_first(cx), self.axis_to)
         {
@@ -1269,7 +1312,9 @@ mod tests {
             matches!(a, [Action::Begin(l), Action::Preview(c, v), Action::Commit] if l == "Reflect" && c == "object.transform" && v["copy"] == copy),
             "{a:?}"
         );
-        matrix(&a[1])
+        let m = matrix(&a[1]);
+        assert!((m.determinant() + 1.0).abs() < 1e-9, "not a reflection: {m:?}");
+        m
     }
 
     /// The Reflect tool: a click sets the first point of an axis, and a second click reflects the
@@ -1305,11 +1350,78 @@ mod tests {
         assert!(click(&mut t, &c, 120.0, 50.0, none).is_empty());
         let m = reflected(&click(&mut t, &c, 120.0, 250.0, none), false);
         assert!((m * Point::new(150.0, 130.0)).distance(Point::new(90.0, 130.0)) < 1e-9, "{m:?}");
-        // Shift on a plain second click does not constrain the line.
-        assert!(click(&mut t, &c, 100.0, 100.0, none).is_empty());
+    }
+
+    /// #12853: with Shift held, the line from a clicked first point steps by 45° from the box's axes
+    /// while hovering, and the second click reflects across that line. Shift counts as it is at the
+    /// hover and at the click's release; Alt with it reflects a copy across the same line.
+    #[test]
+    fn shift_steps_a_clicked_reflect_axis_for_the_hovered_line_and_the_second_click() {
         let shift = Mods { shift: true, ..Default::default() };
-        let m = reflected(&click(&mut t, &c, 210.0, 190.0, shift), false);
-        assert!((m * Point::new(210.0, 190.0)).distance(Point::new(210.0, 190.0)) < 1e-9, "{m:?}");
+        for turn in [0.0, 30.0] {
+            let (mut d, id) = doc_with_rect();
+            d.node_mut(id).unwrap().transform(about(Point::new(150.0, 150.0), Affine::rotate(-f64::to_radians(turn))), false);
+            let mut s = Selection::default();
+            s.add(id);
+            let p = paint();
+            let mut c = cx(&d, &s, &p);
+            (c.smart_guides, c.snap_to_point) = (false, false);
+            let first = Point::new(60.0, 60.0);
+            let frame = OrientedBox { angle: turn, rect: Rect::ZERO };
+            let along = |v: Vec2| first + (frame.to_doc() * v.to_point()).to_vec2();
+            // A few degrees off the box's vertical axis, which is the nearest step.
+            let to = along(Vec2::new(5.0, 200.0));
+            let hover = |t: &mut TransformTool, mods: Mods| {
+                assert!(t.pointer(&c, &ev(PointerKind::Move, to.x, to.y).with_mods(mods)).is_empty());
+                let (a, b) = dashed_line(t, &c).unwrap();
+                assert!(a.distance(first) < 1e-9, "{a:?}");
+                b
+            };
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            for mods in [shift, Mods { alt: true, ..shift }] {
+                click(&mut t, &c, first.x, first.y, Mods::default());
+                assert!(hover(&mut t, Mods::default()).distance(to) < 1e-9);
+                let end = hover(&mut t, mods);
+                assert!(end.distance(along(Vec2::new(0.0, to.distance(first)))) < 1e-9, "{end:?}");
+                let m = reflected(&click(&mut t, &c, to.x, to.y, mods), mods.alt);
+                assert!((m * end).distance(end) < 1e-9, "the click reflects across another line: {m:?}");
+            }
+            // Shift let go before the release: the line through the clicked points.
+            click(&mut t, &c, first.x, first.y, Mods::default());
+            t.pointer(&c, &ev(PointerKind::Down, to.x, to.y).with_mods(shift));
+            let m = reflected(&t.pointer(&c, &ev(PointerKind::Up, to.x, to.y)), false);
+            assert!((m * to).distance(to) < 1e-9, "{m:?}");
+        }
+    }
+
+    /// Anchors selected with Direct Selection reflect alone across steps from the page's axes, and
+    /// with Alt the whole object's copy, or with the backquote key its pattern tiles, across steps
+    /// from its turned box: the hovered line follows.
+    #[test]
+    fn a_shift_hovered_reflect_axis_follows_what_the_second_click_transforms() {
+        let (mut d, id) = doc_with_rect();
+        d.node_mut(id).unwrap().transform(about(Point::new(150.0, 150.0), Affine::rotate(-30f64.to_radians())), false);
+        let mut s = Selection::default();
+        s.add(id);
+        s.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let p = paint();
+        let mut c = cx(&d, &s, &p);
+        (c.smart_guides, c.snap_to_point) = (false, false);
+        let (first, to) = (Point::new(60.0, 60.0), Point::new(65.0, 260.0));
+        for (alt, backquote) in [(false, false), (true, false), (false, true)] {
+            let mods = Mods { shift: true, alt, ..Default::default() };
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            click(&mut t, &c, first.x, first.y, Mods::default());
+            let mut send = |kind| t.pointer(&c, &PointerEvent { backquote, ..ev(kind, to.x, to.y).with_mods(mods) });
+            assert!(send(PointerKind::Move).is_empty() && send(PointerKind::Down).is_empty());
+            let m = reflected(&send(PointerKind::Up), alt);
+            click(&mut t, &c, first.x, first.y, Mods::default());
+            t.pointer(&c, &PointerEvent { backquote, ..ev(PointerKind::Move, to.x, to.y).with_mods(mods) });
+            let (_, end) = dashed_line(&t, &c).unwrap();
+            assert!((m * end).distance(end) < 1e-9, "alt {alt}, backquote {backquote}: {m:?}");
+            let on_page_axis = (end.x - first.x).abs() < 1e-9;
+            assert_eq!(on_page_axis, !alt && !backquote, "alt {alt}, backquote {backquote}: {end:?}");
+        }
     }
 
     /// Alt on the second click reflects a copy and opens no dialog; Alt on a first click still opens
@@ -1371,6 +1483,7 @@ mod tests {
         click(&mut t, &c, 100.0, 100.0, none);
         assert!(click(&mut t, &c, 100.0, 100.0, none).is_empty());
         assert!(click(&mut t, &c, 101.0, 102.0, none).is_empty());
+        assert!(click(&mut t, &c, 101.0, 102.0, Mods { shift: true, ..none }).is_empty());
         assert!(t.ends_on_escape(&c));
         reflected(&click(&mut t, &c, 100.0, 200.0, none), false);
 
@@ -1609,6 +1722,82 @@ mod tests {
         let o = Point::new(150.0, 150.0);
         let (m, _) = t.matrix_for(o, Point::new(150.0, 100.0), Point::new(150.0, 50.0), false, Rect::ZERO);
         assert!((m * Point::new(100.0, 120.0)).distance(Point::new(200.0, 120.0)) < 1e-9);
+    }
+
+    /// The ends of the dashed line the tool draws from its reference point, if it draws one.
+    fn dashed_line(t: &TransformTool, cx: &ToolContext) -> Option<(Point, Point)> {
+        t.overlays(cx).iter().find_map(|o| match o {
+            Overlay::Line { a, b, dashed: true, .. } => Some((*a, *b)),
+            _ => None,
+        })
+    }
+
+    /// #12853: with Shift, the dashed line of a Reflect drag is the axis the preview reflects
+    /// across, on a 45° step from the box's axes and as long as the pointer is far; without Shift it
+    /// ends at the pointer. It goes away at the release.
+    #[test]
+    fn a_reflect_drags_dashed_line_is_the_axis_the_preview_reflects_across() {
+        for turn in [0.0, 30.0] {
+            let (mut d, id) = doc_with_rect();
+            let o = Point::new(150.0, 150.0);
+            d.node_mut(id).unwrap().transform(about(o, Affine::rotate(-f64::to_radians(turn))), false);
+            let mut s = Selection::default();
+            s.add(id);
+            let p = paint();
+            let mut c = cx(&d, &s, &p);
+            (c.smart_guides, c.snap_to_point) = (false, false);
+            let frame = OrientedBox { angle: turn, rect: Rect::ZERO };
+            let along = |v: Vec2| o + (frame.to_doc() * v.to_point()).to_vec2();
+            // 30° from the box's vertical axis: the nearest step is the box's diagonal.
+            let to = along(Vec2::new(50.0, -50.0 * 3f64.sqrt()));
+            let mut t = TransformTool::new(TransformKind::Reflect);
+            t.pointer(&c, &ev(PointerKind::Down, 250.0, 170.0));
+            t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y));
+            let (a, b) = dashed_line(&t, &c).unwrap();
+            assert!(a.distance(o) < 1e-9 && b.distance(to) < 1e-9, "{a:?} {b:?}");
+            let drag = t.pointer(&c, &ev(PointerKind::Drag, to.x, to.y).with_mods(Mods { shift: true, ..Default::default() }));
+            let (a, b) = dashed_line(&t, &c).unwrap();
+            assert!(a.distance(o) < 1e-9, "{a:?}");
+            assert!((matrix(&drag[0]) * b).distance(b) < 1e-9, "the line is not the axis: {b:?}");
+            let step = along(Vec2::new(1.0, -1.0).normalize() * 100.0);
+            assert!(b.distance(step) < 1e-9, "{b:?} is not {step:?}");
+            t.pointer(&c, &ev(PointerKind::Up, to.x, to.y));
+            assert_eq!(dashed_line(&t, &c), None);
+        }
+    }
+
+    /// #12853: the dashed line of a Rotate drag turns from the pressed direction by the turn the
+    /// preview makes: Shift's 45° steps, the angle ticks, or the pointer's own. Scale and Shear
+    /// draw none.
+    #[test]
+    fn a_rotate_drags_dashed_line_turns_as_the_preview_does() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (o, press) = (Point::new(150.0, 150.0), Point::new(150.0, 250.0));
+        // The pointer is farther from the center than the press, and the line is as long as that.
+        // Smart Guides have nothing to pull it to there.
+        let reach = 1.1;
+        let to = o + (about(o, Affine::rotate(31f64.to_radians())) * press - o) * reach;
+        let free = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+        let ticked = ToolContext { smart_guides: true, rotation_angle_ticks: true, snap_to_point: false, ..cx(&d, &s, &p) };
+        for (c, shift, turn) in [(&free, false, 31.0), (&free, true, 45.0), (&ticked, false, 30.0)] {
+            let mut t = TransformTool::new(TransformKind::Rotate);
+            t.pointer(c, &ev(PointerKind::Down, press.x, press.y));
+            let drag = t.pointer(c, &ev(PointerKind::Drag, to.x, to.y).with_mods(Mods { shift, ..Default::default() }));
+            assert!((turn_of(&drag[1]) - turn).abs() < 1e-9, "{drag:?}");
+            let (a, b) = dashed_line(&t, c).unwrap();
+            assert!(a.distance(o) < 1e-9, "{a:?}");
+            let end = o + (matrix(&drag[1]) * press - o) * reach;
+            assert!(b.distance(end) < 1e-9, "{b:?} is not {end:?} for a turn of {turn}°");
+        }
+        for kind in [TransformKind::Scale, TransformKind::Shear] {
+            let mut t = TransformTool::new(kind);
+            t.pointer(&free, &ev(PointerKind::Down, press.x, press.y));
+            t.pointer(&free, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(dashed_line(&t, &free), None, "{kind:?}");
+        }
     }
 
     /// With the selection turned by 30°, a Scale drag stretches along the box's own sides, and

@@ -2134,7 +2134,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportSelection",
         "Export Selection…",
         "",
-        "{multiple?: false} collect the selected objects as assets (assets.add: one of them all, as one image; true: one per object) and open Export for Screens on its Assets tab with them checked → {assets: [asset id…]}; document.exportSelection exports the selection in one go instead",
+        "{multiple?} collect the selected objects as assets (assets.add: false: one combined asset; true: one per object, where an object inside another selected object is part of that object's asset and a path of a compound path stands for the compound path; omitted: use exportSelectionPerObject, off by default; explicit true or false overrides it; null: one combined asset) and open Export for Screens on its Assets tab with them checked → {assets: [asset id…]}; document.exportSelection exports the selection in one go instead",
     ),
     (
         "ui.collectForExport",

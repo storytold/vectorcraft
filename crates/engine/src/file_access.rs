@@ -654,9 +654,18 @@ impl Drop for RestoreWriteRecord {
 
 /// Runs `f` with `record` given the path of every file that the engine's file writers
 /// (`write_file`, `write_new_file` and the writers built on them) put in place on this thread,
-/// as each write completes. A write that fails, or a path that is only checked, is not given.
+/// as each write completes. A write that fails, or a path that is only checked, is not given. A
+/// record already in force is given each path too, after `record`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -> T {
+    let outer = WRITE_RECORD.with(|r| r.borrow().clone());
+    let record: WriteRecord = match outer {
+        Some(outer) => std::rc::Rc::new(move |path: &Path| {
+            record(path);
+            outer(path);
+        }),
+        None => record,
+    };
     let _restore = RestoreWriteRecord(WRITE_RECORD.with(|r| r.replace(Some(record))));
     f()
 }

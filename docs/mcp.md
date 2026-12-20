@@ -624,6 +624,15 @@ when they form a valid input. The check ignores the `U+17C1` that the shaper add
 for a Khmer split vowel (`U+17BE`, `U+17BF`, `U+17C0`, `U+17C4` or `U+17C5`).
 Enter the vowel itself, as in `U+1780 U+17BE`. The rest of the rule is still
 checked, including the order of its marks.
+In Indic and some other scripts the shaper puts a dotted circle (`U+25CC`)
+between a vowel and a sign that together look like another vowel, as in
+`U+0905 U+093E`. To substitute such a pair, map a dotted circle glyph and enter
+`U+0905 U+25CC U+093E`. The shaper moves a Hangul tone mark (`U+302E` or `U+302F`)
+that has an advance in front of its syllable, so enter the mark first in a
+ligature: `U+302E U+AC00`. A tone mark with an advance of 0 stays after its
+syllable. When a ligature contains such a mark after a syllable or a dotted circle,
+give the weight masters of the mark an advance of 0 too. A contextual rule keeps
+its tone marks where you enter them.
 Map each source and
 replacement character to a separate artboard. You can
 name helper artboards with private-use values such as `U+E000` and enter the
@@ -1146,6 +1155,8 @@ dropped; the call reports uncertainty like any reply that never arrived whole.
 Closing an undo group with `edit.undoGroup.end {cancel: true}` restores the document and the Redo
 steps available before its edits. An internal edit scope that rolls back after a command fails
 also restores those steps. Accepting a group with edits replaces the previous Redo history.
+When a `command.batch` step cancels a group begun before the batch and a later step fails, the group
+is open again with its edits, and the session's journal again holds the commands that made them.
 
 `initialize` advertises:
 
@@ -1364,7 +1375,8 @@ The older names below remain listed because existing workflows use them.
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level
 argument keys return JSON-RPC `-32602`; command failures and caught tool panics return `isError`
-content, and the server continues serving. Command `params` are passed through: the registry
+content, and the server continues serving. A `command.batch` with a step that panics is rolled back
+as it is after a failed step. Command `params` are passed through: the registry
 currently describes them in prose, so MCP does not guess schemas or silently remove keys.
 
 
@@ -1619,10 +1631,10 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `draw_path` | `{points \| d, closed?, fill?, stroke?, strokeWidth?, dash?, cap?, join?, opacity?, name?, effects?}` | `points` is `[[x,y],…]` or `[{x,y,in?,out?,smooth?},…]`. `d` is SVG path data. The options are below. |
 | `draw_shape` | `{shape, …geometry, fill?, stroke?, strokeWidth?, dash?, cap?, join?, opacity?, name?, effects?}` | `rectangle`/`ellipse`: `x,y,width,height` (plus `radius` for corners; an ellipse takes `anchors`, 2–1000, default 4). `polygon`: `cx,cy,radius,sides`. `star`: `cx,cy,radius1,radius2,points`. Polygons and stars take `rotation` in degrees clockwise (0: a corner or point straight up). `line`: `x1,y1,x2,y2`. |
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
-| `press_key` | `{key, mods?}` | Remote: a real key event. While a tool's on-canvas value box has the keys, a Paste or Paste Without Formatting shortcut types the first line of the system clipboard's text in the active value; after a Copy or Cut whose formats could not be written to the system clipboard, while the clipboard still holds the text it held then, it types that copy's text instead. A paste pressed while VectorCraft is still writing a Copy or Cut types the clipboard's text after the write, so the reply can come first; a key the box takes before then cancels the paste, and the status bar says so. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). While a tool's on-canvas value box is open (the Circle tool's Diameter and Angle), a Paste or Paste Without Formatting shortcut fails instead of pasting objects, since headless has no system clipboard; type the value instead. |
+| `press_key` | `{key, mods?}` | Remote: a real key event. While a tool's on-canvas value box has the keys, a Paste or Paste Without Formatting shortcut types the first line of the system clipboard's text in the active value; after a Copy or Cut whose formats could not be written to the system clipboard, while the clipboard still holds the text it held then, it types that copy's text instead. A paste pressed while VectorCraft is still writing a Copy or Cut types the clipboard's text after the write, so the reply can come first; a key the box takes before then cancels the paste, and the status bar says so. While the box shows a value, Select All selects the active value's typed text, so the next character replaces it, Copy puts the active value's text as the box shows it on the system clipboard, and Cut does the same and empties a typed value; the document does not change. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). While a tool's on-canvas value box is open (the Circle tool's Diameter and Angle), a Paste or Paste Without Formatting shortcut fails instead of pasting objects, since headless has no system clipboard; type the value instead. While that box shows a value, a Copy or Cut shortcut fails for the same reason, and a Select All shortcut selects the active value's typed text and replies `{handledBy: "tool"}`. |
 | `type_text` | `{text}` | Remote only. |
 | `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
-| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. A paste shortcut whose text has not been typed yet is canceled first, and the status bar says so. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
+| `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` without `params`, or with `params` null or an empty object, act on its active value as the shortcuts do (`press_key`) and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit; with a non-empty `params` object, and through `run_command`, they act on the document. A paste, `select.all` and `edit.cut` in the box cancel a paste shortcut whose text has not been typed yet, and the status bar says so; `edit.copy` leaves one whose clipboard read is running or done, and cancels one that still waits for an earlier Copy or Cut to be written, which it replaces. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render's text block has `warnings` when an image couldn't be decoded and is missing from the picture, or a Rasterize image was made at the resolution of the drawing around it, worded as a PNG `export`'s warnings. `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
 | `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
@@ -2931,8 +2943,16 @@ until the document is saved; a recovered document keeps that choice. When a PDF 
 text as type misses fonts, the app's Missing Fonts dialog says that it can open with its text as outlines, which keep
 the shapes of the fonts it embeds, and names the Import PDF Text As preference (field `pdfOutlines`). A PDF that carries an
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
-edge, font and leading) come back as one area type object, left aligned or justified, where laying it out breaks the
-lines where the file does; a stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
+edge, right edge or center, a font, size and leading) come back as one area type object, left aligned, right aligned,
+centered or justified, where laying it out breaks the lines where the file does. Lines that don't end in a space and
+share an edge or center, a font, size and an even leading of at most twice the size, all filled, all stroked or all
+both, come back as one point type object, each line ended by a Return and aligned on what they share; so do centered
+and right-aligned lines ending in spaces that a frame would not break at. A last line set closer to the line after it
+goes with that one. Invisible lines that don't end in a space, lines filled or stroked with a gradient or pattern, and
+overlapping lines that are stroked, see-through or blended stay a line per object. Joined point type
+takes at most 512 runs of one style, at least one per line: past that, lines that don't end in a space are more than one
+object, and lines that do stay a line per object. Both limits, twice the size and 512 runs, are VectorCraft's own. Lines
+that use more than 64 embedded fonts together also stay a line per object. A stroke written as each glyph's outline stroked is the type object's stroke; glyphs set
 apart by gaps wider than a space keep their places. Strokes stay live strokes (width, cap, join, miter limit, dash and paint), and
 an object written as a fill and then a stroke of the same outline is one path with both. Optional content groups (the
 layers of PDF and PDF-compatible `.ai` files) become layers with their name, visibility (the default configuration's,
@@ -7243,6 +7263,8 @@ the window's edge.
 
 `window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
 Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
+A new strip lays its tools out in one column, or in one row while the preference `toolStripsInRow` (User Interface ›
+Torn-Off Tool Groups in a Row, off by default) is on; a strip that is already open keeps its layout.
 When `toolbar.addTool`, `toolbar.removeTool` or `toolbar.reset` changes the Tools panel's toolbar, it closes each open
 strip whose first tool no longer starts a group. A command that leaves the toolbar as it was keeps every strip open.
 The status bar reports when the command closes a tool strip.
@@ -10417,8 +10439,10 @@ layer as its own layers draw it (over nothing with `preserveAlpha`), and the art
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
 art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
-the projection. Type on a plane that is the clipping path of a group or layer still clips by its flat glyph outlines, as
-it does on the canvas. With `preserveOverprints`, a grayscale or 1-bit image colorized with a
+the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
+(flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
+painted frame do not clip. What type that is itself the clipping path paints becomes art of that group or layer.
+With `preserveOverprints`, a grayscale or 1-bit image colorized with a
 solid color that overprints (not a white that Discard White Overprint knocks out), that is visible, that is not
 inside a knockout group, clip group or clipping layer, that no other transparency reaches or draws over as a
 backdrop, and that no other art outside template layers reaches with a paint that can print on one of its plates (its spot
@@ -10534,7 +10558,9 @@ fitted step inside the edges.
 the cell at the boundary's center. With `fixedTileCount` on, each row and column keeps its count of cells and a shift
 moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
 cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
-segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole. A center on
+a left or top edge, in the grid's own axes, counts as inside and one on a right or bottom edge as outside. Both tests
+allow for rounding, so turning or mirroring a Repeater keeps the copies on the edge.
 With `scaling: "backdropContent"`, each copy samples the boundary artwork at its center; a center on the edge of the
 sampled area reads the artwork at that edge, and a center outside it reads white. White gives
 `scaleMin` (default 20 percent) and black gives `scaleMax` (default 100 percent), with intermediate
@@ -11756,8 +11782,11 @@ move that anchor again: a grabbed arc end can finish away from a snap target, an
 anchor away from `(x, y)`. When the recut changes the anchor layout, all selected anchors of that path are remapped
 through their uncut outline anchors and its selected segments are cleared. An unchanged layout keeps the selection.
 A corner that a move straightens draws no arc but keeps its radius, so a later move that bends it again rounds it again.
-Anchor edits instead make the shape a plain path when no corner has a radius, when a live rectangle is sheared or
-unevenly scaled, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
+A sheared live rectangle's corners are cut on its sheared outline, so an anchor edit gives circular corners to one that
+an earlier version saved with skewed ones.
+Anchor edits instead make the shape a plain path when no corner has a radius, when a file kept an uneven scale in a live
+rectangle's transform, when a live rectangle is flattened, when one saved with skewed corners is sheared so far that its
+outline has no corner left to cut, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
 direct-selected anchors is other than a move. A nudge that changes nothing, including one that the pixel-grid snap of a
 pixel-aligned path takes back (objects selected whole beside the anchors included), records no undo step and leaves Live Corners as they are: a live rectangle stays a live
 rectangle. These fallbacks edit the drawn anchors rather than recutting the uncut outline.
@@ -12784,8 +12813,10 @@ shear. A reflection across one axis is allowed.
 With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` without Alt) sets the first point of an axis, and a second
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
-Alt held when the second click is released, the transform has `copy: true` and reflects a copy. A second click whose snapped
-point is within 3 screen pixels of the first point's snapped point does nothing.
+Alt held when the second click is released, the transform has `copy: true` and reflects a copy. With Shift held then, the
+line turns about the first point to the nearest 45° step, as in a Shift-drag: the steps are counted from the selection's
+bounding box, or from the page's axes when anchors selected with Direct Selection reflect alone. A second click whose
+snapped point is within 3 screen pixels of the first point's snapped point does nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.scale","params":{"sx":200,"sy":100}}}
@@ -13556,9 +13587,17 @@ order. Before each redirected export runs, Batch tries the unnumbered name, then
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
 names without case. It skips names reserved for saves
 or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
-linked images and image maps. An export that writes one file compares only that file's name, so after an export that
-wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
-`document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
+linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
+URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
+for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
+sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
+`document.exportSelection`, `document.exportFont`, `document.exportFontSpecimen`, `document.exportForScreens` and
+`assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+one file compares only that file's name, so after an export that
+wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
+directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
+`file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
+whose stem would write such a name moves to the next free suffix. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
 skips the names of the original input file and both files of every open drawing (its own file and the file it was read
 from) when those files are in the destination folder. Batch estimates output names
@@ -13991,12 +14030,13 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
   transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
   records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
-  keeps the one before the run. `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts
-  back what Transform Again repeated before the group, as a played-back journal has it. An Undo or Redo in the group
+  keeps the one before the run. On or off, `edit.undoGroup.end {cancel: true}`, when the journal drops the group's
+  entries, puts back what Transform Again repeated before the group, as a played-back journal has it; a canceled drag
+  of a panel field does the same. An Undo or Redo in the group
   of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
   the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
-  Off, Undo and Redo do not change what Transform Again repeats: the last transformation made, or what an earlier Undo
-  or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
+  Off, Undo and Redo do not change what Transform Again repeats: the last transformation made and not canceled, or what
+  an earlier Undo or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
   the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
   Params must be an object or null, and a supplied flag must be true or false. Invalid params leave history unchanged.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
@@ -14026,7 +14066,8 @@ control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK an
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
-default: on, a click away from a panel popped out of the icon column puts it away), `displayPrintSize` (on by
+default: on, a click away from a panel popped out of the icon column puts it away), `toolStripsInRow` (off by default:
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main
@@ -14613,7 +14654,9 @@ returns `{changed}`, false when the next object would look the same.
 
 A linear or radial gradient on a stroke lies within it (placed on the page like a fill's gradient: the default), along
 it (from the start of each subpath to its end) or across it (from the stroke's left edge to its right edge, left of the
-path's direction; an inside or outside stroke spans the side it shows on). `paint.editGradient {stroke: true,
+path's direction; an inside or outside stroke spans the side it shows on). Across, the colors turn a corner as the
+stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
+start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
 as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
@@ -16089,7 +16132,8 @@ only during the picture read and the text still matches, Paste accepts the pictu
 supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
 Different, empty or missing text can reveal a new copy. Identical text can hide one. If the text transfer fails,
 Paste can report a read error instead of a clipboard change.
-On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
+On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image).
+A picture or file pasted into the page while a modal dialog or a menu is open does not change the document. A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
 
@@ -17558,7 +17602,9 @@ Assets are pieces of art collected for export on their own (Window › Asset Exp
 Layers panel ≡ menu and row menu, File › Export Selection…).
 `assets.add {ids?, multiple?}` collects the selected objects (or `ids`): one asset per object, or with
 `multiple: false` one asset of them all, named after the object or `Asset 1`, `Asset 2`…; a layer id collects the art
-under it (sublayers included). Art already collected keeps its asset. Assets name their objects, so they follow edits:
+under it (sublayers included). An object inside another collected object is part of that object's asset and gets none
+of its own, and a path of a compound path stands for the whole compound path. Art already collected keeps its asset.
+Assets name their objects, so they follow edits:
 moving the art moves the crop, and deleting it removes it from its asset (an asset left with nothing goes).
 `assets.list` gives each asset's id, name, objects and crop (`bounds`); `assets.rename {asset, name}` and
 `assets.remove {assets}` are undo steps. Object › Collect for Export and the Layers panel's Collect for Export entries
@@ -21763,8 +21809,17 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 {"name":"run_command","arguments":{"command":"object.blend.setEasing","params":{"id":40,"ramp":35}}}
 ```
 
-How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors. When both
-keys consist entirely of open contours, each key runs one way as a whole: a picked end sets its key's direction,
+How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
+`object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
+segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
+changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
+or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
+stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
+on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
+matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
+Closed contours with a picked start keep the segments they were split along too. When both keys consist entirely
+of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
 paired contours, which pairs the ends with the
@@ -22943,6 +22998,11 @@ The ranges are VectorCraft's own:
 | `arcMode` | `rectangle`, `ellipse`, `polygon`, `star`, `configure` | `whole`, `pie` (or `slice`), `chord`, `arc` (or `open`) (`whole`) |
 
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
+`isStar: false` without `spokeRatio` makes a star a polygon that keeps the star's ratio, and `isStar: true` without
+`spokeRatio` gives it that ratio back (0.5 for a polygon that was never a star, or whose stored ratio is outside 0 to 1).
+On a polygon or star, `spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with
+`isStar: false`; a ratio kept from before is then dropped. Other shapes ignore both parameters. `reset: true` leaves
+the sides, points and a star's ratio as they are.
 
 ## Cutting Tools add-on
 

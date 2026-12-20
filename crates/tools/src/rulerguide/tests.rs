@@ -108,6 +108,28 @@ fn a_new_guide_snaps_to_the_art_and_the_artboard() {
     assert_eq!(drag(true, 320.0), (320.0, None), "nothing within reach");
 }
 
+/// A guide dragged out of a ruler lands on a guide object's edge until the guides are hidden, with
+/// Smart Guides or Snap to Point.
+#[test]
+fn a_new_guide_leaves_hidden_guide_objects_alone() {
+    let (mut d, _) = doc_with_rect();
+    add_guide_object(&mut d, craft_geom::shapes::rectangle(craft_geom::Rect::new(310.0, 320.0, 410.0, 440.0)));
+    let (s, p) = (Selection::default(), paint());
+    for smart_guides in [true, false] {
+        let shown = ToolContext { smart_guides, ..cx(&d, &s, &p) };
+        let hidden = guides_hidden(&shown);
+        let mut g = NewGuide::new(&shown, true, None);
+        let mut to = |c: &ToolContext| {
+            let a = g.pointer(c, &ev(PointerKind::Drag, 311.0, 50.0, Mods::default()), true);
+            let Some(Action::Preview(_, p)) = a.last() else { panic!("{a:?}") };
+            p["pos"].as_f64().unwrap()
+        };
+        assert_eq!(to(&shown), 310.0);
+        assert_eq!(to(&hidden), 311.0);
+        assert_eq!(to(&shown), 310.0);
+    }
+}
+
 /// #8531: in a document with more anchors than the snap targets gather, a guide dragged out of
 /// the top ruler still lands on the edge of the rectangle drawn last, over all of them.
 #[test]

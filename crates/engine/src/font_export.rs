@@ -5719,9 +5719,10 @@ mod tests {
         assert_eq!(session.doc().unwrap().doc.artboards.len(), 1);
     }
 
+    /// Glyph artboards stay clear of the typing in progress, also where its edit is not in the document yet.
     #[test]
-    fn glyph_artboards_avoid_typing_that_real_time_drawing_left_unapplied() {
-        for command in ["document.addGlyphArtboard", "document.addGlyphArtboards"] {
+    fn glyph_artboards_avoid_typing_in_progress() {
+        for (command, applied) in ["document.addGlyphArtboard", "document.addGlyphArtboards"].into_iter().flat_map(|c| [(c, true), (c, false)]) {
             let mut doc = Document::new(100., 100.);
             doc.artboards[0].name = "A".into();
             let mut session = crate::Session::new();
@@ -5733,9 +5734,12 @@ mod tests {
             let view = crate::ViewInfo::default();
             session.select_tool("type", view).unwrap();
             session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 1, "caret": 1}));
-            session.tool_text(&"W".repeat(48), view).unwrap();
             let artwork = |session: &crate::Session| session.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
             let short = artwork(&session);
+            session.tool_text(&"W".repeat(48), view).unwrap();
+            if !applied {
+                crate::tests::unapply_typing(&mut session);
+            }
             assert!(crate::cmd::typing_in_progress(&session), "{command}: still typing");
             let params = if command == "document.addGlyphArtboard" { json!({"character": "B"}) } else { json!({"characters": "B"}) };
             session.execute(command, &params).unwrap();
@@ -5746,8 +5750,9 @@ mod tests {
         }
     }
 
+    /// Assigning glyphs checks the typing in progress even where its edit is not in the document yet.
     #[test]
-    fn assignment_checks_typing_that_real_time_drawing_left_unapplied() {
+    fn assignment_checks_typing_in_progress() {
         // The typed text's center moves from A alone into the part of A that the spare artboard overlaps.
         let mut doc = Document::new(1000., 100.);
         doc.artboards[0].name = "A".into();
@@ -5765,6 +5770,7 @@ mod tests {
         session.select_tool("type", view).unwrap();
         session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
         session.tool_text(&"W".repeat(48), view).unwrap();
+        crate::tests::unapply_typing(&mut session);
         assert!(crate::cmd::typing_in_progress(&session), "still typing");
         let command = "document.assignFontGlyphs";
         let error = session.execute(command, &json!({"indices": [1], "characters": "S", "autoSpace": true})).unwrap_err().to_string();
