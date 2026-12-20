@@ -1027,6 +1027,57 @@ fn eps_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_without_
     assert_eq!(found, [(true, 0), (false, 1)], "(trimming, band warnings)");
 }
 
+/// With stroke trimming on, the export leaves out a plain path whose Rasterize image does not
+/// reach the page and keeps a rasterized group. The PDF writes the kept image within 1 pt of the
+/// page and warns for it, and the fallback drawn for a symbol on another artboard does not count.
+#[test]
+fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_only_for_art_it_keeps() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, NodeId, NodeKind, Symbol};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let make_session = |grouped: bool| {
+        let mut s = session(1100.0, 80.0, 2);
+        let right = s.doc().unwrap().doc.artboards[0].rect.x1;
+        let second = s.doc().unwrap().doc.artboards[1].rect;
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        // The image reaches about 2 pt to the left of the art: it starts about 0.5 pt past the edge.
+        s.execute("shape.rectangle", &json!({"x": right + 2.5, "y": 30, "width": 1000, "height": 1})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
+        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = doc.remove(NodeId(group)).unwrap();
+        doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
+        s
+    };
+
+    let mut found = Vec::new();
+    for grouped in [false, true] {
+        let mut s = make_session(grouped);
+        for on in [true, false] {
+            let p = json!({"artboard": 0, "thumbnails": false, "preserveEditing": false});
+            let out = with_trim_inner_lobes(on, || s.execute("document.exportPdf", &p)).unwrap();
+            found.push((grouped, on, warnings_with(&out, BAND_FALLBACK)));
+        }
+    }
+    assert_eq!(found, [(false, true, 0), (false, false, 1), (true, true, 1), (true, false, 1)], "(grouped, trimming, band warnings)");
+}
+
 /// Print reports a Rasterize band fallback for an image that starts less than 1 pt past the right
 /// edge of its artboard when it prints vector pages, which hold the objects within 1 pt of their
 /// area. Print as Bitmap draws only the area, and neither reports an image 5 pt past the edge.

@@ -718,7 +718,18 @@ fn encode_carrying_at(
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
             let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
-            let mut prepared = super::super::rasterfx::flatten_raster_effects(flat.as_ref().unwrap_or(art)).or(flat)?;
+            // As in write_pages, crop the art to the exact page areas before preparing raster effects.
+            let prepared = {
+                let cropped = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(art), &regions);
+                match super::super::rasterfx::flatten_raster_effects(&cropped) {
+                    Some(d) => Some(d),
+                    None => match cropped {
+                        std::borrow::Cow::Owned(d) => Some(d),
+                        std::borrow::Cow::Borrowed(_) => None,
+                    },
+                }
+            };
+            let mut prepared = prepared.or(flat)?;
             // The pages leave out the sublayers that don't print and are still layers once the
             // raster effects are images, with the images they hold.
             if leaves_out && let Some(layers) = removed_non_printing(&prepared.layers) {
