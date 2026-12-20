@@ -11140,5 +11140,3 @@ breakText	Glyphs	Glyffer
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Redigér original med:
 file-filter	Applications	Programmer
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` skal indeholde 1–{MAX_LABEL} tegn, der kan udskrives
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` kræver et efterfølgende felt uden makker på samme fane og i samme gruppe

@@ -10700,5 +10700,3 @@ breakText	Glyphs	Гліфи
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Редагувати оригінал у:
 file-filter	Applications	Програми
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` має містити від 1 до {MAX_LABEL} друкованих символів
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` потребує наступного непарного поля в тій самій вкладці й групі

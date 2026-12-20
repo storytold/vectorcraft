@@ -11086,5 +11086,3 @@ theme	Appearance	தோற்றப்பாணி
 	Intertwine Groups	பின்னிப்பிணைப்புக் குழுக்கள்
 	Opacity Masks	ஒளிபுகா மறைப்புகள்
 	Objects with Effects	விளைவுகளுடன் கூடிய பொருட்கள்
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` 1 முதல் {MAX_LABEL} வரையிலான அச்சிடக்கூடிய எழுத்துகளைக் கொண்டிருக்க வேண்டும்
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` க்கு அதே தாவலிலும் குழுவிலும் அடுத்து வரும் இணைக்கப்படாத புலம் தேவை

@@ -9243,5 +9243,3 @@ breakText	Glyphs	Γλύφοι
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Επεξεργασία πρωτοτύπου με:
 file-filter	Applications	Εφαρμογές
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	το `tab` πρέπει να περιέχει 1–{MAX_LABEL} εκτυπώσιμους χαρακτήρες
-@msg	`besideNext` needs a following unpaired field in the same tab and group	το `besideNext` απαιτεί ένα επόμενο μη συζευγμένο πεδίο στην ίδια καρτέλα και ομάδα

@@ -13709,5 +13709,3 @@ arrowhead	Target	Måltavla
 	{count} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.	{count} namnlösa objekt utelämnade: namnge dem eller aktivera Namnlösa objekt i panelmenyn.
 	{folders} folder(s) and {files} file(s) searched	{folders} mapp(ar) och {files} fil(er) genomsökta
 @msg	{label} currently requires a path or compound path. Convert type, images and groups to paths first.	{label} kräver för närvarande en bana eller sammansatt bana. Konvertera text, bilder och grupper till banor först.
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` måste innehålla 1–{MAX_LABEL} utskrivbara tecken
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` kräver ett efterföljande oparat fält på samma flik och i samma grupp

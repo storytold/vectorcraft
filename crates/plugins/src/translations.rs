@@ -468,10 +468,17 @@ mod tests {
 
     #[test]
     fn tab_titles_fall_back_and_follow_command_parameters() {
-        let parse = |translations: &str| Manifest::parse(format!(r#"{{"id":"a","name":"x","kind":"filter","api":2,
+        let parse = |translations: &str| {
+            Manifest::parse(
+                format!(
+                    r#"{{"id":"a","name":"x","kind":"filter","api":2,
             "params":{{"a":{{"type":"bool","tab":"Main"}}}},
             "commands":[{{"id":"adjust","label":"Adjust","params":{{"b":{{"type":"bool","tab":"Detail"}}}}}}],
-            "translations":{translations}}}"#).as_bytes());
+            "translations":{translations}}}"#
+                )
+                .as_bytes(),
+            )
+        };
         let m = parse(r#"{"de":{"tabs":{"Main":"Haupt","Detail":"Einzelheiten"}},"de-AT":{"tabs":{"Main":"Allgemein"}}}"#).unwrap();
         assert_eq!(m.tab_in("Main", "de-at"), "Allgemein");
         assert_eq!(m.tab_in("Detail", "de-at"), "Einzelheiten");
@@ -479,8 +486,7 @@ mod tests {
         assert_eq!(command.tab_in("Detail", "de-at"), "Einzelheiten");
         assert_eq!(command.tab_in("Detail", "fr"), "Detail");
         assert_eq!(command.tab_in("Main", "de"), "Main");
-        for bad in [r#"{"de":{"tabs":{"Missing":"X"}}}"#, r#"{"de":{"tabs":{"Main":" "}}}"#,
-            r#"{"de":{"tabs":{"Detail":"a\u202Eb"}}}"#] {
+        for bad in [r#"{"de":{"tabs":{"Missing":"X"}}}"#, r#"{"de":{"tabs":{"Main":" "}}}"#, r#"{"de":{"tabs":{"Detail":"a\u202Eb"}}}"#] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }

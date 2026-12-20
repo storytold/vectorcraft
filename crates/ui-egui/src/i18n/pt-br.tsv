@@ -11122,5 +11122,3 @@ swatch	Yellow Green	Verde-amarelado
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Editar original com:
 file-filter	Applications	Aplicativos
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` deve conter de 1 a {MAX_LABEL} caracteres imprimíveis
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` exige um campo seguinte sem par na mesma aba e no mesmo grupo

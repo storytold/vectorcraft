@@ -393,12 +393,9 @@ mod tests {
     fn ungrouped_limit_counts_shared_rows_with_each_tab_and_keeps_the_total_cap() {
         let parse = |shared: usize, first: usize, second: usize, grouped: usize| {
             let mut params = Vec::new();
-            for (count, presentation) in [
-                (shared, ""),
-                (first, r#","tab":"First""#),
-                (second, r#","tab":"Second""#),
-                (grouped, r#","tab":"First","group":"Group""#),
-            ] {
+            for (count, presentation) in
+                [(shared, ""), (first, r#","tab":"First""#), (second, r#","tab":"Second""#), (grouped, r#","tab":"First","group":"Group""#)]
+            {
                 for _ in 0..count {
                     params.push(format!(r#""p{}":{{"type":"bool"{presentation}}}"#, params.len()));
                 }

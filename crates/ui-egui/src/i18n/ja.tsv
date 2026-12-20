@@ -10786,5 +10786,3 @@ breakText	Glyphs	字形
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	元のファイルを編集するアプリ:
 file-filter	Applications	アプリケーション
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` は 1～{MAX_LABEL} 文字の印字可能な文字である必要があります
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` には同じタブとグループ内に後続の未ペアのフィールドが必要です

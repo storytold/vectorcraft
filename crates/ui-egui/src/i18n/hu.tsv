@@ -11040,5 +11040,3 @@ breakText	Glyphs	Glifák
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Eredeti szerkesztése ezzel:
 file-filter	Applications	Alkalmazások
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	a `tab` mezőnek 1–{MAX_LABEL} nyomtatható karakterből kell állnia
-@msg	`besideNext` needs a following unpaired field in the same tab and group	a `besideNext` után ugyanazon a lapon és csoportban egy pár nélküli mezőnek kell következnie

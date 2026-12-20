@@ -12878,5 +12878,3 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	“{shown}” opens files but doesn't place them: its manifest doesn't set `place`	“{shown}” يفتح الملفات لكنه لا يدرجها: لا يعيّن ملف البيان الخاص به `place`
 @msg	“{shown}” opens {_1} files, not `{_2}`	“{shown}” يفتح ملفات {_1}، وليس `{_2}`
 	−Bin	−Bin
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	يجب أن يحتوي `tab` على 1 إلى {MAX_LABEL} حرفًا قابلًا للطباعة
-@msg	`besideNext` needs a following unpaired field in the same tab and group	يتطلب `besideNext` حقلًا تاليًا غير مقترن في علامة التبويب والمجموعة نفسيهما

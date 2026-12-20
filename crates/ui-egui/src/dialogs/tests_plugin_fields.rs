@@ -352,10 +352,8 @@ impl Drop for LayoutFixtureGuard {
 /// Bounds of a uniquely named control, scoped to the plug-in's dialog.
 fn control_rect(h: &Harness, role: egui::accesskit::Role, label: &str) -> egui::Rect {
     let dialog = h.get_by_role(egui::accesskit::Role::Dialog);
-    let controls: Vec<_> = dialog
-        .query_all_by_role(role)
-        .filter(|node| node.accesskit_node().label().is_some_and(|name| name.trim_end_matches(':') == label))
-        .collect();
+    let controls: Vec<_> =
+        dialog.query_all_by_role(role).filter(|node| node.accesskit_node().label().is_some_and(|name| name.trim_end_matches(':') == label)).collect();
     assert_eq!(controls.len(), 1, "one {role:?} named {label}");
     let rect = controls[0].rect();
     assert!(rect.is_positive(), "{label} has a visible hit area");
@@ -456,8 +454,7 @@ fn plugin_paired_fields_wrap_and_do_not_pair_with_another_row_when_hidden() {
     set(&mut h, "show", json!(true)).unwrap();
     let narrow = egui::vec2(300.0, 800.0);
     h.set_size(narrow);
-    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().inner_rect =
-        Some(egui::Rect::from_min_size(egui::Pos2::ZERO, narrow));
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, narrow));
     h.run_steps(6);
     let (x, y, count) = bounds(&h);
     assert!(x.bottom() <= y.top() && y.bottom() <= count.top(), "the pair wraps in a narrow window: {x:?}, {y:?}, {count:?}");
@@ -507,12 +504,7 @@ fn plugin_effect_tabs_preview_and_confirm_values_from_every_tab() {
             "width":{"type":"int","min":1,"max":20,"default":4,"label":"Width","tab":"Detail"}}}"#;
     let mut h = installed_harness(manifest);
     h.state_mut().session.prefs.interface_language = "en".into();
-    let node = h
-        .state_mut()
-        .run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40}))
-        .unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    let node = h.state_mut().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
     let undo = h.state().session.doc().unwrap().history.undo.len();
     h.state_mut().run("effect.dialog", json!({"effect": vectorcraft_plugins::effect::effect_id(id)})).unwrap();
     h.run_steps(4);
@@ -526,9 +518,7 @@ fn plugin_effect_tabs_preview_and_confirm_values_from_every_tab() {
     assert!(shows_field(&h, "Enable detail"));
     set(&mut h, "enabled", json!(true)).unwrap();
     set(&mut h, "preview", json!(true)).unwrap();
-    let stored = |h: &Harness| {
-        h.state().session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params.clone()
-    };
+    let stored = |h: &Harness| h.state().session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params.clone();
     let expected = json!({"enabled":true,"depth":8,"width":12});
     assert_eq!(stored(&h), expected, "preview includes both tabs");
     let dialog = top(h.state()).unwrap();

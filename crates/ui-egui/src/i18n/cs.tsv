@@ -11050,5 +11050,3 @@ breakText	Glyphs	Glyfy
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Upravit originál v:
 file-filter	Applications	Aplikace
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	pole `tab` musí obsahovat 1–{MAX_LABEL} tisknutelných znaků
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` vyžaduje následující nespárované pole na stejné kartě a ve stejné skupině

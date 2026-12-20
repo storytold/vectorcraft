@@ -9270,5 +9270,3 @@ breakText	Glyphs	Glifs
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Edita l’original amb:
 file-filter	Applications	Aplicacions
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` ha de contenir entre 1 i {MAX_LABEL} caràcters imprimibles
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` requereix un camp següent sense aparellar a la mateixa pestanya i grup

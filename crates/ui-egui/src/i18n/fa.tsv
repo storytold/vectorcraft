@@ -12361,5 +12361,3 @@ variable-list-two	{0}, {1}	{0}، {1}
 @msg	“{shown}” opens files but doesn't place them: its manifest doesn't set `place`	«{shown}» فایل‌ها را باز می‌کند اما قرار نمی‌دهد: مانیفست آن `place` را تنظیم نمی‌کند
 @msg	“{shown}” opens {_1} files, not `{_2}`	«{shown}» فایل‌های {_1} را باز می‌کند، نه `{_2}`
 	● Recording	● در حال ضبط
-@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` باید شامل ۱ تا {MAX_LABEL} نویسهٔ قابل چاپ باشد
-@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` به یک فیلد بعدیِ جفت‌نشده در همان زبانه و گروه نیاز دارد
