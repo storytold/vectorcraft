@@ -542,7 +542,7 @@ fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
     use vectorcraft_color::cms::ProofSetup;
     use vectorcraft_doc::{CharStyle, TextObject};
 
-    let draw = |discard_white, separated| {
+    let draw = |discard_white: bool, separated: bool| {
         let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
         document.setup.discard_white_overprint = discard_white;
         let black = rect(&mut document, Rect::new(5.0, 5.0, 95.0, 75.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
