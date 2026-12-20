@@ -439,11 +439,18 @@ impl Writer<'_> {
         ai_ops::line_style(s, st);
         s.push_str("0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n");
         if let Some(p) = &rotated {
+            // A smooth seam has the width of the curve through the other points, so a profile with
+            // one is written in full: rounded, the seam would read back as one with its own width.
+            let full = p.smooth_seam();
             let array = |s: &mut String, key: &str, values: &mut dyn Iterator<Item = f64>| {
                 s.push_str("/Array :");
                 for v in values {
                     s.push(' ');
-                    ps::push_num(s, v);
+                    if full && v.is_finite() {
+                        let _ = write!(s, "{v}");
+                    } else {
+                        ps::push_num(s, v);
+                    }
                     s.push_str(" /Real ,");
                 }
                 let _ = writeln!(s, " ; {} ,", ps::bytes(key.as_bytes()));

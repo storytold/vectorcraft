@@ -9175,23 +9175,31 @@ fn read_one(make: impl FnOnce(&mut Document) -> Node) -> (Arc<Node>, Vec<String>
 }
 
 /// Stroke widths that run on across the start of a closed path still do when the file is reopened,
-/// though it rounds them.
+/// with width points a short way from the start too. Ends with a width of their own keep it, as
+/// near the curve through the other points as they may be.
 #[test]
 fn a_smooth_width_across_a_closed_paths_start_is_read_back_smooth() {
-    for start in [0.0, 0.3] {
-        let mut points = vec![(0.0, 1.0, 1.0), (0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0), (1.0, 1.0, 1.0)];
-        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
-        let smooth = vectorcraft_doc::WidthProfile { points };
+    let reopened = |profile: &vectorcraft_doc::WidthProfile, start: f64| {
         let (n, _, _) = read_one(|doc| {
             let mut stroke = StrokeLayer::new(black_fill(), 4.0);
-            (stroke.profile, stroke.profile_start) = (Some(smooth.clone()), start);
+            (stroke.profile, stroke.profile_start) = (Some(profile.clone()), start);
             let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects: vec![drop_shadow()], contents_index: None };
             Node::path(doc.alloc_id(), shapes::ellipse(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
         });
-        let back = n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile");
+        n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile")
+    };
+    let wide = [(0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0)];
+    let steep = [(0.000149, 6.0, 6.0), (0.9999, 1.0, 1.0)];
+    for (inner, start) in [(wide, 0.0), (wide, 0.3), (steep, 0.0)] {
+        let mut points = vec![(0.0, 1.0, 1.0), inner[0], inner[1], (1.0, 1.0, 1.0)];
+        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
+        let smooth = vectorcraft_doc::WidthProfile { points };
+        let back = reopened(&smooth, start);
         assert!(back.smooth_seam(), "{start}: {back:?}");
-        assert_eq!(back.points.len(), smooth.points.len(), "{start}: {back:?}");
+        assert_eq!(back, smooth.shifted_by(start), "{start}");
     }
+    let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, 3.53, 3.53), (0.0001, 6.0, 6.0), (0.9999, 1.0, 1.0), (1.0, 3.53, 3.53)] };
+    assert_eq!(reopened(&own, 0.0), own);
 }
 
 /// A filled path or compound path with live effects that fills by the even-odd rule is written as its

@@ -12,8 +12,8 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile,
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
-    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, smooth_closed_start, stroke_owner, warp_from_rest,
-    warp_node_with,
+    PinSet, arap, closed_stroke, collect_points, has_closed_subpath, mesh_for, project_node, runs_round, smooth_closed_start, stroke_owner,
+    warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
@@ -40,7 +40,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Point",
             [],
             None,
-            "{id, t: 0..1 (fraction along the width profile), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\", select?: bool (default false; when true and the stroke changed, select the edited path or compound path if it is not already covered by the selection)} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match, unless the seam is smooth. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once if the seam is not smooth. On a stroke whose subpaths are all closed and start at smooth anchors, the first point also adds one at the stroke's weight half a turn away (scaled with the new point if adjustAdjoining is true) and makes the seam smooth: the points at t 0 and 1 take the width of the curve through the other points at the start, later edits keep it so, adjustAdjoining looks round the loop past the start, and a point set or moved within 0.0001 of the start is placed 0.0001 from it, unless another point is already at that t. Setting the point at t 0 or 1 by its index gives both that width, and the seam is no longer smooth unless that width matches the curve there. Non-finite width factors are an error.",
+            "{id, t: 0..1 (fraction along the width profile), left, right: side widths in pt, index?: width point to edit or move, adjustAdjoining?: bool (the nearest points either side change their widths in proportion, using the sampled widths for a new point), outIndex?, outLeft, outRight: the outgoing half of the discontinuous point whose incoming half is index, single?: \"incoming\" | \"outgoing\", select?: bool (default false; when true and the stroke changed, select the edited path or compound path if it is not already covered by the selection)} → {index}. Without index a point already at t is replaced; a point moved onto another one's t joins it as a discontinuous point (on the side it came from), so the width steps there. With outIndex both halves change in one step and keep their place (t must be theirs); adjustAdjoining then changes the nearest point before from the incoming half and the nearest point after from the outgoing half. single keeps only that half's widths, leaving one continuous point. Creates a uniform profile first if needed. On a stroke whose subpaths are all closed, a width set on either of the matching points at t 0 and 1 sets both. A new point at t 0 or 1 also sets both when they match, unless the seam is smooth. When editing a matched seam, adjustAdjoining adjusts each adjoining point once. When editing one adjoining point, adjustAdjoining adjusts the matched seam once if the seam is not smooth. On a stroke whose subpaths are all closed and start at smooth anchors, the first point also adds one at the stroke's weight half a turn away (scaled with the new point if adjustAdjoining is true) and makes the seam smooth: the points at t 0 and 1 take the width of the curve through the other points at the start, later edits keep it so, adjustAdjoining looks round the loop past the start, and a point set or moved within 0.0001 of the start is placed 0.0001 from it, unless another point is already at that t. Setting the point at t 0 or 1 by its index gives both that width, and the seam is no longer smooth unless that width matches the curve there. A profile with the same widths at every point counts as smooth only where every subpath starts at a smooth anchor. Non-finite width factors are an error.",
             has_doc,
             width_point_set
         ),
@@ -49,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Width Point",
             [],
             None,
-            "{id, index | indices: [..], select?: bool (default false; when true and the stroke changed, select the edited path or compound path if not already covered by the selection)} remove width points (removing the last one leaves a uniform stroke). On a stroke whose subpaths are all closed, removing the point at t 0 or 1 while their widths match sets both to the stroke's weight. With a smooth seam, removing other points keeps the seam on the curve through the rest, and once every point left has the stroke's weight the stroke is uniform",
+            "{id, index | indices: [..], select?: bool (default false; when true and the stroke changed, select the edited path or compound path if not already covered by the selection)} remove width points (removing the last one leaves a uniform stroke). On a stroke whose subpaths are all closed, removing the point at t 0 or 1 while their widths match sets both to the stroke's weight, and the stroke is uniform once only those two are left with that weight. With a smooth seam (a profile with the same widths at every point has one only where every subpath starts at a smooth anchor), removing other points keeps the seam on the curve through the rest, and once every point left has the stroke's weight the stroke is uniform",
             has_doc,
             width_point_remove
         ),
@@ -490,6 +490,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
             && adding
             && d.node(owner).and_then(|n| n.appearance.stroke()).is_some_and(|st| st.profile.is_none())
             && smooth_closed_start(d, owner);
+        let runs_round = runs_round(d, owner);
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
         let half = st.width / 2.0;
@@ -503,7 +504,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         // the loop through the points, a point at the start being one of them.
         let on_seam = index.is_some_and(|i| prof.seam().is_some_and(|(a, b)| i == a || i == b));
         let first = fresh && smooth_start && index.is_none() && out.is_none();
-        let round = (first || (closed && !on_seam && prof.smooth_seam())).then(|| prof.seam()).flatten();
+        let round = (first || (runs_round && !on_seam)).then(|| prof.seam()).flatten();
         let opposite = WidthProfile::off_seam((t + 0.5).rem_euclid(1.0));
         // A point that keeps its place stays there, however near the start it is, and one put on
         // another point lands on it.
@@ -613,7 +614,7 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
     // its widths already), the document and its undo history stay as they are.
     let mut pos = 0;
     edit_width(s, "Copy Width Point", id, select, |d| {
-        let closed = closed_stroke(d, stroke_owner(d, id));
+        let round = runs_round(d, stroke_owner(d, id));
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
         if st.profile.is_none() {
@@ -622,7 +623,6 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
         let mut prof = st.profile.take().unwrap_or_else(uniform);
         let i = point_index(p, &prof, C)?.ok_or_else(|| bad(C, "missing index"))?;
         // A copy keeps a smooth seam on the loop through the points, itself among them.
-        let round = closed && prof.smooth_seam();
         let t = if round { prof.place_off_seam(t) } else { t };
         let (from, l, r) = prof.points[i];
         pos = place(&mut prof.points, (t, l, r), from < t);
@@ -651,7 +651,8 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
     // When nothing changes (a seam point deleted that already has the stroke's weight), the document
     // and its undo history stay as they are.
     edit_width(s, "Delete Width Point", id, select, |d| {
-        let closed = closed_stroke(d, stroke_owner(d, id));
+        let owner = stroke_owner(d, id);
+        let (closed, runs_round) = (closed_stroke(d, owner), runs_round(d, owner));
         let st = stroke_mut(d, id)?;
         let before = st.profile.clone();
         let fits = |pr: &&mut WidthProfile| indices.last().is_some_and(|i| *i < pr.points.len());
@@ -660,7 +661,7 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
         // both the stroke's own weight back.
         let seam = prof.seam().filter(|_| matched_seam(prof, closed).is_some());
         let resets = seam.is_some_and(|(a, b)| indices.iter().any(|i| *i == a || *i == b));
-        let round = closed && prof.smooth_seam() && !resets;
+        let round = runs_round && !resets;
         for i in indices.iter().rev() {
             if !seam.is_some_and(|(a, b)| *i == a || *i == b) {
                 prof.points.remove(*i);
@@ -685,7 +686,7 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Only the seam pair at the stroke's weight left: the stroke is uniform again, as when the
         // last point goes.
-        if resets && prof.points.len() == 2 {
+        if seam.is_some() && prof.points.len() == 2 && prof.seam_is_weight() {
             prof.points.clear();
         }
         if prof.points.is_empty() {

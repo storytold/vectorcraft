@@ -14535,7 +14535,8 @@ except on a closed path that starts smoothly (below).
 On a stroke whose subpaths are all closed, a point alone at `t` 0 and one alone at `t` 1 sit at one place, the seam.
 While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1
 (unless the seam is smooth), or an `adjustAdjoining` change to either sets the widths of both, and
-`stroke.widthPoint.remove` of either sets both back to the stroke's weight. The Width tool shows them as one point,
+`stroke.widthPoint.remove` of either sets both back to the stroke's weight. When a deletion leaves only these two, at
+the stroke's weight, the stroke is uniform again. The Width tool shows them as one point,
 which keeps its place, and does not show them while both have the stroke's weight or the seam is smooth.
 On a stroke whose subpaths are all closed and start at smooth anchors, the first width point also adds a point at
 the stroke's weight half a turn away (`(t + 0.5) mod 1`, scaled with the new point if `adjustAdjoining` is true),
@@ -14549,7 +14550,8 @@ A width set on a seam point by its `index` sets both seam points, and deleting o
 the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Adding a width
 point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose ends were set
 before does not automatically smooth the seam. A profile whose ends already lie on the closed curve through its
-other points is read as smooth on any path.
+other points is read as smooth on any path, except that editing one whose points all have the same widths keeps the
+seam smooth only where every subpath starts at a smooth anchor.
 When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
 the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
 adjusts its neighboring matched seam once if the seam is not smooth. The command and Width Point Edit reject an

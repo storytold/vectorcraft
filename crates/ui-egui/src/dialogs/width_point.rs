@@ -958,7 +958,7 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
     let mut points = old.clone();
     // A smooth seam is not a point of its own: the nearest points are looked for round the loop
     // past it, and it stays on the curve through the edited points.
-    let round = seam.is_some() && assigned.is_none() && WidthProfile::has_smooth_seam(&old);
+    let round = assigned.is_none() && app.session.active().is_some_and(|s| vectorcraft_tools::distort::runs_round(&s.doc, NodeId(id)));
     let selected = |j: usize| ((round || assigned.is_some()) && seam_entry(j)) || open.binary_search_by_key(&j, |o| o.index).is_ok();
     // The nearest unselected point before and after each point.
     let (mut prev, mut next) = (vec![None; old.len()], vec![None; old.len()]);

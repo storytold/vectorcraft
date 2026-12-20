@@ -590,7 +590,7 @@ fn slopes_either_side(p: &WidthProfile, t: f64) -> (f64, f64) {
 #[test]
 fn a_smooth_seam_keeps_the_width_and_its_slope_across_the_start() {
     let p = smooth_loop();
-    assert!(p.smooth_seam() && p.free_seam());
+    assert!(p.smooth_seam() && !p.seam_is_weight());
     let (first, last) = (p.points[0], p.points[3]);
     assert_eq!((first.1, first.2), (last.1, last.2));
     assert!(first.1 > 1.0 + 1e-3 && first.1 < 6.0, "{first:?}");
@@ -644,34 +644,23 @@ fn a_moved_start_keeps_a_smooth_seam_smooth() {
             assert!((got - want).abs() < near, "{start} at {u}: {got}, not {want}");
         }
     }
-    // Points closer together than the inset keep their order and stay off the seam.
-    for gap in [2e-5, 1.5e-6] {
+    // Points closer together than the inset keep their order, stay off the seam and make no step.
+    for gap in [2e-5, 1.5e-6, 1.05e-6, 5e-7] {
         let mut points = vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (0.25 + gap, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
         WidthProfile::snap_seam(&mut points);
         let turned = WidthProfile { points }.shifted_by(0.75);
         assert!(turned.smooth_seam(), "{:?}", turned.points);
         assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0]);
+        assert!(turned.points[2].0 - turned.points[1].0 > 1e-7, "{gap}: {:?}", turned.points);
     }
-}
-
-/// Widths rounded in a file leave a smooth seam just off its loop: it settles back on it. A seam
-/// with a width of its own stays where it is.
-#[test]
-fn a_rounded_smooth_seam_settles_back_on_the_loop() {
-    let mut points = vec![(0.0, 1.0, 1.0), (0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0), (1.0, 1.0, 1.0)];
-    WidthProfile::snap_seam(&mut points);
-    for q in &mut points {
-        (q.1, q.2) = ((q.1 * 1e3).round() / 1e3, (q.2 * 1e3).round() / 1e3);
-    }
-    assert!(!WidthProfile::has_smooth_seam(&points));
-    WidthProfile::settle_seam(&mut points, 1e-3);
-    assert!(WidthProfile::has_smooth_seam(&points));
-    let near = vec![(0.0, 1.0015, 1.0015), (0.5, 1.0, 1.0), (1.0, 1.0015, 1.0015)];
-    let steep = vec![(0.0, 1.0, 1.0), (0.0001, 10.0, 10.0), (0.9999, 0.0, 0.0), (1.0, 1.0, 1.0)];
-    for (own, step) in [(WidthProfile::lens().points, 1e-3), (near, 1e-3), (steep, 1e-4)] {
-        let mut settled = own.clone();
-        WidthProfile::settle_seam(&mut settled, step);
-        assert_eq!(settled, own);
+    // A step that lands on the new start, or whose halves lie either side of the place where points
+    // count as on it, stays one step.
+    for (a, b) in [(0.25, 0.25), (0.249_998_999_8, 0.249_999_000_2)] {
+        let mut points = vec![(0.0, 1.0, 1.0), (a, 2.0, 2.0), (b, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
+        assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
     }
 }
 
