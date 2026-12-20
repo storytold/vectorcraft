@@ -1543,6 +1543,21 @@ fn a_stroke_under_a_stretched_transform_stays_a_stroke() {
     assert!((b.x0 - 20.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6, "{b:?}");
 }
 
+/// A nonuniform stroke can reach the page although its path is entirely outside it and the
+/// usual editable average-width stroke would lose that visible strip.
+#[test]
+fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
+    let d = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
+    let objs = objects(&d);
+    let stroke = objs.iter().find(|n| fill_color(n) == Some(Color::BLACK)).expect("visible stroke artwork");
+    let path = stroke.path_data().expect("a painted path").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, Point::new(1.0, 50.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, Point::new(3.0, 50.0)));
+
+    // The usual representation remains an editable stroke when its original outline misses the page.
+    let far = open(&one_page("0 G 8 w q 2 0 0 1 0 0 cm -10 20 m -10 80 l S Q", "", &[]));
+    assert!(objects(&far).iter().all(|n| n.appearance.fill().is_none()));
+}
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {
     // A page-sized clip, then a backdrop far larger than the page and a square on it: the square
