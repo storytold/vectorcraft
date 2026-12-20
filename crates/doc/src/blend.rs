@@ -4047,26 +4047,29 @@ impl Lerp {
                 // arrowheads if they have any.
                 let source = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke).map(|side| self.heads_from.unwrap_or(side));
                 let (near, rule) = if t < 0.5 { (Side::A, rules.0) } else { (Side::B, rules.1) };
+                // Under the nonzero rule, a fill covers what the contours' directions say, so they
+                // follow the key that the fill rule comes from.
+                let filled = |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && !fill_source(f).is_none());
+                let keep_winding =
+                    source.is_some_and(|side| side != near) && rule == FillRule::NonZero && appearance.items.iter().any(filled);
                 if let Some(side) = source {
-                    // Under the nonzero rule, a fill covers what the contours' directions say, so
-                    // they stay with the key that the fill rule comes from.
-                    let filled = |item: &AppearanceItem| matches!(item, AppearanceItem::Fill(f) if f.visible && !fill_source(f).is_none());
-                    let directions = side == near || rule == FillRule::EvenOdd || !appearance.items.iter().any(filled);
-                    pair.start_as_drawn(&mut path, side, directions);
+                    pair.start_as_drawn(&mut path, side, !keep_winding);
                 }
+                // With the other key's stroke, an exact key keeps that key's starts.
                 if (t == 0.0 || t == 1.0)
+                    && source.is_none_or(|side| side == near)
                     && !pair.split_endpoints.is_empty()
                     && let Some((key, ..)) = node_path(base)
                 {
-                    if source.is_none_or(|side| side == near) {
-                        pair.restore_endpoint(&mut path, &key, t, keep_seam);
-                    } else if rule == FillRule::NonZero {
-                        // With the other key's stroke, an exact key keeps that key's starts, and its
-                        // own contour directions for the fill.
-                        for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
-                            if sp.closed && own.closed && sp.area() * own.area() < 0.0 {
-                                reverse_closed(sp);
-                            }
+                    pair.restore_endpoint(&mut path, &key, t, keep_seam);
+                }
+                if keep_winding
+                    && let Some((key, ..)) = node_path(base)
+                    && key.subpaths.len() == path.subpaths.len()
+                {
+                    for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
+                        if sp.closed && own.closed && sp.area() * own.area() < 0.0 {
+                            reverse_closed(sp);
                         }
                     }
                 }
@@ -8268,6 +8271,8 @@ mod tests {
         let blend = Lerp::new(&a, &b, (None, None));
         assert!(!runs_alike(&blend.at_eased(0.25, 0.75)), "the nonzero rule needs the hole to run back");
         assert!(runs_alike(&blend.at_eased(0.75, 0.75)), "the second key's contours run its way");
+        let blend = Lerp::new(&b, &a, (None, None));
+        assert!(!runs_alike(&blend.at_eased(0.75, 0.25)), "the second key's nonzero rule needs its hole to run back");
         // So does an exact key whose contours gained anchors, with the other key's stroke.
         let filled = |paths: [PathData; 2], hole_back: bool, rule: FillRule| {
             let [outline, mut hole] = paths.map(|p| p.subpaths[0].clone());
@@ -8289,6 +8294,13 @@ mod tests {
         let Shape::Path { pair, .. } = &blend.shape else { panic!("a path blend") };
         assert!(!pair.split_endpoints.is_empty(), "the contours gain anchors");
         assert!(!runs_alike(&blend.at_eased(1.0, 0.25)), "the exact key's hole runs back");
+        // Without a fill, the exact key's contours run as the stroke's key runs them.
+        let unfilled = |mut n: Node| {
+            n.appearance.fill_mut().unwrap().paint = Paint::None;
+            n
+        };
+        let blend = Lerp::new(&unfilled(a), &unfilled(b), (None, None));
+        assert_eq!(runs_alike(&blend.at_eased(1.0, 0.25)), runs_alike(&blend.at_eased(0.999, 0.25)), "the stroke runs on");
     }
 
     /// A blend read back from a native file keeps its stored splits, also when its keys would now
