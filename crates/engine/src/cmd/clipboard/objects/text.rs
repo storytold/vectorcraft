@@ -22,7 +22,7 @@ use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, T
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::read::Reader;
-use super::write::{Mode, Writer, invertible, needs};
+use super::write::{Mode, Writer, invertible, needs, on_plane};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
 
 /// Copy: the kind of type object `n` (its type `t`). In [`Mode::Core`] it is drawn with core
@@ -58,11 +58,16 @@ pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], u
     w.fallback(local, unit)
 }
 
-/// Type as its outlines, painted as the type is.
+/// Type as its outlines, painted as the type is, and on its perspective plane when it has one.
 fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str>) -> CoKind {
     // The outlines group carries the node's transparency, which the node itself keeps: only its
     // members are drawn here.
-    let Some(outlines) = crate::cmd::flatten::outlined_text(n) else {
+    let drawn = on_plane(&w.doc, n);
+    if drawn.is_none() && n.projection().is_some() {
+        // Its flat outlines leave the plane.
+        own.push(needs::PERSPECTIVE);
+    }
+    let Some(outlines) = drawn.or_else(|| crate::cmd::flatten::outlined_text(n)) else {
         own.push(needs::TEXT);
         return CoKind::Group(Group::default());
     };
@@ -602,8 +607,9 @@ fn frame_type(r: &mut Reader, text: &co::Text) -> TextObject {
     match &text.frame {
         co::Frame::Point { origin } => t.xf = Affine::translate(origin.to_vec2()),
         co::Frame::Area { path } => {
-            t.kind = TextKind::Area { frame: SubPath::to_geom(path) };
-            t.area = area_options(r, text);
+            let (frame, inset) = area_frame(r, path, text.insets);
+            t.kind = TextKind::Area { frame: SubPath::to_geom(&frame) };
+            t.area = area_options(text, inset);
         }
         co::Frame::OnPath { path, start, end, flip } => {
             // VectorCraft's end bracket: none at the end of an open path, or once round a closed one.
@@ -618,11 +624,53 @@ fn frame_type(r: &mut Reader, text: &co::Text) -> TextObject {
     t
 }
 
-fn area_options(r: &mut Reader, text: &co::Text) -> AreaOptions {
-    let i = text.insets;
-    if [i.right, i.bottom, i.left].iter().any(|v| (v - i.top).abs() > 1e-9) {
-        r.report.drop_feature(Feature::TextInsets);
+/// Area frame `path` with insets `i` as VectorCraft's frame and its one inset. A rectangle's
+/// smallest inset becomes the inset, and each side moves in by what its own inset has beyond it,
+/// so the text keeps its place. Any other frame, and a negative smallest inset (layout reads a
+/// negative inset as 0), keeps its path and the top inset; the other sides are dropped and
+/// reported.
+fn area_frame(r: &mut Reader, path: &[SubPath], i: co::Insets) -> (Vec<SubPath>, f64) {
+    let sides = [i.top, i.right, i.bottom, i.left];
+    if sides.iter().all(|v| (v - i.top).abs() <= 1e-9) {
+        return (path.to_vec(), i.top);
     }
+    let inset = sides.into_iter().fold(f64::INFINITY, f64::min);
+    if inset >= 0.0
+        && let Some(moved) = rectangle_moved_in(path, i, inset)
+    {
+        return (moved, inset);
+    }
+    r.report.drop_feature(Feature::TextInsets);
+    (path.to_vec(), i.top)
+}
+
+/// `path` with its sides moved in by `i` less `inset` each, when it is a closed axis-aligned
+/// rectangle of straight segments (four distinct corners in order round it, the first maybe
+/// repeated at the end) that keeps a size.
+fn rectangle_moved_in(path: &[SubPath], i: co::Insets, inset: f64) -> Option<Vec<SubPath>> {
+    let [sp] = path else { return None };
+    let mut corners = sp.anchors.iter().map(|a| (a.h_in == a.p && a.h_out == a.p).then_some(a.p)).collect::<Option<Vec<Point>>>()?;
+    if corners.len() == 5 && corners.first() == corners.last() {
+        corners.pop();
+    }
+    let [a, b, c, d] = corners[..] else { return None };
+    let rect = Rect::new(a.x.min(c.x), a.y.min(c.y), a.x.max(c.x), a.y.max(c.y));
+    // `a` and `c` are opposite corners, so `b` and `d` must be the other two, one on each side.
+    let others = [Point::new(a.x, c.y), Point::new(c.x, a.y)];
+    let round = (b == others[0] && d == others[1]) || (b == others[1] && d == others[0]);
+    let moved = Rect::new(rect.x0 + i.left - inset, rect.y0 + i.top - inset, rect.x1 - (i.right - inset), rect.y1 - (i.bottom - inset));
+    if !(sp.closed && round && rect.width() > 0.0 && rect.height() > 0.0 && moved.x0 < moved.x1 && moved.y0 < moved.y1) {
+        return None;
+    }
+    let to_moved = |p: Point| {
+        let x = if p.x == rect.x0 { moved.x0 } else { moved.x1 };
+        let y = if p.y == rect.y0 { moved.y0 } else { moved.y1 };
+        co::Anchor::corner(Point::new(x, y))
+    };
+    Some(vec![SubPath::new(sp.anchors.iter().map(|a| to_moved(a.p)).collect(), true)])
+}
+
+fn area_options(text: &co::Text, inset: f64) -> AreaOptions {
     let (first_baseline, first_baseline_min) = match text.first_baseline {
         co::FirstBaseline::CapHeight => (FirstBaseline::CapHeight, 0.0),
         co::FirstBaseline::XHeight => (FirstBaseline::XHeight, 0.0),
@@ -633,7 +681,7 @@ fn area_options(r: &mut Reader, text: &co::Text) -> AreaOptions {
     AreaOptions {
         columns: usize::try_from(text.columns.get()).unwrap_or(1).min(AreaOptions::MAX_ROWS_COLUMNS),
         gutter: text.gutter,
-        inset: i.top,
+        inset,
         first_baseline,
         first_baseline_min,
         vertical_align: match text.vertical_align {

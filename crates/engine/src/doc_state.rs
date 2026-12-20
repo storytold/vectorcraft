@@ -927,7 +927,7 @@ impl DocState {
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
             let baseline = Arc::as_ptr(&it.doc);
-            self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
+            self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks), it.suppress_subject);
             if let Some(e) = self.history.undo.last_mut()
                 && Arc::as_ptr(&e.doc) == baseline
                 && e.appearance_item.is_none()
@@ -982,21 +982,40 @@ impl DocState {
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits
     /// after it extend that step. A new step named after the effect in [`DocState::effect_step`]
-    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. The step keeps
+    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. A new
+    /// step with the edit's label and no effect keeps the objects it acted on ([`HistoryEntry::subject`])
+    /// while each later edit of its undo group acts on the same objects. `suppress_subject` skips
+    /// subject inference and clears any subject already kept by the group. The step keeps
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
     /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
     /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]).
     pub(crate) fn push_undo(
         &mut self,
-        mut label: String,
+        label: String,
         doc: Arc<Document>,
         selection: Arc<Selection>,
         mut gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+        suppress_subject: bool,
     ) {
+        let suppress_subject = suppress_subject || self.effect_step.is_some();
         let mut effect = self.effect_step;
+        let mut group_label = None;
         if let Some(g) = &mut self.undo_group {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
             if g.first.as_ref().is_some_and(recorded) {
+                // The step names its objects while each edit has the same step name and changes the same objects.
+                if let Some(l) = self.history.undo.last()
+                    && let Some((kept_step, kept, acted)) = &l.subject
+                {
+                    let same = !suppress_subject
+                        && *acted == crate::history::Acted::Changed
+                        && l.selection.objects == selection.objects
+                        && crate::history::step_subject(&label, &doc, &selection, &self.doc, &self.selection)
+                            .is_some_and(|(step, subject, acted)| step == *kept_step && acted == crate::history::Acted::Changed && subject == *kept);
+                    if !same && let Some(l) = self.history.undo.last_mut() {
+                        l.subject = None;
+                    }
+                }
                 self.history.recost_last(&self.doc);
                 self.history.trim();
                 return;
@@ -1005,12 +1024,19 @@ impl DocState {
             let edit_marks = gradient_marks.unwrap_or(crate::cmd::gradient::GradientMarks::new(None, None, None));
             gradient_marks = Some(edit_marks.with_group_defaults(g.gradient_marks));
             if let Some(l) = &g.label {
-                label = l.clone();
+                group_label = Some(l.clone());
                 effect = None;
             }
         }
-        let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
+        let subject = if !suppress_subject && group_label.as_ref().is_none_or(|name| name == &label) {
+            crate::history::step_subject(&label, &doc, &selection, &self.doc, &self.selection)
+        } else {
+            None
+        };
+        let mut e = HistoryEntry::kept(group_label.unwrap_or(label), doc, selection, &self.doc);
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
+        // A step named after an effect (Distort & Transform › Transform) keeps the effect's name.
+        e.subject = subject.filter(|_| e.effect.is_none());
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
         self.history.undo.push(e);

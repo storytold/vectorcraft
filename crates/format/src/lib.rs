@@ -60,16 +60,22 @@ use vectorcraft_doc::{Document, ImageBlob};
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
 pub use atomic::{
-    keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked, write_new_with,
+    keep_permissions, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked,
+    write_new_with,
 };
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, VERSION,
-    is_compressed, json_part, sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, is_compressed,
+    json_part, sniff,
 };
 use stream::Out;
+
+/// The newest version VectorCraft reads and writes: documents with live stars. Version 6 of the
+/// format is for documents on an infinite canvas, and reading one would remove its art beyond
+/// [`vectorcraft_doc::MAX_COORD`], so [`load_file`] refuses it ([`FormatError::TooNew`]).
+pub const VERSION: u32 = LIVE_STAR_SINCE;
 
 /// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
@@ -618,6 +624,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         }
         Err(e) => return Err(read_error(e)),
     };
+    check(&f.format, f.version)?;
     let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
@@ -1100,8 +1107,17 @@ fn last_preview_member(json: &[u8]) -> Result<Option<&serde_json::value::RawValu
     let mut de = serde_json::Deserializer::from_slice(json);
     let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
     de.end().map_err(invalid)?;
-    craft_vectorcraft_format::check(&format, version)?;
+    check(&format, version)?;
     Ok(preview)
+}
+
+/// Is `format` a native format name, and `version` one VectorCraft reads (at most [`VERSION`])?
+fn check(format: &str, version: u32) -> Result<(), FormatError> {
+    craft_vectorcraft_format::check(format, version)?;
+    if version > VERSION {
+        return Err(FormatError::TooNew(version));
+    }
+    Ok(())
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -1899,6 +1915,35 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
         v["version"] = 99.into();
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
+    }
+
+    /// Files are saved as version 5, which VectorCraft 0.25 and 0.26 read, and a version 6 file
+    /// (an infinite canvas) is refused by every reader instead of losing its far art.
+    #[test]
+    fn files_are_version_5_and_version_6_files_are_refused() {
+        let d = Document::new(10.0, 10.0);
+        let pretty = save_file(&d);
+        let compact = save(&d, false);
+        let compressed = save_with(&d, &SaveOptions { compress: true, ..SaveOptions::for_doc(&d) }).unwrap();
+        for bytes in [&pretty, &compact, &compressed] {
+            assert_eq!(load_info(bytes).unwrap().1.version, 5);
+        }
+        assert!(matches!(save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }), Err(FormatError::BadVersion(6))));
+
+        let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
+        assert!(load(&array(5)).is_ok());
+        let infinite_array = array(6);
+        v["version"] = 6.into();
+        let infinite = serde_json::to_vec(&v).unwrap();
+        // A saved PDF preference that isn't a boolean is read in a second pass.
+        v["pdfCompatible"] = "yes".into();
+        let second_pass = serde_json::to_vec(&v).unwrap();
+        for bytes in [&infinite, &infinite_array, &second_pass] {
+            let e = load(bytes).unwrap_err();
+            assert_eq!(e.to_string(), "file version 6 is newer than this VectorCraft supports (5)");
+            assert!(matches!(preview_checked(bytes), Err(FormatError::TooNew(6))));
+        }
     }
 
     #[test]

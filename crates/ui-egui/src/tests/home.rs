@@ -376,6 +376,54 @@ fn home_screen(app: VectorcraftApp) -> Panel {
     home
 }
 
+fn home_with_a_saved_a4() -> (Panel, vectorcraft_engine::cmd::newdoc::DocSettings, vectorcraft_engine::cmd::newdoc::DocSettings) {
+    use vectorcraft_engine::cmd::newdoc;
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let builtin = newdoc::category(&app.session, "Print")
+        .and_then(|presets| presets.into_iter().find(|preset| preset.name == "A4"))
+        .expect("Print has the built-in A4 preset");
+    app.run("file.newPresets.save", json!({"name": "A4", "width": 111, "height": 73})).unwrap();
+    let saved = newdoc::find(&app.session, "A4").expect("the saved preset is addressable by name");
+    assert_eq!((saved.width, saved.height), (111.0, 73.0));
+    assert_ne!((saved.width, saved.height), (builtin.width, builtin.height));
+    (home_screen(app), builtin, saved)
+}
+
+#[test]
+fn home_builtin_template_details_survive_a_saved_name_collision() {
+    let (home, builtin, saved) = home_with_a_saved_a4();
+    let caption = format!("{}, {}", builtin.name, builtin.size_label());
+    assert!(home.shows(&caption), "Home describes the built-in A4 settings, not the saved preset");
+    assert!(home.in_view(&caption), "the built-in card is visible");
+    assert!(!home.shows(&format!("{}, {}", saved.name, saved.size_label())), "the saved preset does not replace Home's built-in card");
+}
+
+#[test]
+fn home_builtin_template_activation_survives_a_saved_name_collision() {
+    let (mut home, builtin, saved) = home_with_a_saved_a4();
+    // Activate the real card with either caption, so a wrong description does not hide a wrong action.
+    let caption = [format!("{}, {}", builtin.name, builtin.size_label()), format!("{}, {}", saved.name, saved.size_label())]
+        .into_iter()
+        .find(|caption| home.shows(caption))
+        .expect("Home shows an A4 card");
+    home.click(&caption);
+    let mut app = home.app();
+    assert_eq!(app.session.documents().len(), 1, "the card creates one document");
+    let doc = &app.session.active().expect("the created document is current").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!(
+        (page.width(), page.height(), doc.units, doc.color_mode),
+        (builtin.width, builtin.height, builtin.units, builtin.color_mode),
+        "the Home card creates the built-in A4 document"
+    );
+
+    app.run("file.new", json!({"preset": "A4"})).unwrap();
+    let doc = &app.session.active().expect("the named preset creates another document").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!((page.width(), page.height()), (saved.width, saved.height), "ordinary preset-name lookup still prefers the saved preset");
+}
+
 /// Where one frame of the whole window `size` big painted Home's title, after `events`.
 fn home_title_after(app: &mut VectorcraftApp, ctx: &egui::Context, size: egui::Vec2, events: Vec<egui::Event>) -> egui::Rect {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };

@@ -363,6 +363,7 @@ fn mesh_point_picks_carry_between_the_mesh_point_tools() {
         s.select_tool(tool, v).unwrap();
         s.execute("paint.setFill", &json!({"color": hex})).unwrap();
         assert_eq!(colors(&s, m), [c, white, white, white], "{tool} recolors only the picked point");
+        assert_eq!(s.doc().unwrap().history.undo.last().unwrap().described(), "Fill Color");
     }
 }
 

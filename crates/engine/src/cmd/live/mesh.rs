@@ -10,7 +10,7 @@ use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, S
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
-use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
+use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
@@ -1504,9 +1504,7 @@ fn mesh_group(d: &mut Document, n: &Node, left: &mut MeshBudget) -> Result<Node>
     if knocked_out || n.knockout == vectorcraft_doc::Knockout::On {
         g.knockout = vectorcraft_doc::Knockout::Off;
     }
-    g.appearance.effects = n.appearance.effects.clone();
-    g.extras = n.extras.clone();
-    g.bbox_angle = n.bbox_angle;
+    keep_own_look(n, &mut g);
     fix_ids(d, &mut g);
     Ok(g)
 }

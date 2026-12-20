@@ -43,6 +43,22 @@ fn outline(n: &Node, out: &mut PathData) {
     }
 }
 
+/// Keep the contours of each group member together, so a member's holes remain holes
+/// but overlapping members can be united before measuring the text's line bands.
+fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
+    if let NodeKind::Group { children, clip: false } = &n.kind {
+        for child in children.iter().filter(|child| child.visible) {
+            member_outline(child, out, ends);
+        }
+    } else {
+        let start = out.subpaths.len();
+        outline(n, out);
+        if out.subpaths.len() > start {
+            ends.push(out.subpaths.len());
+        }
+    }
+}
+
 /// The outline area type wraps around for wrap object `n`, in document coordinates, as
 /// [`resolve_wrap`] makes it: a path's subpaths that are closed or have more than two anchors, those
 /// of the shown members of a group or compound path, a clip group's clipping object's, and the
@@ -116,8 +132,8 @@ fn outline_size(n: &Node) -> (usize, usize) {
 }
 
 /// How much [`resolve_wrap`] would copy into the wrap shapes of every area text object in `doc`:
-/// each wrap object's outline (its anchors, plus one for the shape) once for each area text object
-/// below it in its layer.
+/// each wrap object's outline (its anchors, group member boundaries, plus one for the shape)
+/// once for each area text object below it in its layer.
 pub fn wrap_work(doc: &Document) -> usize {
     work(doc, false)
 }
@@ -159,6 +175,8 @@ fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool) ->
             Item::Wrap(n) => {
                 let (anchors, subpaths) = outline_size(n);
                 let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
+                // A group can store at most one member boundary per subpath.
+                let units = units.saturating_add(if matches!(n.kind, NodeKind::Group { clip: false, .. }) { subpaths } else { 0 });
                 if count_outlines {
                     total = total.saturating_add(units);
                 }
@@ -192,9 +210,15 @@ fn each_text_in<'a>(items: &[Item<'a>], mut f: impl FnMut(&'a Node, &[(&'a Node,
                 #[cfg(test)]
                 OUTLINES_MADE.with(|c| c.set(c.get() + 1));
                 let mut pd = PathData::default();
-                outline(n, &mut pd);
+                let mut member_ends = Vec::new();
+                if matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+                    member_outline(n, &mut pd, &mut member_ends);
+                    member_ends.pop();
+                } else {
+                    outline(n, &mut pd);
+                }
                 if !pd.is_empty() {
-                    above.push((n, WrapShape { path: pd, wrap: n.extras().wrap.unwrap_or_default() }));
+                    above.push((n, WrapShape { path: pd, member_ends, wrap: n.extras().wrap.unwrap_or_default() }));
                 }
             }
             Item::Text(n) => f(n, &above),
@@ -214,7 +238,7 @@ fn shapes_of(t: &TextObject, above: &[(&Node, WrapShape)]) -> Vec<WrapShape> {
             SHAPES_COPIED.with(|c| c.set(c.get() + 1));
             let mut path = s.path.clone();
             path.transform(inv);
-            WrapShape { path, wrap: s.wrap }
+            WrapShape { path, member_ends: s.member_ends.clone(), wrap: s.wrap }
         })
         .collect()
 }
@@ -369,6 +393,7 @@ fn released_wrap_frames(old_layer: &Node, current: &[Item<'_>], mut remaining: u
                     // The anchors remain shared, but their chunk tables and the subpath lists are copied.
                     for shape in &text.wrap {
                         remaining = remaining.checked_sub(shape.path.subpaths.len())?;
+                        remaining = remaining.checked_sub(shape.member_ends.len())?;
                         for subpath in &shape.path.subpaths {
                             remaining = remaining.checked_sub(subpath.anchors.chunk_allocations().count())?;
                         }

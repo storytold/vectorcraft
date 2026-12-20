@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
 
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: characters of its text the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts its characters are drawn in, and missingGlyphs counts the characters their part's font lacks",
             has_doc,
             fonts
         ),
@@ -192,7 +192,7 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
         && t.runs.iter().flat_map(run_paints).any(|p| pattern_name(p).is_some())
     {
         let ruby = ruby_runs(t);
-        out.extend(drawn_runs(t).0.into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+        out.extend(drawn_runs(t, false).0.into_iter().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
     }
     out
 }
@@ -202,7 +202,7 @@ fn paint_patterns(n: &Node) -> Vec<&str> {
 fn inline_symbols(n: &Node) -> Vec<&str> {
     match &n.kind {
         NodeKind::Text(t) if t.runs.iter().any(draws_inline) => {
-            drawn_runs(t).0.into_iter().filter(|r| draws_inline(r)).filter_map(|r| r.inline.as_ref().map(|art| art.symbol.as_str())).collect()
+            drawn_runs(t, false).0.into_iter().filter(|r| draws_inline(r)).filter_map(|r| r.inline.as_ref().map(|art| art.symbol.as_str())).collect()
         }
         _ => vec![],
     }
@@ -564,12 +564,35 @@ pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas:
     super::typecmd::export_overflow_warning(&overflow)
 }
 
+/// Text warnings for an output area, including text rasterized before its writer lays it out.
+pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[Rect]) -> Vec<String> {
+    export_text_warnings_in(d, layers, Some(areas))
+}
+
+/// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
+/// meaning a selected output with no regions.
+pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
+    let mut walk = Printed::new(d);
+    walk.check_ruby = true;
+    let areas = areas.map(PrintAreas::Sheet);
+    for layer in layers {
+        walk.node(layer, areas.as_ref());
+    }
+    let overflow: Vec<NodeId> = walk.overflow.into_iter().collect();
+    let mut warnings: Vec<String> = super::typecmd::export_overflow_warning(&overflow).into_iter().collect();
+    if !walk.ruby_omitted.is_empty() {
+        warnings.push("Ruby readings were omitted to keep text layout bounded".into());
+    }
+    warnings
+}
+
 /// The objects behind production findings. Resource art points to its first visible owner on
 /// the canvas, so a finding can be located without selecting an id outside the layer tree.
 #[derive(Default)]
 pub(super) struct PreflightType {
     pub fonts: BTreeMap<UsedFont, BTreeSet<NodeId>>,
     pub overflow: BTreeSet<NodeId>,
+    pub ruby_omitted: BTreeSet<NodeId>,
     pub images: BTreeMap<NodeId, NodeId>,
     pub fallbacks: PrintedFallbacks,
 }
@@ -595,10 +618,13 @@ struct Printed<'a> {
     fonts: BTreeSet<UsedFont>,
     /// The objects of the document whose text doesn't fit.
     overflow: BTreeSet<NodeId>,
+    /// The visible objects whose Ruby readings exceeded the layout work bound.
+    ruby_omitted: BTreeSet<NodeId>,
     /// The symbols and patterns whose art was walked.
     symbols: BTreeSet<(String, bool, bool)>,
     patterns: BTreeSet<(String, bool, bool)>,
     preflight: Option<PreflightType>,
+    check_ruby: bool,
     fallbacks: Option<PrintedFallbacks>,
     painting: bool,
     knockout: bool,
@@ -747,9 +773,11 @@ impl<'a> Printed<'a> {
             own: true,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),
+            ruby_omitted: BTreeSet::new(),
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
             preflight: None,
+            check_ruby: false,
             fallbacks: None,
             painting: true,
             knockout: d.page_knockout,
@@ -831,6 +859,28 @@ impl<'a> Printed<'a> {
         }
     }
 
+    fn overset_text_findings(&mut self, n: &Node, area: &PrintAreas<'_>) {
+        if !(self.preflight.is_some() || self.check_ruby) {
+            return;
+        }
+        let NodeKind::Text(t) = &n.kind else { return };
+        if !n.geometric_bounds().is_some_and(|bounds| area.meets(bounds)) {
+            return;
+        }
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
+            if layout.overflow {
+                report.overflow.insert(owner);
+            }
+            if layout.ruby_omitted {
+                report.ruby_omitted.insert(owner);
+            }
+        }
+        if self.check_ruby && layout.ruby_omitted {
+            self.ruby_omitted.insert(self.owner.unwrap_or(n.id));
+        }
+    }
+
     fn visible_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
         // A layer or group with effects, fills or strokes of its own prints where they paint (moved,
         // shadowed…), drawn from its members' shapes.
@@ -847,21 +897,15 @@ impl<'a> Printed<'a> {
             && !open
             && !bounds.is_some_and(|b| a.meets(b))
         {
-            // An entirely overset frame paints nothing, but is still a delivery problem. Keep
-            // the export walk unchanged; only preflight checks the frame itself in this case.
-            if let (Some(p), Some(owner), NodeKind::Text(t)) = (&mut self.preflight, self.owner, &n.kind)
-                && n.geometric_bounds().is_some_and(|b| a.meets(b))
-                && vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow
-            {
-                p.overflow.insert(owner);
-            }
+            // Overset text paints nothing, but retain its output findings without recursing.
+            self.overset_text_findings(n, a);
             return;
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        let (runs, overflows) = match &n.kind {
-            NodeKind::Text(t) => drawn_runs(t),
-            _ => (vec![], false),
+        let (runs, overflows, ruby_omitted) = match &n.kind {
+            NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
+            _ => (vec![], false, false),
         };
         let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| paints(i)).collect();
         let ruby = match &n.kind {
@@ -900,6 +944,14 @@ impl<'a> Printed<'a> {
         }
         match &n.kind {
             NodeKind::Text(t) => {
+                if ruby_omitted {
+                    if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
+                        p.ruby_omitted.insert(owner);
+                    }
+                    if self.check_ruby {
+                        self.ruby_omitted.insert(n.id);
+                    }
+                }
                 if overflows && self.own && !self.mask_only {
                     self.overflow.insert(n.id);
                 }
@@ -1073,13 +1125,16 @@ impl<'a> Printed<'a> {
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and
 /// type on a path that don't fit, the runs that their layout draws glyphs or inline graphics of.
-fn drawn_runs(t: &vectorcraft_doc::TextObject) -> (Vec<&TextRun>, bool) {
-    let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point))
-        .then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t))
-        .filter(|lay| lay.overflow)
-        .map(|lay| lay.glyphs.iter().map(|g| g.run).chain(lay.inlines.iter().map(|i| i.run)).collect());
+fn drawn_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> (Vec<&TextRun>, bool, bool) {
+    if matches!(t.kind, TextKind::Point) && !check_ruby {
+        return (t.runs.iter().collect(), false, false);
+    }
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let ruby_omitted = layout.ruby_omitted;
+    let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point) && layout.overflow)
+        .then(|| layout.glyphs.iter().map(|g| g.run).chain(layout.inlines.iter().map(|i| i.run)).collect());
     let runs = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).map(|(_, r)| r).collect();
-    (runs, drawn.is_some())
+    (runs, drawn.is_some(), ruby_omitted)
 }
 
 /// What an export that draws type (as outlines, embedded fonts or pixels) says when `d` uses font
@@ -1260,12 +1315,16 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     let masked: Vec<(NodeId, bool)> = masked.into_iter().map(|id| (id, true)).collect();
     texts.extend(mask_texts(d, &masked).into_iter().map(|(_, t, _)| t));
     texts.extend(resource_texts(d, resources.as_ref()).into_iter().map(|(_, t, _)| t));
-    // Each font's runs, objects and the text of its runs.
-    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>)> = BTreeMap::new();
+    // Each font's runs, objects, the text of its runs, and the characters they are drawn in (in the
+    // numeral system, All Caps and Small Caps) by the font that draws them: the font itself, or a
+    // composite font's parts.
+    let font_of = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone());
+    type Drawn = BTreeMap<UsedFont, BTreeSet<char>>;
+    let mut found: BTreeMap<UsedFont, (usize, usize, Vec<&str>, Drawn)> = BTreeMap::new();
     for t in texts {
         let mut seen = BTreeSet::new();
         for r in &t.runs {
-            let font = (r.style.font_family.clone(), r.style.font_style.clone(), r.style.font_version.clone());
+            let font = font_of(&r.style);
             let e = found.entry(font.clone()).or_default();
             e.0 += 1;
             e.2.push(&r.text);
@@ -1273,29 +1332,55 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
                 e.1 += 1;
             }
         }
+        // Layout splits composite type by part, then shapes the runs.
+        let split = db.composite_split(t);
+        let (split_runs, from) = split.as_ref().map_or((&t.runs, None), |(split, from)| (&split.runs, Some(from)));
+        let clusters = vectorcraft_text::drawn_clusters(split_runs);
+        let mut capitals = clusters.into_iter().flat_map(|(len, capitals)| std::iter::repeat_n(capitals, len));
+        for (i, r) in split_runs.iter().enumerate() {
+            let Some(named) = t.runs.get(from.map_or(i, |from| from.get(i).copied().unwrap_or(i))) else { continue };
+            let drawn = found.entry(font_of(&named.style)).or_default().3.entry(font_of(&r.style)).or_default();
+            for (c, capital) in r.text.chars().zip(capitals.by_ref()) {
+                // An inline graphic is drawn without a glyph.
+                if r.inline.is_some() || c.is_whitespace() {
+                    continue;
+                }
+                for c in vectorcraft_text::drawn_chars(c.encode_utf8(&mut [0; 4]), r.style.digits) {
+                    if capital {
+                        drawn.extend(c.to_uppercase());
+                    } else {
+                        drawn.insert(c);
+                    }
+                }
+            }
+        }
     }
+    // The face type is set in: the version it names when that one is installed.
+    let face_of = |(family, style, version): &UsedFont| {
+        db.resolve(family, style).map(|(f, m)| (db.face_version(family, style, version.as_deref()).unwrap_or(f), m))
+    };
     let list: Vec<Value> = found
         .into_iter()
-        .map(|((family, style, version), (runs, objects, texts))| {
-            // The face the type is set in: the version it names when that one is installed.
-            let mut resolved = db.resolve(&family, &style).map(|(f, m)| (db.face_version(&family, &style, version.as_deref()).unwrap_or(f), m));
-            let (status, lacking) = match db.composite_coverage(&family, &texts) {
+        .map(|(font, (runs, objects, texts, drawn))| {
+            let lacking: BTreeSet<char> = drawn
+                .into_iter()
+                .flat_map(|(font, chars)| {
+                    let face = face_of(&font);
+                    chars.into_iter().filter(move |c| !face.as_ref().is_some_and(|(f, _)| f.covers(*c)))
+                })
+                .collect();
+            let mut resolved = face_of(&font);
+            let (family, style, version) = font;
+            let status = match db.composite_coverage(&family, &texts) {
                 // A composite font: each character is drawn by the font of the part it falls in, and
                 // the row names the face of the first part that isn't there as named.
                 Some(c) => {
                     if c.status != vectorcraft_text::FontMatch::Exact {
                         resolved = c.face.map(|f| (f, c.status));
                     }
-                    (c.status, c.lacking)
+                    c.status
                 }
-                None => {
-                    let status = resolved.as_ref().map(|(_, m)| *m).unwrap_or(vectorcraft_text::FontMatch::Missing);
-                    let mut lacking: Vec<char> = texts.concat().chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect();
-                    lacking.sort_unstable();
-                    lacking.dedup();
-                    lacking.retain(|c| !resolved.as_ref().is_some_and(|(f, _)| f.covers(*c)));
-                    (status, lacking)
-                }
+                None => resolved.as_ref().map(|(_, m)| *m).unwrap_or(vectorcraft_text::FontMatch::Missing),
             };
             let mut row = json!({
                 "family": family, "style": style, "runs": runs, "objects": objects,
@@ -2810,6 +2895,39 @@ mod open_tests {
         s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Ab 雅楽", "font": "Inter"})).unwrap();
         let inter = s.execute("text.fonts", &json!({})).unwrap().as_array().unwrap().iter().find(|f| f["family"] == "Inter").cloned().unwrap();
         assert_eq!(inter["missingGlyphs"], 2, "雅 and 楽 come from a fallback font: {inter}");
+    }
+
+    /// `missingGlyphs` counts the characters drawn: the capitals in All Caps and Small Caps, in a
+    /// font and in a composite font's part.
+    #[test]
+    fn missing_glyphs_are_those_of_the_characters_drawn() {
+        const FAMILY: &str = "Cased Inventory Test";
+        let outline = craft_geom::Shape::to_path(&Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+        let glyphs = ['H', 'x'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+        let info = vectorcraft_text::FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+        for font in [FAMILY, "CF Cased Inventory"] {
+            // The characters the font lacks of "hH " and of "x", as typed and in each case setting.
+            for (case, upper, lower) in [(json!({}), 1, 0), (json!({"allCaps": true}), 0, 1), (json!({"smallCaps": true}), 0, 1)] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                let composite = json!({"name": "CF Cased Inventory", "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": FAMILY}}});
+                s.execute("type.compositeFonts.set", &json!({"fonts": [composite]})).unwrap();
+                let mut total = 0;
+                for (text, missing) in [("hH ", upper), ("x", lower)] {
+                    let id = s.execute("text.create", &json!({"x": 10, "y": 20, "text": text, "font": font})).unwrap()["id"].clone();
+                    if case != json!({}) {
+                        let mut params = case.clone();
+                        params["ids"] = json!([id]);
+                        s.execute("text.setFormat", &params).unwrap();
+                    }
+                    total += missing;
+                    let fonts = s.execute("text.fonts", &json!({})).unwrap();
+                    let row = fonts.as_array().unwrap().iter().find(|f| f["family"] == font).unwrap();
+                    assert_eq!(row["missingGlyphs"], total, "{text:?} with {case}: {row}");
+                }
+            }
+        }
     }
 
     #[test]

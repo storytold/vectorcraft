@@ -85,12 +85,13 @@ impl Anchors {
     }
 
     pub(crate) fn validate_export(&self) -> Result<(), String> {
-        for &ch in self.marks.keys() {
-            if is_nonspacing_mark(ch) && !self.attaches(ch) {
-                return Err(format!("Add a matching base anchor for this combining mark.\n{ch}"));
-            }
-        }
-        Ok(())
+        self.unmatched_marks().next().map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// Each combining mark with an anchor that no base anchor matches, with the error export gives for it.
+    pub(crate) fn unmatched_marks(&self) -> impl Iterator<Item = (char, String)> + '_ {
+        let unmatched = self.marks.keys().copied().filter(|&ch| is_nonspacing_mark(ch) && !self.attaches(ch));
+        unmatched.map(|ch| (ch, format!("Add a matching base anchor for this combining mark.\n{ch}")))
     }
 
     fn active_classes(&self) -> Vec<AnchorClass> {
@@ -246,7 +247,7 @@ fn resolve(ch: char, sources: &Sources<'_>, cache: &mut BTreeMap<char, Glyph>, w
     Ok(())
 }
 
-fn glyph_character(text: &str) -> Option<char> {
+pub(crate) fn glyph_character(text: &str) -> Option<char> {
     let text = text.trim();
     if let Some(hex) = text.strip_prefix("\\u{").and_then(|text| text.strip_suffix('}')) {
         return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
@@ -367,6 +368,14 @@ pub(crate) fn apply(
         }
     }
     Ok(anchors)
+}
+
+/// The combining marks that attach to a base anchor, which export gives an advance of 0. Empty when the anchor rules
+/// cannot be read.
+pub(crate) fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
+    let glyph = |text: &str| glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
+    let anchors = read_anchors(bases, marks, &glyph).unwrap_or_default();
+    anchors.marks.keys().copied().filter(|&ch| anchors.attaches(ch)).collect()
 }
 
 /// Characters whose glyphs a component recipe builds.

@@ -106,7 +106,7 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
 fn kind_label(kind: &str) -> &str {
     match kind {
         "fonts" => tl!("Fonts"),
-        "text" => tl!("Text Overflow"),
+        "text" => tl!("Text"),
         "links" => tl!("Linked Files"),
         _ => tl!("Image Resolution"),
     }
@@ -117,6 +117,7 @@ fn reason(code: &str) -> &str {
         "missingFont" => tl!("Missing font; fallback will be used"),
         "substitutedFont" => tl!("Missing font style; closest style will be used"),
         "overflow" => tl!("Text past the frame will be left out"),
+        "rubyOmitted" => tl!("Ruby readings omitted to keep text layout bounded"),
         "missingLink" => tl!("Linked file is missing"),
         "modifiedLink" => tl!("Linked file changed; update it before delivery"),
         _ => tl!("Image resolution is below the minimum"),
