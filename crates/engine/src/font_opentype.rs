@@ -2635,6 +2635,39 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn variable_otf_obtains_switching_side_bearings_from_the_cubic_outline() -> Result<(), String> {
+        let mut triangle = craft_geom::BezPath::new();
+        triangle.move_to((0., 0.));
+        triangle.line_to((-100., 1000.));
+        triangle.line_to((200., 0.));
+        triangle.close_path();
+        let mut glyphs = Letters::from([('A', (triangle.clone(), 600))]);
+        Features { slant_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Slant Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
+        assert_eq!(&hvar[12..20], &[0; 8], "Cubic outline bounds supply side bearings when extrema can switch");
+        for (slant, left) in [(0., -100), (-6., 0), (-12., 0)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), slant).ok_or("Missing slant axis")?;
+            assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(left));
+            assert_eq!(face.glyph_hor_advance(id), Some(600));
+        }
+        let mut glyphs = Letters::from([('A', (triangle, 600))]);
+        Features { width_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Width Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
+        assert_ne!(&hvar[12..16], &[0; 4], "Positive width scaling retains linear side-bearing maps");
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        assert_eq!(face.glyph_hor_side_bearing(id), Some(-75));
+        assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(-75));
+        assert_eq!(face.glyph_hor_advance(id), Some(450));
+        Ok(())
+    }
+
     #[derive(Default)]
     struct OutlinePoints(Vec<(f32, f32)>);
 
