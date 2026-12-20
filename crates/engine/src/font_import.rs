@@ -83,7 +83,15 @@ fn import_face(bytes: &[u8], characters: &str, face_index: Option<u32>) -> Resul
     };
     let bytes = decoded.as_deref().unwrap_or(bytes);
     let index = match bytes.get(..4) {
-        Some(b"ttcf") => face_index.ok_or("Choose a face from the font collection.")?,
+        Some(b"ttcf") => {
+            let index = face_index.ok_or("Choose a face from the font collection.")?;
+            // Direct imports and the face chooser accept the same bounded collection directories.
+            let faces = craft_font_store::list_collection_faces(bytes).map_err(|error| error.to_string())?;
+            if faces.get(index as usize).is_none() {
+                return Err("The font file has no face at that index.".into());
+            }
+            index
+        }
         Some(b"OTTO" | b"\0\x01\0\0" | b"true") if face_index.unwrap_or(0) == 0 => 0,
         Some(b"OTTO" | b"\0\x01\0\0" | b"true") => return Err("The font file has no face at that index.".into()),
         _ => return Err(STANDALONE.into()),
