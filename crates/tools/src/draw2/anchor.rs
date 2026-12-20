@@ -13,8 +13,9 @@
 //! the anchor, handles and all, as while drawing with the Pen. Blend spine points and handles
 //! follow the same conversions (#2544).
 //! Scissors: hover and click snap as the Pen does; click a path to split it there (Alt = add,
-//! as the Add Anchor Point tool does). While hovering, the nearest point a click could cut is
-//! highlighted, following the hover live even while the pointer is not on that point.
+//! as the Add Anchor Point tool does). While hovering, the point a click would cut is marked;
+//! with Highlight Nearest Scissors Cut Point on, the nearest point a click could cut is also
+//! highlighted while the pointer is not on it.
 //! Add, Delete and Anchor Point edit the path of selected type on a path outside perspective as
 //! they edit a path's (#10862); Delete leaves it two anchors at least, and Scissors does not cut it.
 
@@ -167,9 +168,10 @@ impl ScissorsCut {
 }
 
 /// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
-/// far the pointer is from it: the point the hover highlights while the pointer is not itself
-/// on a cut. A point only counts when a cut can be made there, so an open path's end, which a
-/// click cannot split, is passed over for the nearest point that can be cut.
+/// far the pointer is from it: with Highlight Nearest Scissors Cut Point on, the point the
+/// hover highlights while the pointer is not itself on a cut. A point only counts when a cut
+/// can be made there, so an open path's end, which a click cannot split, is passed over: the
+/// segment's nearest eligible point is just inside that end instead.
 fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
     use craft_geom::kurbo::{ParamCurveNearest, Rect};
     let mut best: Option<(f64, Point)> = None;
@@ -189,7 +191,10 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                     }
                 }
                 let near = c.nearest(raw, 1e-6);
-                let Some(p) = ScissorsCut::Segment { id, si, seg, t: near.t }.point(cx) else { continue };
+                // Where the nearest point is an end a click cannot split, the segment's
+                // nearest point that can be split is just inside that end.
+                let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
+                let Some(p) = eligible(near.t).or_else(|| eligible(near.t.clamp(2e-6, 1.0 - 2e-6))) else { continue };
                 let d = p.distance(raw);
                 if best.is_none_or(|(best_sq, _)| d * d < best_sq) {
                     best = Some((d * d, p));
@@ -1013,11 +1018,16 @@ impl Tool for AnchorTool {
             if p == h.snapped {
                 out.extend_from_slice(self.scissors_snap.guides());
             }
-            // The cut point itself is highlighted: a solid mark on the exact point. With no
-            // cut under the pointer, the nearest point that could be cut is highlighted.
-            let p = cut.and_then(|cut| cut.point(cx)).or_else(|| scissors_nearest_point(cx, h.raw));
-            if let Some(p) = p {
-                out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 7.0 });
+            if let Some(p) = cut.and_then(|cut| cut.point(cx)) {
+                // The point the click would cut keeps its hollow mark.
+                out.push(Overlay::Anchor { p, color: FEEDBACK, filled: false, size: 7.0 });
+            } else if cut.is_none() && cx.highlight_nearest_scissors_cut && Self::scissors_cut(cx, h.raw, &[]).is_none() {
+                // No hit within the click's reach: with the preference on, the nearest point
+                // that could be cut is highlighted with a solid mark instead. A hit the click
+                // is refused (an open path's end) marks nothing.
+                if let Some(p) = scissors_nearest_point(cx, h.raw) {
+                    out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 7.0 });
+                }
             }
         }
         if cx.measurement_labels
