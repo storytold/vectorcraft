@@ -82,6 +82,13 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
+    /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
+    /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
+    /// a standalone make only while it is still the document's last edit.
+    pub repeat_options_on_make: bool,
+    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
+    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
+    pub repeat_preview_radial_mirror: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -762,6 +769,8 @@ impl Default for Prefs {
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
             paintbrush_click_draws_dot: false,
+            repeat_options_on_make: false,
+            repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
