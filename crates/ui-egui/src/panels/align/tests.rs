@@ -813,7 +813,7 @@ fn a_button_runs_the_artboard_command_only_with_the_artboard_tool() {
 fn off_reasons(app: &VectorcraftApp, distribute: bool) -> Vec<(&'static str, Option<String>)> {
     COMMANDS
         .iter()
-        .filter(|(_, b)| matches!(b, Button::Distribute(..) | Button::Spacing(_)) == distribute)
+        .filter(|(_, b)| !matches!(b, Button::Push(_)) && matches!(b, Button::Distribute(..) | Button::Spacing(_)) == distribute)
         .map(|(id, _)| {
             let command = CommandRef::new(*id);
             (*id, (!crate::menus::enabled(app, id)).then(|| crate::menus::model::off_reason(app, &command, "Label")))
@@ -859,4 +859,129 @@ fn a_dimmed_align_or_distribute_button_says_why() {
     assert!(off_reasons(&app, true).iter().all(|(_, r)| r.is_none()), "two artboards distribute to the artboard");
     app.session.set_tool_option("selected", &json!([1]));
     all_say(&off_reasons(&app, true), "select at least two artboards");
+}
+
+const OUTSIDE: [&str; 4] =
+    ["Horizontal Align Outside Left", "Horizontal Align Outside Right", "Vertical Align Outside Top", "Vertical Align Outside Bottom"];
+
+/// The outside-edge buttons appear in the Align panel and in the align buttons of the Properties panel only while the
+/// General preference is on, each pair around its axis's buttons.
+#[test]
+fn the_outside_edge_buttons_show_with_the_preference() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), align_buttons] {
+        let (app, _, _) = back_and_front();
+        let mut panel = Panel::new(app, draw);
+        assert!(OUTSIDE.iter().all(|name| !panel.shows(name)), "off by default");
+        panel.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": true})).unwrap();
+        panel.frame();
+        assert!(OUTSIDE.iter().all(|name| panel.shows(name) && panel.enabled(name)), "on with the preference");
+        let x = |name: &str| panel.rect(name).center().x;
+        assert!(x(OUTSIDE[0]) < x("Horizontal Align Left") && x("Horizontal Align Right") < x(OUTSIDE[1]));
+        assert!(x(OUTSIDE[2]) < x("Vertical Align Top") && x("Vertical Align Bottom") < x(OUTSIDE[3]));
+        panel.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": false})).unwrap();
+        panel.frame();
+        assert!(OUTSIDE.iter().all(|name| !panel.shows(name)), "off again");
+    }
+}
+
+/// A click on an outside-edge button aligns to the key object as the other align buttons do: the other object ends
+/// up against it from outside.
+#[test]
+fn an_outside_edge_button_puts_the_object_against_the_key() {
+    let (mut app, back, front) = back_and_front();
+    app.run("select.key", json!({"id": front})).unwrap();
+    app.run("prefs.set", json!({"key": "alignOutsideEdges", "value": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let bounds = |app: &VectorcraftApp, id: &Value| {
+        app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id.as_u64().unwrap())], false).unwrap()
+    };
+    let steps = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Horizontal Align Outside Right");
+    let app = panel.app();
+    let (b, f) = (bounds(&app, &back), bounds(&app, &front));
+    assert_eq!(b.x0, f.x1, "the back object's left edge on the key's right edge");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+}
+
+/// An outside-edge command takes the panel's icon in menus and bars, since the Control bar has no glyph of its own
+/// for it.
+#[test]
+fn an_outside_edge_command_has_its_panel_icon() {
+    let icon = crate::panels::command_icon("align.verticalOutsideTop", crate::icons::ToolIcons::Current);
+    assert_eq!(icon, Some("dc-al-outside-top"));
+}
+
+const PUSHES: [&str; 2] = ["Vertical Push Together", "Horizontal Push Together"];
+
+/// The Push Together buttons and the spacing field they send appear in use only while the General preference is on,
+/// in the Distribute Spacing row between its buttons and its value.
+#[test]
+fn the_push_together_buttons_show_with_the_preference() {
+    let (app, _, _) = back_and_front();
+    let mut panel = Panel::new(app, show);
+    assert!(PUSHES.iter().all(|name| !panel.shows(name)), "off by default");
+    assert!(!panel.enabled("Distribute Spacing"), "no key object: the value is not used");
+    panel.app().run("prefs.set", json!({"key": "alignPushTogether", "value": true})).unwrap();
+    panel.frame();
+    assert!(PUSHES.iter().all(|name| panel.shows(name) && panel.enabled(name)), "on with the preference");
+    assert!(panel.enabled("Distribute Spacing"), "the buttons send the value without a key object");
+    let x = |name: &str| panel.rect(name).center().x;
+    assert!(x("Horizontal Distribute Space") < x(PUSHES[0]) && x(PUSHES[0]) < x(PUSHES[1]) && x(PUSHES[1]) < x("Distribute Spacing"));
+    panel.app().run("prefs.set", json!({"key": "alignPushTogether", "value": false})).unwrap();
+    panel.frame();
+    assert!(PUSHES.iter().all(|name| !panel.shows(name)) && !panel.enabled("Distribute Spacing"), "off again");
+}
+
+/// A click pushes the objects together along the button's axis and leaves the Distribute Spacing value between them.
+#[test]
+fn a_push_together_button_slides_the_objects_until_they_touch() {
+    let (mut app, back, _) = back_and_front();
+    let beside = app.run("shape.rectangle", json!({"x": 120, "y": 12, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let below = app.run("shape.rectangle", json!({"x": 10, "y": 90, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("prefs.set", json!({"key": "alignPushTogether", "value": true})).unwrap();
+    app.ui.align_spacing = 6.0;
+    let mut panel = Panel::new(app, show);
+    let corner = |app: &VectorcraftApp, id: &Value| {
+        let b = app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id.as_u64().unwrap())], false).unwrap();
+        (b.x0, b.y0)
+    };
+    panel.app().run("select.set", json!({"ids": [beside, back]})).unwrap();
+    panel.frame();
+    panel.click("Horizontal Push Together");
+    assert_eq!(corner(&panel.app(), &beside), (26.0, 12.0), "6 past the back object's right edge: {}", panel.app().ui.status);
+    panel.app().run("select.set", json!({"ids": [below, back]})).unwrap();
+    panel.frame();
+    panel.click("Vertical Push Together");
+    assert_eq!(corner(&panel.app(), &below), (10.0, 26.0), "6 below the back object's bottom edge: {}", panel.app().ui.status);
+}
+
+/// A dimmed Push Together button says what it needs, and its command is an error with the Artboard tool chosen.
+#[test]
+fn a_dimmed_push_together_button_says_why() {
+    let ids = ["align.pushTogetherVertical", "align.pushTogetherHorizontal"];
+    let reasons = |app: &VectorcraftApp| ids.map(|id| (id, crate::menus::why_off(app, id).map(|why| why.unwrap_or_default())));
+    let (mut app, back, front) = back_and_front();
+    all_say_none(&reasons(&app));
+    app.run("select.set", json!({"ids": [back]})).unwrap();
+    all_say(&reasons(&app), "select at least two objects");
+    app.run("select.set", json!({"ids": [back, front]})).unwrap();
+    app.run("select.anchors", json!({"id": back, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    all_say(&reasons(&app), "select whole objects, not anchor points");
+
+    let mut app = selected_artboards();
+    all_say(&reasons(&app), PUSH_NEEDS_OBJECTS);
+    let before = artboard_corners(&app);
+    assert_eq!(run_button(&mut app, Button::Push("horizontal")), Err(PUSH_NEEDS_OBJECTS.to_string()));
+    assert_eq!(artboard_corners(&app), before);
+}
+
+/// No button in `reasons` is dimmed.
+fn all_say_none(reasons: &[(&'static str, Option<String>)]) {
+    assert!(reasons.iter().all(|(_, why)| why.is_none()), "{reasons:?}");
+}
+
+#[test]
+fn a_push_together_command_has_its_panel_icon() {
+    let icon = |id| crate::panels::command_icon(id, crate::icons::ToolIcons::Current);
+    assert_eq!([icon("align.pushTogetherHorizontal"), icon("align.pushTogetherVertical")], [Some("dc-push-h"), Some("dc-push-v")]);
 }

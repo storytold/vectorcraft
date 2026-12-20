@@ -312,7 +312,8 @@ pub(crate) fn corner_radius_field(app: &mut VectorcraftApp, ui: &mut Ui, n: &Nod
 }
 
 /// The icon the command catalog gives command `id`: the Align panel's distribute and Align To
-/// buttons' (its align buttons' as the Control bar draws them, [`align::bar_glyph`]) and the
+/// buttons' (its align buttons' as the Control bar draws them, [`align::bar_glyph`], and the outside-edge
+/// ones as the panel draws them, [`align::panel_glyph`]) and the
 /// Pathfinder panel's, so a bar or menu row of the command shows the panel's glyph, and each
 /// tool's in the set `tools` (Tool Icons), which the tool rail and its flyouts show. `None` for every other command.
 pub(crate) fn command_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str> {
@@ -332,11 +333,12 @@ pub(crate) fn command_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&
     }
     let in_table = |table: &[(&'static str, &str, &str, &str)], axis: &str, v: &str| table.iter().find(|r| r.2 == axis && r.3 == v).map(|r| r.0);
     match align::button(id)? {
-        b @ Button::Align(..) => align::bar_glyph(b),
+        b @ Button::Align(..) => align::bar_glyph(b).or_else(|| align::panel_glyph(b)),
         Button::AlignCenters => Some("dc-al-center"),
         Button::Distribute(axis, v) => in_table(&align::DISTRIBUTE, axis, v),
         Button::Spacing("vertical") => Some("dc-dist-vspace"),
         Button::Spacing(_) => Some("dc-dist-hspace"),
+        Button::Push(axis) => align::PUSH.iter().find(|r| r.1 == axis).map(|r| r.0),
     }
 }
 
@@ -1709,12 +1711,12 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
-/// to apply. A secondary click must press and release the same cell. A cell is named by its color's values in the
-/// color's own model ([`libraries::own_value`]), also in its tooltip, and drags its color as a solid paint, which the
-/// Swatches panel makes a swatch of.
+/// to apply. A secondary click must press and release the same cell. A cell shows its color as
+/// [`color::indicator_color`] gives it, is named by the color's values in its own model ([`libraries::own_value`]), also
+/// in its tooltip, and drags the color as a solid paint, which the Swatches panel makes a swatch of.
 pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(c))).collect();
+    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(&color::indicator_color(app, *c)))).collect();
     let dragged = stored.clone();
     // The row holds no selection between frames, so every click is a pick.
     let mut current = Selection::default();

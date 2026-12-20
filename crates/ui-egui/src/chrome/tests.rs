@@ -1120,6 +1120,40 @@ fn swedish_startup_status_keeps_script_names_after_the_round() {
     assert!(hover.contains(&format!("• {shown}")), "{hover}");
 }
 
+/// A paste's message and its notes stay in English whatever the interface language, for the control
+/// channel and MCP, and the hover list shows the notes in the language it is drawn in. An unknown
+/// feature's name stays as it is, even when it reads like a message that has a translation.
+#[test]
+fn dropped_features_are_stored_in_english_and_translated_where_they_are_drawn() {
+    use crate::i18n::{Lang, set_current, tr};
+    use vectorcraft_engine::cmd::clipboard::{Clipboard, Feature, Report};
+    let language = |code: &str| Lang::from_code(code).expect("the language is bundled");
+    let (german, swedish) = (language("de"), language("sv"));
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut report = Report::default();
+    report.drop_feature(Feature::Opacity);
+    let name = "No matches found";
+    report.drop_feature(Feature::Other(name.into()));
+    let previous = crate::i18n::current();
+    set_current(german);
+    app.adopt_copy(Clipboard::default(), &report);
+    let notes = app.ui.status_notes.clone().expect("the notes are kept").1;
+    let in_german = super::status_bar::listed_notes(&app.ui, &notes, 5);
+    set_current(swedish);
+    let in_swedish = super::status_bar::listed_notes(&app.ui, &notes, 5);
+    set_current(previous);
+    assert_eq!(app.ui.status, "Pasted without 2 features: Opacity");
+    assert_eq!(notes, ["Opacity", "Unknown feature: No matches found"]);
+    assert_ne!(crate::i18n::message(german, name), name, "the catalog has the message");
+    for (lang, hover) in [(german, in_german), (swedish, in_swedish)] {
+        let label = tr(lang, "Opacity");
+        assert_ne!(label, "Opacity", "the catalog has the label");
+        let unknown = crate::i18n::message_keeping(lang, "Unknown feature: ", name, "");
+        assert!(unknown.contains(name), "{unknown}");
+        assert_eq!(hover, format!("• {label}\n• {unknown}"));
+    }
+}
+
 #[test]
 fn swedish_startup_notes_keep_a_scripts_authored_error() {
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
@@ -3406,6 +3440,28 @@ fn groups_that_are_off_leave_their_room_to_the_later_groups() {
     bar.app().run("window.control.options", json!({"group": "transform", "visible": false})).unwrap();
     let no_transform = narrowest(&mut bar).expect("they show without Transform");
     assert!(no_transform < all, "without the Transform link's room the Align buttons fit {no_transform} wide, {all} with it");
+}
+
+/// The Control bar's align buttons take in the outside-edge ones while the General preference is on, and leave
+/// them out again when it is turned off.
+#[test]
+fn the_control_bar_shows_the_outside_edge_buttons_with_the_preference() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let ids: Vec<serde_json::Value> =
+        [10, 100].iter().map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone()).collect();
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    let mut bar = control_shown(app);
+    let outside = ["Horizontal Align Outside Left", "Horizontal Align Outside Right", "Vertical Align Outside Top", "Vertical Align Outside Bottom"];
+    bar.room(egui::vec2(2400.0, 300.0)).settle();
+    assert!(bar.find("Horizontal Align Left").is_some() && outside.iter().all(|n| bar.find(n).is_none()), "off by default");
+    bar.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": true})).unwrap();
+    bar.settle();
+    assert!(outside.iter().all(|n| bar.find(n).is_some()), "on with the preference");
+    bar.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": false})).unwrap();
+    bar.settle();
+    assert!(outside.iter().all(|n| bar.find(n).is_none()), "off again");
 }
 
 /// With the Artboard tool, the Artboard Options group holds the artboard's own controls and the

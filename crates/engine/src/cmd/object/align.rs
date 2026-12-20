@@ -1,3 +1,4 @@
+use super::contact::{self, Outline};
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
@@ -97,9 +98,52 @@ pub(crate) fn choice<'a>(p: &'a Value, cmd: &str, key: &str, values: &[&str]) ->
     }
 }
 
-/// `horizontal` and `vertical` of `object.align` and `object.distribute`, each checked by [`choice`].
+/// `horizontal` and `vertical` of `object.distribute`, each checked by [`choice`]. `object.align` also takes the
+/// outside edges ([`align_direction`]).
 fn direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a str>)> {
     Ok((choice(p, cmd, "horizontal", &["left", "center", "right"])?, choice(p, cmd, "vertical", &["top", "center", "bottom"])?))
+}
+
+/// The `horizontal` choices of `object.align` and `artboard.align`: [`direction`]'s, and the outside
+/// edges, which put an object's right edge on the reference's left edge (`outsideLeft`) or its left
+/// edge on the reference's right edge (`outsideRight`).
+pub(crate) const ALIGN_HORIZONTAL: [&str; 5] = ["left", "center", "right", "outsideLeft", "outsideRight"];
+/// The `vertical` choices of `object.align` and `artboard.align`, as [`ALIGN_HORIZONTAL`] has them:
+/// `outsideTop` puts an object's bottom edge on the reference's top edge, and `outsideBottom` its
+/// top edge on the reference's bottom edge.
+pub(crate) const ALIGN_VERTICAL: [&str; 5] = ["top", "center", "bottom", "outsideTop", "outsideBottom"];
+
+/// `horizontal` and `vertical` of `object.align` and `artboard.align` (command `cmd`), each checked
+/// by [`choice`] against [`ALIGN_HORIZONTAL`] and [`ALIGN_VERTICAL`].
+pub(crate) fn align_direction<'a>(p: &'a Value, cmd: &str) -> Result<(Option<&'a str>, Option<&'a str>)> {
+    Ok((choice(p, cmd, "horizontal", &ALIGN_HORIZONTAL)?, choice(p, cmd, "vertical", &ALIGN_VERTICAL)?))
+}
+
+/// How far Align moves something along one axis for choice `c` of [`ALIGN_HORIZONTAL`] or
+/// [`ALIGN_VERTICAL`]. The reference spans `lo..hi` with its center at `mid`, and the moved thing
+/// spans `from..to` with its center at `at`. An edge choice lines the same edges up, an outside
+/// choice puts the thing's far edge on the reference's near edge, and no choice moves nothing.
+pub(crate) fn align_shift(c: Option<&str>, (lo, mid, hi): (f64, f64, f64), (from, at, to): (f64, f64, f64)) -> f64 {
+    match c {
+        Some("left" | "top") => lo - from,
+        Some("center") => mid - at,
+        Some("right" | "bottom") => hi - to,
+        Some("outsideLeft" | "outsideTop") => lo - to,
+        Some("outsideRight" | "outsideBottom") => hi - from,
+        _ => 0.0,
+    }
+}
+
+/// Where Align puts something with no size (an anchor point or a ruler guide) for choice `c`, as
+/// [`align_shift`] measures: its line, `None` for no choice. An outside edge is the reference's
+/// edge, as for the edge it sits against.
+fn align_line(c: Option<&str>, (lo, mid, hi): (f64, f64, f64)) -> Option<f64> {
+    match c? {
+        "left" | "top" | "outsideLeft" | "outsideTop" => Some(lo),
+        "center" => Some(mid),
+        "right" | "bottom" | "outsideRight" | "outsideBottom" => Some(hi),
+        _ => None,
+    }
 }
 
 /// `spacing` of `object.distribute` and `object.distributeSpacing`: a finite number, or `None`
@@ -251,7 +295,7 @@ fn key_root(s: &Session, ids: &[NodeId]) -> Option<NodeId> {
 pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let m = measure(s, p, "object.align")?;
-    let (h, v) = direction(p, "object.align")?;
+    let (h, v) = align_direction(p, "object.align")?;
     let to = choice(p, "object.align", "to", &["selection", "artboard", "key", "auto"])?;
     check_switches(p, &["patterns"], "object.align")?;
     check_numbers(p, &["artboard"], "object.align")?;
@@ -306,18 +350,8 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|(_, (id, _))| Some(*id) != key)
             .map(|(i, (id, b))| {
                 let at = measured.as_ref().and_then(|m| m[i]).map_or_else(|| b.center(), |(at, _)| at);
-                let dx = match h {
-                    Some("left") => r.x0 - b.x0,
-                    Some("center") => center.x - at.x,
-                    Some("right") => r.x1 - b.x1,
-                    _ => 0.0,
-                };
-                let dy = match v {
-                    Some("top") => r.y0 - b.y0,
-                    Some("center") => center.y - at.y,
-                    Some("bottom") => r.y1 - b.y1,
-                    _ => 0.0,
-                };
+                let dx = align_shift(h, (r.x0, center.x, r.x1), (b.x0, at.x, b.x1));
+                let dy = align_shift(v, (r.y0, center.y, r.y1), (b.y0, at.y, b.y1));
                 (id, Vec2::new(dx, dy))
             })
             .collect();
@@ -359,15 +393,7 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, center: Point, h: Option<&str>, 
     if !move_guides {
         return Ok(vec![]);
     }
-    let at = |vertical: bool| match (vertical, h, v) {
-        (true, Some("left"), _) => Some(r.x0),
-        (true, Some("center"), _) => Some(center.x),
-        (true, Some("right"), _) => Some(r.x1),
-        (false, _, Some("top")) => Some(r.y0),
-        (false, _, Some("center")) => Some(center.y),
-        (false, _, Some("bottom")) => Some(r.y1),
-        _ => None,
-    };
+    let at = |vertical: bool| if vertical { align_line(h, (r.x0, center.x, r.x1)) } else { align_line(v, (r.y0, center.y, r.y1)) };
     let skip_key = to == Some("key");
     Ok(st
         .selection
@@ -442,18 +468,8 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
     let (r, along_x, along_y) = align_reference(s, p, ids, m, own)?;
     let (h, v) = (h.filter(|_| along_x), v.filter(|_| along_y));
     let target = |q: Point| {
-        let x = match h {
-            Some("left") => r.x0,
-            Some("center") => r.center().x,
-            Some("right") => r.x1,
-            _ => q.x,
-        };
-        let y = match v {
-            Some("top") => r.y0,
-            Some("center") => r.center().y,
-            Some("bottom") => r.y1,
-            _ => q.y,
-        };
+        let x = align_line(h, (r.x0, r.center().x, r.x1)).unwrap_or(q.x);
+        let y = align_line(v, (r.y0, r.center().y, r.y1)).unwrap_or(q.y);
         Point::new(x, y)
     };
     if pts.iter().all(|q| {
@@ -813,4 +829,41 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let fixed = spacing.and_then(|_| spaced_key(s, p, &ids, items.iter().map(|i| i.0))).and_then(|k| deltas.get(k)).map_or(0.0, |k| k.1);
     let deltas: Vec<(Spaced, f64)> = deltas.into_iter().map(|(it, d)| (it, d - fixed)).collect();
     apply_spaced(s, "Distribute Spacing", p, &ids, horiz, &deltas)
+}
+
+/// Push Together needs two or more objects selected whole: anchor points have no outline.
+pub(super) fn can_push_together(s: &Session) -> std::result::Result<(), String> {
+    has_multi(s)?;
+    if s.active().is_some_and(has_selected_points) { Err("select whole objects, not anchor points".into()) } else { Ok(()) }
+}
+
+/// Slides the selected objects along an axis until their outlines touch, plus `spacing`. They keep
+/// the order their outlines start in along the axis. The key object (or the selected group it is
+/// in) stays where it is and the others come to it from both sides; without one, the first stays.
+pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.pushTogether";
+    check_switches(p, &["patterns"], C)?;
+    let horiz = choice(p, C, "axis", &["horizontal", "vertical"])? != Some("vertical");
+    let preview = measure(s, p, C)?.preview;
+    let gap = spacing(p, C)?.unwrap_or(0.0);
+    let ids = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    let mut items: Vec<(NodeId, Outline)> = ids.iter().filter_map(|id| Some((*id, Outline::of(d, d.node(*id)?, preview, horiz)?))).collect();
+    if items.len() < 2 {
+        return Err(EngineError::Other("select at least two objects".into()));
+    }
+    items.sort_by(|a, b| a.1.order(&b.1));
+    let kept = key_root(s, &ids).and_then(|key| items.iter().position(|i| i.0 == key)).unwrap_or(0);
+    let (order, outlines): (Vec<NodeId>, Vec<Outline>) = items.into_iter().unzip();
+    let shifts = contact::shifts(&outlines, kept, gap);
+    let moves: Vec<(NodeId, Vec2)> =
+        order.into_iter().zip(shifts).map(|(id, d)| (id, if horiz { Vec2::new(d, 0.0) } else { Vec2::new(0.0, d) })).collect();
+    if !moves.iter().all(|(_, d)| d.is_finite()) {
+        return Err(EngineError::Other("the objects are too far apart".into()));
+    }
+    let mut reply = apply_moves(s, "Push Together", p, &ids, &moves, &[])?;
+    if outlines.iter().any(|o| o.limited) {
+        reply["warning"] = serde_json::json!("Some objects are too complex to follow and were measured by their bounding box");
+    }
+    Ok(reply)
 }

@@ -99,6 +99,7 @@ fn plain(n: &Node) -> Node {
 }
 
 fn zero_ids(n: &mut Node) {
+    n.resolve_blend_matches();
     n.id = NodeId(0);
     for c in n.children_mut().into_iter().flatten() {
         zero_ids(Arc::make_mut(c));

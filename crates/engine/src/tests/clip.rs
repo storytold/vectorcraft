@@ -549,9 +549,10 @@ fn review_hidden_effects_leave_empty_overlap_bounds_empty() {
     assert_eq!(s.transform_box(&[g]).unwrap().rect, bounds, "Transform measures the mask's overlap");
 }
 
-/// Rectangular probes retain the common filled region, including across nested masks.
+/// Rectangular probes retain the common filled region in Preview, including across nested masks.
+/// Outline view draws the art past the mask, so a marquee there touches it whatever the region.
 #[test]
-fn review_outline_marquee_requires_a_common_region() {
+fn review_marquee_requires_a_common_region_in_preview() {
     let mut s = session();
     let art = id_of(&s.execute("shape.rectangle", &json!({"x": 4.1, "y": 4.1, "width": 0.4, "height": 0.4})).unwrap());
     let triangle = |s: &mut Session, pts: &[(f64, f64)]| {
@@ -565,11 +566,15 @@ fn review_outline_marquee_requires_a_common_region() {
     let mask = group_of(&mut s, &[a, b]);
     select(&mut s, &[art, mask]);
     s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let in_view = |s: &Session, outline: bool| {
+        vectorcraft_doc::hit::marquee_in_view(&s.doc().unwrap().doc, craft_geom::Rect::new(3.0, 3.0, 8.0, 8.0), None, true, outline, false)
+    };
     let picked = |s: &Session| {
-        vectorcraft_doc::hit::marquee_in_view(&s.doc().unwrap().doc, craft_geom::Rect::new(3.0, 3.0, 8.0, 8.0), None, true, true, false)
+        assert!(in_view(s, true).contains(&art), "Outline view draws the art past the mask");
+        in_view(s, false)
     };
     assert!(!picked(&s).contains(&art), "disjoint triangles cannot expose the art");
-    assert!(picked(&s).contains(&a), "the clipping contours remain editable even without an overlap");
+    assert!(in_view(&s, true).contains(&a), "the clipping contours remain editable even without an overlap");
     s.edit("hide second member", |d, _| {
         d.node_mut(b).unwrap().visible = false;
         Ok(())

@@ -15,16 +15,16 @@
 use std::sync::{Arc, Weak};
 
 use craft::cms::convert::CmykConverter;
-use craft::color_ui::gradient::{ColorStop, GradientStops, OpacityStop};
 use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, ColorWarning, ColorWarningChip, Gamut};
 use craft::color_ui::{CmykModel, GrayModel, not_web_safe, web_safe};
-use craft::draw::ui::GradientSwatch;
 use craft::theme::{Channel, ColorModel, DefaultOn, HsbModel, LabModel, MAX_CHANNELS, ModelValues, Rgba, Srgba, kept_or_converted};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::dialog::DialogId;
+use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use craft::ui::text::HexField;
@@ -35,6 +35,7 @@ use vectorcraft_color::{Color, GradientPaint, Paint};
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
+use crate::paint_preview::gradient_mesh;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, working_rgb};
 
 /// The dialog kind of Swatch Options.
@@ -323,14 +324,10 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             launch(app, name, fields, colour_rows(gamut(app)))
         }
         Paint::Gradient(g) => {
-            let stops = Arc::new(stops_of(g));
-            let chip = Param::custom("gradient", tl!("Gradient").to_owned(), move |ui, _, _| {
-                ui.scope(|ui| {
-                    GradientSwatch::new(tl!("Gradient").to_owned(), &stops).show(ui);
-                })
-                .response
-            });
-            launch(app, name, fields, vec![name_row(), chip])
+            // The preview keeps the opening document's profiles, as `colour_rows` does.
+            let (gradient, profiles) = (g.clone(), cms::active());
+            let preview = Param::custom("gradient", tl!("Gradient").to_owned(), move |ui, _, _| gradient_picture(ui, &gradient, &profiles));
+            launch(app, name, fields, vec![name_row(), preview])
         }
         Paint::Pattern { pattern, .. } => {
             app.run("object.pattern.edit", json!({"name": pattern}))?;
@@ -341,19 +338,17 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     }
 }
 
-/// The gradient as the chip draws it: its colour stops and their opacities.
-fn stops_of(g: &GradientPaint) -> GradientStops {
-    let (colors, opacities) = g
-        .gradient
-        .stops
-        .iter()
-        .map(|s| {
-            let mut stop = ColorStop::new(s.offset, srgba(&s.color));
-            stop.midpoint = s.midpoint;
-            (stop, OpacityStop::new(s.offset, s.opacity))
-        })
-        .unzip();
-    GradientStops::with_opacity(colors, opacities)
+/// The preview of a gradient swatch in a thin frame: the mesh of the Swatches panel's chip ([`gradient_mesh`]), which
+/// follows the gradient's kind, angle and color mixing, in the colors of `profiles`. The checkerboard shows where the
+/// gradient is see-through.
+fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<cms::Cms>) -> egui::Response {
+    Picture::painter(tl!("Gradient"), ThumbAspect::new(16, 9), |cx, rect| {
+        let inner = cx.plot_frame(rect);
+        cx.checker(inner);
+        cms::with_active(profiles.clone(), || gradient_mesh(cx, inner, gradient));
+    })
+    .extent(PictureSize::Sample(ThumbSize::Medium))
+    .show(ui)
 }
 
 /// Opens the held dialog over swatch `swatch`: OK is one `swatch.edit` undo step, Cancel rolls the preview back.
@@ -666,6 +661,7 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
 mod tests {
     use craft::theme::RgbModel;
     use craft::ui::dialog::dialog_id;
+    use craft::ui::testing::Fixture;
     use vectorcraft_engine::Session;
 
     use super::*;
@@ -712,6 +708,78 @@ mod tests {
     /// A web colour in Display P3 (#99cc33 there shows as about #89cc00 in sRGB), and one near it.
     fn lime_and_near() -> (Color, Color) {
         (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
+    }
+
+    /// Draws Swatch Options open on a swatch of `gradient` (`swatch.new`'s parameter), and returns the window and the
+    /// vertices of the preview.
+    fn gradient_preview(gradient: Value) -> (Fixture, Vec<egui::epaint::Vertex>) {
+        let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.ui_ctx = Some(fixture.ctx().clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": gradient})).unwrap();
+        open(&mut app, "Ramp").unwrap();
+        let vertices = preview_vertices(&mut fixture);
+        (fixture, vertices)
+    }
+
+    /// The vertices of the gradient the open dialog draws: the only mesh of several colors in its frame.
+    fn preview_vertices(fixture: &mut Fixture) -> Vec<egui::epaint::Vertex> {
+        fn walk(shape: egui::Shape, found: &mut Vec<Vec<egui::epaint::Vertex>>) {
+            match shape {
+                egui::Shape::Vec(inner) => inner.into_iter().for_each(|s| walk(s, found)),
+                egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color != mesh.vertices[0].color) => found.push(mesh.vertices.clone()),
+                _ => {}
+            }
+        }
+        // The first frame measures the dialog.
+        fixture.frame(vec![]);
+        fixture.frame(vec![]);
+        let mut found = Vec::new();
+        fixture.frame_shapes().into_iter().for_each(|s| walk(s, &mut found));
+        assert_eq!(found.len(), 1, "one gradient in the dialog");
+        found.remove(0)
+    }
+
+    /// Two stops at one offset meet at a sharp edge in the preview: both colors stand on the same line, with no
+    /// blend between them.
+    #[test]
+    fn a_gradient_swatch_preview_keeps_a_hard_stop() {
+        let stops = json!([
+            {"offset": 0.0, "color": "#ff0000"},
+            {"offset": 0.5, "color": "#ff0000"},
+            {"offset": 0.5, "color": "#0000ff"},
+            {"offset": 1.0, "color": "#0000ff"},
+        ]);
+        let (_, vertices) = gradient_preview(json!({"kind": "linear", "stops": stops}));
+        let (red, blue): (Vec<&egui::epaint::Vertex>, Vec<&egui::epaint::Vertex>) = vertices.iter().partition(|v| v.color.r() > v.color.b());
+        let red_end = red.iter().map(|v| v.pos.x).fold(f32::MIN, f32::max);
+        let blue_start = blue.iter().map(|v| v.pos.x).fold(f32::MAX, f32::min);
+        assert_eq!(red_end, blue_start, "red ends where blue starts");
+        let colors: std::collections::HashSet<_> = vertices.iter().map(|v| v.color).collect();
+        assert_eq!(colors, [egui::Color32::RED, egui::Color32::BLUE].into(), "no blend of the two");
+    }
+
+    /// The preview of a radial gradient spreads from its middle, and a see-through stop stays see-through.
+    #[test]
+    fn a_gradient_swatch_preview_follows_the_kind_and_opacity() {
+        let stops = json!([{"offset": 0.0, "color": "#ffffff", "opacity": 0.5}, {"offset": 1.0, "color": "#000000"}]);
+        let (_, vertices) = gradient_preview(json!({"kind": "radial", "stops": stops}));
+        let bounds = egui::Rect::from_points(&vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+        let alpha = |at: egui::Pos2| vertices.iter().min_by(|a, b| a.pos.distance(at).total_cmp(&b.pos.distance(at))).unwrap().color.a();
+        let middle = alpha(bounds.center());
+        assert!(middle < alpha(bounds.left_center()) && middle < alpha(bounds.right_center()), "clearest in the middle, across");
+        assert!(middle < alpha(bounds.center_top()) && middle < alpha(bounds.center_bottom()), "clearest in the middle, down");
+    }
+
+    /// The preview keeps the colors of the document the dialog opened on while other profiles are active.
+    #[test]
+    fn a_gradient_swatch_preview_keeps_the_opening_profiles() {
+        let stops = json!([{"offset": 0.0, "color": "#99cc33"}, {"offset": 1.0, "color": "#336699"}]);
+        let (mut fixture, before) = gradient_preview(json!({"kind": "linear", "stops": stops}));
+        let colors = |vertices: &[egui::epaint::Vertex]| vertices.iter().map(|v| v.color).collect::<Vec<_>>();
+        let after = cms::with_active(display_p3(), || preview_vertices(&mut fixture));
+        assert_eq!(colors(&after), colors(&before));
     }
 
     /// With Display P3 as the working RGB space, Web Safe RGB snaps the colour's working RGB components, as the Color

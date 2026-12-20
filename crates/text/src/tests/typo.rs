@@ -206,10 +206,10 @@ fn optical_pair_after_separate_combining_mark_uses_base_outline() {
         }
         layout(db(), &TextObject::point(Point::ZERO, text, style)).glyphs.iter().map(|g| (g.byte, g.advance)).collect::<Vec<_>>()
     };
-    let plain = advances("II", false);
-    let plain_zero = advances("II", true);
-    let accented = advances("I\u{30d}I", false);
-    let accented_zero = advances("I\u{30d}I", true);
+    let plain = advances("To", false);
+    let plain_zero = advances("To", true);
+    let accented = advances("T\u{30d}o", false);
+    let accented_zero = advances("T\u{30d}o", true);
     assert_eq!(accented.len(), 3, "the accent has its own glyph");
     assert_eq!(accented[0].0, accented[1].0, "the base and mark share a cluster");
     assert!((accented[0].1 - accented_zero[0].1).abs() < 0.01, "the base keeps its advance");
@@ -245,6 +245,33 @@ fn optical_pair_after_rtl_separate_mark_uses_base_outline() {
         plain.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>() - plain_zero.iter().filter(|g| g.0 == 2).map(|g| g.1).sum::<f64>();
     assert!(plain_correction.abs() > 0.1, "Optical adjusts the unmarked pair");
     assert!((correction - plain_correction).abs() < 0.01, "the marked cluster uses the base outline");
+}
+
+/// Capitals with open sides (the arms of `E`, the bar of `T`, the curves of `S`) keep the font's
+/// spacing under Optical instead of closing almost to touching (#12811), while diagonal capital
+/// pairs still close up.
+#[test]
+fn optical_keeps_open_sided_capitals_at_the_fonts_spacing() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, optical_kerning: true, ..CharStyle::default() };
+    let advances = |text: &str, kerning: Option<f64>| {
+        layout(db(), &TextObject::point(Point::ZERO, text, CharStyle { kerning, ..st.clone() })).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>()
+    };
+    for pair in ["KE", "ER", "RN", "TE", "ES", "ST", "EE", "II"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!((optical[0] - zero[0]).abs() <= 2.0, "{pair} stays within 0.02 em of the font's spacing: {optical:?} {zero:?}");
+    }
+    for pair in ["LT", "FA"] {
+        let (optical, zero) = (advances(pair, None), advances(pair, Some(0.0)));
+        assert!(optical[0] < zero[0] - 1.0, "{pair} closes up: {optical:?} {zero:?}");
+    }
+    let (optical, zero) = (advances("KERN TEST", None), advances("KERN TEST", Some(0.0)));
+    let (optical_width, zero_width) = (optical.iter().sum::<f64>(), zero.iter().sum::<f64>());
+    assert!(optical_width >= zero_width * 0.99, "KERN TEST is not squeezed: {optical_width} against {zero_width}");
+    let cased =
+        |style: CharStyle| layout(db(), &TextObject::point(Point::ZERO, "kern test", style)).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
+    assert_eq!(cased(CharStyle { all_caps: true, ..st.clone() }), optical, "All Caps spaces its capitals as typed capitals");
+    let full_size = CharStyle { small_caps: Some(100.0), ..st.clone() };
+    assert_eq!(cased(full_size), optical, "Small Caps at full size spaces its capitals as typed capitals");
 }
 
 /// Optical spaces pairs by the face's own stem spacing (#5336): straight pairs like `nn` keep the
@@ -316,7 +343,7 @@ fn recurring_optical_pairs_have_equal_corrections() {
 #[test]
 fn metrics_pair_survives_transition_to_optical() {
     let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
-    let mut text = TextObject::point(Point::ZERO, "AVV", st);
+    let mut text = TextObject::point(Point::ZERO, "AVl", st);
     let advances = |text: &TextObject| layout(db(), text).glyphs.iter().map(|g| g.advance).collect::<Vec<_>>();
     let metrics = advances(&text);
     let mut unkerned = text.clone();
@@ -325,11 +352,33 @@ fn metrics_pair_survives_transition_to_optical() {
     edit::style_range(&mut text.runs, 1, 3, |s| s.optical_kerning = true);
     let mixed = advances(&text);
     assert!((mixed[0] - metrics[0]).abs() < 0.01, "the metrics AV pair crosses the mode change");
-    let mut optical = TextObject::point(Point::ZERO, "VV", text.runs[1].style.clone());
+    let mut optical = TextObject::point(Point::ZERO, "Vl", text.runs[1].style.clone());
     let optical_pair = advances(&optical)[0];
     optical.runs[0].style.kerning = Some(0.0);
     assert!((mixed[1] - optical_pair).abs() < 0.01, "the first Optical V keeps its next pair");
     assert!((mixed[1] - advances(&optical)[0]).abs() > 0.1, "Optical corrects the next pair");
+}
+
+/// The pair entering Optical keeps the font's kerning and the pairs after it lose it, also when
+/// the Optical text is only the last two letters: their pair is spaced as it is alone.
+#[test]
+fn last_optical_pair_after_metrics_text_is_spaced_as_it_is_alone() {
+    let st = CharStyle { font_family: "Source Sans 3".into(), size: 100.0, ..CharStyle::default() };
+    let advance = |text: &TextObject, at: usize| layout(db(), text).glyphs[at].advance;
+    for text in ["HTo", "AVA"] {
+        let pair = TextObject::point(Point::ZERO, &text[1..], CharStyle { optical_kerning: true, ..st.clone() });
+        let metrics = TextObject::point(Point::ZERO, text, st.clone());
+        let unkerned = TextObject::point(Point::ZERO, text, CharStyle { kerning: Some(0.0), ..st.clone() });
+        assert!((advance(&metrics, 1) - advance(&unkerned, 1)).abs() > 0.1, "{text}: the font kerns the last pair");
+        let mut mixed = metrics.clone();
+        edit::style_range(&mut mixed.runs, 1, 3, |s| s.optical_kerning = true);
+        let (alone, last) = (advance(&pair, 0), advance(&mixed, 1));
+        assert!((last - alone).abs() < 0.01, "{text}: {last} after metrics text, {alone} alone");
+        assert!((advance(&mixed, 0) - advance(&metrics, 0)).abs() < 0.01, "{text}: the pair entering Optical keeps the font's kerning");
+        let mut last_only = metrics.clone();
+        edit::style_range(&mut last_only.runs, 2, 3, |s| s.optical_kerning = true);
+        assert!((advance(&last_only, 1) - advance(&metrics, 1)).abs() < 0.01, "{text}: one Optical letter keeps the font's pair before it");
+    }
 }
 
 #[test]
@@ -1997,6 +2046,7 @@ fn manual_kerning_replaces_both_halves_of_the_fonts_pair_after_it() {
     assert_eq!(set("AV", 1..2), [kerned], "manual kerning on the V keeps the A-V pair");
     assert_eq!(set("HAV", 0..1), [kerned], "manual kerning on the H before them keeps the A-V pair");
     assert_eq!(set("AVAV", 1..4), [kerned, unkerned], "manual kerning from the first V on: the second pair is off");
+    assert_eq!(set("HAV", 1..3), [unkerned], "manual kerning on the last two letters turns off their pair");
     assert_eq!(set("AV\u{301}", 1..4), [kerned], "manual kerning on a V with a combining accent keeps the A-V pair");
     // An ß in All Caps is set as SS: with manual kerning on it, the font's S-S pair is off.
     let caps = |manual: std::ops::Range<usize>| {

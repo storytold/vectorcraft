@@ -912,12 +912,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.add";
     let kind = Kind::of(p, C)?;
     let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
-    // Read what is added before a library is made for it, so a failure makes none.
+    // Read what is added before a library is made for it, so a failure makes none. A `swatch` that is
+    // neither a string nor null is an error for every kind.
+    let swatch = super::paint::swatch_name(p, C)?;
     let item = match kind {
         Kind::Graphic => Item::Graphic(graphic_of(s, p, C)?),
-        Kind::FillColor | Kind::StrokeColor => Item::Color(color_of(s, p, kind.stroke(), C)?),
-        Kind::FillGradient | Kind::StrokeGradient => Item::Gradient(gradient_of(s, p, kind.stroke(), C)?),
-        Kind::FillPattern | Kind::StrokePattern => Item::Pattern(pattern_of(s, p, kind.stroke(), C)?),
+        Kind::FillColor | Kind::StrokeColor => Item::Color(color_of(s, p, swatch, kind.stroke(), C)?),
+        Kind::FillGradient | Kind::StrokeGradient => Item::Gradient(gradient_of(s, p, swatch, kind.stroke(), C)?),
+        Kind::FillPattern | Kind::StrokePattern => Item::Pattern(pattern_of(s, p, swatch, kind.stroke(), C)?),
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
@@ -1054,11 +1056,11 @@ fn graphic_of(s: &Session, p: &Value, cmd: &str) -> Result<LibraryGraphic> {
 /// The first selected object's solid fill (`stroke`: stroke) color, else the default one, with a
 /// name: its swatch's, else its values ([`color_values`]). A color linked to a spot swatch keeps
 /// the ink (the swatch's name and full-strength color) and its tint.
-fn color_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<NewColor> {
+fn color_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<NewColor> {
     // A color given (a swatch dropped on the panel), with its swatch's name when it has one.
     if let Some(c) = p.get("color").filter(|v| !v.is_null()) {
         let color = color_value(c).ok_or_else(|| bad(cmd, "bad colour"))?;
-        let swatch = str_param(p, "swatch").filter(|n| !n.is_empty()).map(str::to_string);
+        let swatch = swatch.filter(|n| !n.is_empty()).map(str::to_string);
         let tint = super::paint::tint_param(p, cmd)?.unwrap_or(1.0);
         let name = swatch.clone().unwrap_or_else(|| color_values(color));
         let given = NewColor { name, color, spot: None, tint: 1.0 };
@@ -1123,8 +1125,8 @@ fn selected_paint(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Pai
 /// Gradient swatch `swatch` of the document, else the first selected object's fill (`stroke`:
 /// stroke) gradient, else the default one, as a library gradient ([`clean_gradient`]) named after
 /// its swatch, else "Gradient".
-fn gradient_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<LibraryGradient> {
-    let (name, paint) = match str_param(p, "swatch") {
+fn gradient_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<LibraryGradient> {
+    let (name, paint) = match swatch {
         Some(name) => {
             let sw = s.doc()?.doc.swatch(name).filter(|w| matches!(w.paint, Paint::Gradient(_)));
             (Some(name.to_string()), sw.ok_or_else(|| bad(cmd, format!("no gradient swatch `{name}`")))?.paint.clone())
@@ -1144,9 +1146,9 @@ fn gradient_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Librar
 /// Pattern swatch `swatch` of the document, else the first selected object's fill (`stroke`:
 /// stroke) pattern, else the default one, as a library pattern named after it: a document of one
 /// rectangle painted with it, one period of its tiling, with the resources its art uses.
-fn pattern_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<LibraryPattern> {
+fn pattern_of(s: &Session, p: &Value, swatch: Option<&str>, stroke: bool, cmd: &str) -> Result<LibraryPattern> {
     let d = &s.doc()?.doc;
-    let name = match str_param(p, "swatch") {
+    let name = match swatch {
         Some(name) => match d.swatch(name).map(|w| &w.paint) {
             Some(Paint::Pattern { pattern, .. }) => pattern.clone(),
             _ if d.pattern(name).is_some() => name.to_string(),

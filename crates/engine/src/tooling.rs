@@ -302,6 +302,8 @@ impl Session {
                 self.drop_tool_press(view)?;
             }
         }
+        self.tool_drag = None;
+        self.ended_gesture = false;
         Ok(())
     }
 
@@ -673,14 +675,31 @@ impl Session {
     where
         R: Default,
     {
-        self.with_tool_cx_for(view, false, f)
+        self.with_tool_cx_for(view, false, false, f)
     }
 
-    fn with_tool_cx_for<R>(&mut self, view: ViewInfo, lender: bool, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
+    /// [`Self::with_tool_cx`] for an edit of the text the active tool edits. While a dialog previews, the tool reads the
+    /// document without the preview, which the edit cancels as it begins ([`Session::tool_leaves_dialog_preview`]), so
+    /// the edit takes none of the previewed formatting.
+    fn with_text_edit_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
+    where
+        R: Default,
+    {
+        let edits_text = self.tool.wants_text();
+        self.with_tool_cx_for(view, false, edits_text, f)
+    }
+
+    /// [`Self::with_tool_cx`] for the active tool, or for the tool behind a lent one (`lender`). With `confirmed`, the
+    /// tool reads the document without a dialog's live preview.
+    fn with_tool_cx_for<R>(&mut self, view: ViewInfo, lender: bool, confirmed: bool, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
     where
         R: Default,
     {
         let Some(st) = self.active.and_then(|i| self.docs.get(i)) else { return R::default() };
+        let doc = match &st.interaction {
+            Some(it) if confirmed && it.dialog_preview => &it.doc,
+            _ => &st.doc,
+        };
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
@@ -693,8 +712,8 @@ impl Session {
             }
         });
         let cx = ToolContext {
-            doc: &st.doc,
-            ruler_origin: st.doc.ruler_origin_for(view.artboard),
+            doc,
+            ruler_origin: doc.ruler_origin_for(view.artboard),
             revision: (st.uid, st.revision),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
@@ -1103,7 +1122,8 @@ impl Session {
             return Ok(());
         }
         // Nothing to roll back without a document; the tool still drops the press and gets the release.
-        if self.in_interaction() || self.holds_interaction() {
+        // An interaction the tool neither began nor joined stays.
+        if self.tool_drag.is_some() && self.tool_drag == self.open_interaction() {
             let _ = self.cancel_interaction();
         }
         let before = self.press_options.take();
@@ -1129,6 +1149,7 @@ impl Session {
         }
         let up = PointerEvent { kind: PointerKind::Up, pos: Point::ZERO, mods: Mods::default(), backquote: false, pressure: 1.0, pen: None };
         let r = dropped.and(self.pointer_event(&up, view, false));
+        self.tool_drag = None;
         // A drag out of the object previews the point's removal, which deselects it.
         if let Some(p) = point {
             self.freeform_point = p;
@@ -1187,6 +1208,7 @@ impl Session {
         }
         match ev.kind {
             PointerKind::Down => {
+                self.ended_gesture = false;
                 self.press_options = Some((self.tool.id().to_string(), Self::persistent_options(self.tool.as_ref())));
                 self.press_options_stored = false;
                 self.press_type_selection =
@@ -1240,7 +1262,10 @@ impl Session {
         }
         match ev.kind {
             PointerKind::Down => self.press_point = Some(self.freeform_point),
-            PointerKind::Up => self.press_point = None,
+            PointerKind::Up => {
+                self.press_point = None;
+                self.ended_gesture = false;
+            }
             _ => {}
         }
         if ev.kind == PointerKind::Up || (lent && matches!(ev.kind, PointerKind::DoubleClick | PointerKind::TripleClick)) {
@@ -1309,7 +1334,11 @@ impl Session {
         if ev.kind != PointerKind::Up {
             self.ruler_guide = Some(g);
         }
-        self.apply_actions(acts).map(drop)
+        let r = self.apply_actions(acts).map(drop);
+        if ev.kind == PointerKind::Up {
+            self.ended_gesture = false;
+        }
+        r
     }
 
     /// The rulers' origin dragged out of their corner, whatever the tool, with the pointer at `p` in
@@ -1534,7 +1563,12 @@ impl Session {
             }
             return Ok(vec![]);
         }
-        let acts = self.with_tool_cx(view, |t, cx| t.key(cx, key, mods));
+        // Keys that move the caret read the layout on show.
+        let acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) {
+            self.with_text_edit_cx(view, |t, cx| t.key(cx, key, mods))
+        } else {
+            self.with_tool_cx(view, |t, cx| t.key(cx, key, mods))
+        };
         self.take_tool_panic()?;
         // A key that cancels a gesture may put back options the gesture changed (Escape on an
         // arc, spiral or grid drag): keep them.
@@ -1554,7 +1588,7 @@ impl Session {
             return Err(EngineError::Busy);
         }
         self.tell_tool_history_moved();
-        let acts = self.with_tool_cx(view, |t, cx| t.text_input(cx, text));
+        let acts = self.with_text_edit_cx(view, |t, cx| t.text_input(cx, text));
         self.take_tool_panic()?;
         let result = self.apply_actions(acts);
         if self.lender.is_none() {
@@ -1593,10 +1627,22 @@ impl Session {
         self.tool.value_box_takes(text)
     }
 
+    /// Select All, or the emptying half of Cut, in the active tool's open value box (see
+    /// `Tool::value_box_edit`). Returns whether the box changed; the document does not.
+    pub fn tool_value_box_edit(&mut self, edit: vectorcraft_tools::value_box::ValueEdit, view: ViewInfo) -> Result<bool> {
+        if self.script_running() {
+            return Err(EngineError::Busy);
+        }
+        self.tell_tool_history_moved();
+        let changed = self.with_tool_cx(view, |t, cx| t.value_box_edit(cx, edit));
+        self.take_tool_panic()?;
+        Ok(changed)
+    }
+
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts
     /// characters).
     pub fn tool_preedit(&mut self, text: &str, active_chars: Option<std::ops::Range<usize>>, view: ViewInfo) -> Result<Vec<UiRequest>> {
-        let acts = self.with_tool_cx(view, |t, cx| t.ime_preedit(cx, text, active_chars));
+        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_preedit(cx, text, active_chars));
         self.take_tool_panic()?;
         self.apply_actions(acts)
     }
@@ -1612,7 +1658,7 @@ impl Session {
         unit: vectorcraft_tools::SurroundingUnit,
         view: ViewInfo,
     ) -> Result<Vec<UiRequest>> {
-        let acts = self.with_tool_cx(view, |t, cx| t.ime_delete_surrounding(cx, before, after, unit));
+        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_delete_surrounding(cx, before, after, unit));
         self.take_tool_panic()?;
         self.apply_actions(acts)
     }
@@ -2192,7 +2238,7 @@ impl Session {
             if self.in_tool_actions {
                 self.pending_deselection = true;
             } else {
-                self.with_tool_cx_for(self.last_view, lending, |t, cx| t.notify(cx, "select.none"));
+                self.with_tool_cx_for(self.last_view, lending, false, |t, cx| t.notify(cx, "select.none"));
             }
         }
     }
@@ -2297,8 +2343,73 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the interaction open now is not the one the tool's gesture began or joined: a command
+    /// ended that one (it renumbered the points being dragged, say), and a panel or a dialog has opened
+    /// another since.
+    fn tool_drag_ended(&self) -> bool {
+        self.tool_drag.zip(self.open_interaction()).is_some_and(|(drag, open)| drag != open)
+    }
+
+    /// The [`crate::Interaction::id`] of the open interaction, also while a command from outside it runs.
+    fn open_interaction(&self) -> Option<u64> {
+        let shown = self.active().and_then(|st| st.interaction.as_ref());
+        shown.or(self.held_interaction.as_ref().map(|held| &held.interaction)).map(|it| it.id)
+    }
+
+    /// Whether `a` is not applied, because the open interaction is not the tool's own: a preview, a
+    /// commit or a cancel of a gesture whose interaction has ended ([`Self::tool_drag_ended`]), an
+    /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
+    /// interaction (a marquee). A commit or a cancel also ends the gesture's drag.
+    fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
+        let closes = matches!(a, Action::Commit | Action::Cancel);
+        let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
+        let skips = match a {
+            Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
+            Action::Preview(..) | Action::Commit => ended,
+            Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
+            _ => false,
+        };
+        if closes {
+            self.ended_gesture |= self.tool_drag.is_some() && (self.pointer_held || self.ruler_guide.is_some());
+            self.tool_drag = None;
+            // The drag is over: the dabs of a Liquify stroke have no further use.
+            self.liquify_stroke = None;
+        }
+        skips
+    }
+
+    /// Opens the interaction of the tool's gesture, or joins the open one, and keeps its id in
+    /// [`Self::tool_drag`].
+    fn begin_tool_drag(&mut self, label: &str) -> Result<()> {
+        // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
+        if label == "Typing" && self.field_preview_open() {
+            self.commit_interaction()?;
+        }
+        // A dialog's live preview on show is not joined.
+        let over_dialog = self.tool_leaves_dialog_preview()?;
+        // The snapshot of the interaction open before, which the tool's drag then joins.
+        let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
+        // Beginning settles typing in progress and opens a new interaction, even when the
+        // typing left the document as it was.
+        let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
+        self.begin_interaction(label)?;
+        self.preview_count += 1;
+        self.tool_drag = self.open_interaction();
+        self.ended_gesture = false;
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.tool_joined = true;
+            it.over_dialog_preview |= over_dialog;
+            if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                it.tool = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
+    /// The rest of a gesture whose interaction has ended does not act on an interaction opened since
+    /// ([`Self::skips_for_ended_drag`]).
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         // A preview of these actions failed: the tool's later status messages, and the clearing of
@@ -2308,35 +2419,21 @@ impl Session {
             if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
                 failed |= !self.run_preview(&cmd, &p, &mut ui);
             }
+            if self.skips_for_ended_drag(&a) {
+                continue;
+            }
             match a {
-                Action::Begin(label) => {
-                    // Typing edits the text on show: a panel field's preview is kept first as its own undo step.
-                    if label == "Typing" && self.field_preview_open() {
-                        self.commit_interaction()?;
-                    }
-                    // A dialog's live preview on show is not joined.
-                    let over_dialog = self.tool_leaves_dialog_preview()?;
-                    // The snapshot of the interaction open before, which the tool's drag then joins.
-                    let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
-                    // Beginning settles typing in progress and opens a new interaction, even when the
-                    // typing left the document as it was.
-                    let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
-                    self.begin_interaction(&label)?;
-                    self.preview_count += 1;
-                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                        it.tool_joined = true;
-                        it.over_dialog_preview |= over_dialog;
-                        if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
-                            it.tool = true;
-                        }
-                    }
-                }
+                Action::Begin(label) => self.begin_tool_drag(&label)?,
                 Action::Preview(cmd, p) => {
                     // Performance › Real-time Drawing and Editing (#394): off, remember the latest
                     // params and apply them once on Commit instead of every move. A ruler guide
                     // being dragged still shows: the guide is all there is to see (#4646). So does a
-                    // symbol's 9-slice guide being dragged.
-                    if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
+                    // symbol's 9-slice guide being dragged, and so does typing, which is no drag: the
+                    // text edited changes with each character (#12824).
+                    if !self.prefs.real_time_drawing
+                        && !matches!(cmd.as_str(), "guide.add" | "guide.move" | "text.editRange")
+                        && !nine_slice_guide_preview(&cmd, &p)
+                    {
                         self.clear_deferred_overlay_cache();
                         self.journal_dropped_preview_commands();
                         let menu = self.menu.clone();
@@ -2378,9 +2475,7 @@ impl Session {
                     self.sampled_preview = None;
                     failed |= !self.run_preview(&cmd, &p, &mut ui);
                 }
-                // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
-                    self.liquify_stroke = None;
                     let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
@@ -2405,10 +2500,7 @@ impl Session {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
                     }
                 }
-                Action::Cancel => {
-                    self.liquify_stroke = None;
-                    self.cancel_interaction()?
-                }
+                Action::Cancel => self.cancel_interaction()?,
                 // The place cursor's file, placed by the frontend that asked for it.
                 Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => {
                     self.leave_dialog_preview_for_direct_edit(&cmd)?;

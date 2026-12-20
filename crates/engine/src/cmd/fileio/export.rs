@@ -154,7 +154,7 @@ pub fn export_source<'a>(st: &'a DocState, p: &Value) -> Result<Cow<'a, Document
 /// of a blend, envelope, repeat or intertwine goes in on its own, without the art made from it. With
 /// `shown`, the layers and groups that hold the objects are visible, and those layers print and are
 /// not template layers.
-fn enclosed(doc: &Document, keep: &HashSet<NodeId>, shown: bool) -> Vec<Arc<Node>> {
+pub(super) fn enclosed(doc: &Document, keep: &HashSet<NodeId>, shown: bool) -> Vec<Arc<Node>> {
     let holders: HashSet<NodeId> = keep.iter().filter_map(|id| doc.ancestry(*id)).flatten().filter(|id| !keep.contains(id)).collect();
     let mut out = vec![];
     for l in &doc.layers {
@@ -237,17 +237,58 @@ pub(super) fn raster_art_over_any<'a>(doc: &'a Document, regions: &[craft_geom::
     Cow::Owned(art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), crop))
 }
 
-/// `doc` without the symbols and patterns whose names nothing else in it holds: not its artwork,
+/// Which hidden objects the exported artwork can contain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HiddenArtwork {
+    Omitted,
+    PdfLayers,
+    Included,
+}
+
+/// Only the ordinary groups and layers whose artwork can appear in the file supply resource
+/// references. Other containers keep their construction inputs, including a clip or trace source.
+fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    let layer = matches!(node.kind, NodeKind::Layer { .. });
+    if !node.visible && hidden != HiddenArtwork::Included && !(layer && hidden == HiddenArtwork::PdfLayers) {
+        return None;
+    }
+    if hidden == HiddenArtwork::Included || !(layer || matches!(node.kind, NodeKind::Group { .. })) {
+        return Some(node.clone());
+    }
+    let children = node.children()?;
+    let leading = node.clips() || node.editing_children().len() < children.len();
+    let kept: Vec<_> = children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, child)| if leading && i == 0 { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .collect();
+    if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
+        return Some(node.clone());
+    }
+    let mut copy = Node::clone(node);
+    *copy.children_mut()? = kept;
+    Some(Arc::new(copy))
+}
+
+/// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
 /// its other definitions and settings, or a symbol or pattern it keeps. A name counts wherever it
 /// appears as a whole string in the document's saved form, so instances, inline graphics, symbol
-/// overrides, graphic styles and brushes all keep what they name. `None` when it keeps every one,
+/// overrides, graphic styles and brushes all keep what they name. Pattern swatches are library
+/// entries: the artwork which uses one already holds its pattern name. `None` when it keeps every one,
 /// or when the document can't be written out to look.
-pub(super) fn without_unused_resources(doc: &Document) -> Option<Document> {
+pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) -> Option<Document> {
     let quoted = |name: &str| serde_json::to_string(name).unwrap_or_default();
     let mut rest = doc.clone();
     let mut symbols: Vec<_> = std::mem::take(&mut rest.symbols);
     let mut patterns: Vec<_> = std::mem::take(&mut rest.patterns);
-    let mut text = serde_json::to_string(&rest).ok()?;
+    let mut references = rest.clone();
+    references.layers = rest.layers.iter().filter_map(|node| resource_reference_art(node, hidden)).collect();
+    let is_not_pattern = |swatch: &vectorcraft_color::Swatch| !matches!(swatch.paint, vectorcraft_color::Paint::Pattern { .. });
+    references.swatches.retain(is_not_pattern);
+    for group in references.swatch_groups.iter_mut() {
+        group.swatches.retain(is_not_pattern);
+    }
+    let mut text = serde_json::to_string(&references).ok()?;
     let mut kept = HashSet::new();
     // Each round looks for the names left in what the previous round kept.
     loop {
@@ -272,7 +313,7 @@ pub(super) fn without_unused_resources(doc: &Document) -> Option<Document> {
 /// the symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
 /// drawing around it. An empty region list checks the whole document.
 pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
-    band_fallback_over(doc, regions, None, |artwork| {
+    band_fallback_over(doc, regions, HiddenArtwork::Omitted, None, |artwork| {
         let _ = crate::cmd::rasterfx::flatten_raster_effects(artwork);
     })
 }
@@ -282,9 +323,15 @@ pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom
 /// patterns that artwork uses. Its fallbacks are not added to the thread's count. An empty region
 /// list gives it the whole document. When that artwork is `drew_fallback`, a document whose
 /// preparation already drew one, the answer is yes without preparing it again.
-fn band_fallback_over(doc: &Document, regions: &[craft_geom::Rect], drew_fallback: Option<&Document>, prepare: impl FnOnce(&Document)) -> bool {
+fn band_fallback_over(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    drew_fallback: Option<&Document>,
+    prepare: impl FnOnce(&Document),
+) -> bool {
     let artwork = raster_art_over_any(doc, regions);
-    let used = without_unused_resources(&artwork);
+    let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
     if drew_fallback.is_some_and(|d| d.layers == artwork.layers && d.symbols == artwork.symbols && d.patterns == artwork.patterns) {
         return true;
@@ -310,6 +357,7 @@ pub(super) fn with_band_warning_over<R>(
     prepared: &Document,
     written: &Document,
     regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
     prepare: impl FnOnce() -> R,
     shared: impl FnOnce(&R) -> Option<f64>,
     check: impl FnOnce(&Document),
@@ -321,7 +369,7 @@ pub(super) fn with_band_warning_over<R>(
     });
     let written_drew = drew && {
         let regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
-        band_fallback_over(written, &regions, Some(prepared), check)
+        band_fallback_over(written, &regions, hidden, Some(prepared), check)
     };
     (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
 }

@@ -7,7 +7,9 @@ use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, 
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font, build_merged_file_font};
 
 use super::file_fonts::keep_copied_page_fonts;
-use super::tests_native::{ascii85, layer, native_with_text, private, text_document, text_object, unsplit_text_document, utf16};
+use super::tests_native::{
+    ascii85, layer, native_with_text, private, symbol_area_object, symbol_def, text_document, text_object, unsplit_text_document, utf16,
+};
 use crate::PageFonts;
 
 /// A font named `postscript` holding a glyph for each character of `text`, under the family and
@@ -444,6 +446,82 @@ fn type_in_a_font_the_pdf_part_does_not_carry_keeps_the_fallback() {
     assert!(t.file_fonts.is_none(), "{:?}", t.file_fonts);
     assert_eq!(file_glyphs(t).0, 0);
     assert!(doc.images.values().all(|b| b.mime != FILE_FONT_MIME), "no font the type doesn't use is kept");
+}
+
+/// Area type in a symbol's art is fitted in the font the PDF part carries: a frame tall enough for
+/// that font's line, and too short for the fallback's, keeps its height and first baseline.
+#[test]
+fn area_type_in_a_symbol_is_fitted_in_the_font_the_pdf_part_carries() {
+    let postscript = "PageOnlySymbol-Bold";
+    // The frame 10 20 60 35 of the symbol's space, its 14 pt line's baseline 0.8 em below its top.
+    let corners = [(10.0, 20.0), (60.0, 20.0), (60.0, 35.0), (10.0, 35.0), (10.0, 20.0)];
+    let path: String = corners.windows(2).map(|w| format!("{0} {1} {0} {1} {2} {3} {2} {3} ", w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+    let mut doc = text_document(&[("Hi\r", 0, (10.0, 31.2), (0.0, 0.0), 0.0)])
+        .replace("(Helvetica)", &format!("({postscript})"))
+        .replace("/2 << /2 [ 1 0 0 1 0 0 ] >>", &format!("/1 << /0 [ {path}] >> /2 << /0 1 >>"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let defs = symbol_def("Typed", &symbol_area_object(0, (10.0, 20.0, 60.0, 35.0)), 5);
+    // The instance puts the frame round the page's type.
+    let art = layer("Art", true, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 45 93 /RTransformMatrix\n;\n9 () XW\n");
+    let file = private(&native_with_text(&format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{art}"), &doc));
+    let (doc, notes, read) = crate::layered_ai(&file, page(postscript, "Hi"), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut found = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&doc.symbols[0].art, &mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            found.push((**t).clone());
+        }
+    });
+    let [t] = &found[..] else { panic!("one text object: {found:?} {notes:?}") };
+    assert_eq!(file_glyphs(t), (2, 2), "{notes:?}");
+    let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    let height = t.xf.transform_rect_bbox(frame.bounds().unwrap()).height();
+    assert!((height - 15.0).abs() < 1e-6, "{height} {notes:?}");
+    assert_eq!(t.area.first_baseline, vectorcraft_doc::FirstBaseline::default());
+}
+
+/// A page whose type is all drawn by symbol instances is compared as one whose layers' type is laid
+/// out again: type in a font that isn't available doesn't keep the layers from being read.
+#[test]
+fn a_page_whose_type_is_all_in_symbols_is_compared_with_its_type_laid_out_again() {
+    let text = "HiHiHi";
+    // Solid blocks, which the fallback font's letters differ from over more than the comparison allows.
+    let glyphs: Vec<FileGlyph> =
+        "Hi".chars().map(|ch| FileGlyph { ch, outline: Rect::new(0.0, -200.0, 500.0, 1000.0).to_path(0.1), advance: 500.0 }).collect();
+    let info = FileFontInfo {
+        family: "Page Family".into(),
+        style: "Page Style".into(),
+        postscript: "PageBlocks-Regular".into(),
+        ascent: 1000.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &glyphs).unwrap());
+    let key = blob.content_key();
+    let mut pdf = Document::new(100.0, 100.0);
+    pdf.images.insert(key.clone(), blob);
+    let font = FileFont { family: "Page Family".into(), style: "Page Style".into(), key };
+    let style = CharStyle { font_family: "Page Family".into(), font_style: "Page Style".into(), size: 30.0, ..Default::default() };
+    let node = type_node(&mut pdf, Point::new(5.0, 50.0), text, style, Some(vec![font]));
+    let on = pdf.layers[0].id;
+    pdf.insert(Some(on), usize::MAX, node).unwrap();
+
+    let mut doc = text_document(&[(&format!("{text}\r"), 0, (5.0, 12.0), (0.0, 0.0), 0.0)])
+        .replace("(Helvetica)", "(NotCarried-Bold)")
+        .replace("/1 14.0", "/1 30.0");
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let defs = symbol_def("Typed", &text_object(0), 5);
+    // The instance puts the type at (5, 50).
+    let art = layer("Art", true, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 0 62 /RTransformMatrix\n;\n9 () XW\n");
+    let file = private(&native_with_text(&format!("%AI5_Begin_NonPrinting\n{defs}%AI5_End_NonPrinting--\n{art}"), &doc));
+    let (doc, notes, read) = crate::layered_ai(&file, pdf, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("the type on the layers differs")), "{notes:?}");
+    assert!(matches!(doc.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
 }
 
 /// The PDF part's copy of a font holds only the glyphs its pages draw: type with a character it

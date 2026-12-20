@@ -64,7 +64,7 @@ pub(crate) static FOLDER: LazyLock<Folder> = LazyLock::new(|| {
     let candidates = candidates(override_dir, build_folder.as_deref());
     let dir = find(&candidates, &files);
     // Builds and users can rewrite files in these folders in place.
-    let read = user_managed || build_folder.as_ref().is_some_and(|path| dir.as_ref() == Some(path));
+    let read = user_managed || dir.as_deref().is_some_and(|path| path.ends_with(list::BUILD_DIR));
     let folder = Folder::new(dir, files).reading(read);
     if let Some(dir) = &folder.dir {
         if let Some(expected) = expected
@@ -266,7 +266,7 @@ fn read_at_most(input: impl std::io::Read, size: u64) -> Option<Vec<u8>> {
 
 /// Where the folder may be, in order: `VECTORCRAFT_FONTS_DIR` alone when it is set; else beside the
 /// executable, in the macOS bundle's `Resources`, under `share/vectorcraft` beside `bin`, and the
-/// build's own folder when supplied.
+/// relocated test build folder and the original build folder when supplied.
 fn candidates(override_dir: Option<PathBuf>, build_folder: Option<&Path>) -> Vec<PathBuf> {
     if let Some(dir) = override_dir {
         return vec![dir];
@@ -274,7 +274,8 @@ fn candidates(override_dir: Option<PathBuf>, build_folder: Option<&Path>) -> Vec
     let mut out = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         let resolved = exe.canonicalize().ok();
-        for exe in std::iter::once(exe).chain(resolved) {
+        let exes = [Some(exe), resolved];
+        for exe in exes.iter().flatten() {
             if let Some(dir) = exe.parent() {
                 for c in beside(dir) {
                     if !out.contains(&c) {
@@ -283,9 +284,33 @@ fn candidates(override_dir: Option<PathBuf>, build_folder: Option<&Path>) -> Vec
                 }
             }
         }
+        if let Some(build_folder) = build_folder {
+            for exe in exes.iter().flatten() {
+                if let Some(path) = relocated_build_folder(exe, build_folder)
+                    && path != build_folder
+                    && !out.contains(&path)
+                {
+                    out.push(path);
+                }
+            }
+        }
     }
     out.extend(build_folder.map(Path::to_path_buf));
     out
+}
+
+/// A test archive moves the Cargo build directory, while the compiled text crate still carries its
+/// original OUT_DIR. Keep the exact package/hash suffix in the directory containing the test binary.
+fn relocated_build_folder(exe: &Path, build_folder: &Path) -> Option<PathBuf> {
+    let original = build_folder.ancestors().find(|path| path.file_name().is_some_and(|name| name == "build"))?;
+    let suffix = build_folder.strip_prefix(original).ok()?;
+    let dir = exe.parent()?;
+    let runtime = match dir.file_name()?.to_str()? {
+        "deps" => dir.parent()?.join("build"),
+        "out" => dir.ancestors().find(|path| path.file_name().is_some_and(|name| name == "build"))?.to_path_buf(),
+        _ => return None,
+    };
+    Some(runtime.join(suffix))
 }
 
 /// The places beside an executable in `dir` that the packages install the folder to.
@@ -497,6 +522,38 @@ mod tests {
     }
 
     #[test]
+    fn candidates_find_the_same_build_folder_in_a_relocated_test_archive() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap();
+        let runtime_build = if dir.file_name().is_some_and(|name| name == "deps") {
+            dir.parent().unwrap().join("build")
+        } else {
+            dir.ancestors().find(|p| p.file_name().is_some_and(|name| name == "build")).unwrap().to_path_buf()
+        };
+        let suffix = Path::new("vectorcraft-text").join("0123456789abcdef").join("out").join(list::BUILD_DIR);
+        let baked = std::env::temp_dir().join("original-cargo-build").join("target").join("debug").join("build").join(&suffix);
+        let relocated = runtime_build.join(suffix);
+        assert!(candidates(None, Some(&baked)).contains(&relocated));
+        assert!(!candidates(None, None).contains(&relocated), "packaged lookup does not search a build directory");
+        assert_eq!(candidates(Some(PathBuf::from("chosen-fonts")), Some(&baked)), vec![PathBuf::from("chosen-fonts")]);
+    }
+
+    #[test]
+    fn relocating_both_cargo_test_binary_layouts_keeps_the_exact_text_build_suffix() {
+        let old = Path::new("original/target/debug/build/vectorcraft-text-abc/out/font-folder");
+        let modern = Path::new("original/target/debug/build/vectorcraft-text/abc/out/font-folder");
+        assert_eq!(
+            relocated_build_folder(Path::new("archive/target/debug/deps/vectorcraft_engine-def"), old),
+            Some(PathBuf::from("archive/target/debug/build/vectorcraft-text-abc/out/font-folder"))
+        );
+        assert_eq!(
+            relocated_build_folder(Path::new("archive/target/debug/build/vectorcraft-engine/def/out/vectorcraft_engine-def"), modern),
+            Some(PathBuf::from("archive/target/debug/build/vectorcraft-text/abc/out/font-folder"))
+        );
+        assert_eq!(relocated_build_folder(Path::new("installed/bin/vectorcraft"), modern), None);
+    }
+
+    #[test]
     fn candidates_append_only_a_supplied_build_folder() {
         let build_folder = PathBuf::from(list::BUILD_DIR);
         let exe = std::env::current_exe().unwrap();
@@ -577,7 +634,7 @@ mod tests {
     #[cfg(not(embedded_fonts))]
     #[test]
     fn the_build_folder_holds_every_listed_file() {
-        let dir = Path::new(env!("OUT_DIR")).join(list::BUILD_DIR);
+        let dir = std::env::var_os("OUT_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("OUT_DIR"))).join(list::BUILD_DIR);
         let id = std::fs::read_to_string(dir.join(list::ID_FILE)).unwrap();
         let marked_id = format!("{}{}", list::ID_MARKER, id.trim());
         if cfg!(font_folder_packaged) {

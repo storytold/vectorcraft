@@ -4,8 +4,9 @@
 //! The tangents are [`craft_pathops::addons::pathtools::common_tangents`]'s.
 //!
 //! The closed subpaths in the window the line may end on are listed once, at the press, by their
-//! bounds, up to as many segments as Smart Guides gather. Each pointer move looks only at the
-//! [`MAX_NEAR`] nearest of them whose outline lies within the snapping tolerance of the pointer.
+//! bounds, with separate segment budgets for art and guide objects. Each budget is as large as
+//! Smart Guides gather. Each pointer move looks only at the [`MAX_NEAR`] nearest of them whose
+//! outline lies within the snapping tolerance of the pointer.
 //! The tangents of each pair are worked out once, and the last [`MAX_KEPT`] pairs' are kept for
 //! the rest of the drag.
 
@@ -56,9 +57,16 @@ fn applies(cx: &ToolContext) -> bool {
     cx.smart_guides && cx.snap_tangent && !cx.snaps_to_pixel(PixelOp::Drawing) && !cx.snap_to_grid
 }
 
-/// The subpath `key` of the document in `cx`.
+/// Whether a line may start or end on `n`: not on a guide object while the guides are hidden.
+fn offered(cx: &ToolContext, n: &Node) -> bool {
+    cx.guides_visible || !n.is_guide()
+}
+
+/// The subpath `key` of the document in `cx`, unless its path is a guide object hidden with the
+/// guides.
 fn subpath<'a>(cx: &'a ToolContext, key: (NodeId, usize)) -> Option<&'a SubPath> {
-    match &cx.doc.node(key.0)?.kind {
+    let n = cx.doc.node(key.0).filter(|n| offered(cx, n))?;
+    match &n.kind {
         NodeKind::Path { path, .. } => path.subpaths.get(key.1),
         _ => None,
     }
@@ -120,7 +128,7 @@ impl TangentLine {
         let mut on: Option<(f64, (NodeId, usize))> = None;
         let mut budget = BUDGET;
         walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
-            if budget == 0 || !closed(n).is_some_and(|b| b.inflate(tol, tol).contains(start)) {
+            if budget == 0 || !offered(cx, n) || !closed(n).is_some_and(|b| b.inflate(tol, tol).contains(start)) {
                 return;
             }
             for (si, sp) in closed_subpaths(cx, n.id) {
@@ -146,17 +154,18 @@ impl TangentLine {
         let from_key = from.0;
         self.from = Some(from);
         // The subpaths the line may end on: closed ones with a curve, of the paths in the window,
-        // at most as many segments as Smart Guides gather.
+        // with separate budgets for art and guide objects.
         let window = visible(cx);
         let listed = &mut self.listed;
-        let mut budget = BUDGET;
+        let (mut art_budget, mut guide_budget) = (BUDGET, BUDGET);
         walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
-            if budget == 0 || !closed(n).is_some_and(|b| window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center()))) {
+            let budget = if n.is_guide() { &mut guide_budget } else { &mut art_budget };
+            if *budget == 0 || !closed(n).is_some_and(|b| window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center()))) {
                 return;
             }
             for (si, sp) in closed_subpaths(cx, n.id) {
                 let Some(left) = budget.checked_sub(sp.segment_count()) else { return };
-                budget = left;
+                *budget = left;
                 let mut bounds: Option<Rect> = None;
                 for k in 0..sp.segment_count() {
                     let c = sp.segment(k);
@@ -184,9 +193,11 @@ impl TangentLine {
     }
 
     fn find(&mut self, cx: &ToolContext, p: Point, rival: Option<f64>) -> Option<(Point, Point)> {
-        if self.from.is_none() || !applies(cx) || !p.x.is_finite() || !p.y.is_finite() {
+        if !applies(cx) || !p.x.is_finite() || !p.y.is_finite() {
             return None;
         }
+        // None once the guides are hidden during a drag that started on a guide object.
+        subpath(cx, self.from.as_ref()?.0)?;
         let tol = cx.snap_tol();
         let mut near: Vec<(f64, (NodeId, usize))> = vec![];
         for l in self.listed.iter().filter(|l| l.bounds.inflate(tol, tol).contains(p)) {

@@ -1406,6 +1406,42 @@ fn type_whose_stroke_is_too_wide_to_write_stays_outlines() {
     assert!(narrow.contains("2 Tr"), "a stroke within it is written as text");
 }
 
+/// Exporting type reads its glyphs a fixed number of times, not once for each of its runs: type in
+/// 60 runs reads as many glyphs as the same type in one run, as text, as outlines, as invisible
+/// text, as filled and stroked text and with ruby. The bars of 60 underlined runs, one for each
+/// run, are each read twice: into the index and out of it.
+#[test]
+fn type_in_many_runs_reads_its_glyphs_as_often_as_in_one() {
+    const CHARS: usize = 60;
+    let runs = |n: usize, st: CharStyle| -> Vec<TextRun> { (0..n).map(|_| TextRun::new("n".repeat(CHARS / n), st.clone())).collect() };
+    let typed = |runs: Vec<TextRun>| TextObject { runs, ..TextObject::point(Point::new(20.0, 60.0), "", style(6.0)) };
+    let painted = |n: usize| doc(vec![typed(runs(n, style(6.0)))]);
+    let invisible = |n: usize| doc(vec![typed(runs(n, CharStyle { fill: Paint::None, ..style(6.0) }))]);
+    let filled_and_stroked = |n: usize| fill_under_stroke(runs(n, CharStyle { fill: Paint::None, ..style(6.0) }), 6.0, 1.0, 0.05);
+    let ruby = |n: usize| doc(vec![TextObject { ruby: vec![vectorcraft_doc::RubySpan::new(0, 1, "x")], ..typed(runs(n, style(6.0))) }]);
+    let reads = |d: &Document, outline: bool| {
+        let before = vectorcraft_text::test_fonts::run_items_on_this_thread();
+        pdf(d, outline);
+        vectorcraft_text::test_fonts::run_items_on_this_thread() - before
+    };
+    assert!(ops(&filled_and_stroked(CHARS)).contains("2 Tr"), "filled and stroked text");
+    type Build<'a> = &'a dyn Fn(usize) -> Document;
+    let cases: [(&str, Build, bool); 5] = [
+        ("text", &painted, false),
+        ("outlines", &painted, true),
+        ("invisible text", &invisible, false),
+        ("filled and stroked text", &filled_and_stroked, false),
+        ("ruby", &ruby, false),
+    ];
+    for (name, build, outline) in cases {
+        let one = reads(&build(1), outline);
+        assert!(one >= 2 * CHARS as u64, "{name}: every glyph is read into the index and out of it: {one}");
+        assert_eq!(reads(&build(CHARS), outline), one, "{name}");
+    }
+    let underlined = doc(vec![typed(runs(CHARS, CharStyle { underline: true, ..style(6.0) }))]);
+    assert_eq!(reads(&underlined, false) - reads(&painted(CHARS), false), 2 * CHARS as u64, "a bar for each run");
+}
+
 /// A line real text leaves out (its pen beyond the writer's coordinate limit, though the type is
 /// small on the page) is drawn as the outlines it stands for, as type with this style was before.
 #[test]
