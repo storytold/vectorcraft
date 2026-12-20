@@ -23227,8 +23227,9 @@ The ranges are VectorCraft's own:
 |---|---|---|
 | `width`, `height` | `rectangle`, `ellipse`, `box3d` | pt, 0 or more |
 | `radius` | `polygon`, `spiral` | pt, 0 or more |
-| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); `configure` fits a larger radius to half each rectangle's shorter side |
-| `radii` | `rectangle`, `configure` | four numbers, 0 or more: `[tl, tr, br, bl]` |
+| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); in `configure` a document length, also for a sheared rectangle or one with relative radii, and a larger one is fitted to what leaves the neighboring corners as much room, half the shorter side at a right angle (a corner keeps a radius it already has) |
+| `corners` | `configure` | the corners that `radius` sets, as a list of 0 (tl), 1 (tr), 2 (br) and 3 (bl) (all four); the others keep their radius, or become square with `reset: true`, which clears every radius first; an error without `radius` or with `radii` |
+| `radii` | `rectangle`, `configure` | four numbers, each as `radius`: `[tl, tr, br, bl]` |
 | `radius1` | `star` | pt, 0 or more |
 | `radius2` | `star` | 0.01 to 1 times `radius1` (half of it) |
 | `sides`, `points` | `polygon`, `star`, `configure` (`sides`) | a whole number from 3 to 1000 (6 sides, 5 points) |
