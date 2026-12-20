@@ -833,7 +833,14 @@ fn svg_export_reports_no_rasterize_band_fallback_in_an_unused_symbol() {
     // Type on the artboard that shows the symbol as an inline graphic draws it.
     let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "x", "size": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("text.insertInline", &json!({"id": text, "at": 0, "symbol": "Wide"})).unwrap();
-    assert_eq!(fallbacks(&mut s, board), 1, "the symbol shown inline");
+    assert_eq!(fallbacks(&mut s, board.clone()), 1, "the symbol shown inline");
+    s.execute("object.hide", &json!({"ids": [text]})).unwrap();
+    assert_eq!(fallbacks(&mut s, board), 0, "the hidden inline symbol is omitted");
+    assert_eq!(
+        fallbacks(&mut s, json!({"format": "svg", "artboard": 0, "hiddenLayers": true})),
+        1,
+        "SVG that explicitly keeps the hidden inline symbol reports its fallback"
+    );
 }
 
 /// SVG export reports a Rasterize band fallback when the image's raster-effects padding reaches
