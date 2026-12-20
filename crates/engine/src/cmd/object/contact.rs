@@ -483,7 +483,10 @@ impl Shapes<'_, '_> {
     /// its box can no longer be told apart.
     fn merges_members(&self, n: &Node) -> bool {
         let reshaped = || effects::has_geometry(&n.appearance.effects) || effects::has_item_geometry(n) || effects::has_pathfinder(n);
-        let in_symbol = || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.has_effects(symbol));
+        let in_symbol = || {
+            matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.has_effects(symbol))
+                && effects::preview::draws_geometry(self.symbols, n)
+        };
         matches!(n.kind, NodeKind::Envelope { .. }) || n.is_compound_shape() || (self.preview && (reshaped() || in_symbol()))
     }
 
@@ -595,13 +598,14 @@ impl Shapes<'_, '_> {
         }
     }
 
-    /// The outlines of `art`, which `n` draws, or the box of `n` when it has none.
+    /// The outlines of `art`, which `n` draws, or the box of `n` if evaluation failed or type has no outline.
     fn evaluated(&mut self, n: &Node, art: Option<Node>, depth: usize) {
         let before = self.found.len();
+        let fallback = art.is_none() || matches!(n.kind, NodeKind::Text(_));
         if let Some(art) = art {
             self.drawn(&art, depth + 1);
         }
-        if self.found.len() == before && self.left.is_some() {
+        if fallback && self.found.len() == before && self.left.is_some() {
             self.boxed(n);
         }
     }

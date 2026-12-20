@@ -539,6 +539,27 @@ fn symbol_instance_fill_effects_count_with_preview_bounds() {
     }
 }
 
+#[test]
+fn a_symbol_with_a_mesh_and_drop_shadow_counts_by_its_members() {
+    let mut s = session();
+    let triangle = up(&mut s, 0.0);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "item": null, "params": {"x": 20, "y": 0, "blur": 0}}));
+    let small = rect(&mut s, 45.0, 70.0, 10.0, 10.0);
+    let mesh = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| Point::new(45.0 + 10.0 * u, 70.0 + 10.0 * v), &|_, _| Color::BLACK);
+    let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(small).unwrap();
+    n.kind = NodeKind::Mesh(mesh);
+    n.appearance = Default::default();
+    select(&mut s, &[triangle, small]);
+    let instance = made(run(&mut s, "symbol.new", json!({"name": "Triangle and mesh"})));
+    let next = down(&mut s, 400.0);
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    select(&mut s, &[instance, next]);
+    let reply = run(&mut s, "object.pushTogether", json!({"bounds": "preview"}));
+    assert!(reply.get("warning").is_none());
+    all_near(&lefts(&s, &[instance, next]), &[0.0, 50.0], 1e-6);
+}
+
 /// The clipping path's geometry effects change contact only with preview bounds.
 #[test]
 fn clipping_path_effects_count_with_preview_bounds() {
@@ -590,7 +611,7 @@ fn a_stroked_clipping_path_uses_its_transformed_outline() {
 /// The mask members' boxes overlap after the move, but their triangular regions do not.
 #[test]
 fn an_empty_overlap_mask_stays_put_and_stops_nothing() {
-    for bounds_kind in ["geometric", "preview"] {
+    for (bounds_kind, symbol) in [("geometric", false), ("preview", false), ("geometric", true), ("preview", true)] {
         let mut s = session();
         let anchor = rect(&mut s, 0.0, 20.0, 10.0, 10.0);
         let art = rect(&mut s, 40.0, 0.0, 80.0, 60.0);
@@ -604,23 +625,25 @@ fn an_empty_overlap_mask_stays_put_and_stops_nothing() {
         member.transform(Affine::translate((20.0, 0.0)), false);
         // With a live effect, the geometric clip box is estimated from the members' boxes.
         member.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
+        let group = if symbol { made(run(&mut s, "symbol.new", json!({"name": "Empty mask", "ids": [group.0]}))) } else { group };
+        let stationary = if symbol { group } else { b };
         let next = rect(&mut s, 200.0, 20.0, 10.0, 10.0);
         select(&mut s, &[anchor, next]);
         run(&mut s, "paint.setStroke", json!({"none": true}));
-        let before = bounds(&s, b);
+        let before = bounds(&s, stationary);
         select(&mut s, &[group, next]);
         let steps = undo_steps(&s);
         let e = s.execute("object.pushTogether", &json!({"bounds": bounds_kind})).unwrap_err().to_string();
         assert!(e.contains("select at least two objects"), "{e}");
         assert_eq!(undo_steps(&s), steps);
-        assert_eq!(bounds(&s, b), before);
+        assert_eq!(bounds(&s, stationary), before);
         assert_eq!(bounds(&s, next).x0, 200.0);
 
         select(&mut s, &[anchor, group, next]);
         let reply = run(&mut s, "object.pushTogether", json!({"bounds": bounds_kind}));
         assert!(reply.get("warning").is_none());
         all_near(&lefts(&s, &[anchor, next]), &[0.0, 10.0], 1e-9);
-        assert_eq!(bounds(&s, b), before);
+        assert_eq!(bounds(&s, stationary), before);
     }
 }
 
