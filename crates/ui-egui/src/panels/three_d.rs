@@ -388,6 +388,16 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
     }
 }
 
+/// Effect › 3D and Materials › Materials… reveals the panel on its Materials page.
+pub(crate) fn open_materials(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if app.ui.screen_mode >= 3 {
+        return Err("panels can't be shown in Presentation Mode".into());
+    }
+    let result = crate::panel_docking::reveal_panel(app, ID)?;
+    app.three_d.page = "materials".into();
+    Ok(result)
+}
+
 /// The 3D and Materials panel.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let target = target(app);
@@ -741,12 +751,15 @@ pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
         }
     }
     let Some(first) = effects.first() else { return };
+    // The form writes whole numbers as integers; unchanged effects may keep a float. As in
+    // effect.setParams, these are the same setting when their numeric values match.
+    let differs = |a: &Value, b: &Value| a != b && !((a.is_f64() || b.is_f64()) && a.as_f64().is_some_and(|number| b.as_f64() == Some(number)));
     for other in effects.iter().skip(1) {
         let differing: Vec<&String> = other
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(key, value)| key.as_str() != "lights" && first.get(key.as_str()).is_some_and(|v| v != *value))
+            .filter(|(key, value)| key.as_str() != "lights" && first.get(key.as_str()).is_some_and(|v| differs(v, value)))
             .map(|(key, _)| key)
             .collect();
         for key in differing {

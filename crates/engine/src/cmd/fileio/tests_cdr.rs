@@ -30,7 +30,7 @@ fn every_version_opens_as_editable_art() {
         let r = open_bytes(&mut s, "drawing.cdr", &synth::sample_file(version, version >= 700), None).unwrap();
         assert_eq!(r["format"], "cdr", "{version}");
         let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(w.iter().any(|w| w.contains("CDR text, blends")), "{version}: {w:?}");
+        assert!(w.iter().any(|w| w.contains("CDR blends, contours")), "{version}: {w:?}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!(doc.artboards.len(), 1);
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
@@ -88,7 +88,7 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.iter().any(|w| w.contains("CDR text, blends")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            assert!(w.iter().any(|w| w.contains("CDR blends, contours")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
             // The reader opens PowerClip frames from version 4 on.
             assert_eq!(w.iter().any(|w| w.contains("PowerClip")), version >= 400, "{version}: {w:?}");
         }
@@ -127,7 +127,7 @@ fn versions_1_and_2_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.len() == 1 && w[0].contains("CDR text, blends"), "{w:?}");
+            assert!(w.len() == 1 && w[0].contains("CDR blends, contours"), "{w:?}");
         }
         assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
         let doc = &s.doc().unwrap().doc;
@@ -558,12 +558,61 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
-    assert!(warnings.iter().any(|w| w.contains("CDR text, blends")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR blends, contours")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
     assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+}
+
+/// Artistic text of a version 8 or 13 drawing opens as point type and paragraph text as area type
+/// in its frame, in the font, size and color its style gives, and the warnings do not say that
+/// text was left out.
+#[test]
+fn text_opens_as_point_and_area_type() {
+    use synth::{TxPara, TxText};
+    for version in [800, 1300] {
+        let v = V(version);
+        let settings = vec![
+            synth::mcfg(v, 612.0, 792.0),
+            list(b"fntt", vec![synth::font_record(v, 2, 0, "Serif A")]),
+            list(b"filt", vec![chunk(b"fild", v.fill(7, &synth::color(5, [0, 0, 255, 0])))]),
+            synth::stlt_text(
+                v,
+                &[(0x40, 7)],
+                &[synth::FontRow { id: 0x10, font: 2, charset: 0, size: 18.0, style: 0x40 }],
+                &[(0x20, 2)],
+                &[synth::TextStyle { id: 0x30, parent: 0, fill: 0x40, font: 0x10, align: 0x20 }],
+            ),
+        ];
+        let style = (200, 0x30u32.to_le_bytes().to_vec());
+        let artistic = TxText { frame: 9, artistic: true, on_path: false, frame_34: false, paras: vec![TxPara::plain(0x30, "Hi")] };
+        let point = synth::text_object(v, 4, std::slice::from_ref(&style), Some([1.0, 0.0, 0.0, 1.0, 10.0, -20.0]), &artistic);
+        let flowed = TxText { frame: 10, artistic: false, on_path: false, frame_34: false, paras: vec![TxPara::plain(0x30, "one")] };
+        let area = synth::text_object(v, 6, &[style, synth::frame_arg(v, 200.0, 100.0)], None, &flowed);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![point, area])]);
+        let bytes = synth::file_of(version, vec![list(b"doc ", settings), page]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("left out")), "{version}: {warnings:?}");
+        let texts: Vec<vectorcraft_doc::TextObject> =
+            paths(&doc).into_iter().filter_map(|n| if let NodeKind::Text(t) = n.kind { Some(*t) } else { None }).collect();
+        // Bottom to top: the paragraph text, then the artistic text in front of it.
+        let [flowed, artistic] = texts.as_slice() else { panic!("{version}: {texts:?}") };
+        assert_eq!((artistic.plain_text(), flowed.plain_text()), ("Hi".to_string(), "one".to_string()), "{version}");
+        assert_eq!(artistic.kind, vectorcraft_doc::TextKind::Point, "{version}");
+        // 10 pt right of and 20 pt below the centre of the 612 × 792 page.
+        let start = artistic.xf * kurbo::Point::ZERO;
+        assert!((start.x - 316.0).abs() < 0.01 && (start.y - 416.0).abs() < 0.01, "{version}: {start:?}");
+        let frame = flowed.area_frame().and_then(|f| f.bounds()).unwrap_or_else(|| panic!("{version}: {:?}", flowed.kind));
+        assert!((frame.width() - 200.0).abs() < 0.01 && (frame.height() - 100.0).abs() < 0.01, "{version}: {frame:?}");
+        let style = &artistic.runs[0].style;
+        assert_eq!((style.font_family.as_str(), (style.size * 100.0).round() / 100.0), ("Serif A", 18.0), "{version}");
+        assert_eq!(artistic.para.justify, vectorcraft_doc::Justify::Center, "{version}");
+        let vectorcraft_color::Paint::Solid { color, .. } = &style.fill else { panic!("{version}: {:?}", style.fill) };
+        let [r, _, b] = color.to_rgb();
+        assert!(r > 0.99 && b < 0.01, "{version}: {color:?}");
+    }
 }
 
 /// A drawing of version 13 holding the `bmpt` list `bitmaps` and one layer of `objects`.
@@ -764,7 +813,7 @@ fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
     std::fs::write(&src, &original).unwrap();
     let mut s = Session::new();
     let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("CDR text, blends"), "{opened}");
+    assert!(opened["warnings"].to_string().contains("CDR blends, contours"), "{opened}");
     let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&src).unwrap(), original);

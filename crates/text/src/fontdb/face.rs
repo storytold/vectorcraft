@@ -85,24 +85,63 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
-/// The fonts every database starts with (feature `bundled-fonts`, on by default).
-#[cfg(feature = "bundled-fonts")]
-pub(super) static BUNDLED: &[&[u8]] = &[
-    include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
-    include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
-];
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too. A
+/// desktop build reads it from the font folder, and it is `None` when the folder lacks it or its
+/// face can't be read.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    crate::font_folder::FOLDER.bundled("Inter-Regular.ttf")
+}
+
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    Some(INTER_REGULAR)
+}
+
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
+/// Without `bundled-fonts` there is no bundled Inter.
+#[cfg(not(feature = "bundled-fonts"))]
+pub(crate) fn inter_regular() -> Option<&'static [u8]> {
+    None
+}
+
+/// Source Sans 3 Regular, the [`FALLBACK_FAMILY`]: the one bundled font compiled into desktop
+/// builds.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+static SOURCE_SANS_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default): Source Sans 3
+/// Regular, then the font folder's `assets/fonts` faces that it holds and that can be read.
+#[cfg(all(feature = "bundled-fonts", not(target_arch = "wasm32"), not(embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    let folder = &crate::font_folder::FOLDER;
+    std::iter::once(SOURCE_SANS_REGULAR).chain(crate::font_folder::list::BUNDLED_FONTS.iter().filter_map(|name| folder.bundled(name))).collect()
+});
+
+/// The fonts every database starts with (feature `bundled-fonts`, on by default), compiled in: web
+/// builds, and desktop builds made with `VECTORCRAFT_EMBED_FONTS=1`.
+#[cfg(all(feature = "bundled-fonts", any(target_arch = "wasm32", embedded_fonts)))]
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(|| {
+    vec![
+        include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
+        include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
+        INTER_REGULAR,
+        include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
+        include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    ]
+});
 
 /// Without `bundled-fonts` a database starts with none: the embedder adds its fonts
 /// ([`FontDb::add_font`]); until then text has no glyphs.
 #[cfg(not(feature = "bundled-fonts"))]
-pub(super) static BUNDLED: &[&[u8]] = &[];
+pub(super) static BUNDLED: std::sync::LazyLock<Vec<&'static [u8]>> = std::sync::LazyLock::new(Vec::new);
 
 /// An axis setting of a variable font: the axis tag (`wght`) and its value in user units (700).
 pub type Variation = ([u8; 4], f32);
@@ -131,9 +170,10 @@ pub struct VariationAxis {
 }
 
 /// Faces of variable fonts instanced at axis settings their named instances don't have
-/// ([`FontDb::instance`]). Each setting of a face keeps its id for the life of the process, so a
+/// ([`FontDb::instance`]). Each setting of a face keeps its id while the face is loaded, so a
 /// laid-out glyph's face can be found again ([`FontDb::face_by_id`]) after the built face was
-/// dropped to bound the memory the cache holds.
+/// dropped to bound the memory the cache holds. A rescan that drops the face drops its settings
+/// too, and the settings of the faces instanced from them ([`FontDb::load_system_fonts`]).
 #[derive(Default)]
 pub(super) struct Instances {
     /// The id of each face and setting.
@@ -149,6 +189,39 @@ pub(super) type InstanceKey = (u32, Vec<([u8; 4], u32)>);
 
 /// How many instanced faces [`Instances::live`] holds at most.
 pub(crate) const MAX_LIVE_INSTANCES: usize = 256;
+
+/// A font file's size in bytes (a suitcase font's resource fork's) and its modification time, or
+/// `None` for the time when the file system does not give one ([`FontFace::file_stamp`]).
+pub(super) type FileStamp = (u64, Option<std::time::SystemTime>);
+
+/// The [`FileStamp`] of the file at `path` now; `None` when its metadata cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    // A suitcase font has nothing in its data fork: its fonts are in the resource fork.
+    let len = if meta.len() == 0 { crate::suitcase::fork_len(path) } else { meta.len() };
+    Some((len, meta.modified().ok()))
+}
+
+/// Whether a face read from `path` when it had `stamp` may join the loaded faces: true without a
+/// path or a stamp (a rescan checks a face without a stamp, [`FontDb::load_system_fonts`]), else
+/// whether the file's [`FileStamp`] is still `stamp`. Called with the faces' write lock held, so a
+/// rescan ([`FontDb::load_system_fonts`]) runs either before the check or after the face joins.
+/// Always true on wasm.
+pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileStamp>) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match (path, stamp) {
+            (Some(p), Some(s)) => file_stamp(p) == Some(s),
+            _ => true,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (path, stamp);
+        true
+    }
+}
 
 #[derive(Clone)]
 pub(super) enum FontBytes {
@@ -181,6 +254,11 @@ pub struct FontFace {
     /// The file the face was read from (cataloged system fonts); `None` for the bundled fonts and
     /// fonts added as bytes.
     pub(super) path: Option<std::path::PathBuf>,
+    /// The [`FileStamp`] [`Self::path`] had just before the face's bytes were read from it; `None`
+    /// without a path, or when the file's metadata could not be read then. A rescan drops a face
+    /// whose file now has another stamp, or whose metadata can no longer be read, and a face
+    /// without a stamp whose file's metadata can now be read ([`FontDb::load_system_fonts`]).
+    pub(super) file_stamp: Option<FileStamp>,
     pub(crate) upem: f64,
     /// Ascender in font units (positive = up).
     pub(crate) ascent: f64,
@@ -447,6 +525,30 @@ impl FontFace {
             .map(|a| a as f64)
             .unwrap_or(self.upem * 0.5)
     }
+    /// Advance width of glyph `gid` in font units with its variation delta unrounded: at a variable
+    /// font's non-default location, the `hmtx` advance plus the `HVAR` delta, or, without `HVAR`, the
+    /// `gvar` delta of the advance phantom point. [`advance`](Self::advance) rounds that delta to a
+    /// whole unit. The same as [`advance`](Self::advance) at the default location and when the font
+    /// has neither table.
+    pub fn unrounded_advance(&self, gid: u32) -> f64 {
+        use skrifa::raw::TableProvider;
+        let coords = self.location.coords();
+        if coords.iter().all(|c| c.to_f32() == 0.0) {
+            return self.advance(gid);
+        }
+        let Some(f) = self.skrifa() else { return self.advance(gid) };
+        let g = GlyphId::new(gid);
+        let Some(base) = f.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(g) else { return self.advance(gid) };
+        let delta = if let Ok(hvar) = f.hvar() {
+            hvar.advance_delta(g, coords).map_or(0.0, |d| d.to_f64())
+        } else if let (Ok(gvar), Ok(glyf), Ok(loca)) = (f.gvar(), f.glyf(), f.loca(None)) {
+            // The phantom points are the left side bearing's, the advance's, the top's and the bottom's.
+            gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().flatten().map_or(0.0, |d| (d[1].x - d[0].x).to_f64())
+        } else {
+            return self.advance(gid);
+        };
+        f64::from(base) + delta
+    }
     /// The coordinates of the carets inside ligature glyph `gid`, in font units, in the order the
     /// font lists them: the font's ligature caret list (`GDEF` `LigCaretList`,
     /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gdef>), one between each two
@@ -505,12 +607,18 @@ impl FontFace {
     /// The caret positions inside ligature glyph `gid` set across, in font units from its left
     /// edge, left to right: the x coordinates of the font's ligature caret list. `None` when the
     /// font lists no carets for the glyph, lists a number other than `count`, or gives positions
-    /// that are not increasing inside the glyph's advance.
+    /// that are not increasing inside the glyph's advance with its variation delta unrounded
+    /// ([`unrounded_advance`](Self::unrounded_advance)).
     pub fn ligature_carets(&self, gid: u32, count: usize) -> Option<Vec<f64>> {
+        self.ligature_carets_and_advance(gid, count).map(|(carets, _)| carets)
+    }
+    /// [`ligature_carets`](Self::ligature_carets) with the [`unrounded_advance`](Self::unrounded_advance)
+    /// they were checked against.
+    pub(crate) fn ligature_carets_and_advance(&self, gid: u32, count: usize) -> Option<(Vec<f64>, f64)> {
         let carets = self.ligature_caret_coordinates(gid, count, false)?;
-        let advance = self.advance(gid);
+        let advance = self.unrounded_advance(gid);
         let inside = carets.iter().all(|x| *x > 0.0 && *x < advance) && carets.windows(2).all(|w| w[0] < w[1]);
-        inside.then_some(carets)
+        inside.then_some((carets, advance))
     }
     /// The caret positions inside ligature glyph `gid` standing upright in vertical type, in font
     /// units down from the top of its cell, top to bottom: the y coordinates of the font's ligature
@@ -525,18 +633,54 @@ impl FontFace {
     /// Glyph `gid` set upright in vertical type, from the font's vertical metrics: (its advance down
     /// the column, the height above the baseline of its vertical origin, the top of its cell), in
     /// font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// At a variable font's non-default location both take their variation deltas unrounded. The
+    /// advance takes the `VVAR` table's advance height delta. The origin takes `VVAR`'s origin delta
+    /// with `VORG`, else the glyph's top at the location plus its top side bearing and `VVAR`'s
+    /// delta for it. A font without `VVAR` takes the advance delta from the `gvar` deltas of the
+    /// glyph's top and bottom phantom points, and a font whose `VVAR` has no top side bearing deltas
+    /// takes the origin from the top phantom point: the default top plus the top side bearing, moved
+    /// by its delta
+    /// (<https://learn.microsoft.com/en-us/typography/opentype/spec/vvar>,
+    /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gvar>).
     /// `None` when the font has no vertical metrics (`vhea`/`vmtx`), or they make no sense.
     pub fn vertical_glyph(&self, gid: u32) -> Option<(f64, f64)> {
         use skrifa::raw::TableProvider;
         let f = self.skrifa()?;
         let vmtx = f.vmtx().ok()?;
         let g = GlyphId::new(gid);
-        let advance = f64::from(vmtx.advance(g)?);
+        let coords = self.location.coords();
+        let varied = coords.iter().any(|c| c.to_f32() != 0.0);
+        let vvar = f.vvar().ok().filter(|_| varied);
+        // The deltas of the phantom points: the left side bearing's, the advance's, the top's and the
+        // bottom's, none for a glyph with no variation data (whose phantom points stay where they
+        // are while its components' outlines may move). Read once, and only when `VVAR` leaves a
+        // value out.
+        let phantom_deltas = std::cell::OnceCell::new();
+        let phantom = || {
+            *phantom_deltas.get_or_init(|| match (varied, f.gvar(), f.glyf(), f.loca(None)) {
+                (true, Ok(gvar), Ok(glyf), Ok(loca)) => {
+                    gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().map(|d| d.unwrap_or([Default::default(); 4]))
+                }
+                _ => None,
+            })
+        };
+        let advance_delta = match &vvar {
+            Some(v) => v.advance_delta(g, coords).map_or(0.0, |d| d.to_f64()),
+            None => phantom().map_or(0.0, |p| (p[2].y - p[3].y).to_f64()),
+        };
+        let advance = f64::from(vmtx.advance(g)?) + advance_delta;
+        let top_at = |location| f.glyph_metrics(Size::unscaled(), location).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
         let origin = match f.vorg() {
-            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)),
+            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)) + vvar.as_ref().and_then(|v| v.v_origin_y_delta(g, coords)).map_or(0.0, |d| d.to_f64()),
             Err(_) => {
-                let top = f.glyph_metrics(Size::unscaled(), self.location()).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
-                top + f64::from(vmtx.side_bearing(g)?)
+                let side_bearing = f64::from(vmtx.side_bearing(g)?);
+                match vvar.as_ref().and_then(|v| v.tsb_delta(g, coords)) {
+                    Some(d) => top_at(self.location()) + side_bearing + d.to_f64(),
+                    None => match phantom() {
+                        Some(p) => top_at(LocationRef::default()) + side_bearing + p[2].y.to_f64(),
+                        None => top_at(self.location()) + side_bearing,
+                    },
+                }
             }
         };
         let em = self.upem;
@@ -749,6 +893,12 @@ impl FontFace {
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()
     }
+    /// Is the face's file unchanged since the face was read from it: the same size and
+    /// modification time, as [`FontDb::load_read_face`] requires? True for a face without a file or
+    /// without a stamp.
+    pub fn file_unchanged(&self) -> bool {
+        stamp_current(self.path.as_deref(), self.file_stamp)
+    }
     /// The bytes of the face's font file (a collection holds several faces).
     pub fn file_data(&self) -> &[u8] {
         self.data()
@@ -780,6 +930,15 @@ impl FontFace {
                 format!("{prefix}-{}", squeeze(&self.style))
             }
         }
+    }
+    /// The other PostScript names of a font built from several of a file's fonts
+    /// ([`crate::build_merged_file_font`]); none for a font built from one.
+    pub fn merged_postscript_names(&self) -> Vec<String> {
+        let Some(f) = self.skrifa() else { return vec![] };
+        (crate::file_font::MERGED_NAME_ID..)
+            .take(crate::file_font::MAX_MERGED_NAMES)
+            .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
+            .collect()
     }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {

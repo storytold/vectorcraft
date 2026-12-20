@@ -1,0 +1,1 @@
+An open VectorCraft dialog no longer dims the window behind it or grays out the controls there. The dialog still blocks clicks and keys in that window. Before, only the canvas stayed clear, and only for dialogs that preview on it. The toolbar and panel buttons still turn gray while a system file dialog is open or Keyboard Shortcuts records a shortcut.

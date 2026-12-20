@@ -493,7 +493,7 @@ fn folder(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 /// [`doc`] in a session whose scripts keep their data folders in `base`, and the data folder, where
@@ -1010,7 +1010,7 @@ fn capture_over_a_plate_beside_a_found_dcs_file_writes_nothing() {
     let plate = dir.join("cyan.png");
     std::fs::write(&plate, b"kept").unwrap();
     let separated = Separated::new(1, 1, vec![InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![255] }]).unwrap();
-    let files = [PlateFile { name: "cyan.png".into(), size: 4, modified: 0 }];
+    let files = [PlateFile { name: "cyan.png".into(), size: 4, modified: 0, hash: None }];
     let blob = vectorcraft_doc::ImageBlob::separated_tiff(&separated, None, &files).unwrap();
     s.edit("Blob", |d, _| {
         d.images.insert("dcs".into(), blob);

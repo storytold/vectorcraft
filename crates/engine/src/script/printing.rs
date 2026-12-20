@@ -32,6 +32,8 @@ pub struct Printers {
     /// The printer turns no landscape page to fit its paper: jobs are written upright
     /// (`file.print`'s `forPrinter`).
     pub for_printer: bool,
+    /// The print queue makes the copies: jobs hold one (`file.print`'s `spoolerCopies`).
+    pub spooler_copies: bool,
 }
 
 impl Printers {
@@ -69,7 +71,12 @@ impl Printers {
             }
             names.push(name);
         }
-        Self { names, default, for_printer }
+        Self { names, default, for_printer, spooler_copies: false }
+    }
+
+    /// These printers, whose print queue makes the copies when `spooler_copies` is set.
+    pub fn with_spooler_copies(self, spooler_copies: bool) -> Self {
+        Self { spooler_copies, ..self }
     }
 
     /// The printers' names.
@@ -88,7 +95,7 @@ impl Printers {
     }
 }
 
-/// A job a run prepared for a printer: a print-ready PDF, every copy in it.
+/// A job a run prepared for a printer: a print-ready PDF.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedPrint {
     /// The printer, by the name the run's list gave it.
@@ -96,6 +103,10 @@ pub struct PreparedPrint {
     /// The title of the document it prints, the job's name in the print queue.
     pub title: String,
     pub pdf: Vec<u8>,
+    /// How many copies of `pdf` the print queue makes: 1 when every copy is in it.
+    pub copies: u32,
+    /// Whether the queue's copies come out as complete sets.
+    pub collate: bool,
     /// The sheets of paper it prints, every copy counted.
     pub sheets: u64,
 }

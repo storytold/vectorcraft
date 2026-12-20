@@ -4,11 +4,16 @@
 //! are the ones it was made with. Each is taken once, the frame that takes one drops the rest, a run of
 //! [`KEPT_LAYOUTS_FRAMES`] frames that take none drops them all, and together they hold at most
 //! [`KEPT_LAYOUTS_BUDGET`] bytes.
+//!
+//! Beside them, the one layout an edit made last is shared while a tool edits type
+//! ([`LayoutSharing`]): the edit, the tool's caret and the frame that shows the edit read the same
+//! one. It is found by the same comparison and is not taken: it stays until another edit's layout
+//! replaces it or no tool edits type.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::{size_of, size_of_val};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_geom::{Anchor, PathData};
 use vectorcraft_doc::color::Paint;
@@ -50,6 +55,13 @@ struct Kept {
     bytes: usize,
 }
 
+/// The layout [`share_layout`] shares, with everything it was made from.
+struct Shared {
+    stamp: LayoutStamp,
+    text: TextObject,
+    layout: Arc<TextLayout>,
+}
+
 #[derive(Default)]
 struct Shelf {
     stamp: Option<LayoutStamp>,
@@ -64,9 +76,13 @@ struct Shelf {
     frames: u32,
     /// Frames being drawn now, on any thread.
     drawing: u32,
+    shared: Option<Shared>,
+    /// The [`LayoutSharing`]s held now.
+    sharing: usize,
 }
 
 impl Shelf {
+    /// Drop the layouts kept for the first frame. The shared one stays.
     fn clear(&mut self) {
         self.kept.clear();
         self.order.clear();
@@ -145,6 +161,31 @@ impl Shelf {
             self.clear();
         }
     }
+
+    /// Share `layout` of `text`, laid out at `stamp`, when that is still `now` and a
+    /// [`LayoutSharing`] is held. As [`Self::keep`], it takes no layout larger than `budget` and none
+    /// whose memory is not counted ([`counts_its_memory`]). The one shared before goes either way.
+    fn share(&mut self, text: &TextObject, stamp: LayoutStamp, now: LayoutStamp, layout: &Arc<TextLayout>, budget: usize) {
+        let takes = self.sharing > 0 && stamp == now && counts_its_memory(text, layout) && layout_bytes(layout) + text_bytes(text) <= budget;
+        self.shared = takes.then(|| Shared { stamp, text: text.clone(), layout: layout.clone() });
+    }
+
+    /// The layout shared for a text object equal to `text`.
+    fn shared(&self, text: &TextObject, now: LayoutStamp) -> Option<Arc<TextLayout>> {
+        self.shared.as_ref().filter(|s| s.stamp == now && s.text == *text).map(|s| s.layout.clone())
+    }
+
+    fn sharing_begin(&mut self) {
+        self.sharing += 1;
+    }
+
+    /// A [`LayoutSharing`] was dropped: with the last one the shared layout goes.
+    fn sharing_done(&mut self) {
+        self.sharing = self.sharing.saturating_sub(1);
+        if self.sharing == 0 {
+            self.shared = None;
+        }
+    }
 }
 
 fn text_hash(t: &TextObject) -> u64 {
@@ -160,10 +201,12 @@ fn text_hash(t: &TextObject) -> u64 {
 }
 
 /// Does [`text_bytes`] and [`layout_bytes`] count everything `t` and `layout` hold? They do not count
-/// owned file-font resources, a gradient's stops, or a glyph's bitmap or color art.
+/// owned file-font resources, the type path's own paint, a gradient's stops, or a glyph's bitmap or
+/// color art.
 fn counts_its_memory(t: &TextObject, layout: &TextLayout) -> bool {
     let gradient = |p: &Paint| matches!(p, Paint::Gradient(_));
     t.file_fonts.is_none()
+        && t.type_path_paint.is_none()
         && !t.runs.iter().any(|r| gradient(&r.style.fill) || gradient(&r.style.stroke))
         && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.image.is_some() || g.colour.is_some())
 }
@@ -215,7 +258,7 @@ fn text_bytes(t: &TextObject) -> usize {
         + para_bytes(&t.para)
         + t.paras.iter().map(|p| size_of_val(p) + para_bytes(p)).sum::<usize>()
         + size_of_val(t.cached_baselines.as_slice())
-        + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path)).sum::<usize>()
+        + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path) + size_of_val(w.member_ends.as_slice())).sum::<usize>()
 }
 
 fn glyph_bytes(glyphs: &[PositionedGlyph]) -> usize {
@@ -274,10 +317,49 @@ impl Drop for KeptLayoutsFrame {
     }
 }
 
-/// Drop every kept layout (tests in other crates, to lay out again what a frame would have taken).
+/// Held by a tool while it edits type and has laid that type out: until it is dropped, the layout an
+/// edit makes is shared ([`share_layout`]). When the last one is dropped, the shared layout goes.
+pub struct LayoutSharing(());
+
+impl LayoutSharing {
+    #[must_use]
+    pub fn begin() -> Self {
+        shelf().sharing_begin();
+        Self(())
+    }
+}
+
+impl Drop for LayoutSharing {
+    fn drop(&mut self) {
+        shelf().sharing_done();
+    }
+}
+
+/// Share `layout` of `t`, made from the global font database after `stamp` was taken, with whatever
+/// lays `t` out next ([`shared_layout`]), in place of the layout shared before. `t` is the object as
+/// the document holds it. Nothing is shared while no tool holds a [`LayoutSharing`], when the
+/// fonts or the hyphenation exceptions have changed since `stamp`, or when the layout is past the
+/// limits of [`keep_layout`] ([`KEPT_LAYOUTS_BUDGET`]); the layout shared before goes then too.
+pub fn share_layout(t: &TextObject, stamp: LayoutStamp, layout: &Arc<TextLayout>) {
+    let now = LayoutStamp::now();
+    shelf().share(t, stamp, now, layout, KEPT_LAYOUTS_BUDGET);
+}
+
+/// The layout [`share_layout`] shared last, when it was made for a text object equal to `t` and the
+/// fonts and the hyphenation exceptions have not changed since.
+pub fn shared_layout(t: &TextObject) -> Option<Arc<TextLayout>> {
+    shelf().shared.as_ref()?;
+    let now = LayoutStamp::now();
+    shelf().shared(t, now)
+}
+
+/// Drop every kept layout and the shared one (tests in other crates, to lay out again what a frame
+/// would have taken).
 #[cfg(any(test, feature = "test-fonts"))]
 pub(crate) fn drop_kept_layouts() {
-    shelf().clear();
+    let mut shelf = shelf();
+    shelf.clear();
+    shelf.shared = None;
 }
 
 #[cfg(test)]
@@ -303,6 +385,18 @@ pub(crate) mod test_shelf {
         }
         pub(crate) fn bytes(&self) -> usize {
             self.0.bytes
+        }
+        pub(crate) fn share(&mut self, t: &TextObject, stamp: LayoutStamp, now: LayoutStamp, layout: &Arc<TextLayout>, budget: usize) {
+            self.0.share(t, stamp, now, layout, budget);
+        }
+        pub(crate) fn shared(&self, t: &TextObject, now: LayoutStamp) -> Option<Arc<TextLayout>> {
+            self.0.shared(t, now)
+        }
+        pub(crate) fn sharing_begin(&mut self) {
+            self.0.sharing_begin();
+        }
+        pub(crate) fn sharing_done(&mut self) {
+            self.0.sharing_done();
         }
     }
 

@@ -232,6 +232,33 @@ pub const VARIABLE_WIDEN: f32 = 0.25;
 /// `Version 1.000`. `None` when it can't
 /// be built.
 pub fn variable_font() -> Option<Vec<u8>> {
+    variable_font_with(VARIABLE_FAMILY, *b"wght")
+}
+
+/// The family of [`space_axis_tag_font`].
+pub const SPACE_AXIS_TAG_FAMILY: &str = "Spacetag Sans";
+
+/// [`variable_font`] as family [`SPACE_AXIS_TAG_FAMILY`], its one axis tagged ` wgh`: a tag that starts with a
+/// space, which the OpenType tag rules do not allow but a font file can hold. `None` when it can't be built.
+pub fn space_axis_tag_font() -> Option<Vec<u8>> {
+    variable_font_with(SPACE_AXIS_TAG_FAMILY, *b" wgh")
+}
+
+/// [`variable_font`]'s face as family `family`, with `axis_tag` as its axis's tag.
+fn variable_font_with(family: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    variable_font_built(family, &postscript, "Version 1.000", axis_tag)
+}
+
+/// [`variable_font`] as family `family`, its default instance's PostScript name `postscript` and
+/// its version `version`.
+fn variable_font_named(family: &str, postscript: &str, version: &str) -> Option<Vec<u8>> {
+    variable_font_built(family, postscript, version, *b"wght")
+}
+
+/// [`variable_font`]'s face as family `family`, PostScript name `postscript`, version `version`
+/// and `axis_tag` as its axis's tag.
+fn variable_font_built(family: &str, postscript: &str, version: &str, axis_tag: [u8; 4]) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
@@ -257,7 +284,7 @@ pub fn variable_font() -> Option<Vec<u8>> {
     }
     let gvar = Gvar::new(variations, 1).ok()?;
     let axis = VariationAxisRecord {
-        axis_tag: Tag::new(b"wght"),
+        axis_tag: Tag::new(&axis_tag),
         min_value: Fixed::from_i32(400),
         default_value: Fixed::from_i32(400),
         max_value: Fixed::from_i32(700),
@@ -272,12 +299,13 @@ pub fn variable_font() -> Option<Vec<u8>> {
     };
     let instances = vec![instance(257, 400), instance(258, 550), instance(259, 700), instance(260, 600), instance(261, 650)];
     let fvar = Fvar::new(AxisInstanceArrays::new(vec![axis], instances));
+    let full = format!("{family} Regular");
     let name = name_table(&[
-        (1, VARIABLE_FAMILY),
+        (1, family),
         (2, "Regular"),
-        (4, "Varitest Sans Regular"),
-        (5, "Version 1.000"),
-        (6, "VaritestSans-Regular"),
+        (4, &full),
+        (5, version),
+        (6, postscript),
         (256, "Weight"),
         (257, "Normal"),
         (258, "SemiBold"),
@@ -295,6 +323,30 @@ pub fn variable_font() -> Option<Vec<u8>> {
         }
     }
     Some(builder.build())
+}
+
+/// The family of [`shadowed_fonts`].
+pub const SHADOWED_FAMILY: &str = "Shadowtest Sans";
+
+/// Two fonts of family [`SHADOWED_FAMILY`] whose Regular faces share the PostScript name
+/// `ShadowtestSans-Regular`: [`variable_font`] as that family (`Version 2.000`), and a static
+/// Source Sans 3 Regular of that family and style (`Version 1.500`), as when a static font and the
+/// variable font of the same family are both installed. `None` when they can't be built.
+pub fn shadowed_fonts() -> Option<(Vec<u8>, Vec<u8>)> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let postscript = "ShadowtestSans-Regular";
+    let variable = variable_font_named(SHADOWED_FAMILY, postscript, "Version 2.000")?;
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let name = name_table(&[(1, SHADOWED_FAMILY), (2, "Regular"), (4, "Shadowtest Sans Regular"), (5, "Version 1.500"), (6, postscript)])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some((variable, builder.build()))
 }
 
 /// The family of [`unlisted_variable_font`].
@@ -1613,6 +1665,176 @@ pub fn variable_ligature_caret_font(caret: i16, delta: i16) -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// [`variable_ligature_caret_font`] whose ligature glyph's advance also changes by `advance_delta`
+/// font units at 700: through an `HVAR` table when `hvar`, else through the advance phantom point of
+/// a `gvar` table that leaves every outline where it is. `None` when it can't be built.
+pub fn varied_advance_ligature_caret_font(caret: i16, delta: i16, advance_delta: i16, hvar: bool) -> Option<Vec<u8>> {
+    use write_fonts::tables::hvar::Hvar;
+    use write_fonts::tables::variations::{ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList};
+
+    let base = variable_ligature_caret_font(caret, delta)?;
+    let font = skrifa::FontRef::new(&base).ok()?;
+    let ligature = u32::from(source_sans_gid(LIGATURE_CARET_GLYPH)?);
+    let glyphs = u32::from(font.maxp().ok()?.num_glyphs());
+    let mut builder = FontBuilder::new();
+    if hvar {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+        // One delta set of one 16-bit delta per glyph, read by glyph id: only the ligature's is not zero.
+        let deltas = (0..glyphs).flat_map(|g| if g == ligature { advance_delta } else { 0 }.to_be_bytes()).collect();
+        let data = ItemVariationData::new(u16::try_from(glyphs).ok()?, 1, vec![0], deltas);
+        let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(data)]);
+        builder.add_table(&Hvar::new(store, None, None, None)).ok()?;
+    } else {
+        let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
+        let mut variations = Vec::new();
+        for g in 0..glyphs {
+            let deltas = if g == ligature {
+                let points = match loca.get_glyf(GlyphId::new(g), &glyf).ok()?? {
+                    Glyph::Simple(s) => s.num_points(),
+                    Glyph::Composite(c) => c.components().count(),
+                };
+                let mut d: Vec<GlyphDelta> = (0..points).map(|_| GlyphDelta::required(0, 0)).collect();
+                // The phantom points: left side bearing, advance, top, bottom.
+                d.extend([(0, 0), (advance_delta, 0), (0, 0), (0, 0)].map(|(x, y)| GlyphDelta::required(x, y)));
+                vec![GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.0), None)], d)]
+            } else {
+                vec![]
+            };
+            variations.push(GlyphVariations::new(write_fonts::types::GlyphId::new(g), deltas));
+        }
+        builder.add_table(&Gvar::new(variations, 1).ok()?).ok()?;
+    }
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// The glyph whose vertical metrics [`varied_vertical_metrics_font`] varies.
+pub const VARIED_VERTICAL_GLYPH: char = 'f';
+
+/// Where [`varied_vertical_metrics_font`] keeps its vertical metric variations.
+#[derive(Clone, Copy, Debug)]
+pub enum VerticalVariations {
+    /// `VVAR` advance height and vertical origin deltas, with a `VORG` table.
+    VvarOrigin,
+    /// `VVAR` advance height and top side bearing deltas, without `VORG`.
+    VvarSideBearing,
+    /// The `gvar` deltas of the top and bottom phantom points, without `VVAR` or `VORG`.
+    Gvar,
+    /// No metric variations: `gvar` moves the outline of the dot of the composite glyph i up by
+    /// `origin_delta` font units, and the component the glyph takes its metrics from has no
+    /// variation data, so the glyph's phantom points stay where they are.
+    GvarComponent,
+}
+
+/// [`variable_ligature_caret_font`] (family [`VARIABLE_LIGATURE_CARET_FAMILY`], weight 400–700) with
+/// vertical metrics (`vhea` and `vmtx`): every glyph one em down the column with its vertical origin
+/// at 0.88 em at the default weight. At 700, [`VARIED_VERTICAL_GLYPH`]'s advance down the column
+/// changes by `advance_delta` font units and its vertical origin by `origin_delta`, through the
+/// tables `kind` names; its outline stays where it is ([`VerticalVariations::GvarComponent`] moves
+/// another glyph's outline instead). `None` when it can't be built.
+pub fn varied_vertical_metrics_font(advance_delta: i16, origin_delta: i16, kind: VerticalVariations) -> Option<Vec<u8>> {
+    use write_fonts::tables::variations::{
+        DeltaSetIndexMap, ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList,
+    };
+    use write_fonts::tables::vvar::Vvar;
+
+    let base = variable_ligature_caret_font(150, 0)?;
+    let font = skrifa::FontRef::new(&base).ok()?;
+    let n = font.maxp().ok()?.num_glyphs();
+    let target = u32::from(source_sans_gid(VARIED_VERTICAL_GLYPH)?);
+    let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+    let be16 = |v: &mut Vec<u8>, x: i16| v.extend_from_slice(&x.to_be_bytes());
+    // vmtx: (advance height, top side bearing = origin − the glyph's top) for every glyph.
+    let mut vmtx = Vec::with_capacity(4 * usize::from(n));
+    for g in 0..u32::from(n) {
+        let top = metrics.bounds(GlyphId::new(g)).map_or(0.0, |b| b.y_max).round() as i16;
+        vmtx.extend_from_slice(&1000_u16.to_be_bytes());
+        be16(&mut vmtx, 880 - top);
+    }
+    // vhea 1.1: ascent/descent of the em box across the column, then the metrics' count.
+    let mut vhea = Vec::with_capacity(36);
+    vhea.extend_from_slice(&0x0001_1000_u32.to_be_bytes());
+    for x in [500, -500, 0] {
+        be16(&mut vhea, x);
+    }
+    vhea.extend_from_slice(&1000_u16.to_be_bytes());
+    for x in [0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0] {
+        be16(&mut vhea, x);
+    }
+    vhea.extend_from_slice(&n.to_be_bytes());
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"vhea"), vhea);
+    builder.add_raw(Tag::new(b"vmtx"), vmtx);
+    match kind {
+        VerticalVariations::VvarOrigin | VerticalVariations::VvarSideBearing => {
+            let region =
+                VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+            // Three delta sets of one 16-bit delta: none, the advance's and the origin's.
+            let deltas = [0, advance_delta, origin_delta].into_iter().flat_map(i16::to_be_bytes).collect();
+            let data = ItemVariationData::new(3, 1, vec![0], deltas);
+            let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(data)]);
+            let map = |set: u32| (0..u32::from(n)).map(|g| if g == target { set } else { 0 }).collect::<DeltaSetIndexMap>();
+            let vvar = if matches!(kind, VerticalVariations::VvarOrigin) {
+                // VORG 1.0: the default origin and no glyph that differs.
+                let mut vorg = Vec::new();
+                for x in [1, 0, 880, 0] {
+                    be16(&mut vorg, x);
+                }
+                builder.add_raw(Tag::new(b"VORG"), vorg);
+                Vvar::new(store, Some(map(1)), None, None, Some(map(2)))
+            } else {
+                Vvar::new(store, Some(map(1)), Some(map(2)), None, None)
+            };
+            builder.add_table(&vvar).ok()?;
+        }
+        VerticalVariations::Gvar | VerticalVariations::GvarComponent => {
+            let (glyf, loca) = (font.glyf().ok()?, font.loca(None).ok()?);
+            let component = matches!(kind, VerticalVariations::GvarComponent);
+            // The glyph that varies: the target, or the last component (the dot) of i.
+            let varied = if component {
+                let Glyph::Composite(i) = loca.get_glyf(GlyphId::new(u32::from(source_sans_gid('i')?)), &glyf).ok()?? else { return None };
+                u32::from(i.components().last()?.glyph.to_u16())
+            } else {
+                target
+            };
+            let mut variations = Vec::new();
+            for g in 0..u32::from(n) {
+                let deltas = if g == varied {
+                    let points = match loca.get_glyf(GlyphId::new(g), &glyf).ok()?? {
+                        Glyph::Simple(s) => s.num_points(),
+                        Glyph::Composite(c) => c.components().count(),
+                    };
+                    let (outline, phantom) = if component {
+                        (origin_delta, [(0, 0), (0, 0), (0, 0), (0, 0)])
+                    } else {
+                        // Left side bearing, advance, top (the vertical origin), bottom.
+                        (0, [(0, 0), (0, 0), (0, origin_delta), (0, origin_delta - advance_delta)])
+                    };
+                    let mut d: Vec<GlyphDelta> = (0..points).map(|_| GlyphDelta::required(0, outline)).collect();
+                    d.extend(phantom.map(|(x, y)| GlyphDelta::required(x, y)));
+                    vec![GlyphDeltas::new(vec![Tent::new(F2Dot14::from_f32(1.0), None)], d)]
+                } else {
+                    vec![]
+                };
+                variations.push(GlyphVariations::new(write_fonts::types::GlyphId::new(g), deltas));
+            }
+            builder.add_table(&Gvar::new(variations, 1).ok()?).ok()?;
+        }
+    }
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// [`ligature_caret_font`] with its one caret at x = `caret` font units and a `GPOS` `kern` single
 /// adjustment that places the ligature glyph `x` font units right of its pen position. `None` when
 /// it can't be built.
@@ -2159,6 +2381,40 @@ pub fn named_copy(inter: bool, (family, style, version, postscript): CopyNames<'
     let font = skrifa::FontRef::new(if inter { INTER } else { SOURCE }).ok()?;
     let full = format!("{family} {style}");
     let name = name_table(&[(1, family), (2, style), (4, &full), (5, version), (6, postscript)])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// The bundled Source Sans 3 Regular as an installed face of `family` in `style` with PostScript
+/// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
+/// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
+pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    const ENGLISH: u16 = 0x0409;
+    const JAPANESE: u16 = 0x0411;
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
+    let full = format!("{family} {style}");
+    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
+    let n = u16::try_from(records.len()).ok()?;
+    let (mut name, mut strings) = (Vec::new(), Vec::new());
+    for v in [0, n, 6 + 12 * n] {
+        name.extend_from_slice(&v.to_be_bytes());
+    }
+    for (language, id, s) in records {
+        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        strings.extend(bytes);
+    }
+    name.extend(strings);
     let mut builder = FontBuilder::new();
     builder.add_raw(Tag::new(b"name"), name);
     for r in font.table_directory.table_records() {

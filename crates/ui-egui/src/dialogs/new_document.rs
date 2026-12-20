@@ -21,14 +21,12 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
-use craft::behavior::{ColumnWidth, CursorIcon, IconId, Input, Metrics, PartKey, Sense};
+use craft::behavior::{ColumnWidth, IconId};
+use craft::color_ui::ui::{Paint, PaintChip};
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
-use craft::ui::choice::{Checkbox, Segmented, SwatchMetrics};
-use craft::ui::contract::{
-    Access, Bind, Common, Component, Cx, Entry, FieldLayout, Gap, MeasureCx, PaintUi, PartsCx, Props as _, Role, Show as _, ShowContainer as _,
-    SideLabel, Sizing, clicked,
-};
+use craft::ui::choice::{Checkbox, Segmented};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
@@ -39,12 +37,10 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
-use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::TypeRole;
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
-use egui::{Color32, Rect, Response, Vec2};
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -107,10 +103,14 @@ pub(crate) struct VcNewDocument {
     /// Recent keeps one entry per size and units, so these tell two entries of one size apart. None once a field
     /// other than the units or the orientation was edited in Preset Details.
     entry_units: Option<Unit>,
+    /// The units were chosen in Preset Details ([`Memory::units_chosen`], copied here for the card hooks, which are not
+    /// given the memory): the built-in cards show their sizes in those units instead of their own.
+    units_chosen: bool,
 }
 
-/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, and
-/// `entry_units` only says which card the settings came from.
+/// The same document whatever orientation a set asked for: `turn` is spent by the set that gave it, `entry_units`
+/// only says which card the settings came from, and `units_chosen` only governs the units of the cards shown and
+/// picked later.
 impl PartialEq for VcNewDocument {
     fn eq(&self, other: &Self) -> bool {
         (&self.title, &self.settings) == (&other.title, &other.settings)
@@ -120,7 +120,7 @@ impl PartialEq for VcNewDocument {
 impl VcNewDocument {
     /// `settings` as they are, with an empty document name (a card's value).
     fn of(settings: DocSettings) -> Self {
-        Self { title: String::new(), settings, turn: None, entry_units: None }
+        Self { title: String::new(), settings, turn: None, entry_units: None, units_chosen: false }
     }
 
     /// The fields as `ui.dialog.set` and `file.new` name them.
@@ -145,13 +145,17 @@ impl VcNewDocument {
             read(&json!({ "orientation": o }))?;
         }
         let mut settings = read(&sizes)?;
-        settings.name = value.get("basedOn").and_then(Value::as_str).unwrap_or(CUSTOM).to_owned();
-        let title = value.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let text = |field: &str, default: &str| match value.get(field) {
+            None => Ok(default.to_owned()),
+            Some(v) => v.as_str().map(str::to_owned).ok_or_else(|| format!("{field}: expected a string")),
+        };
+        settings.name = text("basedOn", CUSTOM)?;
+        let title = text("name", "")?;
         let entry_units = match value.get("basedOnUnits") {
             None | Some(Value::Null) => None,
             Some(u) => Some(u.as_str().and_then(Unit::named).ok_or_else(|| format!("basedOnUnits: unknown units `{u}`"))?),
         };
-        Ok(Self { title, settings, turn, entry_units })
+        Ok(Self { title, settings, turn, entry_units, units_chosen: false })
     }
 }
 
@@ -201,7 +205,8 @@ pub(crate) struct Memory {
     more_open: bool,
     /// Manage Profiles' pop-up is open.
     profiles_open: bool,
-    /// The units were chosen (in the Units list or with `ui.dialog.set`): a card picked after keeps them.
+    /// The units were chosen (other units in the Units list, or any units with `ui.dialog.set`): a card picked after
+    /// keeps them, and the built-in cards show their sizes in them.
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
@@ -250,6 +255,7 @@ impl DocumentSettings for VcNewDocument {
             }
         }
         memory.units = Some(self.settings.units);
+        self.units_chosen = memory.units_chosen;
         if let Some(o) = self.turn.take().filter(|_| field == "orientation") {
             let name = self.settings.name.clone();
             if let Ok(turned) = self.settings.clone().with_params(&json!({ "orientation": o }), "ui.dialog.set") {
@@ -278,7 +284,7 @@ impl DocumentSettings for VcNewDocument {
                 let from = cx.values.entry_units.unwrap_or(now.units);
                 let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(preset_name(&s.name)), shown.size_label(), recent.clone(), CardSource::Recent)
+                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
             })
             .collect()
     }
@@ -298,6 +304,7 @@ impl DocumentSettings for VcNewDocument {
             self.settings.set_units(units);
         }
         memory.units = Some(self.settings.units);
+        self.units_chosen = memory.units_chosen;
         memory.bleed_split = !self.settings.bleed.iter().all(|b| *b == self.settings.bleed[0]);
     }
 
@@ -321,13 +328,15 @@ impl DocumentSettings for VcNewDocument {
         let (mut turned, mut picked, mut action) = (false, None, None);
 
         let s = &mut values.settings;
-        let units: Vec<Entry<Unit>> = UNITS.iter().map(|u| Entry::new(*u, Label::from(u.label()))).collect();
+        let units: Vec<Entry<Unit>> = UNITS.iter().map(|u| Entry::new(*u, Label::from(tl!(u.label())))).collect();
         // Each label stands above its field, and the fields fill the column, as Name above them does.
         Field::new(width.clone()).layout(FieldLayout::Above).id_salt("width").show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
                 size_field(ui, &width, &mut s.width, lengths);
                 let select = Select::new(text(tl!("Units")), Bind::given(unit), &units).sizing(Sizing::Content);
-                if let Some(u) = select.show(ui).events.committed().cloned() {
+                // Picking the units already shown changes nothing, so the built-in cards keep their own units: the
+                // dialog keeps its settings only when they changed, and the cards read the choice from them.
+                if let Some(u) = select.show(ui).events.committed().cloned().filter(|u| *u != unit) {
                     s.set_units(u);
                     memory.units_chosen = true;
                 }
@@ -428,15 +437,20 @@ impl DocumentSettings for VcNewDocument {
             cx.request_action(id);
         }
         memory.units = Some(values.settings.units);
+        values.units_chosen = memory.units_chosen;
         *cx.memory() = memory;
     }
 }
 
-/// The card of the built-in `preset`, in the units chosen in Preset Details and turned to the picked
-/// `orientation` (a square has none). A pixel preset in other units does not align new objects to the pixel grid.
+/// The card of the built-in `preset`, turned to the picked `orientation` (a square has none). The card is in the units
+/// chosen in Preset Details when units were chosen there, and otherwise in the preset's own units: pixels for the
+/// presets sized in pixels, Preferences › Units › General for the others. A pixel preset turned to other units does
+/// not align new objects to the pixel grid.
 fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Option<Orientation>) -> DocumentCard<VcNewDocument> {
     let mut s = preset.clone();
-    s.set_units(values.settings.units);
+    if values.units_chosen {
+        s.set_units(values.settings.units);
+    }
     let landscape = orientation.map(|o| o == Orientation::Landscape);
     if let Some(landscape) = landscape
         && s.width != s.height
@@ -445,129 +459,41 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
         std::mem::swap(&mut s.width, &mut s.height);
     }
     let line = s.size_label();
-    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
-    DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+    let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None, units_chosen: false };
+    DocumentCard::new(text(card_name(&preset.name)), line, value, CardSource::preset(None))
+}
+
+/// The longest size line, in characters, that a Recent card shows whole in a narrow dialog.
+const CARD_LINE_CHARS: usize = 14;
+
+/// The size line of a Recent card: [`DocSettings::size_label`], or the same size with fewer decimals when that line is
+/// longer than [`CARD_LINE_CHARS`], down to whole numbers. B4 (ISO) in points reads `709 × 1001 pt` instead of
+/// `708.661 × 1000.63 pt`. Preset Details still shows the exact size.
+fn card_line(s: &DocSettings) -> String {
+    let full = s.size_label();
+    if full.chars().count() <= CARD_LINE_CHARS {
+        return full;
+    }
+    let u = s.units;
+    let number = |pt: f64, places: usize| {
+        let v = format!("{:.*}", places, u.from_pt(pt));
+        let v = if places == 0 { v.as_str() } else { v.trim_end_matches('0').trim_end_matches('.') };
+        // A side too small for these decimals keeps all of its own: no side reads 0.
+        if matches!(v, "0" | "-0") { u.number(pt) } else { v.to_owned() }
+    };
+    let line = |places| format!("{} × {} {}", number(s.width, places), number(s.height, places), u.suffix());
+    (1..u.decimals()).rev().map(line).find(|l| l.chars().count() <= CARD_LINE_CHARS).unwrap_or_else(|| line(0))
 }
 
 /// The chip after Background Contents: the paper white, or No Color for transparent. It shows the choice and opens
 /// nothing. It is display-only: it is not a Tab stop, offers no click and draws in full color.
 fn background_chip(ui: &mut egui::Ui, background: Background) {
     let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Background Contents"))]);
-    BackgroundChip::new(name, background).show(ui);
-}
-
-// TEMPORARY: craft-libs on the pinned rev has no display-only PaintChip, so this chip draws the swatch-size well
-// itself. Replace it with `PaintChip::chip_size(PaintChipSize::Swatch).display_only()` once storytold/craft-libs#4953
-// merges and the pin moves past it.
-
-/// The No Color diagonal stops this many well heights short of the chip's edges, as PaintChip's does.
-const NO_COLOR_INSET: f32 = 0.15;
-/// A one-column rail's cell holds this many swatch chips to a row, as PaintChip's swatch size does.
-const SWATCHES_PER_RAIL_BUTTON: f32 = 3.0;
-/// The chip's well, which keeps the arrow cursor: the chip opens nothing.
-const BACKGROUND_WELL: PartKey = PartKey::new("well");
-
-/// The style of a [`BackgroundChip`].
-#[derive(Clone, Debug, PartialEq, ComponentStyle)]
-pub(crate) struct BackgroundChipStyle {
-    #[style(metrics)]
-    metrics: Metrics,
-    /// The well's side.
-    side: f32,
-    /// The well's corners.
-    radius: egui::CornerRadius,
-    /// The ring on the well's outline.
-    edge: StyleColor,
-    /// The fill of No Color.
-    none_fill: StyleColor,
-    /// The No Color diagonal.
-    none_mark: StyleColor,
-}
-
-/// A swatch-size color well that shows the Background Contents choice: white, or No Color for transparent.
-///
-/// - Pointer and keys: none; it is not a Tab stop and draws as an enabled chip.
-/// - AccessKit: a color well named by the label, its value the hex or "No Color".
-#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
-#[component(sample = background_chip_sample)]
-pub(crate) struct BackgroundChip {
-    #[common]
-    common: Common,
-    background: Background,
-}
-
-impl BackgroundChip {
-    /// A chip named `label` that shows `background`.
-    fn new(label: impl Into<Label>, background: Background) -> Self {
-        BackgroundChip { common: Common::new(), background }.label(label).read_only(true)
-    }
-}
-
-/// A white chip, for the suite.
-fn background_chip_sample() -> BackgroundChip {
-    BackgroundChip::new("Background Contents swatch", Background::White)
-}
-
-impl Component for BackgroundChip {
-    const ROLE: Role = Role::COLOR_WELL;
-    const STOPS: bool = false;
-    const INPUT: Input = Input::Display;
-    const SHOWS_LABEL: bool = false;
-    const OVERLAYS: bool = false;
-    type Style = BackgroundChipStyle;
-    type Output = Response;
-
-    fn style(cx: &StyleCx<'_>, _: BackgroundChipStyleKey) -> BackgroundChipStyle {
-        let colors = &cx.tokens.color;
-        let gap = cx.tokens.space.gap.tight;
-        BackgroundChipStyle {
-            metrics: Metrics::new(),
-            side: ((cx.tokens.size.rail.button - (SWATCHES_PER_RAIL_BUTTON * gap)) / SWATCHES_PER_RAIL_BUTTON).max(1.0),
-            radius: SwatchMetrics::of(cx).radius,
-            edge: cx.color(colors.line.control_edge),
-            none_fill: cx.color(colors.surface.sunken),
-            none_mark: cx.color(colors.status.bad.solid),
-        }
-    }
-
-    fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
-        Vec2::splat(cx.style.side)
-    }
-
-    fn sense(&self) -> Sense {
-        Sense::empty()
-    }
-
-    fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
-        let _ = cx.part(BACKGROUND_WELL, rect).cursor(CursorIcon::Default);
-    }
-
-    fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.value(match self.background {
-            Background::White => Srgba::WHITE.to_hex(),
-            Background::Transparent => tl!("No Color").to_owned(),
-        });
-    }
-
-    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        let well = Rect::from_center_size(cx.rect.center(), Vec2::splat(cx.style.side));
-        let shape = PaintShape::Rect(well, cx.style.radius);
-        match self.background {
-            Background::White => ui.draw().data_fill(&shape, DataColor::new(Color32::WHITE)),
-            Background::Transparent => {
-                let draw = ui.draw();
-                draw.fill(&shape, cx.style.none_fill);
-                let inner = well.shrink(cx.style.side * NO_COLOR_INSET);
-                let (from, to) = if cx.flow.is_rtl() { (inner.right_bottom(), inner.left_top()) } else { (inner.left_bottom(), inner.right_top()) };
-                draw.stroke(&PaintShape::Path(vec![from, to]), StrokeWidth::Medium, cx.style.none_mark);
-            }
-        }
-        ui.draw().stroke(&shape, StrokeWidth::Thin, cx.style.edge);
-    }
-
-    fn finish(self, cx: Cx<'_, Self>) -> Response {
-        cx.response.clone()
-    }
+    let paint = match background {
+        Background::White => Paint::Solid(Srgba::WHITE),
+        Background::Transparent => Paint::None,
+    };
+    PaintChip::new(name, Bind::given(paint), Srgba::WHITE).display_only().show(ui);
 }
 
 /// A label with the text `s`, already translated.
@@ -625,7 +551,7 @@ fn bleed_row(ui: &mut egui::Ui, s: &mut DocSettings, memory: &mut Memory, length
         }
     };
     if compact {
-        Stack::new().show(ui, |ui, _| {
+        Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| (0..2).for_each(|i| side_field(ui, i)));
             Row::new().show(ui, |ui, _| {
                 (2..4).for_each(|i| side_field(ui, i));
@@ -843,7 +769,13 @@ fn first_settings(app: &VectorcraftApp, category: &str) -> Option<VcNewDocument>
     let own = !category.eq_ignore_ascii_case("Recent") || first.units == Unit::Pixels || as_saved;
     let units = if own { first.units } else { app.session.default_units() };
     let entry_units = Some(first.units);
-    Some(VcNewDocument { title: app.session.peek_untitled().to_string(), settings: DocSettings { units, ..first }, turn: None, entry_units })
+    Some(VcNewDocument {
+        title: app.session.peek_untitled().to_string(),
+        settings: DocSettings { units, ..first },
+        turn: None,
+        entry_units,
+        units_chosen: false,
+    })
 }
 
 /// The settings New Document opens on.
@@ -853,6 +785,7 @@ fn offered(app: &VectorcraftApp) -> VcNewDocument {
         settings: DocSettings { units: app.session.default_units(), ..DocSettings::default() },
         turn: None,
         entry_units: None,
+        units_chosen: false,
     })
 }
 
@@ -1026,6 +959,19 @@ pub(crate) fn preset_name(name: &str) -> &str {
     if is_builtin_preset(name) { tl!(name) } else { name }
 }
 
+/// A preset's name on its card: [`preset_name`] without the pixel size it ends with, which the card's size line shows.
+/// A built-in name that only its size tells from another of its category (Phone 390×844, Web 1920×1080) keeps it.
+fn card_name(name: &str) -> &str {
+    let whole = preset_name(name);
+    let size_only_repeats = newdoc::CATEGORIES.iter().any(|(_, _, _, presets)| {
+        let kind = presets.iter().find(|(n, ..)| *n == name).and_then(|&(n, w, h, _)| n.strip_suffix(format!(" {w}×{h}").as_str()));
+        kind.is_some_and(|kind| presets.iter().filter(|(n, ..)| n.starts_with(kind)).count() == 1)
+    });
+    // A translation may write the size in its own digits, or with spaces round the ×.
+    let kind = whole.trim_end_matches(|c: char| c.is_numeric() || c.is_whitespace() || c == '×');
+    if size_only_repeats && !kind.is_empty() && whole[kind.len()..].contains('×') { kind } else { whole }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tests::panel_harness::Panel;
@@ -1110,6 +1056,17 @@ mod tests {
     fn click_shown_role(panel: &mut Panel, name: &str, role: Role) {
         panel.access_role(name, role, craft::ui::testing::focus::AccessActionKind::ScrollIntoView);
         panel.click_role(name, role);
+    }
+
+    /// The side and bleed fields show a length with the unit's decimals, four in millimeters.
+    #[test]
+    fn sides_and_bleed_show_the_units_decimals() {
+        let mut panel = actual_preset_dialog();
+        set(&panel.app(), "units", json!("Millimeters")).unwrap();
+        set(&panel.app(), "bleed", json!([10, 10, 10, 10])).unwrap();
+        panel.frame();
+        assert_eq!(panel.value("Height"), Some("35.2778 mm".to_owned()));
+        assert_eq!(panel.value("Top"), Some("3.5278 mm".to_owned()));
     }
 
     fn canceled_detail_choice(label: &str) {
@@ -1299,8 +1256,65 @@ mod tests {
         })
     }
 
+    fn assert_invalid_text_field_is_atomic(field: &str) {
+        let mut app = app();
+        open(&mut app);
+        let original = fields(&app);
+        for value in [Value::Null, json!(17), json!(false), json!([]), json!({"text": "Poster"})] {
+            let result = set(&app, field, value.clone());
+            assert!(result.is_err(), "a supplied non-string {field} is refused, not silently replaced: {value}");
+            assert_eq!(fields(&app), original, "refusing {field} preserves every field");
+        }
+        set(&app, field, json!("Poster")).unwrap();
+        assert_eq!(fields(&app)[field], json!("Poster"), "a valid string still reaches the field");
+    }
+
+    #[test]
+    fn new_document_refuses_a_non_string_name_without_changing_the_dialog() {
+        assert_invalid_text_field_is_atomic("name");
+    }
+
+    #[test]
+    fn new_document_refuses_a_non_string_based_on_without_changing_the_dialog() {
+        assert_invalid_text_field_is_atomic("basedOn");
+    }
+
+    #[test]
+    fn new_document_optional_text_fields_keep_defaults_and_valid_strings() {
+        let defaults = VcNewDocument::from_value(&json!({})).unwrap();
+        assert_eq!((defaults.title.as_str(), defaults.settings.name.as_str()), ("", CUSTOM));
+        let named = VcNewDocument::from_value(&json!({"name": "Poster", "basedOn": "A4"})).unwrap();
+        let decoded = VcNewDocument::from_value(&named.value()).unwrap();
+        assert_eq!((decoded.title.as_str(), decoded.settings.name.as_str()), ("Poster", "A4"));
+    }
+
     /// The dialog reads rows as `file.new` does: a whole number from 1 to the artboard limit,
     /// `4.0` included, and a fractional, zero or larger count is refused with nothing changed.
+    /// In a translated interface the Units menu shows the units in that language, and a unit picked from it is filed
+    /// under its English name.
+    #[test]
+    fn the_units_menu_shows_the_units_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [points, units] = ["Points", "Units"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([points, units], ["Points", "Units"], "pt-br translates Points and Units");
+        crate::i18n::set_current(pt);
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(shown, (true, false), "{:?}", panel.values());
+        assert_eq!(fields(&panel.app())["units"], json!("Picas"));
+    }
+
     #[test]
     fn the_dialog_reads_rows_as_file_new_does() {
         let mut app = app();
@@ -1509,6 +1523,21 @@ mod tests {
         assert_eq!(fields(&app)["name"], json!("Untitled-2"));
     }
 
+    /// Create with the Film & Video profile in the fields opens the document with the transparency
+    /// grid shown; with the Print profile or none it stays hidden.
+    #[test]
+    fn a_film_and_video_profile_creates_a_document_with_the_transparency_grid() {
+        let mut app = app();
+        for (profile, shown) in [(json!("Film & Video"), true), (json!("Print"), false), (Value::Null, false)] {
+            open(&mut app);
+            set(&app, "profile", profile.clone()).unwrap();
+            assert_eq!(fields(&app)["profile"], profile);
+            create(&mut app);
+            assert!(app.dialogs().unwrap().with(|h| !h.is_open::<Hosted>()), "{:?}", app.ui.status);
+            assert_eq!(app.session.active().unwrap().transparency_grid, shown, "{profile}");
+        }
+    }
+
     /// The New Document key and fields in docs/control-protocol.md.
     const CONTROL_NEW_DOCUMENT: [&str; 4] = [
         "opens the `new-document` dialog",
@@ -1570,48 +1599,42 @@ mod tests {
         assert!(app.dialogs().unwrap().with(|h| h.is_open::<Hosted>()), "New Document stays open after saving a preset");
     }
 
-    /// The four Bleed fields stay inside the dialog in a 1280 by 900 window; in one row, Right ran past the dialog's
-    /// right edge.
+    /// The four Bleed fields stay inside the narrow dialog, with a stack gap before the second row's captions.
     #[test]
     fn bleed_fields_stay_inside_the_dialog() {
         let mut app = app();
         open(&mut app);
-        let ctx = ctx(&app);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
-        // Each frame gives the app's input once, as the hosts do.
-        let frame = |app: &mut VectorcraftApp, i: u32| {
-            let mut raw = egui::RawInput { time: Some(0.1 * f64::from(i)), screen_rect: Some(screen), ..Default::default() };
-            app.adopt_context(&ctx);
-            app.raw_input(&ctx, &mut raw);
-            craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
-            let mut out = ctx.run_ui(raw, |ui| app.ui(ui));
-            out.textures_delta.clear();
-            out
-        };
-        (0..3).for_each(|i| drop(frame(&mut app, i)));
-        let out = frame(&mut app, 3);
-        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        let out = laid_out(&mut app);
+        let nodes = out.platform_output.accesskit_update.as_ref().map_or(&[][..], |update| update.nodes.as_slice());
         let bounds = |label: Option<&str>, role: egui::accesskit::Role| {
             let found = nodes.iter().find(|(_, n)| n.role() == role && label.is_none_or(|l| n.label() == Some(l)));
             let (_, n) = found.unwrap_or_else(|| panic!("no {role:?} {label:?}"));
             n.bounds().expect("bounds")
         };
         let dialog = bounds(None, egui::accesskit::Role::Dialog);
-        for side in ["Top", "Bottom", "Left", "Right"] {
-            let field = bounds(Some(side), egui::accesskit::Role::SpinButton);
-            assert!(dialog.x0 <= field.x0 && field.x1 <= dialog.x1, "Bleed {side} {field:?} stays inside the dialog {dialog:?}");
+        let [top, bottom, left, right] = ["Top", "Bottom", "Left", "Right"].map(|side| bounds(Some(side), egui::accesskit::Role::SpinButton));
+        for field in [top, bottom, left, right] {
+            assert!(dialog.x0 <= field.x0 && field.x1 <= dialog.x1, "Bleed field {field:?} stays inside the dialog {dialog:?}");
+        }
+        let first_row_end = top.y1.max(bottom.y1);
+        let stack = f64::from(craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.stack);
+        for (side, field) in [("Left", left), ("Right", right)] {
+            let caption = crate::tests_labels::text_shapes(&out)
+                .into_iter()
+                .filter(|(text, _)| text.galley.text() == side)
+                .map(|(text, transform)| f64::from((transform * text.galley.rect.translate(text.pos.to_vec2())).top()))
+                .find(|y| *y >= first_row_end && *y < field.y0)
+                .unwrap_or_else(|| panic!("no {side} caption above {field:?} in the second Bleed row"));
+            let gap = caption - first_row_end;
+            assert!(gap + 0.5 >= stack, "{side} caption stands {gap} points below the first Bleed row");
         }
     }
 
-    /// The rows of Preset Details stand at least the framework's stack gap apart: the Height caption sits that far
-    /// below the Width field, and the Top bleed field that far below Height. Before, the rows were a tight gap apart
-    /// and each caption touched the field above it.
+    /// The title and tabs stand apart, and Preset Details uses the comfortable stack gap even in the compact layout.
+    /// Height sits that far below Width, and Bleed that far below Height.
     #[test]
     fn preset_details_rows_stand_a_stack_gap_apart() {
-        use craft::ui::contract::Gap;
-        let mut stack = 0.0;
-        let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| stack = Gap::Stack.points(ui));
-        theme.textures_delta.clear();
+        let stack = craft::theme::sizes::builtin(craft::theme::Size::Comfortable).base.space.gap.stack;
         let mut app = app();
         open(&mut app);
         let out = laid_out(&mut app);
@@ -1631,6 +1654,11 @@ mod tests {
         let caption_below = |text: &str, y: f64| {
             captions.iter().filter(|(t, r)| t == text && f64::from(r.top()) >= y - 1.0).map(|(_, r)| f64::from(r.top())).fold(f64::INFINITY, f64::min)
         };
+        let (_, title) = captions.iter().find(|(name, _)| name == "New Document").expect("the dialog title");
+        let title_bottom = f64::from(title.bottom());
+        let recent = caption_below("Recent", title_bottom);
+        let gap = recent - title_bottom;
+        assert!(recent.is_finite() && gap + 0.5 >= f64::from(stack), "Recent sits {gap} points below the title, at least the stack gap {stack}");
         let height_caption = caption_below("Height", width.y1);
         assert!(height_caption.is_finite(), "no Height caption stands below the Width field {width:?}");
         let gap = height_caption - width.y1;
@@ -1803,10 +1831,72 @@ mod tests {
         // A built-in pixel card shows in the units chosen.
         let web = newdoc::find(&app.session, "Web 1920×1080").unwrap();
         let aligns = |units| {
-            let values = VcNewDocument::of(DocSettings { units, ..DocSettings::default() });
+            let values = VcNewDocument { units_chosen: true, ..VcNewDocument::of(DocSettings { units, ..DocSettings::default() }) };
             built_in_card(&web, &values, None).settings.settings.align_new_objects_to_pixel_grid
         };
         assert_eq!((aligns(Unit::Pixels), aligns(Unit::Inches)), (true, false));
+    }
+
+    /// With no units chosen in Preset Details, a built-in screen preset shows and opens in pixels with Align New Objects
+    /// to Pixel Grid on, though the dialog opened in points, and a print preset is in the general units (#12724).
+    /// Picking the units already shown in the Units list does not choose them. Units chosen in Preset Details still
+    /// apply to every built-in card.
+    #[test]
+    fn built_in_screen_presets_stay_in_pixels_until_units_are_chosen() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        const WEB: &str = "Web 1920×1080";
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1440.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        assert_eq!(fields(&panel.app())["units"], json!("Points"));
+        // Picking the units already shown in the Units list is not a choice of units.
+        panel.click("Units");
+        panel.frame();
+        panel.click("Points");
+        panel.frame();
+        // A card is named for its preset and its size line, so a click on the name in some units also checks the
+        // units the card shows.
+        let card = |preset: &str, units| {
+            let s = DocSettings { units, ..newdoc::find(&Session::new(), preset).unwrap() };
+            format!("{preset}, {}", s.size_label())
+        };
+        panel.click(&card("A4", Unit::Points));
+        panel.frame();
+        let f = fields(&panel.app());
+        assert_eq!((f["basedOn"].clone(), f["units"].clone()), (json!("A4"), json!("Points")), "a print preset is in the general units");
+        panel.click("Web");
+        panel.frame();
+        panel.click("Web 1920×1080, 1920 × 1080 px");
+        panel.frame();
+        let f = fields(&panel.app());
+        assert_eq!((f["basedOn"].clone(), f["units"].clone(), f[KEY].clone()), (json!(WEB), json!("Pixels"), json!(true)));
+        panel.click("Create");
+        panel.frame();
+        let made = panel.app().session.active().map(|d| (d.doc.units, d.doc.setup.align_new_objects_to_pixel_grid));
+        assert_eq!(made, Some((Unit::Pixels, true)), "Create makes a pixel document aligned to the pixel grid");
+
+        open(&mut panel.app());
+        panel.frame();
+        panel.click("Units");
+        panel.frame();
+        panel.click("Millimeters");
+        panel.frame();
+        panel.click("Web");
+        panel.frame();
+        let other_web = "Web 1440×900";
+        panel.click(&card(other_web, Unit::Millimeters));
+        panel.frame();
+        let f = fields(&panel.app());
+        assert_eq!(f["basedOn"], json!(other_web), "clicking the card changes the preset");
+        assert_eq!((f["units"].clone(), f[KEY].clone()), (json!("Millimeters"), json!(false)), "chosen units apply to the card");
+        panel.click("Create");
+        panel.frame();
+        let made = panel.app().session.active().map(|d| (d.doc.units, d.doc.setup.align_new_objects_to_pixel_grid));
+        assert_eq!(made, Some((Unit::Millimeters, false)), "Create makes the document in the chosen units");
     }
 
     /// With Preferences › Units › General in millimeters, New Document opens on the most recent
@@ -1828,6 +1918,36 @@ mod tests {
         open(&mut app);
         assert_eq!(fields(&app)["units"], json!("Pixels"));
         assert_eq!(create_units(&mut app), Unit::Pixels);
+    }
+
+    /// Setting the units with `ui.dialog.set` before the first frame chooses them, the units already shown included, also
+    /// when the dialog opened in the general units over a Recent entry in other units: a built-in pixel card picked after
+    /// keeps them.
+    #[test]
+    fn units_set_before_the_first_frame_are_chosen() {
+        const WEB: &str = "Web 1920×1080";
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        for units in [Unit::Points, Unit::Millimeters] {
+            let mut app = app();
+            app.run("file.new", json!({"units": "Points"})).unwrap();
+            general_units(&mut app, "Millimeters");
+            let card = DocSettings { units, ..newdoc::find(&app.session, WEB).unwrap() };
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1440.0, 900.0));
+            open(&mut panel.app());
+            let initial = fields(&panel.app());
+            assert_eq!(initial["units"], "Millimeters");
+            assert_eq!(initial["basedOnUnits"], "Points");
+            set(&panel.app(), "units", json!(units.label())).unwrap();
+            panel.frame();
+            panel.frame();
+            panel.click("Web");
+            panel.frame();
+            panel.click(&format!("{WEB}, {}", card.size_label()));
+            panel.frame();
+            let f = fields(&panel.app());
+            assert_eq!((f["basedOn"].clone(), f["units"].clone(), f[KEY].clone()), (json!(WEB), json!(units.label()), json!(false)));
+        }
     }
 
     /// A Recent entry that is a saved preset in the units it was saved in opens in those units, so
@@ -1899,7 +2019,7 @@ mod tests {
     fn recent_entries_of_one_size_in_two_units_show_two_sizes() {
         let a4 = newdoc::find(&Session::new(), "A4").unwrap();
         let entry = |units| DocSettings { units, ..a4.clone() };
-        let label = |units| entry(units).size_label();
+        let label = |units| card_line(&entry(units));
         let count = |panel: &Panel, units| panel.painted(&label(units)).len();
         let opened = |newest, older| {
             let mut app = app();
@@ -1934,6 +2054,90 @@ mod tests {
         }
         let panel = opened(Unit::Pixels, Unit::Millimeters);
         assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
+    }
+
+    /// A size line longer than a Recent card shows drops decimals until it fits, so the card draws it whole instead of
+    /// cutting a number in the middle; a line that fits keeps every decimal.
+    #[test]
+    fn recent_size_lines_fit_without_cutting_a_number() {
+        let session = Session::new();
+        let in_points = |name: &str| DocSettings { units: Unit::Points, ..newdoc::find(&session, name).unwrap() };
+        let (iso, jis) = (in_points("B4 (ISO)"), in_points("B4 (JIS)"));
+        assert_eq!(iso.size_label(), "708.661 × 1000.63 pt");
+        let mm = |v: f64| Unit::Millimeters.to_pt(v);
+        let metric = DocSettings { width: mm(297.3861), height: mm(420.2517), units: Unit::Millimeters, ..DocSettings::default() };
+
+        let mut app = app();
+        general_units(&mut app, "Points");
+        app.session.prefs.recent_new_docs = vec![iso.clone(), jis.clone(), metric.clone()];
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        let cut = panel.cut_texts();
+        for line in [card_line(&iso), card_line(&jis), card_line(&metric)] {
+            assert_eq!(panel.painted(&line).len(), 1, "the card draws {line:?}");
+            assert!(!cut.contains(&line), "the card draws {line:?} whole");
+        }
+
+        assert_eq!(card_line(&iso), "709 × 1001 pt");
+        assert_eq!(card_line(&jis), "729 × 1032 pt");
+        assert_eq!(card_line(&metric), "297 × 420 mm");
+        let a3 = DocSettings { units: Unit::Inches, ..newdoc::find(&session, "A3").unwrap() };
+        assert_eq!(a3.size_label(), "11.6929 × 16.5354 in");
+        assert_eq!(card_line(&a3), "11.7 × 16.5 in", "as many decimals as fit");
+        let small = DocSettings { width: 225.0, height: 360.0, units: Unit::Inches, ..DocSettings::default() };
+        assert_eq!(card_line(&small), "3.125 × 5 in");
+        assert_eq!(card_line(&small), small.size_label(), "a line that fits keeps its decimals");
+        let huge = DocSettings { width: 16_383.4, height: 16_383.6, units: Unit::Points, ..DocSettings::default() };
+        assert_eq!(card_line(&huge), "16383 × 16384 pt", "whole numbers when no decimals fit");
+        let thin = DocSettings { width: 0.25, height: 1000.25, units: Unit::Points, ..DocSettings::default() };
+        assert_eq!(card_line(&thin), "0.25 × 1000 pt", "no side reads 0");
+    }
+
+    /// A Social card's name leaves its size to the card's size line, so a long translation is not cut. Presets that
+    /// only their sizes tell apart keep them in their names.
+    #[test]
+    fn social_cards_draw_their_names_whole_in_german() {
+        use crate::i18n::LangExt as _;
+        let lang = crate::i18n::Lang::from_code("de").unwrap();
+        let mut app = app();
+        app.session.prefs.interface_language = "de".into();
+        crate::i18n::set_current(lang);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1440.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        panel.click(crate::i18n::tr(lang, "Social"));
+        panel.frame();
+        let cut = panel.cut_texts();
+        let shown = panel.texts();
+        let post = crate::i18n::tr(lang, "Social Square Post 1080×1080").strip_suffix(" 1080×1080").unwrap();
+        assert_eq!(panel.painted(post).len(), 1, "the name without its size: {shown:?}");
+        assert!(!cut.iter().any(|t| t == post), "the name is whole: {cut:?}");
+        let size = |t: &str| t.starts_with("1080 × 1080 ");
+        assert_eq!(shown.iter().filter(|(t, _)| size(t)).count(), 1, "the size is on its own line: {shown:?}");
+        assert!(!cut.iter().any(|t| size(t)), "the size is whole: {cut:?}");
+        panel.click(crate::i18n::tr(lang, "Mobile"));
+        panel.frame();
+        let phone = crate::i18n::tr(lang, "Phone 390×844");
+        assert!(phone.ends_with("390×844"));
+        assert_eq!(panel.painted(phone).len(), 1, "one phone of several keeps its size: {:?}", panel.texts());
+    }
+
+    /// Every language's Social names drop the size they end with, whatever digits it is written in.
+    #[test]
+    fn social_card_names_drop_the_size_in_every_language() {
+        use crate::i18n::{Lang, LangExt as _};
+        let social = newdoc::CATEGORIES.iter().find(|c| c.0 == "Social").unwrap().3;
+        for lang in Lang::all() {
+            crate::i18n::set_current(lang);
+            for (name, ..) in social {
+                let shown = card_name(name);
+                assert!(!shown.is_empty() && !shown.contains('×'), "{name} in {}: {shown}", lang.code());
+            }
+        }
     }
 
     /// Edit opens a profile as a document and closes the dialog, Reset does not; the rows list every
@@ -2076,8 +2280,8 @@ mod tests {
         assert!(sides[3].x1 <= link.x0 && link.y0 < sides[3].y1 && sides[3].y0 < link.y1, "the link button {link:?} follows Right {sides:?}");
     }
 
-    /// A chip follows Background Contents in its row: No Color while the list says Transparent, white once it says
-    /// White. Before, the list stood alone.
+    /// A chip as tall as the Background Contents list follows it in its row: No Color while the list says Transparent,
+    /// white once it says White. Before, the list stood alone.
     #[test]
     fn new_document_background_contents_shows_its_chip() {
         use egui::accesskit::{Action, Role};
@@ -2104,6 +2308,8 @@ mod tests {
             let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).expect("the dialog");
             assert!(list.x1 <= chip.x0, "the chip {chip:?} follows the list {list:?}");
             assert!(chip.y0 < list.y1 && list.y0 < chip.y1, "the chip {chip:?} shares the list's row {list:?}");
+            let (high, list_high) = (chip.y1 - chip.y0, list.y1 - list.y0);
+            assert!((high - list_high).abs() <= 1.0, "the chip {chip:?} is as tall as the list {list:?}");
             assert!(chip.x1 <= dialog.x1, "the chip {chip:?} ends inside the dialog {dialog:?}");
             value.expect("the chip names its paint")
         };

@@ -160,6 +160,22 @@ fn control_bounds_leave_out_hidden_paths() {
     assert_eq!(out[1], out[0], "{out:?}");
 }
 
+/// The `controlBounds` of a compound path take in the handles of a hidden path in it, since the
+/// compound path still draws that path.
+#[test]
+fn control_bounds_of_a_compound_path_take_in_its_hidden_paths() {
+    let (mut s, a, _) = doc();
+    let id = s.execute("path.create", &json!({"d": "M100 200 C100 -400 200 -400 200 200"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, id]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("object.setProps", &json!({"id": id, "visible": false})).unwrap();
+    let out = log(&mut s, "var c = app.activeDocument.compoundPathItems[0]; vc.log(c.visibleBounds); vc.log(c.controlBounds);");
+    let top = |v: &Value| v[1].as_f64().unwrap();
+    // The curve draws up to y 550; its handles reach y 700.
+    assert!(top(&out[0]) > 540.0, "{out:?}");
+    assert_eq!(top(&out[1]), 700.0, "{out:?}");
+}
+
 /// Each anchor `controlBounds` visits counts toward the data a run passes, so reading the bounds of
 /// a large path again and again ends the run where reading its geometric bounds does not.
 #[test]
@@ -817,6 +833,38 @@ fn an_opacity_close_to_the_current_one_is_set() {
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
     let out = log(&mut s, "var i = app.activeDocument.pageItems[1]; i.opacity = 50.00009; vc.log(i.opacity);");
     assert_eq!(out, vec![json!(50.0001)]);
+}
+
+#[test]
+fn xml_id_assignment_preserves_an_automatic_layer_name_until_it_changes() {
+    let (mut s, _, _) = doc();
+    let state = s.active_mut().unwrap();
+    assert_eq!(state.doc.layers[0].name.as_deref(), Some("Layer 1"));
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut state.doc).layers[0]).extras_mut().auto_layer_name = Some(1);
+    s.execute("prefs.set", &json!({"key": "identifyObjectsBy", "value": "xmlId"})).unwrap();
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    let layer = &s.active().unwrap().doc.layers[0];
+    assert_eq!(layer.name.as_deref(), Some("Layer 1"));
+    assert!(layer.extras().auto_layer_name.is_none());
+    let before = undo_steps(&s);
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    assert_eq!(undo_steps(&s), before);
+    assert!(!failure(&mut s, "app.activeDocument.layers[0].name = 'Other Name';").is_empty());
+    log(&mut s, "app.activeDocument.layers[0].name = 'Other_Name';");
+    assert_eq!(s.active().unwrap().doc.layers[0].name.as_deref(), Some("Other Name"));
+}
+
+#[test]
+fn assigning_an_automatic_layer_name_makes_it_authored() {
+    let (mut s, _, _) = doc();
+    let state = s.active_mut().unwrap();
+    assert_eq!(state.doc.layers[0].name.as_deref(), Some("Layer 1"));
+    std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut state.doc).layers[0]).extras_mut().auto_layer_name = Some(1);
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    assert!(s.active().unwrap().doc.layers[0].extras().auto_layer_name.is_none());
+    let before = undo_steps(&s);
+    log(&mut s, "app.activeDocument.layers[0].name = 'Layer 1';");
+    assert_eq!(undo_steps(&s), before);
 }
 
 /// A layer opacity near the one the layer has, but not the one it reports, is set.
@@ -1819,6 +1867,15 @@ fn a_startup_preset_alone_gives_its_first_size() {
         let got = (out[0][0].as_f64(), out[0][1].as_f64());
         assert_eq!(got, (Some(first.width), Some(first.height)), "{profile}");
     }
+}
+
+#[test]
+fn a_film_and_video_startup_preset_shows_the_transparency_grid() {
+    let mut s = Session::new();
+    log(&mut s, "app.documents.addDocument('Film & Video');");
+    assert!(s.doc().unwrap().transparency_grid);
+    log(&mut s, "app.documents.addDocument('Print');");
+    assert!(!s.doc().unwrap().transparency_grid);
 }
 
 #[test]
@@ -4295,6 +4352,61 @@ fn document_path_items_remove_all_refuses_when_only_blank_type_would_clip() {
     assert_eq!(out[1], json!(2));
     assert_eq!(s.active().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
+}
+
+/// A composite font named `name` whose Roman part is set at `size` percent.
+fn composite_font(name: &str, size: u32) -> Value {
+    json!({"name": name, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": size}}})
+}
+
+/// A document in the back lays out the type in its clipping paths in its own composite fonts, not in
+/// those of the front document, which defines the same name with Roman at four times the size: its
+/// `pathItems.removeAll()` deletes the paths of a clipping group whose type still draws glyphs.
+#[test]
+fn back_document_path_items_remove_all_lays_out_type_in_its_own_composite_fonts() {
+    let (mut s, a, b) = doc();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [composite_font("CF Remove All", 100)]})).unwrap();
+    let t = s
+        .execute("text.create", &json!({"x": 10, "y": 200, "text": "Ab", "size": 20, "font": "CF Remove All", "area": {"width": 100, "height": 30}}))
+        .unwrap()["id"]
+        .as_u64()
+        .map(NodeId)
+        .unwrap();
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 280, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [composite_font("CF Remove All", 400)]})).unwrap();
+    let back = &s.documents()[0].doc;
+    let NodeKind::Text(tx) = &back.node(t).unwrap().kind else { panic!("not type") };
+    let glyphs =
+        |tx: &vectorcraft_doc::TextObject| !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx).to_bezpath().elements().is_empty();
+    assert!(!glyphs(tx), "the front document's font sets the type overset");
+    {
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&back.composite_fonts);
+        assert!(glyphs(tx), "the back document's own font fits the type in its area");
+    }
+    let out = log(
+        &mut s,
+        "var d, m = '', i; for (i = 0; i < app.documents.length; i++) { if (app.documents[i].width == 400) d = app.documents[i]; }\
+         try { d.pathItems.removeAll(); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(d.pathItems.length);",
+    );
+    assert_eq!(out[0], json!(""), "{out:?}");
+    assert_eq!(out[1], json!(0));
+    let back = &s.documents()[0].doc;
+    assert!(back.node(a).is_none() && back.node(b).is_none());
+    assert!(back.node(t).is_some() && back.node(u).is_some());
 }
 
 /// A clipping group nested in a clipping mask clips by its first member only, so type it clips does
