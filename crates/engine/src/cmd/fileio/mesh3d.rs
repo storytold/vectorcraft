@@ -141,10 +141,13 @@ pub(crate) fn image_maps(textures: &[Option<Texture>]) -> Vec<bool> {
     images(textures.len(), textures).0.iter().map(|(_, map)| map.is_some()).collect()
 }
 
+/// Named files of an exported 3D object, in write order.
+pub(crate) type MeshFiles = Vec<(String, Vec<u8>)>;
+
 /// The files of a 3D object named `stem` in `format` ([`FORMATS_3D`]): `(file name, bytes)`, the
 /// OBJ with its MTL after it and the PNG files of `textures` last (an OBJ's opacity maps each after
 /// its texture). `textures` holds the picture of each part that has one, in the order of `parts`.
-pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<MeshFiles, String> {
     check_parts(parts)?;
     if parts.iter().any(|part| part.surface.is_some()) {
         return Err("A library surface needs the document texture resources for 3D export.".into());
@@ -182,7 +185,7 @@ pub(crate) fn mesh_files_in(
     format: &str,
     parts: &[SolidMesh],
     textures: &[Option<Texture>],
-) -> Result<(Vec<(String, Vec<u8>)>, Vec<String>), String> {
+) -> Result<(MeshFiles, Vec<String>), String> {
     if parts.iter().any(|part| part.surface.is_some()) {
         if format != "gltf" {
             return Err("Export a 3D asset with a library material as glTF, or export its material separately from Materials.".into());

@@ -195,8 +195,7 @@ pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -
 }
 
 pub(crate) fn encode_scene(scene: &Scene, json_file: bool) -> ReadResult<Vec<u8>> {
-    let mut limits = craft_mesh::Limits::default();
-    limits.max_data_bytes = MAX_BYTES;
+    let limits = craft_mesh::Limits { max_data_bytes: MAX_BYTES, ..Default::default() };
     let glb = craft_mesh::gltf::write_glb(scene, &limits).map_err(failure)?;
     let bytes = if json_file {
         // Use the shared glTF writer's validated JSON and binary chunks, replacing its single
