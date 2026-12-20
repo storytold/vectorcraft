@@ -182,12 +182,12 @@ impl Textures {
             slots.mr = self.add(&packed, surface.wrap)?;
         }
         let mut normal = load(doc, surface, Role::Normal)?;
-        if normal.is_none() {
-            if let Some(height) = load(doc, surface, Role::Height)? {
-                let mut options = craft_texture::normal::HeightNormalOptions::default();
-                options.strength = surface.height_scale;
-                normal = Some(craft_texture::normal::try_height_to_normal(&height, &options, &limits()).map_err(err)?);
-            }
+        if normal.is_none()
+            && let Some(height) = load(doc, surface, Role::Height)?
+        {
+            let mut options = craft_texture::normal::HeightNormalOptions::default();
+            options.strength = surface.height_scale;
+            normal = Some(craft_texture::normal::try_height_to_normal(&height, &options, &limits()).map_err(err)?);
         }
         if let Some(normal) = normal {
             slots.normal = self.add(&normal, surface.wrap)?;
@@ -262,10 +262,10 @@ pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Ve
     let mut seen = HashSet::new();
     if let Some(doc) = doc {
         for map in meshes.iter().filter_map(|m| m.surface.as_ref()).flat_map(|s| s.maps.values()) {
-            if let Some(blob) = doc.images.get(&map.key) {
-                if seen.insert(Arc::as_ptr(&blob.bytes)) {
-                    found.push(Arc::downgrade(&blob.bytes));
-                }
+            if let Some(blob) = doc.images.get(&map.key)
+                && seen.insert(Arc::as_ptr(&blob.bytes))
+            {
+                found.push(Arc::downgrade(&blob.bytes));
             }
         }
     }

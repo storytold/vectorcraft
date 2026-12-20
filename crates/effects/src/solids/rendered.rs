@@ -195,7 +195,8 @@ pub fn render(
     limits: &Limits,
 ) -> Result<Rendered, String> {
     let textures = Textures::prepare(None, meshes, true)?;
-    render_layer(meshes, lighting, Layer::All, settings, doc_ppi, draft, limits, &textures)
+    let measured = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
+    render_layer(meshes, lighting, Layer::All, settings, measured, limits, &textures)
 }
 
 /// [`render`] of what `layer` draws. Every layer of the same meshes and lighting covers the same
@@ -205,13 +206,11 @@ fn render_layer(
     lighting: &Lighting,
     layer: Layer,
     settings: RenderSettings,
-    doc_ppi: f64,
-    draft: bool,
+    m: Measured,
     limits: &Limits,
     textures: &Textures,
 ) -> Result<Rendered, String> {
     let too_large = || TOO_LARGE.to_string();
-    let m = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
     let mut scene = scene(meshes, lighting, layer, &m, textures).ok_or_else(too_large)?;
     let Measured { rect, cols, rows, samples: k, low, .. } = m;
     scene.ssaa = k;
@@ -802,7 +801,8 @@ fn parts(
                     textures = Some(Textures::prepare(doc, meshes, true)?);
                 }
                 let prepared = textures.as_ref().ok_or(TOO_LARGE)?;
-                let made = render_layer(meshes, lighting, *layer, each, ppi, false, &limits, prepared)
+                let made = measure(meshes, lighting, each, ppi, false, &limits)
+                    .and_then(|measured| render_layer(meshes, lighting, *layer, each, measured, &limits, prepared))
                     .and_then(|image| image_object(&image).ok_or_else(|| TOO_LARGE.to_string()));
                 keep(key, &made, &sources);
                 made
