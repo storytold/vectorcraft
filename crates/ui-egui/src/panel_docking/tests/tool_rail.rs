@@ -351,7 +351,8 @@ fn each_rail_has_its_own_name() {
     assert_eq!(panels.map(|panel| specs.label(&panel)), ["Tools", "Mine", "Pen Tool Group", "Artboard Tool Group"]);
 }
 
-/// A strip's name holds its first tool's name in the UI language, as the tool's button does.
+/// A strip's name holds its first tool's name in the UI language, as the tool's button does, and differs from the
+/// button's name.
 #[test]
 fn a_strip_is_named_in_the_ui_language() {
     use crate::i18n::{Lang, LangExt as _, set_current};
@@ -364,6 +365,7 @@ fn a_strip_is_named_in_the_ui_language() {
     let button = tl!("Pen Tool").to_string();
     assert_ne!(button, "Pen Tool");
     assert!(german.contains(&button), "{german} names {button}");
+    assert_ne!(german, button, "the strip and its tool button have different names");
     assert_eq!(name(Lang::EN), "Pen Tool Group");
 }
 
