@@ -187,25 +187,7 @@ impl Session {
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
-        // An ordinary batch starts with the same font-poll contract as its first step.
-        // A discard preview keeps the normal poll because it brings back its previous selection.
-        let history_command =
-            if id == "command.batch" && matches!(params.get("discard"), None | Some(Value::Null | Value::Bool(false))) && params["preview"].is_null()
-            {
-                params["commands"].as_array().and_then(|steps| steps.first()).and_then(|step| step["command"].as_str()).unwrap_or(id)
-            } else {
-                id
-            };
-        let restoring_history = match history_command {
-            "edit.undo" => cmd::can_undo(self).is_ok(),
-            "edit.redo" => cmd::can_redo(self).is_ok(),
-            _ => false,
-        };
-        if restoring_history {
-            self.poll_fonts_before_history_navigation();
-        } else {
-            self.poll_fonts();
-        }
+        let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
@@ -219,6 +201,11 @@ impl Session {
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
         });
         self.restoring_selection = was_restoring;
+        if r.is_err()
+            && let Some(poll) = history_font_poll
+        {
+            self.restore_font_selection_after_failed_history_poll(poll);
+        }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections

@@ -1,12 +1,19 @@
 use std::collections::HashSet;
 
-use vectorcraft_doc::{Node, TextObject};
+use serde_json::Value;
+use vectorcraft_doc::{Node, NodeId, TextObject};
 use vectorcraft_render::effects::stroke;
 
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
     Session, ViewInfo, cmd, command_specs, file_access,
 };
+
+/// A story range captured before a history-first batch's initial font poll.
+pub(super) struct HistoryFontPoll {
+    document: u64,
+    range: (NodeId, usize, usize),
+}
 
 impl Session {
     /// A session with no document open, the default preferences and the Selection tool. It also
@@ -512,27 +519,65 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
-        self.poll_fonts_with_selection_remap(true)
+        self.poll_fonts_with_selection_remap(true).1
     }
 
     /// History restores its own selected objects. Keep the current Type frame until the
-    /// history notification places its caret in the restored text.
-    pub(super) fn poll_fonts_before_history_navigation(&mut self) -> bool {
-        self.poll_fonts_with_selection_remap(false)
+    /// history notification places its caret in the restored text. An ordinary batch that
+    /// fails can still need the story range from before this poll.
+    pub(super) fn poll_fonts_before_command(&mut self, id: &str, params: &Value) -> Option<HistoryFontPoll> {
+        // An ordinary batch starts with the same font-poll contract as its first step.
+        // Discarded previews retain their existing font polling path.
+        let history_command =
+            if id == "command.batch" && matches!(params.get("discard"), None | Some(Value::Null | Value::Bool(false))) && params["preview"].is_null()
+            {
+                params["commands"].as_array().and_then(|steps| steps.first()).and_then(|step| step["command"].as_str()).unwrap_or(id)
+            } else {
+                id
+            };
+        let restoring_history = match history_command {
+            "edit.undo" => cmd::can_undo(self).is_ok(),
+            "edit.redo" => cmd::can_redo(self).is_ok(),
+            _ => false,
+        };
+        if !restoring_history {
+            self.poll_fonts();
+            return None;
+        }
+        let before = if id == "command.batch" {
+            self.active().and_then(|st| cmd::font_reflow_selection(self).map(|range| HistoryFontPoll { document: st.uid, range }))
+        } else {
+            None
+        };
+        let (changed, _) = self.poll_fonts_with_selection_remap(false);
+        before.filter(|_| changed)
     }
 
-    fn poll_fonts_with_selection_remap(&mut self, remap_selection: bool) -> bool {
+    /// The history-first batch's initial font poll survives even if its steps fail.
+    pub(super) fn restore_font_selection_after_failed_history_poll(&mut self, poll: HistoryFontPoll) {
+        if self.active().is_some_and(|st| st.uid == poll.document) {
+            let lost = cmd::restore_font_reflow_selection(self, Some(poll.range));
+            self.after_command(None);
+            self.note_font_reflow_selection_loss(lost);
+        }
+    }
+
+    fn poll_fonts_with_selection_remap(&mut self, remap_selection: bool) -> (bool, bool) {
         // A batch can close a document temporarily and then restore it. Once it has ended,
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
         }
-        let (_, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
+        let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
+        self.note_font_reflow_selection_loss(selection_lost);
+        (changed, waits)
+    }
+
+    fn note_font_reflow_selection_loss(&mut self, selection_lost: bool) {
         if selection_lost && let Some(uid) = self.active().map(|st| st.uid) {
             log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
             self.font_reflow_selection_lost.insert(uid);
         }
-        waits
     }
 
     /// Poll the font layout and report a selection that could not follow the reflowed text, so the
