@@ -6869,6 +6869,7 @@ On a single selected object with no ruler guide selected, or on a group selected
 With a key object (or a key guide), `object.align` moves the other selected ruler guides too: a vertical guide goes to the key's left edge, centre or right edge, a horizontal one to its top, centre or bottom (#2143).
 Aligning to the artboard moves the selected guides to its edges or center too.
 Aligning to the selection leaves guides selected with objects where they are. With only guides selected, it aligns the vertical guides to the leftmost one, the rightmost one or the center between them, and the horizontal guides to the topmost one, the bottommost one or the center between them.
+With anchor points selected (Direct Selection), `object.align` aligns the points, and the selected guides stay where they are with every `to`.
 `select.key {guide}` makes a selected ruler guide (its `guide.list` index) the key instead, while one or more objects are selected (#2143).
 `object.align` then lines the objects up on the guide and the guide stays put: a vertical guide sets where their left edges, centres or right edges go and vertical alignment leaves them where they are, a horizontal guide the other way round.
 Selected anchor points align to it the same way. `object.distribute {spacing}` and `object.distributeSpacing {spacing}` space the objects from it (see [Align to Artboard](#align-to-artboard)).
