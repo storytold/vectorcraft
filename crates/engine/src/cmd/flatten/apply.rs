@@ -745,9 +745,9 @@ enum Filled {
 
 /// What the region `c` composites.
 struct Composited {
-    /// Its color (CMYK in a CMYK document).
-    color: Color,
-    /// The composited pixel.
+    /// In a CMYK document, its inks.
+    inks: Option<[f32; 4]>,
+    /// The composited pixel, in display RGB.
     px: Px,
     /// In a CMYK document, the composited K plane ([`Fill::planes`]).
     k: Option<f32>,
@@ -769,26 +769,20 @@ fn region_color<'a>(c: &mut Composer<'a>, elems: &'a [Elem], o: &FlattenOptions,
         c.plane = 1;
         on_page(c.eval(elems, CLEAR))[0]
     });
-    let color = match k {
-        Some(k) => {
-            let [c, m, y, k] = planes_cmyk(rgb, k);
-            Color::cmyk(c, m, y, k)
-        }
-        None => Color::rgb(rgb[0], rgb[1], rgb[2]),
-    };
-    Composited { color, px, k, painted: alone[3] >= 0.5 / 255.0 }
+    Composited { inks: k.map(|k| planes_cmyk(rgb, k)), px, k, painted: alone[3] >= 0.5 / 255.0 }
 }
 
 /// The flat color of a region covered by `sources` (CMYK in a `cmyk` document).
 fn region_fill(elems: &[Elem], sources: &[usize], o: &FlattenOptions, cmyk: bool) -> Filled {
     let mut c = Composer::new(sources);
-    let Composited { color, px, k, painted } = region_color(&mut c, elems, o, cmyk);
+    let Composited { inks, px, k, painted } = region_color(&mut c, elems, o, cmyk);
     if c.unsampled {
         return Filled::Complex;
     }
     if !painted {
         return Filled::Nothing;
     }
+    let color = inks.map_or_else(|| Color::from_display_rgb([px[0], px[1], px[2]]), |[c, m, y, k]| Color::cmyk(c, m, y, k));
     original_or_process(c.top, color, px, k, o)
 }
 
@@ -815,7 +809,7 @@ const RAMP_TOLERANCE: f32 = 1.0 / 255.0;
 /// Halvings of a span between two stops of a region's gradient, at most.
 const RAMP_DEPTH: u32 = 12;
 
-/// A color of a region's gradient: its channels (R, G, B and 0, or C, M, Y and K) and alpha.
+/// A color of a region's gradient: its channels (display R, G, B and 0, or C, M, Y and K) and alpha.
 type RampColor = [f32; 5];
 
 /// The region covered by `sources` where `g` (placed in the document) is the only art without a
@@ -840,13 +834,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
         // Keep overprint only while every sampled color and alpha still equals the top
         // source gradient. Composed colors already include the paint underneath them.
         overprint &= c.top.is_some_and(|f| f.overprint && f.unchanged_at(t, &got.px, got.k));
-        let [a, b, c, d] = match got.color {
-            Color::Cmyk { c, m, y, k } => [c, m, y, k],
-            other => {
-                let [r, g, b] = other.to_rgb();
-                [r, g, b, 0.0]
-            }
-        };
+        let [a, b, c, d] = got.inks.unwrap_or([got.px[0], got.px[1], got.px[2], 0.0]);
         let sample = [a, b, c, d, got.px[3].min(1.0)];
         constant &= near_ramp(first_sample.get_or_insert(sample), &sample);
         sample
@@ -882,7 +870,7 @@ fn ramp_fill(elems: &[Elem], sources: &[usize], path: &PathData, placed: &Placed
     if !painted || stops.iter().all(|(_, c)| c[4] < 0.5 / 255.0) {
         return Filled::Nothing;
     }
-    let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { Color::rgb(a, b, c) };
+    let color = |[a, b, c, d, _]: RampColor| if cmyk { Color::cmyk(a, b, c, d) } else { Color::from_display_rgb([a, b, c]) };
     // Art over the gradient that hides it leaves one color.
     if let Some((_, first)) = stops.first().copied()
         && constant
@@ -3238,6 +3226,49 @@ mod ramp_tests {
             let output = if empty { PathData::default() } else { path };
             let filled = ramp_fill(&[elem], &[0], &output, builder.ramps[0].as_deref().unwrap(), &FlattenOptions::default(), false);
             assert_eq!(matches!(filled, Filled::Complex), invalid || empty);
+        }
+    }
+
+    /// Under a working RGB space other than sRGB, a flattened region shows the colors it shows in
+    /// sRGB for art that shows the same colors, filled flat and with a gradient.
+    #[test]
+    fn flattened_colors_show_the_same_under_a_wide_working_space() {
+        use vectorcraft_color::cms::{self, Cms, ColorSettings};
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let settings = |rgb: &str| std::sync::Arc::new(Cms::new(&ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+        let (srgb, wide) = (settings(cms::SRGB), settings(cms::PROPHOTO_RGB));
+        let (a, b) = (Color::rgb(0.5, 0.3, 0.4), Color::rgb(0.2, 0.35, 0.3));
+        let [sa, sb] = cms::with_active(wide.clone(), || [a, b].map(|c| c.to_rgb())).map(|[r, g, b]| Color::rgb(r, g, b));
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0));
+        // What the half-opaque region shows at five places along it.
+        let shown = |a: Color, b: Color, ramp: bool| {
+            let stops = vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)];
+            let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+            let (start, end) = (craft_geom::Point::new(0.0, 0.0), craft_geom::Point::new(100.0, 0.0));
+            paint.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
+            let paint = if ramp { Paint::Gradient(Box::new(paint)) } else { Paint::solid(a) };
+            let mut n = Node::path(NodeId(1), path.clone(), Appearance::basic(paint, Paint::None, 0.0));
+            n.opacity = 0.5;
+            let mut builder = Builder::default();
+            let elem = builder.elem(&n).unwrap();
+            let options = FlattenOptions::default();
+            let filled = if ramp {
+                ramp_fill(&[elem], &[0], &path, builder.ramps[0].as_deref().unwrap(), &options, false)
+            } else {
+                region_fill(&[elem], &[0], &options, false)
+            };
+            let Filled::Paint(fill) = filled else { panic!("a painted region") };
+            [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| match &fill.paint {
+                Paint::Gradient(g) => g.gradient.sample(t).0.to_rgb(),
+                p => p.color().unwrap().to_rgb(),
+            })
+        };
+        for ramp in [false, true] {
+            let want = cms::with_active(srgb.clone(), || shown(sa, sb, ramp));
+            let got = cms::with_active(wide.clone(), || shown(a, b, ramp));
+            for (g, w) in got.iter().zip(&want) {
+                assert!((0..3).all(|i| (g[i] - w[i]).abs() < 2.0 / 255.0), "gradient {ramp}: {g:?}, not {w:?}");
+            }
         }
     }
 

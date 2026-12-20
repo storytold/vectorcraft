@@ -9412,7 +9412,7 @@ a Redo or a canceled edit that put back an earlier state, if one of those object
 
 `ui.threeDMaterials {}` (**Effect › 3D and Materials › Materials…**) opens the 3D and Materials
 panel. If the first selected object has a 3D effect, the command brings the Materials page
-forward. Otherwise the panel shows the graphics library and explains how to add a 3D effect. Opening the
+forward. Otherwise the panel shows the material and graphics libraries and explains how to add a 3D effect. Opening the
 panel makes no document edit. The command is unavailable during Presentation Mode.
 
 Revolve, Extrude & Bevel, Inflate and Rotate take `material`, an object with `roughness` (0..1, default 1) and
@@ -9422,13 +9422,37 @@ material draws the surface as it was drawn before materials existed; in shaded r
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
 `inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). A `material` that
-is not an object, a key other than `roughness` and `metallic`, a value that is not a number from 0 to 1, and
-`material` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic) are refused before the document
-changes. See [three-d.md](three-d.md#material-properties).
+is not an object or that contains invalid surface parameters is refused before the document changes. The three
+Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"material":{"roughness":0.3,"metallic":1}}}}}
 ```
+
+## Material library
+
+The 3D and Materials dock scrolls vertically to keep the library controls reachable in a short or narrow panel.
+
+- `material.list {}` and `material.get {name,builtIn?}` read the document's materials and built-in scalar presets.
+- `material.import {path | dataBase64+name,materialName?}` imports a texture-set ZIP/folder, image, MaterialX,
+  glTF or GLB. The external references of MaterialX or glTF must resolve within the source file's folder and
+  the caller's allowed read paths. The result contains the material name and any import warnings.
+- `material.new {name,surface?}`, `material.set {name,surface}`, `material.rename {name,newName}` and
+  `material.delete {name}` edit the document's library as undoable changes. `material.setMap {name,role,path |
+  dataBase64 | clear:true,normalYDown?,linear?}` changes one existing material map.
+- `material.apply {name,builtIn?,ids?|id?}` applies a copy to the selected or given objects. A shape without a
+  3D effect gets Extrude & Bevel. Library maps use Rendered mode. `material.clear {ids?|id?}` restores the
+  default scalar material. Applying, clearing and editing a document material use one undo step each.
+- `material.export {name,builtIn?,format?,path?}` writes an open texture and MaterialX ZIP (`zip` or `mtlx`),
+  glTF or GLB. Without a path it returns `dataBase64`. Warnings describe unsupported representations.
+- `material.library.list {}`, `material.library.save {name,builtIn?}`, `material.library.load {id}` and
+  `material.library.remove {id}` manage the desktop user Materials library. Removal affects its package only.
+
+An applied surface can write its base color, image map keys, scalar roughness and metallic, normal convention
+and strength, occlusion, emissive color, alpha settings, repeat tiling, rotation, offset and wrap values in the
+effect's `material` object. The native format keeps the referenced image resources.
+
+See [the material library](three-d.md#material-library) for the file and rendering limits.
 
 ## 3D object type
 
@@ -14041,7 +14065,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `usePreciseCursors`: the drawing tools' pointers (the Pen, Pencil, Paintbrush, Lasso, Eyedropper, Slice, Blend, Objects on Path and other tools with a pointer of their own) are a crosshair.
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
-  guide that near, showing none of the Smart Guides labels or lines.
+  guide that near. A dragged selection, a drawn point and a dragged reference point show none of the Smart Guides labels
+  or lines. A clicked reference point also lands on an object's center, and hovering shows what a click lands on.
 - `moveLockedWithArtboard`: `artboard.move {moveArt: true}`, the Artboard tool and `artboard.rearrange` move locked and
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
@@ -14311,6 +14336,20 @@ renderer) and frames start at most 240 times a second.
 `--present-mode` and `VECTORCRAFT_PRESENT_MODE` take precedence over it (see `docs/development.md` › Desktop graphics
 processor). A value that is not a boolean is an error.
 
+`explorerAppIcon` (Preferences › File Handling › Show App Icon Instead of Artwork in File Explorer, off by default;
+Windows desktop app) makes File Explorer and the file dialogs show the app icon for `.vectorcraft`, `.drawcraft` and
+`.vctemplate` files instead of a picture of the artwork. The icon is the one of the app Windows opens these files with,
+VectorCraft or another, and a blank file icon when no app is set to open them. The running desktop app writes a change
+of it to the `REG_DWORD` value `ExplorerAppIcon` in `HKEY_CURRENT_USER\Software\VectorCraft` (1 while on, removed when
+turned off), which the Explorer thumbnail handler reads, and tells Explorer to drop its saved thumbnails. The value is
+per user: it applies to every VectorCraft installation of that user, a settings folder of its own
+(`VECTORCRAFT_CONFIG_DIR`) does not separate it, and the app that wrote it last decides. An app that starts with
+the preference on writes the value again when it is missing, and one that starts with it off leaves the value as it is.
+When Windows refuses the change, the status bar says so and the app tries again while it runs. A headless session and
+an app run with `VECTORCRAFT_NO_PREFS` do not write it, so use that variable for a test run that must leave the user's
+File Explorer alone. The preference is stored on every system, and its row shows in Preferences on Windows only. The
+value is a boolean or the string "true" or "false"; anything else is an error.
+
 `ctrlWheelScrollsSideways` (on by default): on, Cmd/Ctrl with a mouse wheel's whole notches scrolls the canvas sideways
 instead of zooming while `zoomWithMouseWheel` is off; off, Cmd/Ctrl-wheel zooms about the pointer. Alt + Cmd/Ctrl-wheel
 and a pinch on a Mac trackpad, on a touch screen or in the web build still zoom about the pointer. Under either
@@ -14413,7 +14452,11 @@ Guides change where a snapped point lands:
   pointer. The outline also needs View › Smart Guides on.
 - `snappingTolerance` (0–40 px, 4 by default): how near an anchor, edge, centre or artboard edge pulls a drawn point,
   a dragged selection, a bounding-box handle, a ruler guide or an artboard. With Smart Guides off, Snap to Point uses
-  `snapToPointTolerance` instead. It is also how near a dragged pie widget's point on the outline must come to a 5°
+  `snapToPointTolerance` instead. The reference point of the Rotate, Reflect, Scale and Shear tools, clicked or dragged,
+  lands on an anchor, a center, a path or a ruler guide that near. A clicked one takes the anchors, centers and paths of
+  the selection and of the object under the pointer, also when that object is locked. Ruler guides count while they are shown and Lock Guides
+  is off (`view.guides.lock`), also one locked on its own or by its layer, guide objects while the guides are shown, and art on
+  template layers while those are shown. It is also how near a dragged pie widget's point on the outline must come to a 5°
   tick's to snap to it.
 - `constructionGuides` (on by default) and `constructionAngles` (`90° & 45° Angles` by default; also `90° Angles`,
   `45° Angles`, `60° Angles`, `30° Angles`, `90° & 45° & 30° Angles`): a point drawn near a line at one of those
@@ -17787,8 +17830,8 @@ that carries Extrude & Bevel, Revolve, Inflate or Rotate as a 3D asset, named af
 collected as a 3D asset keeps it. An object in `ids` without such an effect is refused. Without `ids`, the selected
 objects without one are left out, and so are a group or layer whose 3D effect is on a fill or stroke (it draws nothing
 to export) and a selected object inside another selected 3D object; the command is refused when no selected object is
-left. A 3D asset's Format is `usda` (the
-default), `usdz`, `gltf` or `obj`; the panel shows a Format row for the 3D assets it would export, and
+left. A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default to `usda`, or `gltf`
+when the object uses a library surface. The panel shows a Format row for the 3D assets it would export, and
 `assets.set3DFormat {assets, format}` sets it (an undo step only when the format changes). `assets.list` gives each
 asset's `format3D` (null for a picture asset).
 
@@ -17824,6 +17867,11 @@ profile, its length), on a mesh of the side's triangles; its end caps and cut si
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
+Library surfaces preserve their supported PBR maps and UV transforms in glTF. If both normal and height maps
+are present, glTF keeps the normal map and omits the height map, with a warning in the export result. Retain
+an original texture package to keep both maps. Exporting an asset with a library surface as USDA, USDZ or OBJ
+reports an error. `material.export` separately exports the current library entry by name. An edited entry
+can differ from an earlier applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
 `3D Assets.zip` when the document's title gives no file name.
 An object whose face has a hole that crosses the face's outline or another hole is refused, by `assets.add3D` and
@@ -21454,7 +21502,11 @@ click when the pointer went no farther during the drag.
 With `pickColorFrom` `swatches`, the run takes the current fill as its stroke. The tool sends `openFilledAsClosed`,
 `pickColorFrom`, the gap length (`gap`, 0 with Gap Detection off) and, for such a click, `splitStroke: true` with
 `shapeBuilder.merge`, which takes them all as params, and `shapeBuilder.regions` takes `openFilledAsClosed` and `gap`.
-`shapeBuilder.merge` with `splitStroke` returns the run's id as `split`.
+`shapeBuilder.merge` with `splitStroke` returns the run's id as `split`. A closed path that crosses itself is cut along
+its own outline, so each area its lines enclose is a region, and a merge keeps its lines outside the merged regions.
+When the selected paths have more than 65,536 segments together, a path's own crossings do not divide its filled area.
+What is left of a path whose outline winds round its areas in more than 256 different ways keeps its filled area, but
+not its own lines between the areas past that many. The reply then has a `warning`.
 
 ```json
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"shapeBuilder","values":{"selection":"straightLine","pickColorFrom":"swatches"}}}}
@@ -21869,7 +21921,8 @@ between two live rectangles with the same corner kinds and the same rotation and
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
 20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
-lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching, with up to 20,000 added anchors per
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths with different anchor
+counts are matched by position ("How blends interpolate" below). Other pairs get up to 20,000 added anchors per
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
 point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
 closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
@@ -21969,15 +22022,27 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 ```
 
 How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
+Two closed contours with different anchor counts are matched by position, which is VectorCraft's own rule: each is split
+where the other has an anchor in the same direction from its centroid, so a pie blended to a circle keeps its mouth where
+it is and a star blended to a circle does not turn. Corners up to a quarter turn apart that are each other's nearest pair
+up, and the places between two such pairs spread evenly from one to the next. A contour that turns back as it goes round
+its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
+from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
+other's nearest pair up with no split. A step of such a pair can have as many anchors as both contours together. When either contour
+has more than 20,000 anchors, or an open contour pairs with a closed one, the contour with fewer anchors (an open
+contour's counted after it is folded out and back) gains up to 20,000 along its longest segments, and any still
+missing at its end.
 `object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
-segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+places contours are split to gain anchors. The blend keeps them when it is resized, repeated or
 expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
 changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
 or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
 stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
 on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
-Closed contours with a picked start keep the segments they were split along too. When both keys consist entirely
+Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
+whose stored match comes from a file written before they were matched by position are matched again, if both have 20,000
+anchors or fewer. When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
@@ -23162,8 +23227,9 @@ The ranges are VectorCraft's own:
 |---|---|---|
 | `width`, `height` | `rectangle`, `ellipse`, `box3d` | pt, 0 or more |
 | `radius` | `polygon`, `spiral` | pt, 0 or more |
-| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); `configure` fits a larger radius to half each rectangle's shorter side |
-| `radii` | `rectangle`, `configure` | four numbers, 0 or more: `[tl, tr, br, bl]` |
+| `radius` (corners) | `rectangle`, `configure` | pt, 0 or more (0); in `configure` a document length, also for a sheared rectangle or one with relative radii, and a larger one is fitted to what leaves the neighboring corners as much room, half the shorter side at a right angle (a corner keeps a radius it already has) |
+| `corners` | `configure` | the corners that `radius` sets, as a list of 0 (tl), 1 (tr), 2 (br) and 3 (bl) (all four); the others keep their radius, or become square with `reset: true`, which clears every radius first; an error without `radius` or with `radii` |
+| `radii` | `rectangle`, `configure` | four numbers, each as `radius`: `[tl, tr, br, bl]` |
 | `radius1` | `star` | pt, 0 or more |
 | `radius2` | `star` | 0.01 to 1 times `radius1` (half of it) |
 | `sides`, `points` | `polygon`, `star`, `configure` (`sides`) | a whole number from 3 to 1000 (6 sides, 5 points) |

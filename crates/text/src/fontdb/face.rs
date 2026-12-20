@@ -631,8 +631,8 @@ impl FontFace {
         inside.then(|| carets.iter().rev().map(|y| top - y).collect())
     }
     /// Glyph `gid` set upright in vertical type, from the font's vertical metrics: (its advance down
-    /// the column, the height above the baseline of its vertical origin, the top of its cell), in
-    /// font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// the column, the height above the baseline of its vertical origin, which is the top of its
+    /// cell), in font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
     /// At a variable font's non-default location both take their variation deltas unrounded. The
     /// advance takes the `VVAR` table's advance height delta. The origin takes `VVAR`'s origin delta
     /// with `VORG`, else the glyph's top at the location plus its top side bearing and `VVAR`'s

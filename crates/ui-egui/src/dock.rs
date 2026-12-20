@@ -104,6 +104,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "repeater"
                 | "stroke"
                 | "tabs"
+                | "threeD"
                 | "transform"
                 | "transparency"
         ) =>

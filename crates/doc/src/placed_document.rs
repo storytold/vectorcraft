@@ -910,8 +910,15 @@ fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
                 }
             }
         }
+        let remap_materials = |appearance: &mut crate::Appearance| {
+            appearance.map_material_texture_keys(|key| *key = format!("{prefix}{key}"));
+        };
+        remap_materials(&mut n.appearance);
         match &mut n.kind {
             NodeKind::Text(t) => {
+                if let Some(paint) = t.type_path_paint.as_deref_mut() {
+                    remap_materials(paint);
+                }
                 for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
                     inline.symbol.insert_str(0, prefix);
                 }
