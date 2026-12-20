@@ -60,7 +60,9 @@ impl FontOutlineBrowse {
         let name = params
             .get("name")
             .and_then(Value::as_str)
-            .or_else(|| params.get("path").and_then(Value::as_str).and_then(|path| std::path::Path::new(path).file_name()).and_then(|name| name.to_str()))
+            .or_else(|| {
+                params.get("path").and_then(Value::as_str).and_then(|path| std::path::Path::new(path).file_name()).and_then(|name| name.to_str())
+            })
             .unwrap_or("Font")
             .to_owned();
         Self::from_captured(name, bytes)
@@ -77,7 +79,11 @@ impl FontOutlineBrowse {
         if bytes.starts_with(b"wOF2") && bytes.get(4..8) == Some(&b"ttcf"[..]) {
             return Err(bad(COVERAGE_CMD, STANDALONE));
         }
-        let faces = bytes.starts_with(b"ttcf").then(|| craft_font_store::list_collection_faces(&bytes)).transpose().map_err(|e| bad(COVERAGE_CMD, e.to_string()))?;
+        let faces = bytes
+            .starts_with(b"ttcf")
+            .then(|| craft_font_store::list_collection_faces(&bytes))
+            .transpose()
+            .map_err(|e| bad(COVERAGE_CMD, e.to_string()))?;
         Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces: faces.map(std::sync::Arc::new) })
     }
 
@@ -100,7 +106,10 @@ impl FontOutlineBrowse {
         }
         let coverage = craft_font_store::font_character_coverage(&self.bytes, face_index, MAX_FONT_IMPORT_BYTES)
             .map_err(|error| bad(COVERAGE_CMD, error.to_string()))?;
-        Ok(FontOutlineCoverage { characters: std::sync::Arc::new(coverage.mappings.into_iter().map(|mapping| mapping.character).collect()), partial: coverage.coverage_partial })
+        Ok(FontOutlineCoverage {
+            characters: std::sync::Arc::new(coverage.mappings.into_iter().map(|mapping| mapping.character).collect()),
+            partial: coverage.coverage_partial,
+        })
     }
 
     /// Encode the captured bytes only when the user is ready to import selected outlines.
@@ -124,7 +133,12 @@ pub(crate) fn coverage_query(_: &mut crate::Session, params: &Value) -> crate::R
         return Err(bad(COVERAGE_CMD, "Unknown font file option."));
     }
     let browse = FontOutlineBrowse::read(params)?;
-    let index = params.get("faceIndex").map(|value| value.as_u64().and_then(|index| u32::try_from(index).ok()).ok_or_else(|| bad(COVERAGE_CMD, "Choose a nonnegative font face index."))).transpose()?;
+    let index = params
+        .get("faceIndex")
+        .map(|value| {
+            value.as_u64().and_then(|index| u32::try_from(index).ok()).ok_or_else(|| bad(COVERAGE_CMD, "Choose a nonnegative font face index."))
+        })
+        .transpose()?;
     if browse.faces().is_some() && index.is_none() {
         return Err(bad(COVERAGE_CMD, "Choose a face from the font collection."));
     }

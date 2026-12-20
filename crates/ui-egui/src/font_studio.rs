@@ -91,7 +91,8 @@ pub(crate) struct PendingFontCoverage {
 
 impl PendingFontCoverage {
     fn new(font: vectorcraft_engine::FontOutlineBrowse, import: CoverageImport) -> Result<Self, String> {
-        let (face, coverage) = if font.faces().is_some() { (None, None) } else { (Some(0), Some(font.coverage(0).map_err(|error| error.to_string())?)) };
+        let (face, coverage) =
+            if font.faces().is_some() { (None, None) } else { (Some(0), Some(font.coverage(0).map_err(|error| error.to_string())?)) };
         Ok(Self { font, import, face, coverage, chosen: vec![], find: String::new(), filtered: None, page: 0, error: None })
     }
 
@@ -1018,7 +1019,11 @@ fn browse_picked_font(app: &mut VectorcraftApp, picked: Picked) -> Result<serde_
     let (font, import) = match picked {
         Picked::Failed(error) => {
             let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
-            return Err(if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) { "Choose a font file of at most 32 MiB.".into() } else { error });
+            return Err(if error.starts_with(&format!("Choose a file no larger than {limit} bytes.")) {
+                "Choose a font file of at most 32 MiB.".into()
+            } else {
+                error
+            });
         }
         Picked::Contents(files) => {
             let Some((name, bytes)) = files.into_iter().next() else { return Ok(serde_json::Value::Null) };
@@ -4419,7 +4424,15 @@ mod tests {
         std::fs::write(path, b"changed").map_err(|error| error.to_string())?;
         panel.click("Import selected characters");
         assert!(panel.app().session.documents().is_empty());
-        assert!(panel.app().ui.font_import_coverage.as_ref().and_then(|pending| pending.error.as_deref()).is_some_and(|error| error.contains("collection changed")));
+        assert!(
+            panel
+                .app()
+                .ui
+                .font_import_coverage
+                .as_ref()
+                .and_then(|pending| pending.error.as_deref())
+                .is_some_and(|error| error.contains("collection changed"))
+        );
         std::fs::write(path, data).map_err(|error| error.to_string())?;
         panel.click("Import selected characters");
         let app = panel.app();
