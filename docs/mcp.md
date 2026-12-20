@@ -13570,8 +13570,11 @@ extension. It uses the current artboard names, numbered in the order the step ex
 names without case. It skips names reserved for saves
 or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
 linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
-URL and an Image Map shape; when Batch estimates names up front for an export that follows a step other than a save or
-an export, or for a document with data sets, it counts such an object anywhere in the document. An export that writes
+URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
+for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
+sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
+`document.exportSelection`, `document.exportFont`, `document.exportFontSpecimen`, `document.exportForScreens` and
+`assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
 one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
 `document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
