@@ -1803,7 +1803,14 @@ impl Renderer {
     /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).
     #[allow(clippy::too_many_arguments)]
     fn paint_item(
-        &mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, item: &AppearanceItem, ig: &BezPath, rule: FillRule, ib: Rect,
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        n: &Node,
+        item: &AppearanceItem,
+        ig: &BezPath,
+        rule: FillRule,
+        ib: Rect,
         kept_geometry: Option<&Arc<BezPath>>,
     ) {
         if f.opts.shadows_only {

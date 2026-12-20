@@ -216,7 +216,13 @@ impl Renderer {
     /// Draw a stroke on geometry kept by a live effect. Its exact outline can be reused while
     /// that immutable path stays alive.
     pub(crate) fn draw_effect_stroke(
-        &mut self, ctx: &mut RenderContext, f: &Frame, geometry: &Arc<BezPath>, rule: FillRule, st: &StrokeLayer, bounds: Rect,
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        geometry: &Arc<BezPath>,
+        rule: FillRule,
+        st: &StrokeLayer,
+        bounds: Rect,
     ) {
         self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, geometry, rule, st, None, bounds, Some(geometry));
     }
@@ -273,8 +279,10 @@ impl Renderer {
         if let Some(g) = st.path_gradient() {
             self.fill_path_gradient(ctx, f, bp, rule, st, chars, &pieces, width, fine, &g.gradient);
         } else {
-            let line = match self.cached_stroke(f, chars, bp, &pieces.line, st, width, fine)
-                .or_else(|| geometry.and_then(|path| self.effect_stroke_outline(path, &pieces.line, st, width, f.px * 0.25, fine))) {
+            let line = match self
+                .cached_stroke(f, chars, bp, &pieces.line, st, width, fine)
+                .or_else(|| geometry.and_then(|path| self.effect_stroke_outline(path, &pieces.line, st, width, f.px * 0.25, fine)))
+            {
                 Some(o) => o,
                 None => {
                     #[cfg(test)]
@@ -322,11 +330,20 @@ impl Renderer {
     /// Keep the existing exact-tolerance outline of an ordinary stroke on a live-effect path.
     /// More involved strokes continue through their existing drawing paths.
     fn effect_stroke_outline(
-        &mut self, geometry: &Arc<BezPath>, line: &BezPath, st: &StrokeLayer, width: f64, tolerance: f64, fine: bool,
+        &mut self,
+        geometry: &Arc<BezPath>,
+        line: &BezPath,
+        st: &StrokeLayer,
+        width: f64,
+        tolerance: f64,
+        fine: bool,
     ) -> Option<Arc<BezPath>> {
         if !matches!(st.paint, vectorcraft_color::Paint::Solid { .. })
-            || st.dash.is_some() || st.profile.is_some() || st.brush.is_some()
-            || st.start_arrow.is_some() || st.end_arrow.is_some()
+            || st.dash.is_some()
+            || st.profile.is_some()
+            || st.brush.is_some()
+            || st.start_arrow.is_some()
+            || st.end_arrow.is_some()
         {
             return None;
         }
@@ -821,11 +838,7 @@ mod effect_stroke_tests {
         let mut doc = Document::new(200.0, 200.0);
         let id = doc.alloc_id();
         let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
-        appearance.effects.push(Effect {
-            id: "distort.roughen".into(),
-            params: json!({"size": 5, "relative": true}),
-            visible: true,
-        });
+        appearance.effects.push(Effect { id: "distort.roughen".into(), params: json!({"size": 5, "relative": true}), visible: true });
         let node = Node::path(id, shapes::star(Point::new(100.0, 100.0), 40.0, 20.0, 5, 0.0), appearance);
         doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
 
