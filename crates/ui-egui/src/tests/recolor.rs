@@ -1821,6 +1821,39 @@ fn reopening_the_picker_on_a_swatch_row_keeps_the_swatch() {
     }
 }
 
+#[test]
+fn the_remembered_web_picker_keeps_an_unchanged_rows_swatch_and_tint() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#123456", "spot": true})).unwrap();
+    art(&mut app, &["#808080"]);
+    let mut r = assign(app, json!({}));
+    r.use_app_host();
+    let open_picker = |r: &mut Recolor| {
+        r.double_click("New 1").settled();
+        picker(r).expect("the row opens the Color Picker").0
+    };
+
+    let initial = open_picker(&mut r);
+    r.host(|host, ctx| host.set_json_field(ctx, initial, "webColors", json!(true))).unwrap().unwrap();
+    r.host(|host, ctx| host.confirm_by_id(ctx, initial));
+    r.settled();
+
+    let mut rows = field(&r, "rows");
+    rows[0]["to"] = json!("#778899");
+    rows[0]["swatch"] = json!({"name": "Ink", "library": "document"});
+    rows[0]["tint"] = json!(40.0);
+    put(&mut r, "rows", rows);
+    let before = field(&r, "rows");
+    let id = open_picker(&mut r);
+    let (_, _, picked) = picker(&r).unwrap();
+    assert_eq!(picked["webColors"], true);
+    assert!(picked["swatch"].is_null(), "the tinted color does not mark the unmodified swatch: {picked}");
+    r.host(|host, ctx| host.confirm_by_id(ctx, id));
+    r.settled();
+    assert!(picker(&r).is_none());
+    assert_eq!(field(&r, "rows"), before, "the snapped opening is not a user edit");
+}
+
 /// Save Changes with a nonzero Global Adjust and no Limit to Library clears a row's suppressed
 /// swatch and tint even when its new color is unchanged. The link stays absent after a save that
 /// changes linked art, a save that leaves it unchanged, and OK.

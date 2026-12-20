@@ -563,6 +563,42 @@ fn a_drop_approval_does_not_copy_restored_source_art() {
     assert_eq!(after.history.undo.len(), undo + 1);
 }
 
+/// Undo can free a source node ID for different artwork without changing the document or profile.
+fn a_drop_approval_does_not_copy_source_art_replaced_after_undo() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let first = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = first["id"].as_u64().unwrap();
+    let source = app.session.active().unwrap();
+    let (uid, restores) = (source.uid, source.history_restores);
+    let original = source.doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let drop = json!({"sourceDocument": uid, "ids": [id], "grab": [0, 0], "at": [50, 50]});
+    assert_eq!(app.run(DROP, drop.clone()).unwrap(), json!({"dialog": PASTE_KIND}));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let replacement = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 12, "height": 14})).unwrap();
+    assert_eq!(replacement["id"], json!(id), "Undo frees the old node ID");
+    let source = app.session.active().unwrap();
+    assert_eq!(source.uid, uid);
+    assert_eq!(source.history_restores, restores + 1);
+    assert_ne!(source.doc.node(vectorcraft_doc::NodeId(id)), Some(&original));
+    assert_eq!(rgb_profile(&app).as_deref(), Some(cms::DISPLAY_P3));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_ok(&mut app, paste_id_open());
+    assert!(app.session.active().unwrap().doc == before, "stale approval leaves the destination intact");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    assert!(app.pending_paste.is_none());
+    assert_eq!(app.run(DROP, drop).unwrap(), json!({"dialog": PASTE_KIND}));
+    answer_ok(&mut app, paste_id_open());
+    let after = app.session.active().unwrap();
+    assert_eq!(after.doc.layers[0].children().unwrap().len(), 1, "fresh approval still drops the replacement");
+    assert_eq!(after.history.undo.len(), undo + 1);
+}
+
 /// A paste question about both models has a choice for each, starting on its model's policy, and
 /// setting one model's choice in the dialog leaves the other's as it was.
 #[test]
@@ -709,6 +745,7 @@ fn opening_and_pasting_ask_about_profiles() {
     paste_asked_before_another_document_is_active(&mut app);
     paste_asked_before_its_drawing_is_reverted(&mut app);
     a_drop_approval_does_not_copy_restored_source_art();
+    a_drop_approval_does_not_copy_source_art_replaced_after_undo();
     drop_asks_as_paste_does(&mut app, count);
     let before = count(&app);
     app.run("edit.colorSettings", json!({"askMismatchPaste": false})).unwrap();

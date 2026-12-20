@@ -417,6 +417,467 @@ fn proxies_show_the_first_selected_object_or_the_defaults() {
     let _ = id;
 }
 
+/// "Hello" with "He" white and "llo" purple (#800080), with the Type tool editing it and "llo"
+/// selected.
+fn white_and_purple_text(s: &mut Session) -> NodeId {
+    let r = s.execute("text.create", &json!({"x": 10, "y": 150, "text": "Hello"})).unwrap();
+    let t = NodeId(r["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    select_characters(s, t, 2, 5);
+    s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+    t
+}
+
+/// Select bytes `anchor..caret` of `t` with the Type tool.
+fn select_characters(s: &mut Session, t: NodeId, anchor: usize, caret: usize) {
+    if s.tool_id() != "type" {
+        s.select_tool("type", crate::tooling::ViewInfo::default()).unwrap();
+    }
+    s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": anchor, "caret": caret}));
+}
+
+/// The fills of `t`'s runs that hold text, as hex.
+fn run_fills(s: &Session, t: NodeId) -> Vec<(String, String)> {
+    let NodeKind::Text(text) = &node(s, t).kind else { panic!("not text") };
+    text.runs.iter().filter(|r| !r.text.is_empty()).map(|r| (r.text.clone(), r.style.fill.color().unwrap().to_hex())).collect()
+}
+
+/// While the Type tool has characters selected, the proxies show the first selected character's
+/// fill, the one `paint.setFill` changes, and "?" when the selected characters' fills differ.
+#[test]
+fn selected_characters_show_their_own_fill_in_the_proxies() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    let q = |s: &mut Session| s.execute("paint.proxies", &json!({})).unwrap();
+    let r = q(&mut s);
+    assert_eq!(r["fill"]["color"], json!(Color::from_hex("#800080").unwrap()), "the purple characters' fill");
+    assert_eq!((r["fillMixed"].as_bool(), r["strokeMixed"].as_bool()), (Some(false), Some(false)));
+    // A selection made backwards shows the same characters.
+    select_characters(&mut s, t, 5, 3);
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#800080");
+    // Characters of both colors: the first one's fill, mixed.
+    select_characters(&mut s, t, 1, 4);
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#ffffff");
+    assert_eq!(s.proxy_mixed(), (true, false));
+    // A caret selects no characters: the type object shows its first run's fill.
+    select_characters(&mut s, t, 3, 3);
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#ffffff");
+}
+
+/// A hue change made from the proxy's color (as the Color panel's Hue slider makes it) recolors the
+/// selected purple characters and leaves the white ones alone.
+#[test]
+fn a_hue_change_from_the_proxy_recolors_only_the_selected_characters() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    let [_, sat, bright] = s.proxy_paints().0.color().unwrap().to_hsb();
+    let shifted = Color::from_hsb(120.0, sat, bright);
+    s.execute("paint.setFill", &json!({"color": shifted.to_hex()})).unwrap();
+    assert_eq!(run_fills(&s, t), vec![("He".to_string(), "#ffffff".to_string()), ("llo".to_string(), shifted.to_hex())]);
+    assert_ne!(shifted.to_hex(), "#ffffff", "the hue shows on a saturated color");
+}
+
+/// A type object selected as a whole shows "?" when its characters' fills differ, as two objects of
+/// different fills do, and no "?" when they match.
+#[test]
+fn type_with_characters_of_different_fills_shows_a_mixed_proxy() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    s.select_tool("selection", crate::tooling::ViewInfo::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    assert_eq!(s.proxy_mixed(), (true, false));
+    assert_eq!(s.execute("paint.proxies", &json!({})).unwrap()["fillMixed"], true);
+    s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+    assert_eq!(s.proxy_mixed(), (false, false), "every character takes the one fill");
+}
+
+#[test]
+fn new_art_paints_follow_the_character_range_when_objects_are_reselected() {
+    let mut s = session();
+    s.execute("appearance.setNewArtBasic", &json!({"on": true})).unwrap();
+    let r = rect(&mut s);
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        s.execute(cmd, &json!({"ids": [r.0], "color": "#ffffff"})).unwrap();
+    }
+    let t = white_and_purple_text(&mut s);
+    select_characters(&mut s, t, 0, 2);
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    select_characters(&mut s, t, 2, 5);
+    s.execute("paint.setStroke", &json!({"color": "#008000"})).unwrap();
+    let select = |s: &mut Session| s.execute("select.set", &json!({"ids": [t.0, r.0]})).unwrap();
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let reset = |s: &mut Session| {
+        s.paint.fill = red.clone();
+        s.paint.stroke = red.clone();
+    };
+    let defaults = |s: &Session| (s.paint.fill.color(), s.paint.stroke.color());
+    let unchanged = (red.color(), red.color());
+
+    reset(&mut s);
+    select(&mut s);
+    assert_eq!(s.proxy_mixed(), (false, false));
+    assert_eq!(defaults(&s), (Color::from_hex("#800080"), Color::from_hex("#008000")));
+
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    select_characters(&mut s, t, 1, 4);
+    reset(&mut s);
+    select(&mut s);
+    assert_eq!(s.proxy_mixed(), (true, true));
+    assert_eq!(defaults(&s), unchanged, "mixed ranges retain the defaults");
+
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    select_characters(&mut s, t, 3, 3);
+    reset(&mut s);
+    select(&mut s);
+    assert_eq!(s.proxy_mixed(), (true, true));
+    assert_eq!(defaults(&s), unchanged, "a caret leaves whole objects in scope");
+
+    s.edit("Gradient stroke fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+        text.runs.last_mut().unwrap().style.stroke =
+            Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    select_characters(&mut s, t, 2, 5);
+    reset(&mut s);
+    select(&mut s);
+    assert_eq!(s.proxy_mixed(), (false, true));
+    assert_eq!(defaults(&s), (Color::from_hex("#800080"), red.color()), "a gradient stroke uses the whole-object comparison");
+}
+
+#[test]
+fn new_art_inherits_stroke_paint_and_weight_from_the_same_text_run() {
+    let mut s = session();
+    s.execute("appearance.setNewArtBasic", &json!({"on": true})).unwrap();
+    let t = white_and_purple_text(&mut s);
+    s.select_tool("selection", Default::default()).unwrap();
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    for empty_width in [4.0, 2.0] {
+        s.edit("Text fixture", |doc, _| {
+            let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+            text.runs[0].text.clear();
+            text.runs[0].style.stroke = Paint::None;
+            text.runs[0].style.stroke_width = empty_width;
+            text.runs[1].style.stroke = blue.clone();
+            text.runs[1].style.stroke_width = 4.0;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        s.paint.stroke_width = 1.0;
+        s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+        assert!(!s.doc().unwrap().proxy_weight_mixed(), "the empty run is excluded from the whole-text weight comparison");
+        s.execute("select.none", &json!({})).unwrap();
+        let id = rect(&mut s);
+        let stroke = node(&s, id).appearance.stroke().unwrap().clone();
+        assert_eq!(stroke.paint, blue);
+        assert_eq!(stroke.width, 4.0, "the empty run has width {empty_width}");
+    }
+}
+
+#[test]
+fn character_proxies_match_the_byte_boundaries_used_by_paint_edits() {
+    let mut s = session();
+    let t = NodeId(s.execute("text.create", &json!({"x": 10, "y": 150, "text": "Aé"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    select_characters(&mut s, t, 1, 3);
+    s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#008000"})).unwrap();
+
+    select_characters(&mut s, t, 0, 2);
+    assert_eq!(s.proxy_mixed(), (false, false), "the end rounds down to the start of é");
+    assert_eq!(s.proxy_paints().1, Paint::None);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!(run_fills(&s, t), [("A".to_owned(), "#ff0000".to_owned()), ("é".to_owned(), "#800080".to_owned())]);
+
+    select_characters(&mut s, t, 2, 1);
+    assert_eq!(s.proxy_paints().0.color(), Color::from_hex("#ff0000"), "a range within one character collapses");
+    assert_eq!(s.proxy_mixed(), (true, true), "a collapsed range uses the whole object");
+    select_characters(&mut s, t, 8, 2);
+    assert_eq!(s.proxy_paints().0.color(), Color::from_hex("#800080"), "a reversed range clamps to the end of the text");
+}
+
+#[test]
+fn a_missing_thread_uses_the_local_character_range() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": 2, "caret": 5, "story": [t.0, u64::MAX]}));
+    assert_eq!(s.proxy_paints().0.color(), Color::from_hex("#800080"));
+    assert_eq!(s.proxy_mixed(), (false, false));
+    s.execute("paint.setFill", &json!({"color": "#008000"})).unwrap();
+    assert_eq!(run_fills(&s, t), [("He".to_owned(), "#ffffff".to_owned()), ("llo".to_owned(), "#008000".to_owned())]);
+}
+
+#[test]
+fn character_proxies_compare_a_story_in_thread_order() {
+    let mut s = session();
+    let a = NodeId(
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "First frame ".repeat(40), "area": {"width": 150, "height": 60}})).unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let b = rect(&mut s);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let blue = Paint::solid(Color::rgb8(0, 0, 255));
+    s.edit("Text fixture", |doc, _| {
+        for (id, paint) in [(a, &red), (b, &blue)] {
+            let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text frame") };
+            assert!(!text.plain_text().is_empty());
+            for run in &mut text.runs {
+                run.style.fill = paint.clone();
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    select_characters(&mut s, b, 0, 1);
+    assert_eq!(s.proxy_paints().0, blue);
+    assert_eq!(s.proxy_mixed(), (false, false));
+
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": b.0}));
+    assert_eq!(s.proxy_paints().0, red);
+    assert_eq!(s.proxy_mixed(), (true, false));
+}
+
+#[test]
+fn whole_text_proxy_uses_the_same_nonempty_runs_as_the_mixed_indicator() {
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    s.select_tool("selection", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    s.edit("Text fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+        text.runs[0].text.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.proxy_mixed(), (false, false));
+    assert_eq!(s.proxy_paints().0.color(), Color::from_hex("#800080"));
+
+    s.edit("Text fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+        text.runs[1].text.clear();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.proxy_mixed(), (false, false));
+    assert_eq!(s.proxy_paints().0.color(), Color::from_hex("#ffffff"), "empty text still shows its insertion paint");
+}
+
+#[test]
+fn whole_text_proxy_and_gradient_tool_use_the_same_run() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    use vectorcraft_tools::Overlay;
+
+    for kind in [GradientKind::Linear, GradientKind::Freeform] {
+        let mut s = session();
+        let t = white_and_purple_text(&mut s);
+        s.select_tool("gradient", Default::default()).unwrap();
+        s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+        let solid = Paint::solid(Color::WHITE);
+        let mut gradient = GradientPaint::new(Gradient::new(kind, Gradient::default().stops));
+        if kind == GradientKind::Freeform {
+            // A single point can move without the tool interpreting the drag as deletion.
+            gradient.set_freeform(Freeform { points: vec![FreeformPoint::new(Point::ORIGIN, Color::BLACK)], ..Default::default() });
+        }
+        let gradient = Paint::Gradient(Box::new(gradient));
+        for (first, second, expected) in [("", "llo", &gradient), ("He", "llo", &solid), ("", "", &solid)] {
+            s.edit("Text fixture", |doc, _| {
+                let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+                text.runs[0].text = first.into();
+                text.runs[0].style.fill = solid.clone();
+                text.runs[0].style.stroke = solid.clone();
+                text.runs[0].style.stroke_width = 1.0;
+                text.runs[1].text = second.into();
+                text.runs[1].style.fill = gradient.clone();
+                text.runs[1].style.stroke = gradient.clone();
+                text.runs[1].style.stroke_width = 2.0;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(s.proxy_paints(), (expected.clone(), expected.clone()));
+            let stroke = s.proxy_stroke().unwrap();
+            assert_eq!(&stroke.paint, expected);
+            assert_eq!(stroke.width, if expected == &gradient { 2.0 } else { 1.0 });
+            for fill_active in [true, false] {
+                s.fill_active = fill_active;
+                let shows_gradient =
+                    s.with_tool_cx(Default::default(), |tool, cx| tool.overlays(cx).iter().any(|overlay| matches!(overlay, Overlay::Swatch { .. })));
+                assert_eq!(shows_gradient, expected == &gradient, "{kind:?}, fill active: {fill_active}, runs: {first:?}, {second:?}");
+                if kind == GradientKind::Freeform && shows_gradient {
+                    drag_freeform_proxy_point(&mut s, t, !fill_active, &solid);
+                }
+            }
+        }
+    }
+}
+
+fn drag_freeform_proxy_point(s: &mut Session, id: NodeId, stroke: bool, solid: &Paint) {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let v = ViewInfo::default();
+    let at = s
+        .with_tool_cx(v, |tool, cx| {
+            tool.overlays(cx).into_iter().find_map(|overlay| match overlay {
+                Overlay::Swatch { p, .. } => Some(p),
+                _ => None,
+            })
+        })
+        .unwrap();
+    let to = at + craft_geom::Vec2::new(12.0, 8.0);
+    s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, to.x, to.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, to.x, to.y), v).unwrap();
+    let n = node(s, id);
+    let (freeform, _) = n.proxy_freeform(stroke, None).unwrap();
+    assert!(freeform.points[0].at.distance(to) < 1e-6, "drag should move the visible point for stroke={stroke}");
+    let NodeKind::Text(text) = &n.kind else { panic!("expected text") };
+    assert_eq!(&text.runs[0].style.fill, solid);
+    assert_eq!(&text.runs[0].style.stroke, solid);
+}
+
+#[test]
+fn mirrored_conic_text_aspect_handle_skips_empty_runs() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    for stroke in [false, true] {
+        let mut s = session();
+        let id = white_and_purple_text(&mut s);
+        s.select_tool("gradient", Default::default()).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.fill_active = !stroke;
+        let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        s.execute(cmd, &json!({"gradient": {"kind": "conic", "start": [70, 130], "end": [170, 130], "aspect": -50}})).unwrap();
+        let solid = Paint::solid(Color::WHITE);
+        s.edit("Text fixture", |doc, _| {
+            let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+            text.runs[0].text.clear();
+            text.runs[0].style.fill = solid.clone();
+            text.runs[0].style.stroke = solid.clone();
+            Ok(())
+        })
+        .unwrap();
+        let (_, before) = node(&s, id).proxy_gradient(stroke, None).unwrap();
+        let at = before.start + craft_geom::Vec2::new(0.0, -before.length() * before.aspect.abs());
+        let to = at + craft_geom::Vec2::new(0.0, -20.0);
+        let v = ViewInfo::default();
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, to.x, to.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, to.x, to.y), v).unwrap();
+        let n = node(&s, id);
+        let (_, after) = n.proxy_gradient(stroke, None).unwrap();
+        assert!(after.aspect < before.aspect, "the drag increases the mirrored aspect for stroke={stroke}");
+        let NodeKind::Text(text) = &n.kind else { panic!("expected text") };
+        assert_eq!(text.runs[0].style.fill, solid);
+        assert_eq!(text.runs[0].style.stroke, solid);
+    }
+}
+
+#[test]
+fn mirrored_conic_text_aspect_field_uses_visible_runs_or_insertion_style() {
+    let solid = Paint::solid(Color::WHITE);
+    for empty in [false, true] {
+        let mut s = session();
+        let id = white_and_purple_text(&mut s);
+        s.select_tool("selection", Default::default()).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "conic", "start": [70, 130], "end": [170, 130], "aspect": -50}})).unwrap();
+        s.edit("Text fixture", |doc, _| {
+            let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+            text.runs[1].text.clear();
+            text.runs[1].style.fill = solid.clone();
+            if empty {
+                text.runs[0].text.clear();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (_, before) = node(&s, id).proxy_gradient(false, None).unwrap();
+        s.execute("paint.editGradient", &json!({"aspect": -70})).unwrap();
+        let n = node(&s, id);
+        let (_, after) = n.proxy_gradient(false, None).unwrap();
+        assert!(after.aspect < before.aspect, "the mirrored gradient grows for empty={empty}");
+        let NodeKind::Text(text) = &n.kind else { panic!("expected text") };
+        assert_eq!(text.runs[1].style.fill, solid);
+    }
+}
+
+#[test]
+fn freeform_draw_mode_edits_the_runs_that_supply_the_text_proxy() {
+    use vectorcraft_color::{FreeformMode, Gradient, GradientKind, GradientPaint};
+
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    s.select_tool("gradient", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    let solid = Paint::solid(Color::WHITE);
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, Gradient::default().stops))));
+    s.paint.fill = gradient.clone();
+    for insertion in [false, true] {
+        s.edit("Text fixture", |doc, _| {
+            let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+            text.runs[0].text.clear();
+            text.runs[0].style.fill = if insertion { gradient.clone() } else { solid.clone() };
+            text.runs[1].text = if insertion { "" } else { "llo" }.into();
+            text.runs[1].style.fill = if insertion { solid.clone() } else { gradient.clone() };
+            Ok(())
+        })
+        .unwrap();
+        s.execute("paint.editGradient", &json!({"mode": "lines"})).unwrap();
+        let n = node(&s, t);
+        assert_eq!(n.proxy_freeform(false, None).unwrap().0.mode, FreeformMode::Lines);
+        let NodeKind::Text(text) = &n.kind else { panic!("expected text") };
+        assert_eq!(text.runs[usize::from(insertion)].style.fill, solid);
+    }
+}
+
+#[test]
+fn freeform_point_and_line_commands_skip_empty_text_runs() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+
+    let mut s = session();
+    let t = white_and_purple_text(&mut s);
+    s.select_tool("selection", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [t.0]})).unwrap();
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, Gradient::default().stops))));
+    s.edit("Text fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+        text.runs[1].style.fill = gradient;
+        text.runs.swap(0, 1);
+        Ok(())
+    })
+    .unwrap();
+    let add = json!({"at": [20, 145]});
+    let mixed = s.proxy_freeform(false).unwrap().0;
+    assert!(s.execute("paint.freeform.addPoint", &add).is_err(), "a solid run containing characters still rejects the edit");
+    assert_eq!(s.proxy_freeform(false).unwrap().0, mixed, "the failed edit rolls back the earlier run");
+    s.edit("Text fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("expected text") };
+        text.runs[1].text.clear();
+        Ok(())
+    })
+    .unwrap();
+    let before = s.proxy_freeform(false).unwrap().0;
+    let index = s.execute("paint.freeform.addPoint", &add).unwrap()["index"].clone();
+    assert_eq!(s.proxy_freeform(false).unwrap().0.points.len(), before.points.len() + 1);
+    s.execute("paint.freeform.addLine", &json!({"points": [0, index]})).unwrap();
+    assert_eq!(s.proxy_freeform(false).unwrap().0.lines.len(), before.lines.len() + 1);
+    s.execute("paint.freeform.deletePoint", &json!({"index": index})).unwrap();
+    let after = s.proxy_freeform(false).unwrap().0;
+    assert_eq!(after.points, before.points);
+    assert_eq!(after.lines, before.lines);
+    let n = node(&s, t);
+    let NodeKind::Text(text) = &n.kind else { panic!("expected text") };
+    assert_eq!(text.runs[1].style.fill, Paint::solid(Color::WHITE));
+}
+
 #[test]
 fn live_paint_and_appearance_items_feed_recent_colours() {
     let mut s = session();

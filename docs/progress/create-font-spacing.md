@@ -1,0 +1,1 @@
+Create Font keeps the target gap after you save settings. Kerning suggestions skip unused advances and stop at 10,920 pairs. Font export ignores transparent gradients and checks rounded TrueType outlines.

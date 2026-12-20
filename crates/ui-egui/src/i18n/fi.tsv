@@ -4925,6 +4925,7 @@ font-technology	Variable	Muuttuvat
 	Couldn't copy to the system clipboard: {e}	Järjestelmän leikepöydälle ei voitu kopioida: {e}
 	Couldn't paste from the clipboard: {e}	Leikepöydältä ei voitu liittää: {e}
 	Channel	Kanava
+	Channels	Kanavat
 	Circle	Ympyrä
 	Circle Tool	Ympyrätyökalu
 	Curvature Circle Tool	Kaarevuusympyrätyökalu

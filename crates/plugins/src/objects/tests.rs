@@ -292,7 +292,7 @@ fn compound_guides_are_not_filter_targets() {
 #[test]
 fn new_objects_go_below_a_layers_ruler_guides() {
     let (mut d, _, layer) = doc();
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None });
     let gid = d.insert(Some(layer), usize::MAX, guide).unwrap();
     assert!(!filter_targets(&d, &[layer]).contains(&gid));
     let out = json!({"objects": [{"name": "N", "type": "path", "path": square(0.0)}]});
@@ -1285,6 +1285,18 @@ fn bad_writes_are_refused_naming_the_object_and_the_field() {
             json!({"text": {"runs": styled(&|s| s["size"] = json!(5000))}}),
             &InputKind::ALL,
             "text.runs[0].style.size: `size` must be from 0.1 to 1296".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuCharsBefore"] = json!(2.5))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuCharsBefore: `warichuCharsBefore` must be a whole number from 1 to 10".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuLines"] = json!(-1))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuLines: `warichuLines` must be a whole number from 1 to 6".into(),
         ),
         (text, json!({"text": {"runs": styled(&|s| s["size"] = json!("big"))}}), &InputKind::ALL, "text.runs[0].style:".into()),
         (

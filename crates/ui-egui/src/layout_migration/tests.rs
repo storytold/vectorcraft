@@ -310,6 +310,13 @@ fn a_production_preferences_file_loads_into_the_same_arrangement() {
     assert!(ui.tools_last_used.get(slot_of("selection").unwrap()).is_none());
 }
 
+/// An old `slot_tool` entry for a Circle slot is remembered under the key the toolbar reads for it.
+#[test]
+fn an_old_circle_slot_memory_keys_the_slot_the_toolbar_reads() {
+    let memory = slot_memory(&BTreeMap::from([("circle".to_string(), "curvatureCircle".to_string())]));
+    assert_eq!(memory.get(crate::toolbar::slot_id("circle")).map(String::as_str), Some("curvatureCircle"));
+}
+
 #[test]
 fn keep_tools_beside_the_canvas_is_saved_and_off_in_state_saved_without_it() {
     let toolbar = json!({"name": "T", "slots": [["pen"]], "pos": [0.0, 0.0], "dock": 0});

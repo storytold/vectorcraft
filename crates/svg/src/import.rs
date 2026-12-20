@@ -21,6 +21,7 @@ use text::TextSlots;
 
 pub use depth::MAX_ELEMENT_DEPTH;
 pub(crate) use depth::xml_too_deep;
+pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
 
@@ -38,15 +39,16 @@ mod importer;
 mod layers;
 mod prepass;
 
+pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
 use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
-use layers::{RootUnits, inkscape_pages, promote_sublayers, root_layer_name, root_title};
+use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, labels, prepass};
+use prepass::{Extras, Label, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -227,6 +229,8 @@ pub(crate) fn import_finding(
         foreign: found.foreign,
         sublayers: found.sublayers,
         sublayer_groups: HashSet::new(),
+        guide_layers: HashSet::new(),
+        filter_clips: HashSet::new(),
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -247,13 +251,20 @@ pub(crate) fn import_finding(
     // usvg wraps everything in an id-less group carrying the viewBox transform when needed.
     let mut top = tree.root();
     let mut base = Affine::scale(k) * aff(top.transform());
+    // Root metadata uses the root element's mapping, independently of any child art group.
+    let needs_mapping = layers::settings_element(&xml).is_some_and(|s| s.children().any(|n| n.has_tag_name((crate::EDITING_NS, "guide"))))
+        || xml.descendants().any(|n| n.has_tag_name((layers::INKSCAPE, "page")));
+    let user = if needs_mapping { Affine::scale(k) * layers::root_mapping(&xml, &tree, sizing)? } else { Affine::IDENTITY };
     if let Some(g) = im.wrapper(top) {
         base *= aff(g.transform());
         top = g;
     }
-    if let Some(boards) = inkscape_pages(&xml, base) {
+    if let Some(boards) = inkscape_pages(&xml, user) {
         im.doc.artboards = boards;
     }
+    // The units and guides Preserve Editing kept, in the root's user space (applied once layers
+    // exist).
+    let settings = saved_settings(&xml, user, &mut im.warnings);
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
@@ -273,6 +284,33 @@ pub(crate) fn import_finding(
         }
         if layer_mode(&im, inner) {
             (top, base) = (inner, ts);
+        }
+    }
+    // Reserve destinations in the same depth-first layer order used by attachment. A
+    // later empty namesake has no destination role and must not consume the node budget.
+    if let Some((_, guides)) = &settings {
+        let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+        let layers = layer_mode(&im, top);
+        im.discover_filter_clips(top, base, &names, |im, c| layers && is_layer(im, c))?;
+        // Prefer layers that survive the first depth normalization. If every match is
+        // too deep, retain the first one so normalization still reports that branch.
+        for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
+            if names.is_empty() {
+                break;
+            }
+            if layer_mode(&im, top) {
+                for c in top.children() {
+                    if !is_layer(&im, c) {
+                        continue;
+                    }
+                    let usvg::Node::Group(g) = c else { continue };
+                    names.remove(im.name_of(g.id()));
+                    im.retain_guide_layers(g, &mut names, 1, max_depth);
+                }
+            } else {
+                names.remove(root_name.as_deref().unwrap_or("Layer 1"));
+                im.retain_guide_layers(top, &mut names, 1, max_depth);
+            }
         }
     }
     if layer_mode(&im, top) {
@@ -313,6 +351,7 @@ pub(crate) fn import_finding(
             }
             im.add_unclipped(&mut l, 0, std::mem::take(&mut loose));
             l.visible = !im.hidden.contains(g.id());
+            Importer::keep_imported_id(g.id(), im.labels.get(g.id()), &mut l);
             im.keep_data(g.id(), &mut l);
             im.keep_events(g.id(), &mut l);
             im.keep_foreign(g.id(), &mut l);
@@ -333,9 +372,11 @@ pub(crate) fn import_finding(
             if let Some(ch) = l.children_mut() {
                 *ch = children;
             }
+            let id = root_name.as_ref().and(layers::root_layer_id(xml.root_element())).unwrap_or_default();
             if root_name.is_some() {
                 l.name = root_name;
             }
+            Importer::keep_imported_id(id, im.labels.get(id), l);
         }
     }
     if let Some(err) = im.error {
@@ -347,6 +388,26 @@ pub(crate) fn import_finding(
         }
     }
     im.doc.limit_depth_noting(&mut im.warnings);
+    // Apply after depth limiting so every referenced layer belongs to the retained document.
+    if let Some(settings) = settings {
+        let extra = settings.1.len().saturating_add(usize::from(!settings.1.is_empty() && im.doc.default_layer().is_none()));
+        if extra > im.max_nodes.saturating_sub(im.converted_nodes) {
+            return Err(SvgError::TooLarge(im.max_nodes));
+        }
+        apply_settings(&mut im.doc, settings);
+        // A retained layer can sit at MAX_DEPTH: its newly attached guides add another
+        // level. Merge that branch with the same policy used for imported artwork.
+        im.doc.limit_depth_noting(&mut im.warnings);
+    }
+    // Depth normalization can remove named containers, including a guide destination.
+    // Index the final tree once so findings never refer to objects that no longer exist.
+    if !im.found.is_empty() {
+        let mut retained = HashSet::new();
+        im.doc.walk(|n| {
+            retained.insert(n.id);
+        });
+        im.found.retain(|_, id| retained.contains(id));
+    }
     Ok((im.doc, im.warnings, im.found))
 }
 
@@ -366,7 +427,7 @@ struct Importer {
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
     linear_rgb: HashSet<String>,
     /// Object names by element id (see [`labels`]).
-    labels: HashMap<String, String>,
+    labels: HashMap<String, Label>,
     /// Ids of the undisplayed objects shown for usvg ([`prepass`]).
     hidden: HashSet<String>,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id ([`prepass`]).
@@ -399,6 +460,10 @@ struct Importer {
     sublayers: HashSet<String>,
     /// The groups made of them, made sublayers where they sit in a layer ([`promote_sublayers`]).
     sublayer_groups: HashSet<NodeId>,
+    /// First marked destinations for retained settings guides, even when empty.
+    guide_layers: HashSet<String>,
+    /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
+    filter_clips: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling

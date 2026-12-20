@@ -4,7 +4,7 @@
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, Weak};
 
 use craft::ui::contract::Bind;
-use craft::ui::contract::overlay::{FloatPlace, Place as OverlayPlace};
+use craft::ui::contract::overlay::{FloatPlace, OverlayFit, Place as OverlayPlace, ViewportShare, layer_room};
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
 use craft::ui::runtime::env::{Env, Label};
@@ -40,6 +40,8 @@ pub(crate) struct Session {
     tried: Option<Value>,
     /// What the rows read, pushed each pump.
     pub(crate) data: Arc<RwLock<Data>>,
+    /// The themed line width as a share of the current viewport.
+    width_share: Arc<RwLock<f32>>,
 }
 
 /// The interaction and preview last written by the 3D dialog.
@@ -48,7 +50,7 @@ struct PreviewOwner {
     command: Option<(String, Value)>,
 }
 
-/// The app facts the 3D rows read.
+/// The app facts the 3D dialog and panel read.
 #[derive(Clone)]
 pub(crate) struct Data {
     /// The effect the rows are for.
@@ -92,6 +94,11 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
         selected: st.is_some_and(|s| !s.selection.objects.is_empty()),
         surfaces: None,
     }
+}
+
+fn dialog_width_share(ctx: &egui::Context) -> f32 {
+    let line = Env::of_root(ctx).tokens.size.dialog.wrap;
+    line / layer_room(ctx).width().max(line)
 }
 
 impl Session {
@@ -186,12 +193,13 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     let label = info.label.trim_end_matches('…').to_owned();
     let params = p.get("params").and_then(Value::as_object).cloned().or_else(|| info.defaults.as_object().cloned()).unwrap_or_default();
     let source = active_drawing(app);
+    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let shared = Arc::new(RwLock::new(data(app, Some(&effect), &params)));
+    let width_share = Arc::new(RwLock::new(dialog_width_share(&ctx)));
     let mut fields = fields_of(&revolve::params(&read(&shared), &DialogFields::new(), Place::Dialog), &params);
     fields.set("__effect", effect.clone());
     fields.set("__page", revolve::pages(&effect, Place::Dialog).first().map_or("rotation", |p| p.0).to_string());
     fields.set("__light", 0i64);
-    let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let build_data = Arc::clone(&shared);
     let title = label.clone();
     let footer_effect = effect.clone();
@@ -203,6 +211,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     let window = ctx.content_rect().shrink2(egui::vec2(Env::of_root(&ctx).tokens.space.gap.section, 0.0));
     let (edge, align) = if rtl { (window.left(), egui::Align2::LEFT_TOP) } else { (window.right(), egui::Align2::RIGHT_TOP) };
     let beside = app.canvas_view().map(|v| egui::pos2(edge, v.rect.top()));
+    let build_width_share = Arc::clone(&width_share);
     let dialog = HostedParamDialog::new(&ctx, "effect.dialog", fields, move |f| {
         let rows = revolve::params(&read(&build_data), f, Place::Dialog);
         let reset = revolve::reset_all_button(&footer_effect, f).or_else(|| super::three_d_classic::map_done_button(f));
@@ -211,10 +220,18 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
             Some(reset) => dialog.extra_buttons(vec![reset]),
             None => dialog,
         };
-        let dialog = match beside {
-            Some(corner) => dialog.shaped(move |d| d.overlay(|o| o.place(OverlayPlace::Float(FloatPlace::corner_at(corner, align))))),
-            None => dialog,
-        };
+        let line_share = *build_width_share.read().unwrap_or_else(PoisonError::into_inner);
+        let dialog = dialog.shaped(move |d| {
+            d.overlay(|mut o| {
+                if let OverlayFit::ContentCapped(share) = o.fit {
+                    o.fit = OverlayFit::ContentCapped(ViewportShare::new(line_share.min(share.x), share.y));
+                }
+                match beside {
+                    Some(corner) => o.place(OverlayPlace::Float(FloatPlace::corner_at(corner, align))),
+                    None => o,
+                }
+            })
+        });
         match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
@@ -239,6 +256,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
         preview_owner: None,
         tried: None,
         data: shared,
+        width_share,
     });
     Ok(Value::Null)
 }
@@ -352,14 +370,26 @@ fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params
         shaping.remove(key);
     }
     let item = s.item.as_ref().and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
-    let key =
-        MapSurfacesKey { uid: st.uid, revision: st.revision, object, item, index: s.index, effect: s.effect.clone(), params: Value::Object(shaping) };
+    let key = MapSurfacesKey {
+        uid: st.uid,
+        revision: st.revision,
+        trim: vectorcraft_render::effects::stroke::trim_key(),
+        object,
+        item,
+        index: s.index,
+        effect: s.effect.clone(),
+        params: Value::Object(shaping),
+    };
     if let Some((kept_key, kept)) = &app.canvas.map_surfaces
         && *kept_key == key
     {
         return Some(kept.clone());
     }
-    let listed = Arc::new(vectorcraft_effects::map_surfaces_with(Some(&st.doc), st.doc.node(object)?, (item, s.index), &s.effect, &key.params)?);
+    let node = st.doc.node(object)?;
+    let listed = vectorcraft_render::effects::stroke::with_trim_inner_lobes(key.trim & 1 != 0, || {
+        vectorcraft_effects::map_surfaces_with(Some(&st.doc), node, (item, s.index), &s.effect, &key.params)
+    })?;
+    let listed = Arc::new(listed);
     app.canvas.map_surfaces = Some((key, listed.clone()));
     Some(listed)
 }
@@ -369,6 +399,14 @@ pub(crate) fn sync_graphics_source(app: &VectorcraftApp) {
     let Some(open) = &app.three_d_dialog else { return };
     let source = open.source.filter(|&(uid, reverts)| app.session.documents().iter().any(|d| (d.uid, d.reverts) == (uid, reverts)));
     open.data.write().unwrap_or_else(PoisonError::into_inner).document = source;
+}
+
+/// Refresh the themed width share before the shell measures the dialog in the current viewport.
+pub(crate) fn sync_layout(app: &VectorcraftApp, ctx: &egui::Context) {
+    if let Some(open) = &app.three_d_dialog {
+        let share = dialog_width_share(ctx);
+        *open.width_share.write().unwrap_or_else(PoisonError::into_inner) = share;
+    }
 }
 
 /// Once per frame: refreshes the rows' data, runs the preview, and, with Preview off, tries the values so the dialog
@@ -849,20 +887,37 @@ mod place_tests {
         }
     }
 
-    /// Every page of a 3D effect's dialog takes its width from its rows and buttons: the help bar's hint, long in
-    /// German, and Map Art's flat view do not widen it. A third of the window leaves the art the gizmo turns in view.
+    fn localized_drawing() -> ThreeD {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.prefs.interface_language = "de".to_owned();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+        ThreeD::new(app)
+    }
+
+    fn open_localized_dialog(effect: &str, room: egui::Vec2) -> ThreeD {
+        let mut h = localized_drawing();
+        h.fixture.window(room);
+        h.settle();
+        h.open(json!({"effect": effect, "item": null}));
+        h
+    }
+
+    fn assert_footer_inside(h: &ThreeD, dialog: egui::Rect, effect: &str, page: &str) {
+        for label in ["OK", tl!("Cancel")] {
+            let rect = h.target(label).rect;
+            assert!(rect.is_positive() && dialog.contains_rect(rect), "{effect} {page}: {label} {rect:?} in {dialog:?}");
+        }
+    }
+
+    /// Every localized 3D dialog page, including Map Art, fits the themed line width and leaves room for the
+    /// canvas, with OK and Cancel visible below the rows.
     #[test]
     fn every_page_of_the_dialog_is_as_wide_as_its_rows() {
-        use vectorcraft_effects::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE};
-        for effect in [EXTRUDE, CLASSIC_EXTRUDE, CLASSIC_ROTATE] {
-            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.session.prefs.interface_language = "de".to_owned();
-            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-            app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
-            let mut h = ThreeD::new(app);
-            h.settle();
-            h.open(json!({"effect": effect, "item": null}));
+        for effect in vectorcraft_effects::effect_catalog().into_iter().map(|info| info.id).filter(|id| vectorcraft_effects::is_three_d(id)) {
+            let mut h = open_localized_dialog(effect, egui::vec2(1440.0, 900.0));
             let window = h.fixture.ctx().content_rect();
+            let line = Env::of_root(h.fixture.ctx()).tokens.size.dialog.wrap;
             let mut pages: Vec<_> = revolve::pages(effect, Place::Dialog).into_iter().map(|(page, _)| page).collect();
             if vectorcraft_effects::takes_map_art(effect) {
                 pages.push(MAP_ART_PAGE);
@@ -871,8 +926,72 @@ mod place_tests {
                 h.set("__page", json!(page));
                 let dialog = dialog_rect(&h);
                 assert!(dialog.width() <= window.width() / 3.0, "{effect} {page}: {dialog:?} in {window:?}");
+                assert!(dialog.width() <= line + 0.5, "{effect} {page}: {dialog:?} exceeds the {line}-point line");
+                assert_footer_inside(&h, dialog, effect, page);
             }
         }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    #[test]
+    fn floating_3d_dialog_keeps_its_line_width_on_the_resize_frame() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        let mut h = open_localized_dialog(effect, egui::vec2(1440.0, 900.0));
+        h.set("__page", json!("object"));
+        let initial_width = dialog_rect(&h).width();
+        let line = Env::of_root(h.fixture.ctx()).tokens.size.dialog.wrap;
+        // Check the resize frame before an extra pass can correct its layout.
+        h.fixture.ctx().options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+        for width in [1920.0, 1440.0] {
+            h.fixture.room(egui::vec2(width, 900.0)).frame(Vec::new());
+            let dialog = dialog_rect(&h);
+            assert!(dialog.width() <= line + 0.5, "at {width} points the dialog {dialog:?} exceeds the {line}-point line");
+            assert!(dialog.width() + 0.5 >= initial_width, "at {width} points the dialog {dialog:?} is squeezed from {initial_width}");
+            assert_footer_inside(&h, dialog, effect, "object");
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    #[test]
+    fn floating_3d_dialog_keeps_its_line_width_before_canvas_layout() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        let mut h = localized_drawing();
+        {
+            let mut app = h.app();
+            app.adopt_context(h.fixture.ctx());
+            assert!(app.canvas_view().is_none(), "the canvas has not laid out");
+            app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        }
+        h.settle();
+        h.set("__page", json!("object"));
+        let dialog = dialog_rect(&h);
+        let line = Env::of_root(h.fixture.ctx()).tokens.size.dialog.wrap;
+        assert!(dialog.width() <= line + 0.5, "the dialog {dialog:?} exceeds the {line}-point line");
+        assert_footer_inside(&h, dialog, effect, "object");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    #[test]
+    fn floating_3d_dialog_keeps_its_width_cap_in_a_narrow_window() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        let mut h = open_localized_dialog(effect, egui::vec2(500.0, 900.0));
+        h.set("__page", json!("object"));
+        let window = h.fixture.ctx().content_rect();
+        let dialog = dialog_rect(&h);
+        assert!(dialog.width() <= window.width() * 0.8 + 0.5, "the dialog {dialog:?} exceeds its width cap in {window:?}");
+        assert_footer_inside(&h, dialog, effect, "object");
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+    }
+
+    #[test]
+    fn floating_3d_dialog_keeps_its_height_cap_in_a_short_window() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        let mut h = open_localized_dialog(effect, egui::vec2(1440.0, 600.0));
+        h.set("__page", json!("object"));
+        let window = h.fixture.ctx().content_rect();
+        let dialog = dialog_rect(&h);
+        assert!(dialog.height() <= window.height() * 0.9 + 0.5, "the dialog {dialog:?} exceeds its height cap in {window:?}");
+        assert_footer_inside(&h, dialog, effect, "object");
         crate::i18n::set_current(crate::i18n::Lang::EN);
     }
 }

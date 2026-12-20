@@ -52,6 +52,29 @@ fn colr_layers_draw_their_colours_not_the_fill() {
 }
 
 #[test]
+fn colr_glyphs_knock_out_after_an_overprinting_run_on_a_plate() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut d = Document::new(200.0, 160.0);
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+    let black = Paint::solid(Color::BLACK);
+    let background = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0)),
+        vectorcraft_doc::Appearance::basic(black.clone(), Paint::None, 0.0),
+    );
+    d.insert(d.default_layer(), 0, background).unwrap();
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: black, ..Default::default() };
+    let mut t = TextObject::point(Point::new(20.0, 120.0), "A", style.clone());
+    t.runs[0].style.overprint_fill = true;
+    t.runs.push(vectorcraft_doc::TextRun::new(COLOUR_CHAR.to_string(), style));
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(d.default_layer(), 1, n).unwrap();
+    let img = Renderer::new().render(&d, 200, 160, Affine::IDENTITY, &RenderOptions::default());
+    assert!(ink(&img, |p| p[0] > 180 && p[1] < 60).is_some(), "the color glyph is visible over black ink");
+}
+
+#[test]
 fn separations_preview_converts_colr_palette_colors() {
     let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), color_single_plate: true, ..Default::default() };

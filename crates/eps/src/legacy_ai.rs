@@ -196,6 +196,16 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+    let (out, fallback) = stroke::with_lobe_fallback(|| export_legacy_ai_inner(doc, o));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Write the legacy editing program and its PostScript wrapper.
+fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());

@@ -1,0 +1,1 @@
+On Windows, the main window and floating panels with the custom title bar keep their caption styles when wgpu draws them through Direct3D or Vulkan, so the desktop animates minimize, maximize, restore, open and close. A window drawn through OpenGL, including by wgpu's OpenGL backend, still has its caption taken off.

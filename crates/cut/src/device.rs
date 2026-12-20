@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // nusb builds for these systems only (crates/cut/Cargo.toml); FreeBSD goes through `libusb`. Every
 // `cfg` on USB code here repeats one of these lists.
@@ -51,7 +51,7 @@ pub const BAUDS: RangeInclusive<u32> = 300..=921_600;
 pub const READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a write, or opening a file or device, may take before it fails.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long connecting to a network address may take.
+/// How long resolving and connecting to a network address may take in total.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
@@ -101,13 +101,8 @@ impl Connection {
                 Ok(Box::new(SerialPort { port: Some(port), baud: *baud, busy: Some(busy) }))
             }
             Self::Network { address } => {
-                let addresses = socket_addresses(address)?;
-                // Held until the port is dropped: a second send to the same cutter waits for it.
-                let busy = Connected::claim(&addresses)?;
-                let stream = connect(&addresses)?;
-                stream.set_read_timeout(Some(READ_TIMEOUT))?;
-                stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-                Ok(Box::new(NetworkPort { stream: Some(stream), _busy: busy }))
+                let address = address.clone();
+                Ok(Box::new(open_network(CONNECT_TIMEOUT, move || socket_addresses(&address))?))
             }
             Self::File { path } => {
                 if path.as_os_str().is_empty() {
@@ -284,19 +279,26 @@ impl Drop for InUse {
     }
 }
 
-/// Runs `io` on a thread of its own and waits at most `limit` for it: a file or device that does
-/// not take a job fails the send with [`io::ErrorKind::TimedOut`]. The thread is left to finish on
-/// its own and retains the resources passed to `io` until the system returns.
 fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    wait_for_io(limit, "the file or device did not take the job in time", "writing to the file or device stopped", io)
+}
+
+/// Waits at most `limit`. The worker retains the resources passed to `io` until the OS returns.
+fn wait_for_io<T: Send + 'static>(
+    limit: Duration,
+    timeout: &str,
+    disconnected: &str,
+    io: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let (tell, done) = mpsc::channel();
-    std::thread::Builder::new().name("vectorcraft-cut-file".into()).spawn(move || {
+    std::thread::Builder::new().name("vectorcraft-cut-io".into()).spawn(move || {
         // The send may have stopped waiting, and the receiver with it.
         let _ = tell.send(io());
     })?;
     match done.recv_timeout(limit) {
         Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "the file or device did not take the job in time")),
-        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("writing to the file or device stopped")),
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, timeout.to_owned())),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(disconnected.to_owned())),
     }
 }
 
@@ -320,11 +322,31 @@ pub fn socket_addresses(address: &str) -> io::Result<Vec<SocketAddr>> {
     if found.is_empty() { Err(invalid("the network address is not a host or a host:port")) } else { Ok(found) }
 }
 
-/// A connection to the first of `addresses` that takes one, or the last one's error.
-fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+/// Resolve on a worker that owns no cutter connection. A late DNS result has no side effects.
+fn open_network(limit: Duration, resolve: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static) -> io::Result<NetworkPort> {
+    let deadline = Instant::now() + limit;
+    let addresses = wait_for_io(limit, "resolving the network cutter address timed out", "resolving the network cutter address stopped", resolve)?;
+    let busy = Connected::claim(&addresses)?;
+    let stream = connect(&addresses, || deadline.saturating_duration_since(Instant::now()), TcpStream::connect_timeout)?;
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    Ok(NetworkPort { stream: Some(stream), _busy: busy })
+}
+
+/// A connection to the first address that takes one, within the deadline shared with the lookup.
+fn connect<T>(
+    addresses: &[SocketAddr],
+    mut remaining: impl FnMut() -> Duration,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<T>,
+) -> io::Result<T> {
     let mut last = invalid("the network address is not a host or a host:port");
-    for address in addresses {
-        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+    for (index, address) in addresses.iter().enumerate() {
+        // Leave time for alternate addresses when the first address silently drops connections.
+        let timeout = remaining().div_f64((addresses.len() - index) as f64);
+        if timeout.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connecting to the network cutter timed out"));
+        }
+        match dial(address, timeout) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }

@@ -130,13 +130,15 @@ fn compose_para(
     let cands = candidates(cx.text, sg, para.hyphenate.then_some(&para.hyphenation), kinsoku);
     let justify_last = para.justify == Justify::JustifyAll;
     let hyphen_limit = usize::try_from(para.hyphenation.hyphen_limit).unwrap_or(usize::MAX);
-    let params = |tolerance| Params { justify_last, ragged, tolerance, uniform_from, hyphen_limit };
+    let balance = ragged && composer.is_balanced();
+    let params = |tolerance| Params { justify_last, ragged, tolerance, uniform_from, hyphen_limit, balance };
     // First look for breaks that keep every line within its range (ragged: at most one rag zone,
     // a sixth of the width, left on each line; justified: the Justification options' Minimum and
     // Maximum), then accept any lines that fit, the loosest scored worst. Justified text used to
     // stop at four times its stretch and fall back to the single-line composer; the documented
     // default range (word spacing up to 133%) is narrow enough that most paragraphs would.
-    let (strict, loose) = (1.0, f64::INFINITY);
+    // Balanced lines leave more than a rag zone on each line by design: they need only the second.
+    let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
     // A line's last character is set narrower, as the line loop sets it.
     let end_credit = |end: usize| end.checked_sub(1).and_then(|k| line_end.get(k)).copied().unwrap_or(0.0);
     if shaped {
@@ -144,11 +146,9 @@ fn compose_para(
         let mirror = mirrors_indents(para, rtl, cx.vertical);
         let mut measure = super::shaped::Shaped::new(sg, line_end, para, &start_credit, continued, mirror, pen);
         let mut pass = |p: &Params| crate::composer::compose_with(sg, &mut measure, &start_credit, &end_credit, &cands, flex, p);
-        let lines = pass(&params(strict));
-        return lines.or_else(|| pass(&params(loose)));
+        return tolerances.iter().find_map(|&tolerance| pass(&params(tolerance)));
     }
-    let pass = |p: &Params| compose(sg, &width, &start_credit, &end_credit, &cands, flex, p);
-    pass(&params(strict)).or_else(|| pass(&params(loose)))
+    tolerances.iter().find_map(|&tolerance| compose(sg, &width, &start_credit, &end_credit, &cands, flex, &params(tolerance)))
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
@@ -501,7 +501,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
                     let hyphen = if hyphenated { end.checked_sub(1).and_then(|k| glyphs.get(k)).map_or(0.0, |g| hyphen_glyph(g).adv) } else { 0.0 };
                     // The last glyph's end trim comes off where it is drawn, before the tabs after it.
                     let credit = trimmed.checked_sub(1).filter(|&k| k >= start).and_then(|k| line_end.get(k).map(|&trim| (k, trim)));
-                    drawn_width(glyphs, &drawn, &para.tabs, ind_l, credit) + hyphen <= width + EPS
+                    drawn_width(glyphs, &drawn, &para.tabs, para.tab_interval(), ind_l, credit) + hyphen <= width + EPS
                 };
                 let fits: Option<&dyn Fn(usize, bool) -> bool> = (!cx.vertical && bidi.is_some_and(|b| b.has_rtl())).then_some(&drawn_fits);
                 let line = |ty| {
@@ -511,6 +511,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
                         start,
                         width,
                         &para.tabs,
+                        para.tab_interval(),
                         ind_l,
                         hyphenate,
                         // A right-to-left paragraph draws a burasagari mark inside its line
@@ -762,7 +763,8 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
     // trim taken off where it is drawn.
     let measured: Vec<usize> = order.iter().map(|&offset| index + offset).filter(|&j| j < trimmed).collect();
     let trim_at = trimmed.checked_sub(1).filter(|&k| k >= index).map(|k| (k, end_trim));
-    let measured_width = drawn_width(sg, &measured, &para.tabs, position.ind_l, trim_at) + hyphen.as_ref().map_or(0.0, |g| g.adv);
+    let measured_width =
+        drawn_width(sg, &measured, &para.tabs, para.tab_interval(), position.ind_l, trim_at) + hyphen.as_ref().map_or(0.0, |g| g.adv);
     // The glyphs before `stop` in visual order, each with the advance it is set with. A list
     // marker does not hang: it is counted with no width.
     let visible = |stop: usize| -> (Vec<usize>, Vec<(&SGlyph, f64)>) {
@@ -1068,7 +1070,7 @@ fn tabbed_natural_width(paragraph: &ParagraphData<'_, '_>, line: &LineGeometry, 
     for (k, &j) in measured.iter().enumerate().filter(|&(_, &j)| j < line.body) {
         let Some(g) = sg.get(j) else { continue };
         x += if g.ch == '\t' && g.len > 0 && is_tab_fixed(fixed, line.index, j) {
-            tab_advance(&paragraph.para.tabs, line.position.x0, x + line.opt_l, drawn_after_tab(sg, &measured, k)).0
+            tab_advance(&paragraph.para.tabs, paragraph.para.tab_interval(), line.position.x0, x + line.opt_l, drawn_after_tab(sg, &measured, k)).0
         } else if j + 1 == line.trimmed {
             g.adv - line.end_trim
         } else {
@@ -1268,7 +1270,7 @@ fn tab_glyph<'p>(
         return (advance, "");
     }
     let rest = measured_tab_remainder(line.order.iter().skip(order_index + 1).copied(), line.index, line.trimmed).filter_map(|j| sg.get(j));
-    let (advance, leader) = tab_advance(&paragraph.para.tabs, tab_origin, x - tab_shift, rest);
+    let (advance, leader) = tab_advance(&paragraph.para.tabs, paragraph.para.tab_interval(), tab_origin, x - tab_shift, rest);
     if justification.last_tab != Some(glyph_index) {
         return (advance, leader);
     }

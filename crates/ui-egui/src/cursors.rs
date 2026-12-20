@@ -18,8 +18,6 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
     None,
     &[
         ("cursor-anchor-point", include_bytes!("../../../assets/cursors/cursor-anchor-point.svg")),
-        ("cursor-direct-anchor", include_bytes!("../../../assets/cursors/cursor-direct-anchor.svg")),
-        ("cursor-direct-anchor-selected", include_bytes!("../../../assets/cursors/cursor-direct-anchor-selected.svg")),
         ("cursor-loaded-text", include_bytes!("../../../assets/cursors/cursor-loaded-text.svg")),
         ("cursor-loaded-text-link", include_bytes!("../../../assets/cursors/cursor-loaded-text-link.svg")),
         ("cursor-mark-bracket", include_bytes!("../../../assets/cursors/cursor-mark-bracket.svg")),
@@ -68,7 +66,7 @@ const ERASER_END: Vec2 = Vec2::new(4.0, 20.0);
 /// The middle of the magic wand's tip, at its upper left.
 const WAND_TIP: Vec2 = Vec2::new(2.5, 2.5);
 /// The end of the lasso's rope, below its loop.
-const ROPE_END: Vec2 = Vec2::new(4.3, 21.4);
+const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
 /// Where the scissors' blades cross.
 const BLADES_CROSS: Vec2 = Vec2::new(9.5, 9.5);
 /// The middle of the Anchor Point caret's square.
@@ -120,8 +118,8 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
     match c {
         Cursor::Arrow => PaintedCursor::arrow(false).into(),
         Cursor::ArrowHollow => PaintedCursor::arrow(true).into(),
-        Cursor::DirectAnchor => tool("cursor-direct-anchor", TIP, None),
-        Cursor::DirectAnchorSelected => tool("cursor-direct-anchor-selected", TIP, None),
+        Cursor::DirectAnchor => PaintedCursor::anchor_selection(false).into(),
+        Cursor::DirectAnchorSelected => PaintedCursor::anchor_selection(true).into(),
         Cursor::ReshapeSegment => tool("cursor-reshape-segment", TIP, None),
         Cursor::GroupSelection => badged(CursorBadge::Add),
         Cursor::SelectByPath => tool("cursor-select-by-path", TIP, None),

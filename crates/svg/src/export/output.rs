@@ -99,6 +99,16 @@ pub(crate) fn sanitize_id(name: &str) -> String {
     s
 }
 
+/// The name that supplies an object's SVG ID. An explicit clear hides the ID in the source
+/// editor, while a normal export can still use the Layers name.
+pub(crate) fn object_id_name(node: &Node, editor_markers: bool) -> Option<&str> {
+    let custom = node.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref());
+    if editor_markers && custom == Some("") {
+        return None;
+    }
+    custom.filter(|id| !id.is_empty()).or(node.name.as_deref()).filter(|name| !name.is_empty())
+}
+
 impl Writer<'_> {
     /// Writing the SVG Tiny 1.2 profile?
     pub(super) fn tiny(&self) -> bool {
@@ -106,7 +116,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn num(&self, v: f64) -> String {
-        fmt_num(v, self.opts.decimals)
+        fmt_num(v, self.decimals)
     }
 
     pub(super) fn indent(&self, depth: usize) -> String {
@@ -171,17 +181,41 @@ impl Writer<'_> {
                 art.insert(n.id);
             });
         }
+        // Unpainted clip geometry is emitted only inside an anonymous clip definition.
+        // Its name must not reserve the identity of the visible art split from it.
+        // Track the node itself: combined documents can reuse a numeric id for a layer.
+        let mut unpainted_clips = HashSet::new();
+        self.doc.walk(|n| {
+            if n.clips()
+                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
+            {
+                let paint = clip.clip_paint();
+                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+                    unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
+                }
+            }
+        });
         let mut named: Vec<(NodeId, String)> = Vec::new();
         self.doc.walk(|n| {
             // Ruler guides are not written, so their names reserve no id.
-            if n.is_ruler_guide() || art.contains(&n.id) {
+            if n.is_ruler_guide() || art.contains(&n.id) || unpainted_clips.contains(&std::ptr::from_ref(n)) {
                 return;
             }
-            if let Some(name) = &n.name {
+            if let Some(name) = object_id_name(n, self.opts.editor_markers) {
                 named.push((n.id, sanitize_id(name)));
             }
         });
+        // Reserve names from the last source ID edit before allocating new or renamed objects.
+        for (node, base) in &named {
+            if let Some(retained) = self.doc.svg_source_id(*node, base).map(sanitize_id) {
+                let id = self.unique_id(&retained);
+                self.names.insert(*node, id);
+            }
+        }
         for (id, base) in named {
+            if self.names.contains_key(&id) {
+                continue;
+            }
             let cand = self.unique_id(&base);
             self.names.insert(id, cand);
         }
@@ -192,10 +226,13 @@ impl Writer<'_> {
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers also retain their import marker.
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous {
+        if self.anonymous || self.suppress_identity {
             return String::new();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
+        if self.opts.editor_markers {
+            let _ = write!(out, " data-vc-source-node=\"{}\"", n.id.0);
+        }
         if let Some(id) = self.names.get(&n.id).filter(|_| !self.bound.is_empty()).cloned() {
             self.note_bound(n.id, &id);
         }
@@ -208,6 +245,13 @@ impl Writer<'_> {
                 self.warn("Object names containing invalid XML characters were left out of SVG name attributes");
             }
         }
+        if !self.opts.editor_markers
+            && self.opts.object_ids == ObjectIds::LayerNames
+            && self.names.contains_key(&n.id)
+            && n.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref()).is_some_and(|id| !id.is_empty())
+        {
+            let _ = write!(out, " {}=\"true\"", crate::EXPLICIT_ID);
+        }
         // Preserve sublayer identity independently of object data attributes.
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
@@ -219,10 +263,24 @@ impl Writer<'_> {
             .map_or(&[][..], |a| a.classes.as_slice())
             .iter()
             .map(String::as_str)
-            .filter(|c| !c.is_empty() && !c.chars().any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}')))
+            .filter(|class| crate::source::valid_class_token(class))
             .collect();
         // SVG Tiny 1.2 has `class` among its core attributes, so every profile writes them.
         if !classes.is_empty() {
+            if self.opts.styling == Styling::InternalCss {
+                let id_prefix = self.id_prefix;
+                self.user_class_prefixes.extend(classes.iter().flat_map(|class| class.split_ascii_whitespace()).filter_map(|class| {
+                    let (prefix, number) = class.rsplit_once('-')?;
+                    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return None;
+                    }
+                    let local = prefix.strip_prefix(id_prefix).or_else(|| {
+                        let (scope, local) = prefix.strip_prefix('u')?.split_once('-')?;
+                        (scope.len() == 10 && scope.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(local)
+                    })?;
+                    Some(local.to_owned())
+                }));
+            }
             out.push_str(&format!(" class=\"{}\"", xml_attr_escape(&classes.join(" "))));
         }
         let mut keys = HashSet::new();
@@ -334,9 +392,11 @@ impl Writer<'_> {
         }
         match self.styling() {
             Styling::PresentationAttributes => {
-                // CSS-only properties go in a style attribute (SVG Tiny has none: left out).
-                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|(k, _)| {
-                    matches!(*k, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                // CSS-only properties go in a style attribute (SVG Tiny has none: left out), with
+                // the CSS values of a hard-pixel request, which viewers ignore as attributes.
+                let (style, attrs): (Vec<_>, Vec<_>) = props.iter().partition(|p| {
+                    matches!(p.0, "mix-blend-mode" | "isolation" | "font-feature-settings" | "font-variation-settings" | "font-kerning")
+                        || css::hard_pixels_in_style(props, p)
                 });
                 let mut s: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v))).collect();
                 if !style.is_empty() {
@@ -352,9 +412,19 @@ impl Writer<'_> {
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
                 let i = self.class(css::declarations(props));
-                format!(" class=\"{}cls-{i}\"", self.id_prefix)
+                format!(" class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
             }
         }
+    }
+
+    pub(super) fn class_prefix(&self) -> String {
+        let mut prefix = "cls".to_owned();
+        let mut suffix = 1;
+        while self.user_class_prefixes.contains(&prefix) {
+            prefix = format!("vc-{suffix}-cls");
+            suffix += 1;
+        }
+        format!("{}{prefix}", self.id_prefix)
     }
 
     /// The 1-based number of a distinct declaration block (a CSS class or a style entity).
@@ -368,11 +438,12 @@ impl Writer<'_> {
         i
     }
 
-    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]) and the
-    /// native document ([`ExportOptions::preserve_editing`]) with the [`body_hash`] of the markup
-    /// around this element.
+    /// `<metadata>`: the Dublin Core terms of File Info ([`ExportOptions::metadata`]), and with
+    /// [`ExportOptions::preserve_editing`] the document's units and ruler guides and the native
+    /// document with the [`body_hash`] of the markup around this element.
     pub(super) fn metadata(&self, out: &mut String, native: Option<(&[u8], String)>) {
-        if !self.opts.metadata && native.is_none() {
+        let settings = self.settings();
+        if !self.opts.metadata && native.is_none() && settings.is_empty() {
             return;
         }
         let nl = if self.opts.minify { "" } else { "\n" };
@@ -391,6 +462,9 @@ impl Writer<'_> {
             line(3, "</rdf:Description>");
             line(2, "</rdf:RDF>");
         }
+        for (depth, s) in &settings {
+            line(*depth, s);
+        }
         if let Some((bytes, hash)) = native {
             line(
                 2,
@@ -403,10 +477,82 @@ impl Writer<'_> {
         line(1, "</metadata>");
     }
 
+    /// The `<vectorcraft:settings>` lines (depth, markup) that [`ExportOptions::preserve_editing`]
+    /// writes beside the native document: the document's units and its ruler guides in SVG user
+    /// units, which an import of the SVG as plain art restores when the native document is not
+    /// used. With one artboard written, a guide of another artboard is left out, as is its art.
+    /// With the bounds of all art written, every guide is kept, and artboard guides stay artboard
+    /// guides only when the document has one artboard (the file holds one). None without Preserve
+    /// Editing, and when there is nothing to keep (pixels with root dimensions that reopen in
+    /// pixels, and no guides).
+    fn settings(&self) -> Vec<(usize, String)> {
+        let doc = self.doc;
+        if !self.opts.preserve_editing {
+            return vec![];
+        }
+        let board = self.opts.artboard.and_then(|i| doc.artboards.get(i)).map(|a| a.id);
+        let keep_artboard = board.is_some() || doc.artboards.len() == 1;
+        let guides: Vec<_> = doc
+            .ruler_guides()
+            .into_iter()
+            .filter(|g| g.pos.is_finite() && (board.is_none() || g.artboard.is_none_or(|a| Some(a) == board)))
+            .collect();
+        let root_reopens_in_pixels = self.opts.responsive || self.opts.units.is_none_or(|u| u == crate::SizeUnit::Px);
+        if doc.units == vectorcraft_doc::Unit::Pixels && root_reopens_in_pixels && guides.is_empty() {
+            return vec![];
+        }
+        let units = doc.units.key();
+        let open = format!("<vectorcraft:settings xmlns:vectorcraft=\"{EDITING_NS}\" units=\"{units}\"");
+        if guides.is_empty() {
+            return vec![(2, format!("{open}/>"))];
+        }
+        let mut lines = vec![(2, format!("{open}>"))];
+        for g in guides {
+            let mut s = if g.slant().is_some() {
+                // An angled guide keeps its line: its angle, and its distance from the file's origin square to it.
+                let Some(line) = g.mapped(self.xf) else { continue };
+                let pos = self.num(line.pos);
+                match line.slant() {
+                    Some(angle) => format!("<vectorcraft:guide orientation=\"angled\" position=\"{pos}\" angle=\"{angle}\""),
+                    None => {
+                        format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if line.vertical { "vertical" } else { "horizontal" })
+                    }
+                }
+            } else {
+                let at = self.xf * Point::new(g.pos, g.pos);
+                let pos = self.num(if g.vertical { at.x } else { at.y });
+                format!("<vectorcraft:guide orientation=\"{}\" position=\"{pos}\"", if g.vertical { "vertical" } else { "horizontal" })
+            };
+            if g.artboard.is_some() && keep_artboard {
+                s.push_str(" artboard=\"true\"");
+            }
+            if let Some(name) = g.name.as_deref().filter(|name| valid_xml_value(name)) {
+                s.push_str(&format!(" name=\"{}\"", xml_attr_escape(name)));
+            }
+            if g.hidden {
+                s.push_str(" hidden=\"true\"");
+            }
+            if g.locked {
+                s.push_str(" locked=\"true\"");
+            }
+            // The layer by name: the layers reopen as new objects.
+            if let Some(name) = g.layer.and_then(|id| doc.node(id)).and_then(|n| n.name.as_deref()).filter(|n| valid_xml_value(n)) {
+                s.push_str(&format!(" layer=\"{}\"", xml_attr_escape(name)));
+            }
+            s.push_str("/>");
+            lines.push((3, s));
+        }
+        lines.push((2, "</vectorcraft:settings>".into()));
+        lines
+    }
+
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
+        Self::write_path_data(p, m, self.decimals)
+    }
+
+    pub(super) fn write_path_data(p: &PathData, m: Affine, dec: u8) -> String {
         let mut s = String::new();
         // Each point as "x y", appended in place (no string per number or per point).
-        let dec = self.opts.decimals;
         let pt = |s: &mut String, p: Point| {
             let p = m * p;
             crate::push_num(s, p.x, dec);
@@ -479,9 +625,9 @@ impl Writer<'_> {
                 if i > 0 {
                     s.push(' ');
                 }
-                crate::push_num(&mut s, q.x, self.opts.decimals);
+                crate::push_num(&mut s, q.x, self.decimals);
                 s.push(',');
-                crate::push_num(&mut s, q.y, self.opts.decimals);
+                crate::push_num(&mut s, q.y, self.decimals);
             }
             s.push('"');
             Some((tag, s))
@@ -502,7 +648,7 @@ impl Writer<'_> {
     /// quarter a cubic with handles [`KAPPA`] of the radii long), within the written precision:
     /// `<circle>` when its radii are written the same, else `<ellipse>`.
     fn ellipse_shape(&self, sp: &SubPath, m: Affine) -> Option<(&'static str, String)> {
-        let tol = 10f64.powi(-i32::from(self.opts.decimals));
+        let tol = 10f64.powi(-i32::from(self.decimals));
         let (anchors, closed) = (sp.anchors.contiguous(), sp.closed);
         let [a0, a1, a2, a3] = &*anchors else { return None };
         let [p0, p1, p2, p3] = [a0.p, a1.p, a2.p, a3.p].map(|p| m * p);

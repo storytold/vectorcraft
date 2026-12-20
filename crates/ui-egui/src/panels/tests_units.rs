@@ -50,7 +50,7 @@ fn close_dialog(app: &mut VectorcraftApp, ok: bool) {
 }
 
 fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    transform::object_bar_fields(app, ui);
+    transform::object_bar_fields(app, ui, transform::panel_groups());
 }
 
 /// Whether a length field's `value` reads `pt` points in `unit`, to the decimals it shows: a length field's value is
@@ -115,8 +115,6 @@ fn dialog_lengths_show_in_the_general_unit() {
     // their fields as the dialogs do, so the dialog shows its length where nothing selected shows the same one.
     run(&mut window.app(), "select.set", json!({"ids": []}));
     crate::dialogs::open_tool_dialog(&mut window.app(), "rectangle", json!({"x": 0, "y": 0}));
-    // The held dialog shows from the frame after the one it opened in.
-    window.frame();
     window.frame();
     let shows_mm = |window: &Panel, pt: f64| window.shows_value_with(|v| reads(Some(v.to_owned()), Unit::Millimeters, pt));
     assert!(shows_mm(&window, 100.0), "Rectangle");
@@ -177,6 +175,32 @@ fn the_stroke_weight_shows_the_stroke_units_decimals() {
 }
 
 #[test]
+fn character_font_size_and_leading_use_separate_units() {
+    let mut app = app_with_rect();
+    let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "日本語", "size": 24}))["id"].clone();
+    run(&mut app, "select.set", json!({"ids": [id]}));
+    run(&mut app, "text.setStyle", json!({"leading": 32}));
+    run(&mut app, "prefs.set", json!({"key": "unitsType", "value": "Q"}));
+    run(&mut app, "prefs.set", json!({"key": "unitsAsianType", "value": "Ha"}));
+    let mut panel = Panel::new(app, character::show);
+    assert!(reads(panel.value("Font size"), Unit::Q, 24.0), "{:?}", panel.value("Font size"));
+    assert!(reads(panel.value("Leading"), Unit::Ha, 32.0), "{:?}", panel.value("Leading"));
+    panel.type_into("Leading", "20");
+    let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    let app = panel.app();
+    let node = app.session.active().unwrap().doc.node(id).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected type") };
+    assert!((text.first_style().leading.unwrap() - 20.0 * 72.0 / 101.6).abs() < 0.0001);
+    assert_eq!(text.first_style().size, 24.0);
+    drop(app);
+    panel.type_into("Font size", "13H");
+    let app = panel.app();
+    let node = app.session.active().unwrap().doc.node(id).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected type") };
+    assert!((text.first_style().size - Unit::Ha.to_pt(13.0)).abs() < 0.0001);
+}
+
+#[test]
 fn the_preferences_dialog_shows_the_documents_units() {
     let mut app = app_with_rect();
     run(&mut app, "document.setUnits", json!({"units": "Millimeters"}));
@@ -216,5 +240,155 @@ fn a_typed_millimeter_width_gives_the_nearest_size_a_pixel_aligned_rectangle_tak
         let width = p.app().selection_box().unwrap().rect.width();
         assert!((width - pt).abs() < 1e-9, "aligned {aligned}: {width} pt");
         assert!(reads(p.value("Width"), Unit::Millimeters, pt), "aligned {aligned}: {:?}", p.value("Width"));
+    }
+}
+
+/// A hexagon with 30 mm sides stands 51.96 mm wide and 60 mm high; turned 90°, it shows 60 mm wide and 51.96 mm
+/// high in the Transform panel, Properties and the Control bar, and a height typed there sets the height it takes on
+/// the page while the width stays.
+#[test]
+fn a_quarter_turn_shows_and_takes_the_size_on_the_page() {
+    let side = 72.0 / 25.4 * 30.0;
+    let (narrow, tall) = (side * 3f64.sqrt(), 2.0 * side);
+    type Show = fn(&mut VectorcraftApp, &mut Ui);
+    let shows: [(&str, Show); 3] = [("Transform", transform::show), ("Properties", crate::panels::properties::show), ("Control bar", bar)];
+    for (name, show) in shows {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({"width": 300, "height": 300, "units": "Millimeters"}));
+        general_mm(&mut app);
+        run(&mut app, "shape.polygon", json!({"cx": 150, "cy": 150, "radius": side, "sides": 6}));
+        let mut p = Panel::new(app, show);
+        // The Control bar spans the window.
+        p.room(egui::vec2(1600.0, 400.0));
+        let size = |p: &Panel| (p.value("Width"), p.value("Height"));
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, narrow) && reads(h.clone(), Unit::Millimeters, tall), "{name}: {w:?} x {h:?}");
+        p.app().run("object.rotate", json!({"angle": 90})).unwrap();
+        p.frame();
+        let (w, h) = size(&p);
+        assert!(reads(w.clone(), Unit::Millimeters, tall) && reads(h.clone(), Unit::Millimeters, narrow), "{name}: {w:?} x {h:?}");
+        p.type_into("Height", "40");
+        let b = p.app().session.selection_page_bounds().unwrap();
+        let mm = |v: f64| Unit::Millimeters.from_pt(v);
+        assert!((mm(b.height()) - 40.0).abs() < 1e-6 && (mm(b.width()) - 60.0).abs() < 1e-6, "{name}: {b:?}");
+        assert!(reads(p.value("Height"), Unit::Millimeters, b.height()), "{name}: {:?}", p.value("Height"));
+    }
+}
+
+#[test]
+fn preferences_type_increments_follow_q_in_the_live_draft() {
+    let mut app = app_with_rect();
+    crate::prefs_dialog::open(&mut app, Some("Type"));
+    let size = app.session.prefs.type_size_increment;
+    let baseline = app.session.prefs.baseline_shift_increment;
+    let mut panel = Panel::new(app, crate::prefs_dialog::show);
+    assert!(reads(panel.value("Size/Leading"), Unit::Points, size));
+    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("q")).unwrap();
+    panel.frame();
+    assert!(reads(panel.value("Size/Leading"), Unit::Q, size));
+    assert!(reads(panel.value("Baseline Shift"), Unit::Q, baseline));
+    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("ha")).unwrap();
+    panel.frame();
+    assert!(reads(panel.value("Size/Leading"), Unit::Points, size));
+    assert!(crate::prefs_dialog::confirm(&mut panel.app()).is_err());
+    assert_eq!(panel.app().session.prefs.units_type, "points");
+    assert_eq!(panel.app().session.prefs.type_size_increment, size);
+    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("q")).unwrap();
+    panel.frame();
+    panel.type_into("Size/Leading", "8");
+    assert!((panel.app().session.prefs.type_size_increment - Unit::Q.to_pt(8.0)).abs() < 0.0001);
+    assert_eq!(panel.app().session.prefs.baseline_shift_increment, baseline);
+}
+
+#[test]
+fn preferences_type_increments_use_the_draft_bare_points_setting() {
+    let key = "numbersWithoutUnitsArePoints";
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", key: points}}));
+        crate::prefs_dialog::open(&mut app, Some("Type"));
+        let mut panel = Panel::new(app, crate::prefs_dialog::show);
+        crate::prefs_dialog::set_field(&mut panel.app(), key, json!(points)).unwrap();
+        run(&mut panel.app(), "prefs.set", json!({"key": key, "value": !points}));
+        panel.frame();
+        panel.type_into("Size/Leading", "2");
+        let expected = if points { 2.0 } else { 24.0 };
+        assert_eq!(panel.app().session.prefs.type_size_increment, expected);
+        assert_eq!(panel.app().session.prefs.numbers_without_units_are_points, points);
+    }
+}
+
+#[test]
+fn preferences_type_increments_follow_external_bare_points_changes() {
+    let key = "numbersWithoutUnitsArePoints";
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", key: !points}}));
+        crate::prefs_dialog::open(&mut app, Some("Type"));
+        let mut panel = Panel::new(app, crate::prefs_dialog::show);
+        run(&mut panel.app(), "prefs.set", json!({"key": key, "value": points}));
+        panel.frame();
+        panel.type_into("Size/Leading", "3");
+        let expected = if points { 3.0 } else { 36.0 };
+        assert_eq!(panel.app().session.prefs.type_size_increment, expected);
+        assert_eq!(panel.app().session.prefs.numbers_without_units_are_points, points);
+
+        crate::prefs_dialog::open(&mut panel.app(), Some("Type"));
+        assert!(panel.app().run("prefs.set", json!({"key": key, "value": "invalid"})).is_err());
+        panel.type_into("Baseline Shift", "3");
+        assert_eq!(panel.app().session.prefs.baseline_shift_increment, expected);
+    }
+}
+
+#[test]
+fn character_picas_respect_bare_points_and_explicit_units() {
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [id]}));
+        run(&mut app, "text.setStyle", json!({"leading": 32}));
+        run(
+            &mut app,
+            "prefs.set",
+            json!({"values": {
+                "unitsType": "picas", "unitsAsianType": "picas", "numbersWithoutUnitsArePoints": points
+            }}),
+        );
+        let mut panel = Panel::new(app, character::show);
+        let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+        for field in ["Leading", "Font size", "Baseline shift"] {
+            for (input, expected) in [("12", if points { 12.0 } else { 144.0 }), ("2p0", 24.0), ("invalid", 24.0)] {
+                panel.type_into(field, input);
+                let app = panel.app();
+                let node = app.session.active().unwrap().doc.node(id).unwrap();
+                let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+                let style = text.first_style();
+                let actual = match field {
+                    "Leading" => style.leading.unwrap(),
+                    "Font size" => style.size,
+                    _ => style.baseline_shift,
+                };
+                assert!((actual - expected).abs() < 0.0001, "{field}, points={points}, input={input}: {actual}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bar_font_size_respects_bare_points_in_picas() {
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [id]}));
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", "numbersWithoutUnitsArePoints": points}}));
+        let mut panel = Panel::new(app, character::task_bar);
+        let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+        for (input, expected) in [("12", if points { 12.0 } else { 144.0 }), ("2p0", 24.0), ("invalid", 24.0)] {
+            panel.type_into("Font Size", input);
+            let app = panel.app();
+            let node = app.session.active().unwrap().doc.node(id).unwrap();
+            let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+            assert!((text.first_style().size - expected).abs() < 0.0001, "points={points}, input={input}");
+        }
     }
 }

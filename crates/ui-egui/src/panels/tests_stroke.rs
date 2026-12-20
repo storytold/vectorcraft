@@ -281,6 +281,53 @@ fn moving_a_run_boundary_in_selected_characters_drops_an_unfinished_weight() {
     assert_eq!(widths, [("Strok", 1.0), ("e", 2.0)], "the fresh weight edits only the selected characters");
 }
 
+/// A Weight left blank, or one Escape cancels, keeps the text being typed and its open typing edit.
+#[test]
+fn a_weight_that_sets_nothing_keeps_the_text_being_typed() {
+    use vectorcraft_doc::NodeKind;
+    let mut app = app_with_rect();
+    let id = NodeId(run(&mut app, "text.create", json!({"x": 20, "y": 100, "text": "Stroke"}))["id"].as_u64().unwrap());
+    run(&mut app, "text.setRangeStyle", json!({"id": id.0, "strokeOptions": {"weight": 1}}));
+    run(&mut app, "select.set", json!({"ids": [id.0]}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.begin_interaction("Typing").unwrap();
+    app.session.preview("text.editRange", &json!({"id": id.0, "start": 6, "end": 6, "insert": "s"})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 7}));
+    let mut p = Panel::new(app, stroke::show);
+    for end in [Key::Enter, Key::Escape] {
+        p.click_role("Weight", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("4");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.key(Key::Backspace, Modifiers::NONE);
+        p.key(end, Modifiers::NONE);
+        let app = p.app();
+        let st = app.session.active().unwrap();
+        let NodeKind::Text(t) = &st.doc.node(id).unwrap().kind else { panic!("type") };
+        assert_eq!(t.plain_text(), "Strokes", "{end:?} keeps the typed text");
+        assert!(!t.runs.is_empty(), "{end:?} keeps the text runs");
+        assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "{end:?} sets no weight");
+        assert!(st.interaction.as_ref().is_some_and(|it| it.label == "Typing"), "{end:?} leaves the typing open");
+    }
+}
+
+/// An object's Weight left blank after a value showed puts back the weight the edit began with.
+#[test]
+fn a_blank_weight_puts_the_objects_weight_back() {
+    let (app, a, _) = two_lines();
+    let before = stroke_of(&app, a).width;
+    let mut p = Panel::new(app, stroke::show);
+    p.click_role("Weight", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("7");
+    assert_eq!(stroke_of(&p.app(), a).width, 7.0, "the typed weight shows");
+    p.key(Key::A, Modifiers::COMMAND);
+    p.key(Key::Backspace, Modifiers::NONE);
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(stroke_of(&p.app(), a).width, before);
+    assert!(!p.app().session.in_interaction(), "no preview is open");
+}
+
 /// Enables drags on numeric field bodies while showing the Stroke panel.
 fn show_with_field_scrubbing(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::runtime::env::{ScrubDrags, with_env};
@@ -1267,4 +1314,56 @@ fn rebasing_a_tool_preview_drops_an_unfinished_weight() {
         assert_eq!(stroke_of(&p.app(), a).width, 5.0, "the rebased document receives only the fresh value");
         assert_ne!(stroke_of(&p.app(), b).width, 8.0, "the unfinished expression reaches no other stroke");
     }
+}
+
+/// The Control bar's weight field, focused at `from` points under the pointer, after the wheel `frames` (each inner list
+/// is one frame's events) and the end of the wheel gesture: the weight it leaves.
+fn weight_after_wheel(from: f64, frames: &[Vec<egui::Event>]) -> f64 {
+    let mut app = app_with_rect();
+    run(&mut app, "stroke.set", json!({"weight": from}));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let mut p = Panel::new(app, crate::chrome::control_bar);
+    p.room(egui::vec2(2400.0, 300.0)).frame();
+    p.click_role("Weight", Role::SPIN_BUTTON);
+    p.advance(1.0);
+    p.frame();
+    for events in frames {
+        p.advance(1.0 / 60.0);
+        p.frame_with(events.clone());
+    }
+    p.advance(1.0);
+    p.frame();
+    p.frame();
+    stroke_of(&p.app(), id).width
+}
+
+/// Every wheel notch steps the Control bar's weight by one point, however the notches arrive: two in one frame or one
+/// event of two lines step as far as single notches, and stop at each preset below one point. Shift steps by tens: to the
+/// next multiple of ten, then ten a notch.
+#[test]
+fn the_control_bar_weight_steps_once_per_wheel_notch() {
+    let line = |lines: f32, modifiers: Modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, lines),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    let up = |lines| line(lines, Modifiers::NONE);
+    let single: Vec<_> = (0..10).map(|_| vec![up(1.0)]).collect();
+    assert_eq!(weight_after_wheel(72.0, &single), 82.0, "ten notches, one a frame");
+    let paired: Vec<_> = (0..5).map(|_| vec![up(1.0), up(1.0)]).collect();
+    assert_eq!(weight_after_wheel(72.0, &paired), 82.0, "ten notches, two a frame");
+    let doubled: Vec<_> = (0..5).map(|_| vec![up(2.0)]).collect();
+    assert_eq!(weight_after_wheel(72.0, &doubled), 82.0, "five events of two lines");
+    // From 0.25 pt each notch stops at the next preset, so two notches reach 0.75 pt however they arrive.
+    assert_eq!(weight_after_wheel(0.25, &[vec![up(1.0)], vec![up(1.0)]]), 0.75, "two notches over the presets, one a frame");
+    assert_eq!(weight_after_wheel(0.25, &[vec![up(1.0), up(1.0)]]), 0.75, "two notches over the presets in one frame");
+    assert_eq!(weight_after_wheel(0.25, &[vec![up(2.0)]]), 0.75, "an event of two lines over the presets");
+    assert_eq!(weight_after_wheel(72.0, &[vec![line(1.0, Modifiers::SHIFT)]]), 80.0, "a notch with Shift steps to the next ten");
+    let shifted: Vec<_> = (0..2).map(|_| vec![line(1.0, Modifiers::SHIFT)]).collect();
+    assert_eq!(weight_after_wheel(72.0, &shifted), 90.0, "each notch with Shift steps ten");
+    let shifted_pair = [vec![line(1.0, Modifiers::SHIFT), line(1.0, Modifiers::SHIFT)]];
+    assert_eq!(weight_after_wheel(72.0, &shifted_pair), 90.0, "two notches with Shift in one frame step twice");
+    assert_eq!(weight_after_wheel(72.0, &[vec![line(2.0, Modifiers::SHIFT)]]), 90.0, "an event of two lines with Shift steps twice");
 }

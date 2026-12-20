@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use vectorcraft_doc::live::BlendSpineMode;
+use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
@@ -17,14 +17,16 @@ fn first_blend(d: &Document, roots: &[NodeId]) -> Option<Node> {
     roots.iter().filter_map(|r| d.node(*r)).find(|n| is_blend(n)).cloned()
 }
 
-/// Key objects of a blend made of `nodes` (paint order) and their start points: a blend among
-/// them gives its keys (with theirs), the other objects are keys themselves.
-fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>>, Vec<Option<u32>>) {
-    let (mut keys, mut st) = (vec![], vec![]);
+/// Key objects of a blend made of `nodes` (paint order), their start points and the matches of
+/// their closed contours: a blend among them gives its keys (with theirs, and the matches of its
+/// pairs of keys), the other objects are keys themselves.
+fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>>, Vec<Option<u32>>, Vec<BlendPairMatches>) {
+    let (mut keys, mut st, mut matches) = (vec![], vec![], vec![]);
     for n in nodes {
         match &n.kind {
             NodeKind::Blend { children, spec } => {
                 st.extend((0..children.len()).map(|i| spec.starts.get(i).copied().flatten()));
+                matches.extend(vectorcraft_doc::blend::blend_matches(children, spec));
                 keys.extend(children.iter().cloned());
             }
             _ => {
@@ -36,7 +38,7 @@ fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)]) -> (Vec<Arc<Node>
     if st.iter().all(Option::is_none) {
         st.clear();
     }
-    (keys, st)
+    (keys, st, matches)
 }
 
 /// The spine of a blend of `keys` made by giving blend `old` (spec `old_spec`) more keys: its
@@ -112,7 +114,7 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     let color_shift = percent_param(p, C, "colorShift", color0, -100.0)?;
     let id = s.edit("Make Blend", |d, sel| {
         wrap(d, sel, &roots, |id, nodes| {
-            let (children, starts) = merge_keys(nodes, &starts);
+            let (children, starts, matches) = merge_keys(nodes, &starts);
             // A blend taking more keys keeps its name, transparency and spine; a new one is a
             // knockout group, so translucent steps don't show through each other.
             let mut n = base.unwrap_or_else(|| {
@@ -120,10 +122,12 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
                 n.knockout = vectorcraft_doc::Knockout::On;
                 n
             });
-            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, ..Default::default() };
+            // Pairs of keys that were neighbors in a blend taken in keep their matches.
+            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, matches, ..Default::default() };
             if let NodeKind::Blend { children: old, spec: old_spec } = &n.kind {
                 extend_spine(&mut spec, old, old_spec, &children);
             }
+            spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
             n.id = id;
             n.kind = NodeKind::Blend { children, spec: Box::new(spec) };
             n
@@ -464,6 +468,11 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         None => selected_spec(s),
     };
     let starts = key_starts_param(s, p, id)?;
+    // The key objects of the blend `starts` picks anchors on.
+    let keys: Vec<Arc<Node>> = match id.filter(|_| !starts.is_empty()).and_then(|id| s.doc().ok()?.doc.node(id)).map(|n| &n.kind) {
+        Some(NodeKind::Blend { children, .. }) => children.clone(),
+        _ => vec![],
+    };
     let Some((_, cur, _)) = target else {
         if ["easingType", "ramp", "colorShift"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
             return Err(bad(C, "select a blend to set easing or color shift"));
@@ -508,12 +517,25 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         if has_shift {
             spec.color_shift = color_shift;
         }
-        for (i, a) in starts.iter().enumerate() {
-            if let Some(a) = a {
-                spec.starts.resize(spec.starts.len().max(i + 1), None);
-                spec.starts[i] = Some(*a);
+        let picked: Vec<(usize, u32)> =
+            starts.iter().enumerate().filter_map(|(i, a)| a.filter(|&a| spec.start(i) != Some(a as usize)).map(|a| (i, a))).collect();
+        if picked.is_empty() {
+            return;
+        }
+        // The pairs on either side of a key with a new start match their contours anew; the
+        // others keep their matches.
+        let mut matches = vectorcraft_doc::blend::blend_matches(&keys, spec);
+        for &(i, a) in &picked {
+            spec.starts.resize(spec.starts.len().max(i + 1), None);
+            spec.starts[i] = Some(a);
+            for pair in [i.checked_sub(1), Some(i)].into_iter().flatten() {
+                if let Some(m) = matches.get_mut(pair) {
+                    m.contours.clear();
+                }
             }
         }
+        spec.matches = matches;
+        spec.matches = vectorcraft_doc::blend::blend_matches(&keys, spec);
     };
     let targets = match id {
         Some(id) => vec![id],
@@ -680,30 +702,57 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// opacity mask and appearance.
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)).cloned() else { return Ok(()) };
-    let mut g = n.clone();
-    g.kind = NodeKind::Group { children: vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect(), clip: false };
+    let mut g = blend_group(n);
     fix_ids(d, &mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
 
-/// Object › Expand: every blend in the subtrees of `roots` (outer ones first) becomes a group of
-/// its steps ([`expand_blend`]). Returns how many.
-pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
-    let mut blends = vec![];
-    for r in roots {
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| {
-                if is_blend(c) {
-                    blends.push(c.id);
-                }
-            });
+fn blend_group(mut n: Node) -> Node {
+    let children = vectorcraft_render::expand_live(&n).into_iter().map(Arc::new).collect();
+    n.kind = NodeKind::Group { children, clip: false };
+    n
+}
+
+/// Object › Expand evaluates each outer blend first, then the blends in the art it makes.
+/// All selected roots share the same generation budget.
+pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId]) -> Result<()> {
+    fn blend_roots(n: &Node, out: &mut Vec<NodeId>) {
+        if is_blend(n) {
+            out.push(n.id);
+        } else {
+            for child in n.children().into_iter().flatten() {
+                blend_roots(child, out);
+            }
         }
     }
-    for b in &blends {
-        expand_blend(d, *b)?;
+
+    let mut blends = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        blend_roots(n, &mut blends);
     }
-    Ok(blends.len())
+    live::with_generation_budget(live::MAX_GENERATED, || {
+        for id in blends {
+            let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            expand_blend_tree(&mut n)?;
+            fix_ids(d, &mut n);
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
+        }
+        Ok(())
+    })
+}
+
+fn expand_blend_tree(n: &mut Node) -> Result<()> {
+    if is_blend(n) {
+        *n = blend_group(n.clone());
+        if !live::charge_generated(n.count_with_masks()) {
+            return Err(EngineError::Other("Expand: the blends would make too many objects".into()));
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        expand_blend_tree(Arc::make_mut(child))?;
+    }
+    Ok(())
 }
 
 /// Move the keys onto their spine positions (so what's stored matches what's drawn): onto their
@@ -832,5 +881,8 @@ pub(super) fn blend_reverse_stack(s: &mut Session, _: &Value) -> Result<Value> {
         // Each key keeps its place: on its anchor, or (spread evenly) with the spine reversed.
         spec.key_anchors.reverse();
         reverse_spine(spec);
+        // Each pair now blends the other way, so its contours are matched again.
+        spec.matches.clear();
+        spec.matches = vectorcraft_doc::blend::blend_matches(children, spec);
     })
 }

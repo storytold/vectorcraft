@@ -38,6 +38,12 @@ pub struct LinkInfo {
     /// The page shown, for a linked document page (1-based).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
+    /// Spot plate names in the linked file mapped to their swatch names in the document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plate_names: BTreeMap<String, String>,
+    /// Mapped spot plates that were absent when the linked file was last read.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub absent_plates: BTreeSet<String>,
 }
 
 impl LinkInfo {
@@ -149,18 +155,27 @@ impl ImageBlob {
     /// An image whose pixels would take more than the allowance as RGBA is not decoded and is
     /// returned as it is.
     pub fn checked_with_proxy(self, proxy: bool) -> Option<Self> {
-        self.checked_with_pixels(proxy).map(|(blob, _)| blob)
+        self.checked(proxy, false).map(|(blob, _)| blob)
     }
 
-    /// [`Self::checked_with_proxy`], with the pixels it decoded: `None` beside the blob when it
-    /// decoded none (an image past the allowance).
-    pub fn checked_with_pixels(mut self, proxy: bool) -> Option<(Self, Option<image::DynamicImage>)> {
-        let img = match crate::decode::decode_within(&self.bytes, crate::MAX_RASTER_ALLOC) {
-            Ok(Some((img, _))) => img,
+    /// [`Self::checked_with_proxy`], with the pixels it decoded, converted to sRGB from the gray or
+    /// RGB ICC profile the file embeds ([`crate::source_icc::in_srgb`]) as the renderer draws them:
+    /// `None` beside the blob when it decoded none (an image past the allowance).
+    pub fn checked_with_pixels(self, proxy: bool) -> Option<(Self, Option<image::DynamicImage>)> {
+        self.checked(proxy, true)
+    }
+
+    /// [`Self::checked_with_pixels`]; the pixels are converted only when `pixels` asks for them or a
+    /// preview is made from them.
+    fn checked(mut self, proxy: bool, pixels: bool) -> Option<(Self, Option<image::DynamicImage>)> {
+        let (img, icc) = match crate::decode::decode_within(&self.bytes, crate::MAX_RASTER_ALLOC) {
+            Ok(Some(decoded)) => decoded,
             Ok(None) => return Some((self, None)),
             Err(_) => return None,
         };
-        if proxy && self.proxy.is_none() && img.width().max(img.height()) > PROXY_SIZE {
+        let preview = proxy && self.proxy.is_none() && img.width().max(img.height()) > PROXY_SIZE;
+        let img = if pixels || preview { crate::source_icc::in_srgb(img, icc.as_deref()) } else { img };
+        if preview {
             self.proxy = proxy_of(&img).map(Arc::new);
         }
         Some((self, Some(img)))
@@ -208,8 +223,8 @@ fn proxy_png(bytes: &[u8]) -> Option<Vec<u8>> {
     // The proxy decodes within the project's raster cap, counted as the file's samples and as
     // RGBA like every other decode path (#3597, #1717): the header alone decides whether the
     // pixels could ever fit, and the decoder gets the same budget.
-    let (img, _) = crate::decode::decode_within(bytes, crate::MAX_RASTER_ALLOC).ok()??;
-    proxy_of(&img)
+    let (img, icc) = crate::decode::decode_within(bytes, crate::MAX_RASTER_ALLOC).ok()??;
+    proxy_of(&crate::source_icc::in_srgb(img, icc.as_deref()))
 }
 
 /// Decoded image `img` shrunk to fit [`PROXY_SIZE`] as a PNG.
@@ -467,8 +482,9 @@ impl Document {
         }
     }
 
-    /// Change every image object (in the layers, symbol definitions and pattern swatches, opacity-mask
-    /// art included) for which `pick` holds; only the subtrees holding one are copied.
+    /// Change image objects that match `pick` in layers, symbols, graph designs, patterns, and
+    /// mounted art, including their opacity masks and the original pattern during pattern editing.
+    /// Copy only subtrees that contain a matching image.
     pub fn update_images(&mut self, pick: impl Fn(&ImageObject) -> bool, mut f: impl FnMut(&mut ImageObject)) {
         fn holds(n: &Node, pick: &dyn Fn(&ImageObject) -> bool) -> bool {
             let mut hit = false;
@@ -497,7 +513,9 @@ impl Document {
             .iter_mut()
             .chain(self.symbols.iter_mut().map(|s| &mut s.art))
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art));
+            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
+            .chain(self.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()).flat_map(|p| &mut p.art))
+            .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
         for root in roots {
             update(root, &pick, &mut f);
         }
@@ -666,6 +684,85 @@ mod tests {
         let (blob, pixels) = ImageBlob::new("image/png", full.clone()).checked_with_pixels(true).unwrap();
         assert!(blob.proxy.is_some(), "the preview is made as checked_with_proxy makes it");
         assert_eq!(pixels.map(|p| p.to_rgba8()), Some(image::load_from_memory(&full).unwrap().to_rgba8()));
+    }
+
+    /// A checked image's pixels and its preview are in sRGB, converted from the gray or RGB
+    /// profile its file embeds before the preview averages them; the preview carries no profile.
+    /// A profile of another color space, and no profile, leave the samples as they are.
+    #[test]
+    fn checked_pixels_and_their_preview_are_converted_to_srgb() {
+        use image::ImageDecoder;
+        use vectorcraft_color::cms::{self, IccProfile, Intent};
+        let side = PROXY_SIZE * 2;
+        let rgb = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+        let cmyk = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+        let raw = [200u8, 60, 40];
+        let encode = |layout, pixels, icc: Option<&[u8]>| {
+            let img = craft_image_codecs::Image::from_u8(side, side, layout, pixels).unwrap().with_icc(icc.map(<[u8]>::to_vec));
+            let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
+            craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).unwrap()
+        };
+        // The preview's first pixel and the checked pixels' first pixel.
+        let preview = |bytes: Vec<u8>| {
+            let (blob, pixels) = ImageBlob::new("image/png", bytes).checked_with_pixels(true).unwrap();
+            let proxy = blob.proxy.expect("a preview");
+            let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(proxy.as_slice())).unwrap();
+            assert_eq!(decoder.icc_profile().unwrap(), None, "the preview is untagged");
+            let preview_px = image::DynamicImage::from_decoder(decoder).unwrap().into_rgba8().get_pixel(0, 0).0;
+            (preview_px, pixels.expect("decoded pixels").into_rgba8().get_pixel(0, 0).0)
+        };
+        let converted =
+            |icc: &[u8], samples: &[f32]| IccProfile::from_bytes(None, icc).unwrap().to_srgb(samples, Intent::RelativeColorimetric).unwrap();
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let expected = converted(&rgb, &raw.map(|v| f32::from(v) / 255.0)).map(byte);
+        assert!(expected.iter().zip(raw).any(|(a, b)| a.abs_diff(b) > 8));
+        let rgb_png = |icc| encode(craft_image_codecs::ChannelLayout::Rgb, raw.repeat((side * side) as usize), icc);
+        let near = |a: [u8; 4], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+        let (display, pixel) = preview(rgb_png(Some(&rgb)));
+        assert!(near(display, expected), "preview {display:?}, expected {expected:?}");
+        assert!(near(pixel, expected), "checked pixels {pixel:?}, expected {expected:?}");
+        assert_eq!(preview(rgb_png(Some(&cmyk))), ([200, 60, 40, 255], [200, 60, 40, 255]), "a CMYK profile on RGB samples");
+        assert_eq!(preview(rgb_png(None)), ([200, 60, 40, 255], [200, 60, 40, 255]), "untagged RGB samples");
+
+        // Black and a level of 90 at half opacity, alternating: the preview averages the converted
+        // levels, weighted by alpha.
+        let gray = gray_profile(0x0100);
+        let graya = [0u8, 255, 90, 128].repeat((side * side / 2) as usize);
+        let (display, _) = preview(encode(craft_image_codecs::ChannelLayout::GrayA, graya, Some(&gray)));
+        let level = |sample: f32| f32::from(byte(converted(&gray, &[sample]).iter().sum::<f32>() / 3.0));
+        let expected = byte((level(0.0) * 255.0 + level(90.0 / 255.0) * 128.0) / 383.0 / 255.0);
+        assert!(expected > 40, "the profile lightens the level: {expected}");
+        assert!(display[..3].iter().all(|v| v.abs_diff(expected) <= 1), "preview {display:?}, expected gray level {expected}");
+    }
+
+    /// Builds a gray ICC profile with the given u8Fixed8 gamma and a D50 white point.
+    fn gray_profile(gamma: u16) -> Vec<u8> {
+        let mut icc = vec![0u8; 192];
+        icc[..4].copy_from_slice(&192u32.to_be_bytes());
+        icc[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(b"GRAY");
+        icc[20..24].copy_from_slice(b"XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        let d50 = [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D];
+        for (i, v) in d50.iter().enumerate() {
+            icc[68 + i * 4..72 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
+        icc[128..132].copy_from_slice(&2u32.to_be_bytes());
+        for (i, (sig, at, len)) in [(b"kTRC", 156u32, 14u32), (b"wtpt", 172, 20)].into_iter().enumerate() {
+            let e = 132 + i * 12;
+            icc[e..e + 4].copy_from_slice(sig);
+            icc[e + 4..e + 8].copy_from_slice(&at.to_be_bytes());
+            icc[e + 8..e + 12].copy_from_slice(&len.to_be_bytes());
+        }
+        icc[156..160].copy_from_slice(b"curv");
+        icc[164..168].copy_from_slice(&1u32.to_be_bytes());
+        icc[168..170].copy_from_slice(&gamma.to_be_bytes());
+        icc[172..176].copy_from_slice(b"XYZ ");
+        for (i, v) in d50.iter().enumerate() {
+            icc[180 + i * 4..184 + i * 4].copy_from_slice(&v.to_be_bytes());
+        }
+        icc
     }
 
     /// PNG CRC-32 (the same polynomial ZIP uses), so a hand-written header is one a decoder accepts.

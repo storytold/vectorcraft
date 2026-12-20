@@ -616,8 +616,12 @@ impl Drop for RestoreWriteGuard {
 
 /// Runs `f` with `guard` checked on every write it makes on this thread, again at the moment each
 /// checked write commits, so a destination that is changed after an earlier check is checked as it
-/// is then.
+/// is then. A guard already in force is checked too, after `guard`, so a write must pass both.
 pub(crate) fn with_write_guard<T>(guard: WriteGuard, f: impl FnOnce() -> T) -> T {
+    let guard = match WRITE_GUARD.with(|g| g.borrow().clone()) {
+        Some(outer) => std::rc::Rc::new(move |path: &Path| guard(path).and_then(|()| outer(path))) as WriteGuard,
+        None => guard,
+    };
     let _restore = RestoreWriteGuard(WRITE_GUARD.with(|g| g.replace(Some(guard))));
     f()
 }
@@ -626,12 +630,68 @@ fn check_write_guard(path: &Path) -> Result<(), String> {
     WRITE_GUARD.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g(path))
 }
 
+/// Given the path of each file the engine's file writers put in place on this thread
+/// ([`with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type WriteRecord = std::rc::Rc<dyn Fn(&Path)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITE_RECORD: RefCell<Option<WriteRecord>> = const { RefCell::new(None) };
+}
+
+/// Puts the write record it replaced back when dropped (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct RestoreWriteRecord(Option<WriteRecord>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RestoreWriteRecord {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        WRITE_RECORD.with(|r| *r.borrow_mut() = previous);
+    }
+}
+
+/// Runs `f` with `record` given the path of every file that the engine's file writers
+/// (`write_file`, `write_new_file` and the writers built on them) put in place on this thread,
+/// as each write completes. A write that fails, or a path that is only checked, is not given. A
+/// record already in force is given each path too, after `record`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -> T {
+    let outer = WRITE_RECORD.with(|r| r.borrow().clone());
+    let record: WriteRecord = match outer {
+        Some(outer) => std::rc::Rc::new(move |path: &Path| {
+            record(path);
+            outer(path);
+        }),
+        None => record,
+    };
+    let _restore = RestoreWriteRecord(WRITE_RECORD.with(|r| r.replace(Some(record))));
+    f()
+}
+
+/// Gives `path`, where a file writer has just put a file, to this thread's write record
+/// ([`with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_written(path: &Path) {
+    let record = WRITE_RECORD.with(|r| r.borrow().clone());
+    if let Some(record) = record {
+        record(path);
+    }
+}
+
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
-    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)?;
+    check_write_unguarded(path)?;
     check_write_guard(Path::new(path))
+}
+
+/// [`check_write_unrecorded`] without the write guard in force ([`with_write_guard`]), for finding
+/// which names are taken. The write itself is still checked by the guard.
+pub(crate) fn check_write_unguarded(path: &str) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
+    check_gate(path, Access::Write)
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been

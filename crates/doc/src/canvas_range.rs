@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn each_object_is_looked_at_once_when_guides_go_from_nested_layers() {
-        let guide = |id: u64, pos: f64| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos, artboard: None }));
+        let guide = |id: u64, pos: f64| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos, angle: 0.0, artboard: None }));
         let probe = Document::new(1.0, 1.0);
         // 32 sublayers, each inside the one before, each holding a guide within the canvas and one
         // beyond it. Beside them, a sublayer with nothing to remove.
