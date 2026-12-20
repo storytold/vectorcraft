@@ -274,7 +274,11 @@ impl WidthProfile {
         // at the new start, so every width stays as it was.
         if let Some((a, b)) = smooth_seam_of(&self.points) {
             let inner = &self.points[a + 1..b];
-            let cut = inner.partition_point(|q| q.0 < 1.0 - ps - NEAR);
+            let mut cut = inner.partition_point(|q| q.0 < 1.0 - ps - NEAR);
+            // Both halves of a step stay together, after the new start.
+            while cut > 0 && inner.get(cut).is_some_and(|q| q.0 - inner[cut - 1].0 <= STEP) {
+                cut -= 1;
+            }
             let after = inner[cut..].iter().map(|&(t, l, r)| (t - (1.0 - ps), l, r));
             let before = inner[..cut].iter().map(|&(t, l, r)| (t + ps, l, r));
             let mut points = vec![(0.0, 1.0, 1.0)];

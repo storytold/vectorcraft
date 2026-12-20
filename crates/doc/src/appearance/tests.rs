@@ -653,11 +653,15 @@ fn a_moved_start_keeps_a_smooth_seam_smooth() {
         assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0]);
         assert!(turned.points[2].0 - turned.points[1].0 > 1e-7, "{gap}: {:?}", turned.points);
     }
-    // A step that lands on the new start stays one step.
-    let mut points = vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
-    WidthProfile::snap_seam(&mut points);
-    let turned = WidthProfile { points }.shifted_by(0.75);
-    assert!(turned.smooth_seam() && turned.points[1].0 == turned.points[2].0, "{:?}", turned.points);
+    // A step that lands on the new start, or whose halves lie either side of the place where points
+    // count as on it, stays one step.
+    for (a, b) in [(0.25, 0.25), (0.249_998_999_8, 0.249_999_000_2)] {
+        let mut points = vec![(0.0, 1.0, 1.0), (a, 2.0, 2.0), (b, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
+        assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
+    }
 }
 
 #[test]
