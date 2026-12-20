@@ -853,6 +853,39 @@ fn expand_appearance_bakes_geometry() {
     assert!(s.execute("effect.expandAppearance", &json!({})).is_err());
 }
 
+/// Type that is hidden or locked in a selected group stays so as the art Expand Appearance and
+/// Expand make of it for an effect of its own or of the group.
+#[test]
+fn expanding_grouped_type_with_an_effect_keeps_it_hidden_or_locked() {
+    let states = [(true, false), (false, false), (true, true), (false, true)];
+    for (command, on_group) in
+        [("effect.expandAppearance", false), ("object.expand", false), ("effect.expandAppearance", true), ("object.expand", true)]
+    {
+        let (mut s, _) = session_with_rect();
+        let texts = states.map(|_| s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Hi", "size": 36})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": texts})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let reshaped = if on_group { vec![group.0] } else { texts.to_vec() };
+        s.execute("effect.apply", &json!({"ids": reshaped, "effect": "path.offsetPath", "params": {"offset": 2}, "item": null})).unwrap();
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for (id, (visible, locked)) in texts.iter().zip(states) {
+            let n = d.node_mut(NodeId(*id)).unwrap();
+            (n.visible, n.locked) = (visible, locked);
+        }
+        s.execute(command, &json!({})).unwrap();
+        let group = node(&s, group);
+        group.walk(&mut |c| {
+            assert!(
+                !matches!(c.kind, NodeKind::Text(_)) && c.appearance.effects.is_empty() && c.geometric_bounds().is_some(),
+                "{command}, effect on the group {on_group}: all expand"
+            );
+        });
+        let members = group.children().unwrap();
+        assert_eq!(members.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>(), states, "{command}, effect on the group {on_group}");
+    }
+}
+
 /// Each copy is an object of its own (#5612).
 #[test]
 fn expand_transform_copies_makes_a_group_of_the_copies() {

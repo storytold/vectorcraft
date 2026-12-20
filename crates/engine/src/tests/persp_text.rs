@@ -375,6 +375,24 @@ fn outlining_type_in_perspective_keeps_it_on_its_plane() {
     }
 }
 
+/// Type on a plane that is hidden or locked in a selected group stays so as outlines on the plane.
+#[test]
+fn outlining_grouped_type_in_perspective_keeps_it_hidden_or_locked() {
+    for (visible, locked) in [(false, false), (true, true)] {
+        let (mut s, rect) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.set", &json!({"ids": [rect.0, id.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        (n.visible, n.locked) = (visible, locked);
+        assert!(n.projection().is_some(), "drawn on the plane");
+        let r = s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!((out.visible, out.locked), (visible, locked));
+        assert_eq!(attached(&s, out.id), Some((Plane::Right, 0.0)));
+    }
+}
+
 /// Type released from the grid is still drawn in perspective: its outlines are too, on no plane.
 #[test]
 fn outlining_type_released_from_the_grid_keeps_its_look() {

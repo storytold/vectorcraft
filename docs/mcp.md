@@ -11162,8 +11162,9 @@ turns appearances into plain objects in one undo step: each visible fill becomes
 fill alone and each stroke a copy of the path stroked by that stroke alone, its weight, caps, joins, dashes, arrowheads,
 alignment and width profile kept as stroke attributes (a brushed stroke: its brush art), grouped in paint order
 under the object's id; each piece takes its fill's or stroke's opacity and blend mode, and the group keeps the
-object's transparency and opacity mask. Geometry effects are baked; raster effects become an embedded image at the
-document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
+object's transparency and opacity mask. Type, an image or a symbol instance that is hidden or locked in a selected
+group stays so as its art, except that the region of clipping type can lose its lock. Geometry effects are baked; raster effects become an embedded image at
+the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
 glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
@@ -18785,7 +18786,7 @@ below the Characters row on one path under the glyph paths, the others on one pa
 their opacity, blend mode, effects and stroke settings. Their gradients that are not placed are fixed to the type's
 layout box, as the canvas paints them, so one gradient spans every glyph. The group itself has no fills or strokes.
 It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity & Mask Define Knockout Shape, opacity
-mask and effects. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
+mask and effects. Type that is hidden or locked in a selected group stays so as outlines. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
 glyph. Type on a perspective plane is outlined as it is drawn on the plane, also while Edit Text shows it flat, and the

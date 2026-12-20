@@ -1588,7 +1588,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
 /// fills and strokes that paint a shape ([`image_rows`]) become paths below and above it, along
 /// its frame or, from Outline Object, along the outline of its opaque area ([`opaque_area`]),
 /// reshaped with it, and keep their effects from their first Convert to Shape or Outline Object
-/// on. The result is a group with `n`'s id, name, visibility, transparency, opacity mask
+/// on. The result is a group with `n`'s id, name, visibility, lock, transparency, opacity mask
 /// and remaining (raster) effects. For type, `symbol_art` is a group of its flat outlines to use in
 /// place of [`outline_text`]'s: its pieces take `n`'s id, which seeds their random effects. The
 /// symbol instances among them (type's inline graphics) take its Transform effects using the
@@ -1799,11 +1799,11 @@ fn as_art_opts(
     Some(dressed(art, n))
 }
 
-/// `art`, the art made of `n`, with `n`'s name, visibility, transparency, opacity mask and
+/// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask and
 /// remaining (raster) effects.
 pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
-    art.visible = n.visible;
+    (art.visible, art.locked) = (n.visible, n.locked);
     art.opacity = n.opacity;
     art.blend = n.blend;
     art.isolate = n.isolate;
@@ -1828,7 +1828,7 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// Transform effect, each copy an object of its own carrying those raster effects moved, turned,
 /// reflected and scaled with it ([`follow_art`]), and then reshaped by the geometry effects after
 /// it. The art keeps `n`'s id and carries the raster effects from `t` on, without `n`'s name,
-/// visibility, transparency and opacity mask. The copies stop where [`copy_art`]'s do, each with
+/// visibility, lock, transparency and opacity mask. The copies stop where [`copy_art`]'s do, each with
 /// its raster effects. With `apart`, the Transform effects before `t` make each copy of a path an
 /// object of its own ([`copy_leaf`]). Type, an image or a symbol instance becomes its art through
 /// `outlined` ([`as_art_opts`]) before it is copied: type as its outlines, an image in its frame
@@ -1860,7 +1860,7 @@ fn copied_raster_art(
                 crate::group::members_as_drawn(doc, &mut art);
             }
             art.name = None;
-            art.visible = true;
+            (art.visible, art.locked) = (true, false);
             (art.opacity, art.blend, art.isolate, art.knockout_shape) = (1.0, Default::default(), false, false);
             art.extras_mut().mask = None;
             art
