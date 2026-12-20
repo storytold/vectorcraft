@@ -825,66 +825,6 @@ thread_local! {
     pub(crate) static SHAPES_CUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-mod effect_stroke_tests {
-    use super::*;
-    use craft_geom::{Point, shapes};
-    use serde_json::json;
-    use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, Document, Effect};
-
-    #[test]
-    fn roughened_stroke_keeps_its_outline_in_warm_frames() {
-        let mut doc = Document::new(200.0, 200.0);
-        let id = doc.alloc_id();
-        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
-        appearance.effects.push(Effect { id: "distort.roughen".into(), params: json!({"size": 5, "relative": true}), visible: true });
-        let node = Node::path(id, shapes::star(Point::new(100.0, 100.0), 40.0, 20.0, 5, 0.0), appearance);
-        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-
-        let opts = crate::RenderOptions::default();
-        let before = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
-        let mut renderer = Renderer::new();
-        let view = Affine::scale(1.6);
-        let first = renderer.render(&doc, 320, 320, view, &opts);
-        assert!(first.pixels.chunks_exact(4).any(|rgba| rgba[3] != 0), "the stroke is painted");
-        let after_first = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
-        assert!(after_first > before, "cold render outlines the effected path");
-        let second = renderer.render(&doc, 320, 320, view, &opts);
-        assert_eq!(second.pixels, first.pixels);
-        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), after_first, "unchanged effected stroke is not outlined again");
-        assert_eq!(renderer.effect_strokes.len(), 1);
-
-        let mut uncached = Renderer::new();
-        uncached.effect_strokes = crate::lru::FrameCache::new(0, 0);
-        assert_eq!(uncached.render(&doc, 320, 320, view, &opts).pixels, first.pixels, "cold exact outline is unchanged");
-        assert!(uncached.effect_strokes.is_empty());
-        let panned = Affine::translate((12.0, 5.0)) * view;
-        let before_pan = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
-        let pan_pixels = renderer.render(&doc, 320, 320, panned, &opts).pixels;
-        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), before_pan, "panning reuses the exact stroke outline");
-        assert_eq!(pan_pixels, uncached.render(&doc, 320, 320, panned, &opts).pixels);
-
-        let zoomed = Affine::scale(1.9);
-        let zoom_pixels = renderer.render(&doc, 320, 320, zoomed, &opts).pixels;
-        assert_eq!(zoom_pixels, uncached.render(&doc, 320, 320, zoomed, &opts).pixels, "new scale keeps exact tolerance");
-        doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = 6.0;
-        doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"size": 10, "relative": true});
-        let edited = renderer.render(&doc, 320, 320, view, &opts);
-        assert_ne!(edited.pixels, first.pixels);
-        assert_eq!(edited.pixels, uncached.render(&doc, 320, 320, view, &opts).pixels, "edits replace old outlines");
-        effects::stroke::with_trim_inner_lobes(true, || {
-            assert_eq!(renderer.render(&doc, 320, 320, view, &opts).pixels, uncached.render(&doc, 320, 320, view, &opts).pixels);
-        });
-        assert!(renderer.effect_strokes.bytes() <= lru::EFFECT_STROKE_BUDGET);
-        let empty = Document::new(200.0, 200.0);
-        for _ in 0..5 {
-            renderer.render(&empty, 320, 320, view, &opts);
-        }
-        assert!(renderer.effect_strokes.is_empty(), "unused outlines are swept");
-    }
-}
-
 /// Paint `p` of a slice ([`Slices`]) moved by `by`: a gradient's start, end and focal point moved.
 fn moved_paint(p: &vectorcraft_color::Paint, by: kurbo::Vec2) -> vectorcraft_color::Paint {
     let mut p = p.clone();
@@ -1110,4 +1050,64 @@ pub(crate) fn crop_line(line: &BezPath, region: Rect, reach: f64, width: f64) ->
         }
     }
     cut.then_some(out)
+}
+
+#[cfg(test)]
+mod effect_stroke_tests {
+    use super::*;
+    use craft_geom::{Point, shapes};
+    use serde_json::json;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect};
+
+    #[test]
+    fn roughened_stroke_keeps_its_outline_in_warm_frames() {
+        let mut doc = Document::new(200.0, 200.0);
+        let id = doc.alloc_id();
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.effects.push(Effect { id: "distort.roughen".into(), params: json!({"size": 5, "relative": true}), visible: true });
+        let node = Node::path(id, shapes::star(Point::new(100.0, 100.0), 40.0, 20.0, 5, 0.0), appearance);
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+
+        let opts = crate::RenderOptions::default();
+        let before = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        let mut renderer = Renderer::new();
+        let view = Affine::scale(1.6);
+        let first = renderer.render(&doc, 320, 320, view, &opts);
+        assert!(first.pixels.as_chunks::<4>().0.iter().any(|rgba| rgba[3] != 0), "the stroke is painted");
+        let after_first = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        assert!(after_first > before, "cold render outlines the effected path");
+        let second = renderer.render(&doc, 320, 320, view, &opts);
+        assert_eq!(second.pixels, first.pixels);
+        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), after_first, "unchanged effected stroke is not outlined again");
+        assert_eq!(renderer.effect_strokes.len(), 1);
+
+        let mut uncached = Renderer::new();
+        uncached.effect_strokes = crate::lru::FrameCache::new(0, 0);
+        assert_eq!(uncached.render(&doc, 320, 320, view, &opts).pixels, first.pixels, "cold exact outline is unchanged");
+        assert!(uncached.effect_strokes.is_empty());
+        let panned = Affine::translate((12.0, 5.0)) * view;
+        let before_pan = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        let pan_pixels = renderer.render(&doc, 320, 320, panned, &opts).pixels;
+        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), before_pan, "panning reuses the exact stroke outline");
+        assert_eq!(pan_pixels, uncached.render(&doc, 320, 320, panned, &opts).pixels);
+
+        let zoomed = Affine::scale(1.9);
+        let zoom_pixels = renderer.render(&doc, 320, 320, zoomed, &opts).pixels;
+        assert_eq!(zoom_pixels, uncached.render(&doc, 320, 320, zoomed, &opts).pixels, "new scale keeps exact tolerance");
+        doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = 6.0;
+        doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"size": 10, "relative": true});
+        let edited = renderer.render(&doc, 320, 320, view, &opts);
+        assert_ne!(edited.pixels, first.pixels);
+        assert_eq!(edited.pixels, uncached.render(&doc, 320, 320, view, &opts).pixels, "edits replace old outlines");
+        effects::stroke::with_trim_inner_lobes(true, || {
+            assert_eq!(renderer.render(&doc, 320, 320, view, &opts).pixels, uncached.render(&doc, 320, 320, view, &opts).pixels);
+        });
+        assert!(renderer.effect_strokes.bytes() <= lru::EFFECT_STROKE_BUDGET);
+        let empty = Document::new(200.0, 200.0);
+        for _ in 0..5 {
+            renderer.render(&empty, 320, 320, view, &opts);
+        }
+        assert!(renderer.effect_strokes.is_empty(), "unused outlines are swept");
+    }
 }
