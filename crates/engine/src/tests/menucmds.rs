@@ -5486,8 +5486,8 @@ fn lock_guides_deselects_the_guides_of_every_open_document() {
     assert_eq!((selected(&s), selected_guides(&s)), (vec![], vec![]));
 }
 
-/// A failed batch and a canceled undo group bring back the selection from before them, without
-/// the guide paths that Lock Guides locked inside them.
+/// A failed batch, a batch whose step panics and a canceled undo group bring back the selection from
+/// before them, without the guide paths that Lock Guides locked inside them.
 #[test]
 fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     let mut s = session();
@@ -5497,6 +5497,13 @@ fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
     assert!(s.guides_locked());
     assert!(selected(&s).is_empty(), "after the failed batch");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    sel(&mut s, &[g]);
+    let steps = json!([{"command": "view.guides.lock", "params": {"locked": true}}, {"command": "view.capsLock", "params": {"on": true}}]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    assert!(matches!(s.execute("command.batch", &json!({"commands": steps})), Err(EngineError::Internal { .. })));
+    assert!(s.guides_locked());
+    assert!(selected(&s).is_empty(), "after the panic");
     s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
     sel(&mut s, &[g]);
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();

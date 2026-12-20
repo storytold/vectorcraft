@@ -857,6 +857,133 @@ fn a_failed_batch_gives_back_the_highlighted_rows_and_the_current_layer() {
     assert_eq!(documents(&r), documents(&s));
 }
 
+/// Runs `p` as a `command.batch` whose `view.capsLock` step panics, and checks that the panic is returned as an
+/// internal error.
+fn panic_in_batch(s: &mut Session, p: &serde_json::Value) {
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    let e = s.execute("command.batch", p).unwrap_err();
+    assert!(matches!(&e, EngineError::Internal { msg, .. } if msg == "view.capsLock panicked"), "{e}");
+}
+
+/// A step that panics rolls the batch back as a failed step does: the documents its steps opened are closed, the ones
+/// they closed are back, the clipboard holds what it held, and the batch is over, so the next one is one undo step.
+#[test]
+fn a_panic_in_a_batch_rolls_it_back_and_ends_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap();
+    let (before, active, journal, next) = (documents(&s), s.active_index(), s.journal.len(), s.peek_untitled());
+    let steps = json!([
+        rect_step(10),
+        {"command": "edit.copy", "params": {}},
+        {"command": "file.close", "params": {}},
+        {"command": "file.new", "params": {}},
+        rect_step(50),
+        {"command": "view.capsLock", "params": {"on": true}},
+    ]);
+    panic_in_batch(&mut s, &json!({ "commands": steps }));
+    assert!(s.batch_stash.is_none(), "no batch is running");
+    assert_eq!(documents(&s), before);
+    assert_eq!(s.active_index(), active);
+    assert!(s.clipboard.nodes.is_empty(), "the step's copy is gone");
+    assert_eq!(s.journal.len(), journal, "the batch isn't journaled");
+    assert_eq!(s.peek_untitled(), next, "the next new document keeps its name");
+    assert!(s.documents().iter().all(|d| d.interaction.is_none()));
+
+    s.execute("command.batch", &json!({"label": "After", "commands": [rect_step(10), rect_step(40)]})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.last().map(|h| h.label.as_str()), Some("After"));
+    assert_eq!(st.history.undo.len(), 2, "the ellipse and the batch");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(documents(&s), before);
+}
+
+/// The preview or a step of a batch with `discard: true` panics: the document, the clipboard and the journal go back, and
+/// the session is no longer previewing, so the next batch is an undo step and is journaled.
+#[test]
+fn a_panic_in_a_discarding_batch_ends_its_preview() {
+    let caps = json!({"command": "view.capsLock", "params": {"on": true}});
+    for (preview, steps) in [(caps.clone(), json!([rect_step(10)])), (rect_step(10), json!([{"command": "edit.copy"}, caps]))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        let (before, journal) = (documents(&s), s.journal.len());
+        panic_in_batch(&mut s, &json!({"discard": true, "preview": preview, "commands": steps}));
+        assert_eq!(documents(&s), before);
+        assert!(s.clipboard.nodes.is_empty());
+        assert!(!s.previewing && s.doc().unwrap().interaction.is_none(), "the preview is over");
+        assert_eq!(s.journal.len(), journal);
+
+        s.execute("command.batch", &json!({"commands": [rect_step(30)]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), 1);
+        assert_eq!(s.journal.len(), journal + 1);
+    }
+}
+
+/// A command that runs a batch can catch its panic and go on: the session is back at the depth the batch ran at, the
+/// notes for the command's journal entry are back, and a step's restored selection and its selection commands for a
+/// document switch are over.
+#[test]
+fn a_panic_in_a_nested_batch_leaves_the_session_as_the_caller_had_it() {
+    let left = [("file.new", json!({})), ("select.set", json!({"ids": []}))].map(|(id, params)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        (s.depth, s.note_depth) = (1, 1);
+        s.note_journal("noted", json!(true));
+        crate::cmd::PANIC_IN.set(Some(id));
+        let step = json!({"command": id, "params": params, "restoredSelection": id == "select.set"});
+        let panicked = crate::guard::catch_panic(|| s.execute("command.batch", &json!({"commands": [step]})));
+        assert!(panicked.is_err(), "{id}");
+        assert_eq!((s.journal_note.contains_key("noted"), s.note_depth), (true, 1), "{id}");
+        (s.depth, s.batch_stash.is_some(), s.batch_step_prefix.is_some(), s.restoring_selection)
+    });
+    // The batch command itself ran one level below its caller.
+    assert_eq!(left, [(2, false, false, false); 2]);
+}
+
+/// A batch replayed only for the files it writes puts back the preferences when a step panics.
+#[test]
+fn a_panic_in_an_output_only_replay_puts_back_the_preferences() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let before = s.prefs.keyboard_increment;
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": before + 4.0}},
+        {"command": "view.capsLock", "params": {"on": true}},
+    ]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    let batch = json!({"commands": steps, "discardedPreview": true, "previewOutputOnly": true});
+    assert!(matches!(s.replay("command.batch", &batch), Err(EngineError::Internal { .. })));
+    assert_eq!(s.prefs.keyboard_increment, before);
+}
+
+/// A batch that fails or panics after a step drew advances `rollbacks`, as the object's ID is free again; one whose steps
+/// left the document as it was keeps the count.
+#[test]
+fn a_failed_batch_advances_rollbacks_only_when_its_steps_changed_the_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    for panics in [false, true] {
+        for draws in [false, true] {
+            let mut steps = if draws { vec![rect_step(10)] } else { vec![] };
+            steps.push(json!({"command": if panics { "view.capsLock" } else { "no.such.command" }, "params": {}}));
+            let batch = json!({ "commands": steps });
+            let rollbacks = s.doc().unwrap().rollbacks;
+            if panics {
+                panic_in_batch(&mut s, &batch);
+            } else {
+                assert!(s.execute("command.batch", &batch).is_err());
+            }
+            assert_eq!(s.doc().unwrap().rollbacks > rollbacks, draws, "panics: {panics}");
+        }
+    }
+    // A document a step drew in and the next one closed is back with the count advanced too.
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let steps = json!([rect_step(10), {"command": "file.close", "params": {}}, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "the closed document");
+}
+
 /// Canceling undo groups open in two documents undoes the edits of both and drops the entries of
 /// both from the journal, whichever document comes first in the list.
 #[test]

@@ -515,9 +515,20 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
     index
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: makes the next run of the command with this id panic.
+    pub(crate) static PANIC_IN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// Runs command `spec`'s implementation with `p`. A plug-in command's runs the plug-in
 /// ([`plugin::run_command`]), which needs the command's id.
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
+    #[cfg(test)]
+    if PANIC_IN.get() == Some(spec.id) {
+        PANIC_IN.set(None);
+        panic!("{} panicked", spec.id);
+    }
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
     }

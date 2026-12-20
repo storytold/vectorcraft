@@ -373,6 +373,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} the Align panel's Vertical Align Bottom button: object.align {vertical: \"bottom\"} with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
     ),
     (
+        "align.horizontalOutsideLeft",
+        "Horizontal Align Outside Left",
+        "",
+        "{} the Align panel's Horizontal Align Outside Left button, shown while prefs alignOutsideEdges is on: object.align {horizontal: \"outsideLeft\"} (each object's right edge goes to the reference's left edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.horizontalOutsideRight",
+        "Horizontal Align Outside Right",
+        "",
+        "{} the Align panel's Horizontal Align Outside Right button, shown while prefs alignOutsideEdges is on: object.align {horizontal: \"outsideRight\"} (each object's left edge goes to the reference's right edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.verticalOutsideTop",
+        "Vertical Align Outside Top",
+        "",
+        "{} the Align panel's Vertical Align Outside Top button, shown while prefs alignOutsideEdges is on: object.align {vertical: \"outsideTop\"} (each object's bottom edge goes to the reference's top edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.verticalOutsideBottom",
+        "Vertical Align Outside Bottom",
+        "",
+        "{} the Align panel's Vertical Align Outside Bottom button, shown while prefs alignOutsideEdges is on: object.align {vertical: \"outsideBottom\"} (each object's top edge goes to the reference's bottom edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
         "align.distributeVerticalTop",
         "Vertical Distribute Top",
         "",
@@ -2110,7 +2134,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportSelection",
         "Export Selection…",
         "",
-        "{multiple?: false} collect the selected objects as assets (assets.add: one of them all, as one image; true: one per object) and open Export for Screens on its Assets tab with them checked → {assets: [asset id…]}; document.exportSelection exports the selection in one go instead",
+        "{multiple?} collect the selected objects as assets (assets.add: false: one combined asset; true: one per object, where an object inside another selected object is part of that object's asset and a path of a compound path stands for the compound path; omitted: use exportSelectionPerObject, off by default; explicit true or false overrides it; null: one combined asset) and open Export for Screens on its Assets tab with them checked → {assets: [asset id…]}; document.exportSelection exports the selection in one go instead",
     ),
     (
         "ui.collectForExport",

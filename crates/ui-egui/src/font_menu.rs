@@ -1,7 +1,7 @@
 //! The app's configuration of the framework font picker, shared by every font field: the Character,
 //! Properties and Glyphs panels, the Control bar, Composite Fonts and the dimension dialog.
 //!
-//! [`family_picker`] is the one construction of a [`FontPicker`]; its settings (stars, recents, preview
+//! [`family_picker`] configures standalone family fields; their settings (stars, recents, preview
 //! size, names language) are a view of the app's stores ([`picker_settings`]) and are written back
 //! only where the picker changed them ([`store_picker_settings`]). The Document and Recently Added
 //! filters are the picker's family sets ([`family_sets`]); their families are found only while the
@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use craft::behavior::{EditEvent, EditPolicy, Preview};
-use craft::font_manager::picker::{FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPreviewSize, FontScript};
+use craft::font_manager::picker::{
+    FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPickerStore, FontPreviewSize, FontScript,
+};
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::fonts::{FaceBytes, FaceState};
 use craft::ui::pickers::Select;
@@ -99,7 +101,7 @@ pub(crate) fn picker_settings(app: &VectorcraftApp) -> FontPickerSettings {
 
 /// Writes back what the picker changed in `after` against `before`: the stars, and a Font Preview Size
 /// its row of buttons chose (written like Preferences does). Recents are not written: the font command a
-/// pick runs notes them.
+/// pick runs notes them, and Composite Fonts notes its picks when its OK is accepted.
 pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPickerSettings, after: FontPickerSettings) {
     if after.favorites != before.favorites {
         app.ui.favorite_fonts = after.favorites;
@@ -136,9 +138,23 @@ pub(crate) fn family_picker<'a>(
     filters: Bind<'a, FontFilters>,
     sets: &'a [FamilySet<'a>],
 ) -> FontPicker<'a> {
+    configured_picker(label, family, sets).settings(settings).filters(filters)
+}
+
+/// The common picker over shared preferences, for returned table-cell components.
+pub(crate) fn family_picker_with_store<'a>(
+    label: impl Into<Label>,
+    family: Bind<'a, String>,
+    store: &'a dyn FontPickerStore,
+    sets: &'a [FamilySet<'a>],
+) -> FontPicker<'a> {
+    configured_picker(label, family, sets).store(store)
+}
+
+/// The filter configuration shared by the standalone family pickers.
+fn configured_picker<'a>(label: impl Into<Label>, family: Bind<'a, String>, sets: &'a [FamilySet<'a>]) -> FontPicker<'a> {
     FontPicker::new(label, family, FontDb::global().catalog())
-        .settings(settings)
-        .filters(filters)
+        .properties(true)
         .sets(sets)
         .scripts(&FontScript::ALL)
         .filter_layout(FilterLayout::Toolbar)

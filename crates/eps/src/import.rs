@@ -104,7 +104,7 @@ pub(crate) use ai::{
     mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member,
     turn_brush_art_over, warp_number,
 };
-pub use ai::{NameEncoding, STYLES_UNREAD};
+pub use ai::{LINKED_PLACEHOLDERS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
 pub use file_fonts::PageFonts;
 pub use native::{
