@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Pick, Stretches};
 
-use super::super::super::draw2::replace_with_pieces;
+use super::super::super::draw2::{pieces_in_place, replace_with_pieces};
 use super::super::super::pathops::Beside;
 use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or, switch_or};
 use super::{anchor_in_pieces, key_on};
@@ -110,6 +110,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut gone: Vec<NodeId> = vec![];
         for plan::Trimmed { id, pieces, from, .. } in plan {
             let selected = selected_ids.contains(&id);
+            let pieces = pieces_in_place(d, id, pieces);
             // A key anchor the trim leaves stays on its anchor.
             let spot = key_on(sel, id).and_then(|r| anchor_in_pieces(d.node(id)?.path_data()?, r, &pieces, &from));
             sel.select_path_whole(id);

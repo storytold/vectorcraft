@@ -237,6 +237,7 @@ mod slices;
 mod smartguides;
 mod smooth_path;
 mod spelling;
+mod splitkeys;
 mod step_subjects;
 mod store;
 mod stored_path;

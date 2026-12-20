@@ -11,7 +11,7 @@ use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, Segm
 use super::create::anchor_from_json;
 use super::draw2::usize_opt;
 use super::oncanvas::{holding, on_canvas, stored_offset};
-use super::pathops::Beside;
+use super::pathops::{Beside, is_blend_key};
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
@@ -169,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Path at Selected Anchor Points",
             [],
             None,
-            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece; one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
+            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
             has_anchors,
             cut_at_anchors
         ),
@@ -2508,9 +2508,9 @@ pub(super) fn deletion_source(d: &Document, id: NodeId) -> Result<Arc<Node>> {
 
 /// Replace the deleted path in `d` with the nonempty surviving runs in `subpaths`.
 /// `original` must be retained by [`deletion_source`] before taking the working node's geometry.
-/// An ordinary single-contour source becomes siblings; multi-subpath paths and compound members
-/// retain their node. Only actual splits pin unplaced gradients to `original`'s bounds; already
-/// placed gradients and connected remainders retain their placement behavior.
+/// An ordinary single-contour source becomes siblings; multi-subpath paths, compound members and
+/// keys of blends retain their node. Only actual splits pin unplaced gradients to `original`'s
+/// bounds; already placed gradients and connected remainders retain their placement behavior.
 ///
 /// Returns the surviving IDs in `subpaths` order (the first keeps the source ID). The original
 /// node's geometry is updated immediately. Replacements are handed to `beside`, which may defer
@@ -3081,8 +3081,8 @@ fn cut_at_anchors(s: &mut Session, _: &Value) -> Result<Value> {
             // The paths a cut makes keep the source's appearance with every stroke centered.
             super::draw2::center_strokes(d, id);
             // A path of one subpath becomes one path per piece (the first keeps the id); the
-            // pieces of a compound shape stay subpaths of it.
-            if d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
+            // pieces of a compound shape, and of a key of a blend, stay subpaths of it.
+            if !is_blend_key(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
                 let ids = super::draw2::replace_with_pieces(d, &mut cut, id, subs.into_iter().map(PathData::single).collect())?;
                 picked.extend(ids.iter().zip(&starts).filter(|(_, s)| **s).map(|(id, _)| (*id, (0, 0))));
                 all.extend(ids);
