@@ -615,15 +615,16 @@ impl CustomShape {
                     e.1 = EDITED.into();
                 }
             }),
-            None if Self::is_live(n) => n.edit_attrs(|a| a.data.push((KEY.into(), EDITED.into()))),
+            None if Self::is_starlike_live(n) => n.edit_attrs(|a| a.data.push((KEY.into(), EDITED.into()))),
             None => {}
         }
     }
 
-    /// Whether `n` is a live shape whose path is drawn from its numbers. Live Corners keep a path's
-    /// own outline, and a line has no anchors to look like another shape.
-    fn is_live(n: &Node) -> bool {
-        n.live_shape().is_some_and(|l| !matches!(l, LiveShape::Path { .. } | LiveShape::Line { .. }))
+    /// Whether `n` is a live shape, drawn from its numbers, that can still look like a star once an
+    /// anchor is edited ([`CustomShape::detect_star_from_path`]): one with at least 6 anchors, which
+    /// a plain rectangle or ellipse does not have. Live Corners keep a path's own outline.
+    fn is_starlike_live(n: &Node) -> bool {
+        n.live_shape().is_some_and(|l| !matches!(l, LiveShape::Path { .. })) && n.path_data().is_some_and(|p| p.anchor_count() >= 6)
     }
 
     /// Give `n`, which takes the path of `from`, the stored shape of `from` too, or none when `from`
@@ -641,19 +642,25 @@ impl CustomShape {
 
     /// Whether `n` has the note of [`CustomShape::anchors_edited`] although its path is the one it
     /// had as `was`, before the edit. An anchor command ends a live shape even when it moves nothing,
-    /// so for one without a stored shape the path alone is compared.
+    /// and one with Live Corners can keep the path while it changes the outline they are cut from.
     pub fn left_unchanged(was: &Node, n: &Node) -> bool {
         Self::entry(n) == Some(EDITED)
+            && was.path_data() == n.path_data()
             && match Self::entry(was) {
-                Some(text) => text != EDITED && was.kind == n.kind,
-                None => Self::is_live(was) && was.path_data() == n.path_data(),
+                Some(text) => text != EDITED && n.live_shape().is_none_or(|l| was.live_shape() == Some(l)),
+                None => Self::is_starlike_live(was),
             }
     }
 
-    /// Take back the note on `n` when its path is [left unchanged](CustomShape::left_unchanged).
+    /// Take back the note on `n`, and the end of its live shape, when its path is
+    /// [left unchanged](CustomShape::left_unchanged).
     pub fn restore_unchanged(was: &Node, n: &mut Node) {
-        if Self::left_unchanged(was, n) {
-            n.extras_mut().attrs.clone_from(&was.extras().attrs);
+        if !Self::left_unchanged(was, n) {
+            return;
+        }
+        n.extras_mut().attrs.clone_from(&was.extras().attrs);
+        if let (NodeKind::Path { live: was_live, .. }, NodeKind::Path { live, .. }) = (&was.kind, &mut n.kind) {
+            live.clone_from(was_live);
         }
     }
 

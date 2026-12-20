@@ -902,7 +902,42 @@ fn a_live_shape_without_stored_settings_stays_as_edited_by_its_anchors() {
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
     s.execute("path.convertAnchors", &json!({"to": "corner"})).unwrap();
     assert_eq!(path_of(&s, id), path);
+    assert!(s.doc().unwrap().doc.node(id).unwrap().live_shape().is_some());
     assert_eq!(configure(&mut s, id, &json!({"sides": 8})), 1);
+}
+
+/// A command that edits another path and leaves a shape as it was keeps the shape's live corners
+/// and settings: Reverse Path Direction to the direction the shape already has.
+#[test]
+fn a_shape_that_an_anchor_command_leaves_as_it_was_stays_as_it_is() {
+    for (params, radius, change) in [
+        (json!({"cx": 100, "cy": 100, "radius": 60, "randomized": 0.2}), 4, json!({"randomized": 0.1})),
+        (json!({"cx": 100, "cy": 100, "radius": 60}), 4, json!({"sides": 8})),
+        (json!({"cx": 100, "cy": 100, "radius": 60}), 0, json!({"sides": 8})),
+    ] {
+        let mut s = new_session();
+        let id = id_of(&mut s, "addon.shapes.polygon", params.clone());
+        if radius > 0 {
+            s.execute("object.setLiveShape", &json!({"id": id.0, "radius": radius})).unwrap();
+        }
+        // One triangle of each direction, so that one of them turns.
+        let others = ["M300,300 L350,320 L340,380 Z", "M300,300 L340,380 L350,320 Z"].map(|d| id_of(&mut s, "path.create", json!({"d": d})));
+        let before = s.doc().unwrap().doc.node(id).unwrap().clone();
+        assert!(before.live_shape().is_some(), "{params}");
+        let mut kept = 0;
+        for reversed in [false, true] {
+            let r = s.execute("path.reverse", &json!({"ids": [id.0, others[0].0, others[1].0], "reversed": reversed})).unwrap();
+            if path_of(&s, id) == *before.path_data().unwrap() {
+                kept += 1;
+                assert_eq!(r["changed"], 1, "{params}");
+                assert_eq!(*s.doc().unwrap().doc.node(id).unwrap(), before, "{params}");
+                assert_eq!(configure(&mut s, id, &change), 1, "{params}");
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(kept, 1, "{params}: one of the two directions is the shape's own");
+    }
 }
 
 /// Shapes that have no live shape, so only their stored settings draw them again, each with a
