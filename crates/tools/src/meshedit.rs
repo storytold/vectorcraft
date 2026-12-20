@@ -39,8 +39,15 @@ pub fn grid_of(n: &Node) -> Option<Cow<'_, GradientMesh>> {
 
 /// The editable grid of object `id` ([`grid_of`]) where the canvas draws it.
 pub(crate) fn drawn_grid(doc: &Document, id: NodeId) -> Option<Cow<'_, GradientMesh>> {
-    let mut grid = grid_of(doc.node(id)?)?;
-    let m = drawn_transform(doc, id);
+    let n = doc.node(id).filter(|n| may_have_grid(n))?;
+    #[cfg(test)]
+    crate::drawn::OBJECT_READS.with(|n| n.set(n.get() + 1));
+    grid_drawn_by(n, drawn_transform(doc, id))
+}
+
+/// The editable grid of `n` ([`grid_of`]) taken by `m` from where it is stored to where it is drawn.
+pub(crate) fn grid_drawn_by(n: &Node, m: Affine) -> Option<Cow<'_, GradientMesh>> {
+    let mut grid = grid_of(n)?;
     if m != Affine::IDENTITY {
         grid.to_mut().transform(m);
     }
