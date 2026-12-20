@@ -2199,6 +2199,31 @@ fn outlining_painted_clipping_type_keeps_its_paint() {
     }
 }
 
+/// Hidden type that clips paints nothing, and its outlines paint nothing either.
+#[test]
+fn outlining_hidden_clipping_type_paints_nothing() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let (art, t) = (small_square(&mut s, 70.0), type_at(&mut s, 120.0, "HI"));
+    clip(&mut s, t, art);
+    s.edit("Paint and hide the type", |d, _| {
+        let n = d.node_mut(t).unwrap();
+        n.visible = false;
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 12.0);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "type.createOutlines", json!({}));
+    assert!(s.doc().unwrap().doc.node(t).is_none());
+    let moved = differing(&before, &render(&s), 8);
+    assert!(moved < 10, "{moved} pixels");
+}
+
 /// The stroke of type that clips a clip group used as a clipping path itself is not drawn, and its
 /// outline does not join the region.
 #[test]

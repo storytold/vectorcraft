@@ -1480,6 +1480,7 @@ fn clear_clipping_text_paint(n: &mut Node) {
 
 /// Separate clipping type's paint, leaving the type and its effects live. With `paints` unset, for
 /// a clip group that is, or is in, a clipping path itself, the paint is dropped, as it is not drawn.
+/// The paint of hidden type is dropped too.
 pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
     let mut members = n.children().filter(|_| n.clips())?.to_vec();
     let first = Arc::make_mut(members.first_mut()?);
@@ -1491,7 +1492,7 @@ pub fn separate_clipping_text_paint(n: &Node, paints: bool) -> Option<Node> {
         return None;
     }
     clear_clipping_text_paint(first);
-    if !paints {
+    if !paints || !first.visible {
         paint = Default::default();
     }
     for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {
