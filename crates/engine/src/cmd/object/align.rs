@@ -1,14 +1,13 @@
-use std::borrow::Cow;
 use super::super::edit::selection_roots;
-use super::transform::selection_length;
-
 use super::contact::{self, Outline};
+use super::transform::selection_length;
 use super::{
     Affine, Arc, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
 };
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::oncanvas::{holding, stored_move};
+use std::borrow::Cow;
 use vectorcraft_doc::hit::{drawn_key_transforms, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind};
 
