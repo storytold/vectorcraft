@@ -94,7 +94,7 @@ fn choices(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
 }
 
 /// A row's label from its text: the parameter rows draw the colon themselves.
-fn label(text: &str) -> Label {
+pub(super) fn label(text: &str) -> Label {
     Label::from(text.trim_end_matches([':', '：', ' ', '\u{a0}']).to_owned())
 }
 

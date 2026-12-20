@@ -405,6 +405,8 @@ pub struct Renderer {
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
+    /// The same art prepared for overprints only, without mapping the source paints to plates.
+    proof_source_art: Option<proof::Prepared>,
     /// Plate lookups for the current canvas, retained through other documents' redraws.
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.

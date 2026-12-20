@@ -95,6 +95,19 @@ fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours
         assert_eq!(image.pixel(60, 108), plain.pixel(60, 108));
         assert!(dark(image, 50, 108), "the outer stroke still paints");
     }
+
+    // Two underlined runs, whose glyphs come before the bars of both.
+    let underlined = CharStyle { font_family: family.into(), underline: true, ..Default::default() };
+    let mut t = TextObject::point(Point::new(40.0, 150.0), "H", underlined.clone());
+    t.runs.push(vectorcraft_doc::TextRun::new("H", underlined));
+    let geom = text_geom(&t);
+    let contours = |p: &BezPath| p.iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+    for run in 0..2 {
+        let (drawn, stroked) = (geom.run(run), geom.stroke(Some(run)));
+        assert_eq!(stroked.bounding_box(), drawn.bounding_box(), "run {run}: its own glyph and bar");
+        assert!(contours(&stroked) < contours(&drawn), "run {run}: the glyph's outside alone");
+    }
+    assert!(geom.run(0).bounding_box().x0 < geom.run(1).bounding_box().x0, "each run has its own glyph");
 }
 
 #[test]

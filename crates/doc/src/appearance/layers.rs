@@ -101,6 +101,12 @@ pub struct StrokeLayer {
     pub start_arrow: Option<Arrowhead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_arrow: Option<Arrowhead>,
+    /// The subpath whose end has the end arrowhead, counted through the path's subpaths in order
+    /// (a compound path's members one after another) without its open lone anchors. `None`, or an
+    /// index past them: the last subpath. The steps of a blend set it where the subpaths of the two
+    /// heads cannot be first and last. Like the pressure, it stays with this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_arrow_subpath: Option<usize>,
     /// Arrowhead scale in percent (start, end).
     #[serde(default = "hundreds", skip_serializing_if = "is_hundreds")]
     pub arrow_scale: (f64, f64),
@@ -229,6 +235,7 @@ impl StrokeLayer {
             dash: None,
             start_arrow: None,
             end_arrow: None,
+            end_arrow_subpath: None,
             arrow_scale: (100.0, 100.0),
             profile: None,
             profile_start: 0.0,
@@ -247,6 +254,11 @@ impl StrokeLayer {
             rotation: None,
             wheel: None,
         }
+    }
+    /// The index of the subpath, of a path's `count`, whose end has the end arrowhead
+    /// ([`Self::end_arrow_subpath`]). The start arrowhead is always on the first.
+    pub fn end_arrow_index(&self, count: usize) -> usize {
+        self.end_arrow_subpath.filter(|&i| i < count).unwrap_or(count.saturating_sub(1))
     }
     /// The least weight an arrowhead is drawn at, in points ([`Self::arrow_weight`]).
     pub const LEAST_ARROW_WEIGHT: f64 = 0.25;

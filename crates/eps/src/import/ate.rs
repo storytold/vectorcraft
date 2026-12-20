@@ -310,6 +310,14 @@ const MAX_KERN_RUNS: usize = 1 << 16;
 pub(crate) const MAX_FRAMES: usize = 4096;
 pub(crate) const MAX_SEGMENTS: usize = 1 << 16;
 
+/// The kind of a frame by what it carries: [`POINT_FRAME`], 1 for area type, 2 for type on a path.
+fn frame_kind(carries: &Val) -> i64 {
+    carries.get("0").and_then(Val::num).unwrap_or(0.0) as i64
+}
+
+/// [`frame_kind`] of point type, which has no path.
+const POINT_FRAME: i64 = 0;
+
 /// Where a frame puts its story's text.
 #[derive(Debug, Clone, PartialEq)]
 enum FrameKind {
@@ -777,6 +785,8 @@ impl DocFont {
 thread_local! {
     /// How many times [`Texts::read`] has read a text document on this thread.
     pub(super) static TEXTS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many stories [`Texts::story`] was asked for on this thread.
+    pub(super) static STORIES_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The text document of an editing copy.
@@ -1013,8 +1023,8 @@ impl Texts {
             let (chunks, rest) = n.as_chunks::<8>();
             (rest.is_empty() && !chunks.is_empty() && chunks.len() <= MAX_SEGMENTS).then(|| chunks.iter().map(|s| on_canvas(&matrix, s)).collect())
         };
-        match carries.get("0").and_then(Val::num).unwrap_or(0.0) as i64 {
-            0 => Some(FrameKind::Point(matrix)),
+        match frame_kind(carries) {
+            POINT_FRAME => Some(FrameKind::Point(matrix)),
             1 => Some(FrameKind::Area(segments()?, AreaFrame::read(carries), matrix)),
             2 => {
                 let range = carries.get("6").and_then(Val::nums).unwrap_or_default();
@@ -1044,8 +1054,28 @@ impl Texts {
         orientation.and_then(Val::num) == Some(2.0)
     }
 
+    /// How many frames story `i` flows through, and its size: its bytes of text and the path segments
+    /// of those frames that are area type or type on a path, a frame named again counted again. Path
+    /// data in a point type frame isn't read ([`Self::frame`]) and doesn't count. They are counted
+    /// without decoding the story, so that its size can be held to a limit first. `None` for a story
+    /// [`Self::story`] doesn't read for want of text or frames, or for too much text.
+    pub(super) fn story_size(&self, i: usize) -> Option<(usize, usize)> {
+        let s = self.stories.get(i)?;
+        let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?;
+        let view = s.get("1")?.get("0")?.list();
+        let segments = |f: &Val| {
+            let frame = f.get("0").and_then(Val::num).and_then(|n| self.frames.get(n as usize)?.get("0"));
+            let frame = frame.filter(|f| f.get("2").is_some_and(|carries| frame_kind(carries) != POINT_FRAME));
+            frame.and_then(|f| f.get("1")?.get("0")).map_or(0, |n| n.list().len() / 8)
+        };
+        let frames = view.len().min(MAX_FRAMES);
+        (frames > 0).then(|| (frames, view.iter().take(MAX_FRAMES).map(segments).fold(text.len(), usize::saturating_add)))
+    }
+
     /// Story `i`, if its frames are of kinds this reads.
     pub(super) fn story(&self, i: usize) -> Option<Story> {
+        #[cfg(test)]
+        STORIES_DECODED.set(STORIES_DECODED.get() + 1);
         let s = self.stories.get(i)?;
         let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?.to_string();
         let view = s.get("1")?;
@@ -2010,11 +2040,6 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
-    /// How many bytes of text the story has.
-    pub(super) fn len(&self) -> usize {
-        self.text.len()
-    }
-
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {
@@ -2059,10 +2084,17 @@ impl Story {
         let bounds = |segments: &[[f64; 8]]| path_of(segments, template, to_doc).bounds();
         let r = match self.frames.first()? {
             FrameKind::Area(s, ..) => bounds(s)?,
-            FrameKind::OnPath { segments, .. } => bounds(segments)?.inflate(size * 1.5, size * 1.5),
+            kind @ FrameKind::OnPath { segments, .. } => {
+                let size = size * frame_turn(kind, false).map_or(1.0, |(scale, _)| scale);
+                bounds(segments)?.inflate(size * 1.5, size * 1.5)
+            }
             FrameKind::Point(m) => {
+                // The frame's matrix scales the type along its lines and across them.
+                let (run, rise) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+                let (run, rise) = if self.vertical { (rise, run) } else { (run, rise) };
                 let longest = self.text.split(['\r', '\x03']).map(|l| l.chars().count()).max().unwrap_or(0) as f64;
-                let reach = longest * size + size;
+                let reach = (longest * size + size) * run;
+                let size = size * rise;
                 let points: Vec<Point> = self.line_starts(template).into_iter().map(|(_, (x, y))| to_doc * Point::new(x, y)).collect();
                 let first = points.first().copied().unwrap_or_else(|| {
                     let (x, y) = self.place(template);
@@ -3022,6 +3054,27 @@ mod tests {
         s.vertical = true;
         let (w, h) = size(&s);
         assert!(h > 3.0 * w, "vertical: {w} × {h}");
+        // The frame's matrix scales it along its lines and across them, down the page here.
+        let sized = |s: &Story, (w, h): (f64, f64), what: &str| {
+            let got = size(s);
+            assert!((got.0 - w).abs() < 1e-6 && (got.1 - h).abs() < 1e-6, "{what}: {got:?}, not {w} × {h}");
+        };
+        s.frames = vec![FrameKind::Point([2.0, 0.0, 0.0, 10.0, 0.0, 0.0])];
+        sized(&s, (2.0 * w, 10.0 * h), "vertical, scaled");
+        s.vertical = false;
+        sized(&s, (2.0 * h, 10.0 * w), "level, scaled");
+        // Type on a path reaches as far from it as its size at the frame's scale.
+        let on_path = |scale: f64| FrameKind::OnPath {
+            segments: vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]],
+            start: 0.0,
+            end: 1.0,
+            options: PathFrame::default(),
+            matrix: [scale, 0.0, 0.0, scale, 0.0, 0.0],
+        };
+        s.frames = vec![on_path(1.0)];
+        let (w, h) = size(&s);
+        s.frames = vec![on_path(10.0)];
+        sized(&s, (w + 9.0 * h, 10.0 * h), "on a path, scaled");
     }
 
     /// A vertical layout's lines run down the canvas from the anchor, each next one further left:

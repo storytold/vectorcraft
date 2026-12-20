@@ -17,8 +17,32 @@ use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use serde_json::json;
+use vectorcraft_color::Color;
 
 use crate::VectorcraftApp;
+
+/// How many of the panel's filled rectangles and gradient meshes show `color`, a mesh at one of its vertices at least.
+pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
+    let [r, g, b, _] = color.to_rgba8(1.0);
+    let color = egui::Color32::from_rgb(r, g, b);
+    let (shapes, _) = panel.paint_at(1.0);
+    let shows = |shape: &&egui::Shape| match shape {
+        egui::Shape::Rect(rect) => rect.fill == color,
+        egui::Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
+        _ => false,
+    };
+    shapes.iter().filter(shows).count()
+}
+
+/// `previews` previews of the panel show `stored`, an out-of-gamut color of its CMYK document, as its nearest CMYK
+/// reproduction, and none shows it as stored. Returns that reproduction.
+pub(crate) fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize) -> Color {
+    let printable = crate::panels::color::indicator_color(&panel.app(), stored);
+    assert_ne!(printable.to_hex(), stored.to_hex(), "{stored:?} is outside the CMYK gamut");
+    assert_eq!(previews_of(panel, printable), previews, "previews of {stored:?} as its nearest CMYK color");
+    assert_eq!(previews_of(panel, stored), 0, "previews of {stored:?} as stored");
+    printable
+}
 
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
 pub(crate) const ROOM: Vec2 = vec2(300.0, 1600.0);
@@ -726,6 +750,11 @@ impl Panel {
     /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
     pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
+    }
+
+    /// The node of a named control of `role`, for a shared crate's `testing` function that finds a part by it.
+    pub(crate) fn node_role(&self, name: &str, role: Role) -> egui::accesskit::NodeId {
+        self.look_role(name, role).node.into()
     }
 
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.

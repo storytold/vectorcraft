@@ -62,13 +62,14 @@ use vectorcraft_engine::{GradientSelections, StopOwner};
 use vectorcraft_tools::params::stops_json;
 
 // PLAN: assumed hub-w2's `panels::{proxy(app, ui), part_hidden(app, key), set_part_hidden(app, key, on), live_run, Live}` (co.A2, op.A5).
+use super::color::{indicator_color, indicator_gradient};
 use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
 use crate::dialogs::gradient_stop::{self, Anchor};
 use crate::edits::{EditPath, apply_edits, apply_event, apply_number};
 // PLAN: assumed widgets-w13's `paint_preview::{paint_face(&GradientPaint) -> FacePaint, paint_rect(&ContentPainterCx, Rect, &Paint)}` (wg.S6).
-use crate::paint_preview::{paint_face, rect_face};
+use crate::paint_preview::{paint_face, printable_rect_face};
 // PLAN: assumed widgets-w13's `panel_drag::PanelDrag` with `Paint { params, .. }` and `color(&self) -> Option<Color>` (wg.S7).
 use crate::panel_drag::PanelDrag;
 
@@ -1467,8 +1468,9 @@ fn presets_picker(app: &mut VectorcraftApp, ui: &mut Ui, g: Option<&GradientPain
 }
 
 /// The Presets picker's rows: each library's heading over its presets, then the saved presets
-/// under Saved.
+/// under Saved. Each preset's preview shows its gradient as [`indicator_gradient`] gives it.
 fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
+    let (cmyk, colors) = (super::color::cmyk_document(app), super::color_key());
     let mut rows = Vec::new();
     // The library of the rows added last (`Some(None)`: the saved presets).
     let mut library: Option<Option<&'static str>> = None;
@@ -1478,7 +1480,8 @@ fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
             rows.push(PresetRow::group(PresetKey::Library(e.library), e.library.map_or(tl!("Saved"), |l| tl!(l)), 0));
         }
         let paint = Paint::Gradient(Box::new(GradientPaint::new(e.gradient)));
-        rows.push(PresetRow::item(PresetKey::Preset(e.name.clone()), e.name, 1).preview_face(ThumbAspect::SQUARE, rect_face(&paint)));
+        let face = printable_rect_face(cmyk, colors, &paint);
+        rows.push(PresetRow::item(PresetKey::Preset(e.name.clone()), e.name, 1).preview_face(ThumbAspect::SQUARE, face));
     }
     rows
 }
@@ -1549,7 +1552,7 @@ fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
     let point = sel.and_then(|i| f.points.get(i)).copied();
     Row::new().show(ui, |ui, _| {
         Text::new(tl!("Color:")).shade(Shade::Muted).show(ui);
-        let color = point.map_or(Mixed::Mixed, |p| Mixed::Same(srgba(&p.color, 1.0)));
+        let color = point.map_or(Mixed::Mixed, |p| Mixed::Same(srgba(&indicator_color(app, p.color), 1.0)));
         let chip = Swatch::new(tl!("Edit the point"), color).tooltip(tl!("Edit the point")).enabled(sel.is_some()).show(ui);
         // The selected point's popover, as a stop's swatch opens the stop's (#4953).
         if chip.clicked
@@ -1596,12 +1599,14 @@ fn srgba(c: &Color, opacity: f32) -> Srgba {
 
 /// The Gradient Fill box (click: apply a gradient; Cmd/Ctrl-click: reset to the linear White,
 /// Black gradient; drag: the gradient onto art or the Swatches panel, without its placement) and,
-/// beside it, the menu of gradient swatches with Save to Swatches.
+/// beside it, the menu of gradient swatches with Save to Swatches. The box and the menu show each
+/// gradient as [`indicator_gradient`] gives it; a drag or a click takes the gradient itself.
 fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
-    let first = g.gradient.stops.first().map_or(Srgba::BLACK, |s| srgba(&s.color, s.opacity));
+    let shown = indicator_gradient(app, g);
+    let first = shown.gradient.stops.first().map_or(Srgba::BLACK, |s| srgba(&s.color, s.opacity));
     let source = app.session.active().map(|st| st.uid);
     let thumb = Swatch::new(tl!("Gradient Fill"), first)
-        .face(paint_face(g))
+        .face(paint_face(&shown))
         .tooltip(tl!("Gradient Fill: click to apply, drag onto art"))
         .drag(Some(PanelDrag::paint_from(Paint::Gradient(Box::new(g.clone())), source)))
         .show(ui);
@@ -1626,7 +1631,8 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
         }
         for (name, grad) in &swatches {
             // The gradient swatch the gradient was applied from is checked.
-            let row = MenuItem::new(name.clone()).sample(ThumbAspect::SQUARE, paint_face(grad)).check(g.swatch.as_ref() == Some(name));
+            let face = paint_face(&indicator_gradient(app, grad));
+            let row = MenuItem::new(name.clone()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_ref() == Some(name));
             if row.show(ui).ran {
                 chosen = Some(name.clone());
             }
@@ -1655,7 +1661,8 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
     if let (Some(i), Some(s)) = (shown_at, stop) {
         Row::new().show(ui, |ui, _| {
             Text::new(tl!("Color:")).shade(Shade::Muted).show(ui);
-            let chip = Swatch::new(tl!("Edit the stop"), srgba(&s.color, 1.0)).tooltip(tl!("Edit the stop")).show(ui);
+            let color = srgba(&indicator_color(app, s.color), 1.0);
+            let chip = Swatch::new(tl!("Edit the stop"), color).tooltip(tl!("Edit the stop")).show(ui);
             if chip.clicked {
                 open_popover(app, i, chip.response.rect);
             }
@@ -2001,18 +2008,23 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
     }
 }
 
-/// The editor's stops of `g`: each stop's tag is its index in `g` plus one, which [`app_stops`]
-/// reads back; the opacity is the colour's alpha.
-fn editor_stops(g: &GradientPaint) -> GradientStops {
-    let stops = g.gradient.stops.iter().zip(1_u64..);
+/// The editor's stops of `stops`, a gradient's in the colours the slider shows ([`shown_stops`]): each stop's tag is
+/// its index plus one, which [`app_stops`] reads back; the opacity is the colour's alpha.
+fn editor_stops(stops: &[GradientStop]) -> GradientStops {
+    let stops = stops.iter().zip(1_u64..);
     GradientStops::new(stops.map(|(s, tag)| ColorStop::new(s.offset, srgba(&s.color, s.opacity)).with_midpoint(s.midpoint).with_tag(tag)).collect())
 }
 
-/// The stops the slider gives the editor: `previewed`, the open gesture's last preview with the
-/// tags the editor gave it, while `g` still shows that preview; else `g`'s stops tagged afresh.
-fn given_stops(g: &GradientPaint, previewed: Option<&GradientStops>) -> GradientStops {
+/// `stops` as the slider shows them: each colour as [`indicator_color`] gives it.
+fn shown_stops(app: &VectorcraftApp, stops: &[GradientStop]) -> Vec<GradientStop> {
+    stops.iter().map(|s| GradientStop { color: indicator_color(app, s.color), ..s.clone() }).collect()
+}
+
+/// The stops the slider gives the editor: `previewed`, the open gesture's last preview with the tags the editor gave
+/// it, while the gradient, whose [`shown_stops`] are `shown`, still shows that preview; else `shown` tagged afresh.
+fn given_stops(shown: &[GradientStop], previewed: Option<&GradientStops>) -> GradientStops {
     let untagged = |s: &GradientStops| s.color.iter().map(|c| c.with_tag(0)).collect::<Vec<_>>();
-    let now = editor_stops(g);
+    let now = editor_stops(shown);
     match previewed {
         Some(p) if p.opacity == now.opacity && untagged(p) == untagged(&now) => p.clone(),
         _ => now,
@@ -2050,8 +2062,9 @@ fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops) -> Vec<Grad
 /// lands on or adds one; a stop's colour request opens the stop popover.
 fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
     let stops = &g.gradient.stops;
-    let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
-    // The ramp and new stops sample the app's own gradient (its method, its colour models). The
+    let base = shown_stops(app, app.ui.gradient_panel.begun.as_ref().unwrap_or(stops));
+    // The ramp and new stops sample the app's own gradient (its method, its colour models) in the
+    // colours the slider shows: `app_stops` gives an edit's stops their stored colours. The
     // editor's sampler is a `'static` closure, so it owns its copy of the gradient.
     let gradient = g.gradient.clone();
     let sampler = move |s: &GradientStops, t: f32| {
@@ -2066,7 +2079,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     };
     let mut shared = selected;
     let midpoints = midpoint_selectable(app);
-    let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
+    let given = given_stops(&shown_stops(app, stops), app.ui.gradient_panel.previewed.as_ref());
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(given))
         .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap).midpoint_range(MIDPOINT_RANGE))
         .fields(false)
