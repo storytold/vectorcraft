@@ -368,11 +368,12 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             // The preview keeps the opening document's profiles, as `colour_rows` does.
             let (gradient, profiles) = (g.clone(), cms::active());
             fields.set("gradient", FieldValue::Json(Value::Null));
-            let colors = cms::with_active(profiles.clone(), || d.map_or_else(Vec::new, GradientSwatchColor::choices));
+            let owner = d.cloned().ok_or("no drawing")?;
+            let colors = cms::with_active(profiles.clone(), || GradientSwatchColor::choices(&owner));
             let state = Mutex::new(GradientDraftUi::default());
             let editor = Param::custom("gradient", tl!("Gradient").to_owned(), move |ui, fields, _| {
                 let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                cms::with_active(profiles.clone(), || edit_gradient(ui, fields, &gradient, &profiles, &colors, &mut state))
+                cms::with_active(profiles.clone(), || edit_gradient(ui, fields, &gradient, &profiles, &owner, &colors, &mut state))
             })
             .full_width();
             launch(app, name, fields, vec![name_row(), editor])
@@ -447,6 +448,7 @@ fn edit_gradient(
     fields: &mut DialogFields,
     opening: &GradientPaint,
     profiles: &Arc<cms::Cms>,
+    owner: &vectorcraft_doc::Document,
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
 ) -> egui::Response {
@@ -456,7 +458,7 @@ fn edit_gradient(
     if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
         response = edit_freeform_swatch(ui, &mut draft, state, response);
     } else {
-        response = edit_ramp_swatch(ui, &mut draft, colors, state, response);
+        response = edit_ramp_swatch(ui, &mut draft, owner, colors, state, response);
     }
     if draft != before {
         let value = if draft == *opening { Value::Null } else { json!(draft) };
@@ -524,6 +526,7 @@ fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, state: &mu
 fn edit_ramp_swatch(
     ui: &mut egui::Ui,
     draft: &mut GradientPaint,
+    owner: &vectorcraft_doc::Document,
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
     mut response: egui::Response,
@@ -549,7 +552,7 @@ fn edit_ramp_swatch(
     if let Some(StopRef::Color(index)) = editor.selected
         && let Some(stop) = draft.gradient.stops.get_mut(index)
     {
-        response = response.union(swatch_stop(ui, stop, colors));
+        response = response.union(swatch_stop(ui, stop, owner, colors));
     }
     if let Some(request) = editor.color_requested {
         state.color = Some((request.index, request.rect.unwrap_or(editor.edit.response.rect)));
@@ -591,7 +594,7 @@ enum StopSwatchChoice {
 }
 
 /// Pick an actual process, global or spot swatch for the selected stop. A tint retains its base link.
-fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, colors: &[GradientSwatchColor]) -> egui::Response {
+fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_doc::Document, colors: &[GradientSwatchColor]) -> egui::Response {
     use StopSwatchChoice::{Custom, Listed, Missing};
     let selected = stop.swatch.as_ref().map_or(Custom, |name| {
         colors.iter().position(|choice| choice.link.as_ref().is_some_and(|(base, tint)| base == name && *tint == stop.tint))
@@ -624,7 +627,10 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, colors: &[GradientSwa
     {
         let tint = (value / 100.0) as f32;
         if tint != stop.tint {
-            stop.set_color(base.color.tinted(tint), Some((base.name.clone(), tint)));
+            let profiles = cms::active();
+            stop.color = stop.plates.and_then(|plates| vectorcraft_doc::inks::mixed_stop_color(owner, &profiles, &base.name, tint, plates, profiles.settings().intent))
+                .unwrap_or_else(|| base.color.tinted(tint));
+            stop.tint = tint;
         }
     }
     selection.response
@@ -1123,6 +1129,38 @@ mod tests {
         assert_eq!(draft.gradient.stops[0].swatch.as_deref(), Some("Ink"));
         assert_eq!(draft.gradient.stops[0].color.model(), Model::Cmyk);
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(Box::new(draft)));
+    }
+
+    #[test]
+    fn a_mixed_ink_tint_edit_keeps_the_independent_process_plates() {
+        let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = fixture.ctx().clone();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("swatch.new", json!({"name": "Ink", "color": {"model": "cmyk", "c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}, "spot": true})).unwrap();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
+            {"offset": 0, "swatch": "Ink", "tint": 40}, {"offset": 1, "color": "#ffffff"}
+        ]}})).unwrap();
+        let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        let Paint::Gradient(gradient) = &mut doc.swatch_mut("Ramp").unwrap().paint else { panic!("gradient swatch") };
+        gradient.gradient.stops[0].color = Color::cmyk(0.3, 0.4, 0.0, 0.0);
+        gradient.gradient.stops[0].plates = Some([0.3, 0.0, 0.0, 0.0]);
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("preview", json!(false))]);
+        fixture.settle();
+        let first = fixture.by_label("Color stop 1 of 2").unwrap();
+        fixture.click(&first).idle(2);
+        let tint = fixture.by_label("Tint").expect("the linked ink's tint is editable");
+        fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Enter, egui::Modifiers::NONE).idle(2);
+        let id = dialog_id(KIND);
+        let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).flatten().expect("the tint edits the local draft");
+        let stop = &draft.gradient.stops[0];
+        assert_eq!((stop.tint, stop.color, stop.plates), (0.6, Color::cmyk(0.3, 0.6, 0.0, 0.0), Some([0.3, 0.0, 0.0, 0.0])));
+        assert_eq!(stop.swatch.as_deref(), Some("Ink"));
         app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
         crate::dialogs::host::pump(&mut app, &ctx);
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, Paint::Gradient(Box::new(draft)));

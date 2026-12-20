@@ -994,22 +994,26 @@ fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Re
     Ok(plan)
 }
 
-/// A mixed spot/process stop's display color and ink identity, independent of geometry and opacity.
-type MixedStopKey<'a> = (&'a str, u32, [u32; 4], ColorKey);
+/// A mixed spot/process stop's ink identity, independent of geometry, opacity and tint.
+type MixedInkKey<'a> = (&'a str, [u32; 4]);
+type MixedStopKey<'a> = (MixedInkKey<'a>, u32, ColorKey);
 
 fn mixed_stop_key<'a>(stop: &'a GradientStop, color: &Color, tint_percent: f32) -> Option<MixedStopKey<'a>> {
     let plates = stop.plates?;
-    Some((stop.swatch.as_deref()?, float_key(tint_percent)?, [float_key(plates[0])?, float_key(plates[1])?, float_key(plates[2])?, float_key(plates[3])?], color_key(color)?))
+    let inks = (stop.swatch.as_deref()?, [float_key(plates[0])?, float_key(plates[1])?, float_key(plates[2])?, float_key(plates[3])?]);
+    Some((inks, float_key(tint_percent)?, color_key(color)?))
 }
 
 /// An existing imported mixed-ink stop carries its composite display color as well as the inks.
-/// A replacement with that exact color and ink identity should keep it when only its placement or
-/// opacity changed, even when the normal swatch resolver supplied the spot tint's display color.
-fn preserve_mixed_stop_colors(new: &mut Gradient, old: &Gradient, params: &Value) {
+/// A replacement with that exact color and ink identity keeps it when only placement or opacity
+/// changed. A changed tint of the same spot and process inks uses the document's print equivalent.
+fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient, params: &Value) {
     let previous: HashSet<_> = old.stops.iter().filter_map(|stop| mixed_stop_key(stop, &stop.color, stop.tint * 100.0)).collect();
     if previous.is_empty() {
         return;
     }
+    let old_inks: HashSet<_> = previous.iter().map(|(inks, _, _)| *inks).collect();
+    let old_tints: HashSet<_> = previous.iter().map(|(inks, tint, _)| (*inks, *tint)).collect();
     let Some(stops) = params.pointer("/gradient/stops").and_then(Value::as_array) else { return };
     // As `parse_stops` does, order the already validated input by its normalized offset, keeping
     // the order of coincident stops. A stop with no explicit color is intentionally resolved normally.
@@ -1018,16 +1022,27 @@ fn preserve_mixed_stop_colors(new: &mut Gradient, old: &Gradient, params: &Value
         return;
     }
     input.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let profiles = vectorcraft_color::cms::active();
     for (stop, (offset, provided)) in new.stops.iter_mut().zip(input) {
         // The app serializes a stop's tint as f32 percent (stops_json). Reading and reserializing
         // that percent during link resolution can move the stored fraction by one ULP. Match the
         // supplied percent against the original serialization, not the newly rounded fraction.
         let tint_percent = provided.get("tint").and_then(Value::as_f64).map_or(stop.tint * 100.0, |tint| tint.clamp(0.0, 100.0) as f32);
-        if stop.offset == offset
-            && let Some(color) = provided.get("color").and_then(color_value)
-            && mixed_stop_key(stop, &color, tint_percent).is_some_and(|key| previous.contains(&key))
-        {
+        let Some(color) = provided.get("color").and_then(color_value) else { continue };
+        let Some(key) = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset) else { continue };
+        if previous.contains(&key) {
             stop.color = color;
+        } else if old_inks.contains(&key.0)
+            && let Some(plates) = stop.plates
+            && let Some(composite) = vectorcraft_doc::inks::mixed_stop_color(doc, &profiles, key.0.0, stop.tint, plates, profiles.settings().intent)
+        {
+            // If another stop already used the new tint, a genuine tint edit can still send the
+            // calculated composite. A small channel tolerance accounts only for tint percent rounding.
+            let same_composite = color.model() == vectorcraft_color::cms::Model::Cmyk
+                && color.to_cmyk().into_iter().zip(composite.to_cmyk()).all(|(a, b)| (a - b).abs() <= 1.0e-6);
+            if !old_tints.contains(&(key.0, key.1)) || same_composite {
+                stop.color = composite;
+            }
         }
     }
 }
@@ -1069,7 +1084,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Stored as `swatch.new` stores it.
             (Some(Paint::Gradient(mut new)), Paint::Gradient(old)) => {
-                preserve_mixed_stop_colors(&mut new.gradient, &old.gradient, v);
+                preserve_mixed_stop_colors(d, &mut new.gradient, &old.gradient, v);
                 Some(stored_paint(Paint::Gradient(new), v))
             }
             (Some(new @ Paint::Pattern { .. }), Paint::Pattern { .. }) => Some(stored_paint(new, v)),
