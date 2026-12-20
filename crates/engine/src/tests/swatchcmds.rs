@@ -316,8 +316,9 @@ fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
     assert_eq!(run(&mut s, "library.list", json!({}))["libraries"], json!([]), "no library was made for a refused item");
 }
 
-/// A null `swatch` names none, so a command reads its other params as it does without it: a placed
-/// gradient keeps its vector, `span` places a gradient, and a `tint` has no swatch to apply to.
+/// A null `swatch` is treated as omitted. A placed gradient keeps its vector, and `span` places
+/// a gradient. `paint.setFill` refuses a `tint` without a swatch, and `swatch.new` applies the
+/// `tint` to the swatch linked by the current fill when it has one.
 #[test]
 fn a_null_swatch_reads_as_one_left_out() {
     let mut s = session();
@@ -351,24 +352,32 @@ fn a_null_swatch_reads_as_one_left_out() {
     assert!(matches!(&doc(&s).swatch(&name).unwrap().paint, Paint::Solid { swatch: Some(l), tint, .. } if l == "Teal" && *tint == 0.5));
 }
 
-/// With a null `swatch`, `library.add` adds what it adds with `swatch` left out.
+/// With a null `swatch`, `library.add` adds the same selected paint or explicit color as when
+/// `swatch` is omitted.
 #[test]
-fn library_add_with_a_null_swatch_adds_the_selected_paint() {
+fn library_add_with_a_null_swatch_adds_the_same_paint() {
     let mut s = session();
     let b = rect_filled(&mut s, json!({"color": "#654321"}));
     let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
     let solid = rect_filled(&mut s, json!({"color": "#123456"}));
     let ramp = rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
     let tiled = rect_filled(&mut s, json!({"swatch": dots}));
-    for (kind, id) in [("fillColor", solid), ("fillGradient", ramp), ("fillPattern", tiled)] {
-        let library = |s: &mut Session, p: Value| {
-            run(s, "library.add", p);
-            let got = run(s, "library.get", json!({}));
-            run(s, "library.delete", json!({}));
-            got
-        };
-        let want = library(&mut s, json!({"kind": kind, "ids": [id.0]}));
-        assert_eq!(library(&mut s, json!({"kind": kind, "ids": [id.0], "swatch": null})), want, "{kind}");
+    let library = |s: &mut Session, p: Value| {
+        run(s, "library.add", p);
+        let got = run(s, "library.get", json!({}));
+        run(s, "library.delete", json!({}));
+        got
+    };
+    for params in [
+        json!({"kind": "fillColor", "ids": [solid.0]}),
+        json!({"kind": "fillGradient", "ids": [ramp.0]}),
+        json!({"kind": "fillPattern", "ids": [tiled.0]}),
+        json!({"kind": "fillColor", "color": "#abcdef"}),
+    ] {
+        let want = library(&mut s, params.clone());
+        let mut with_null = params.clone();
+        with_null["swatch"] = Value::Null;
+        assert_eq!(library(&mut s, with_null), want, "{params}");
     }
 }
 
