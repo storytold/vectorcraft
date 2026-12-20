@@ -787,7 +787,9 @@ fn gradients_show_the_display_mix_under_a_wide_working_space() {
     assert!(!same_display(shown[0], a.to_rgb()), "the working space changes how the stops show");
     let [p, q] = shown.map(|[r, g, b]| Color::rgb(r, g, b));
     for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
-        let (g, srgb) = (two_stops(a, b, method), two_stops(p, q, method));
+        let (mut g, mut srgb) = (two_stops(a, b, method), two_stops(p, q, method));
+        // Off center, so a Classic curve has a mixed stop too.
+        (g.stops[0].midpoint, srgb.stops[0].midpoint) = (0.3, 0.3);
         for t in [0.2, 0.5, 0.8] {
             let want = srgb.sample(t).0.to_rgb();
             let [scan, prepared, kept] = in_prophoto(|| [g.sample(t), g.sampler()(t), g.sample_keep_model(t)].map(|(color, _)| color.to_rgb()));
@@ -807,6 +809,34 @@ fn gradients_show_the_display_mix_under_a_wide_working_space() {
             assert!(off < 1.0 / 255.0, "{method:?}: the curve strays {off} at {t}");
         }
     }
+}
+
+/// A Perceptual gradient between two CMYK stops mixes their inks at the same weights whatever the
+/// working RGB space is.
+#[test]
+fn ink_mixes_do_not_depend_on_the_working_rgb_space() {
+    use crate::cms::{self, Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let g = two_stops(Color::cmyk(0.1, 0.8, 0.7, 0.1), Color::cmyk(0.1, 0.0, 0.3, 0.0), GradientMethod::Perceptual);
+    let (srgb, wide) = (g.ink_mixes().unwrap(), in_prophoto(|| g.ink_mixes()).unwrap());
+    // The curve is halved at the same offsets, though rounding can add or leave out one.
+    let pairs: Vec<_> = wide.iter().filter_map(|w| Some((w, srgb.iter().find(|s| s.0 == w.0)?))).collect();
+    assert!(pairs.iter().filter(|(w, _)| w.2 > 0.0).count() >= 3, "{wide:?} and {srgb:?}");
+    for (w, s) in pairs {
+        assert!((w.2 - s.2).abs() < 0.01, "at {}: {} of the second stop's inks, not {}", w.0, w.2, s.2);
+    }
+
+    // Device CMYK gives saturated green shades outside the narrow RGB gamut.
+    let g = two_stops(Color::cmyk(1.0, 0.0, 1.0, 0.7), Color::cmyk(1.0, 0.0, 1.0, 0.0), GradientMethod::Perceptual);
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let srgb = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_mixes()).unwrap();
+    let narrow = cms::register_icc(&crate::tests::narrow_rgb_icc(), Some("Ink Mix Narrow RGB".into())).unwrap().name;
+    let settings = ColorSettings { rgb: narrow.clone(), ..settings };
+    let mixed = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_mixes()).unwrap();
+    assert!(cms::unregister_icc(&narrow));
+    // The midpoint is present even when the curve is halved at different offsets.
+    let midpoint = |mixes: &[(f32, usize, f32, f32)]| mixes.iter().find(|m| m.0 == 0.5).unwrap().2;
+    assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
 }
 
 /// Stops of different models mix to a color that shows as the mix of what they show.

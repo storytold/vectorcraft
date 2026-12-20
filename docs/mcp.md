@@ -3139,7 +3139,7 @@ fills (`stroke: true` is refused):
 
 Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB,
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
-method mixes is stored in the working RGB space, so it shows as the mix under any working profile. SVG exports
+method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
 its noise). PDF exports write it the same way, except for a linear, radial, conic or diamond gradient with spot color
 stops whose other stops are all paper white or written in CMYK or gray, that is not a dithered fill and whose curve

@@ -416,6 +416,19 @@ impl ColorOut {
         }
     }
 
+    /// Color `c`, as [`Self::color`] gives it (with the same `convert`), in the RGB that writes
+    /// among the RGB colors beside it: sRGB when those are tagged with it, else the destination's
+    /// or the source's own numbers.
+    pub(crate) fn in_rgb(&self, c: &Color, convert: bool) -> Color {
+        if matches!(c, Color::Rgb { .. }) {
+            return *c;
+        }
+        let dest = self.dest.as_ref().filter(|_| convert).map(|d| &d.cms);
+        let srgb = dest.unwrap_or(&self.source).display_rgb(c);
+        let [r, g, b] = if self.srgb_note.is_some() { srgb } else { dest.unwrap_or(&self.source).srgb_to_rgb(srgb) };
+        Color::Rgb { r, g, b }
+    }
+
     /// Ink values of `c` in the CMYK space of the output (a spot colour's alternate).
     pub(crate) fn cmyk(&self, c: &Color, intent: Intent) -> [f32; 4] {
         match &self.dest {

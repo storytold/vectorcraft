@@ -124,27 +124,29 @@ impl GradientMethod {
     }
     /// `a` and `b` mixed at `t` (0..1): in display RGB (Classic), in OKLab (Perceptual: an
     /// RGB colour between the two), or around the hue wheel ([`hue_mix`]: an RGB colour). The
-    /// result is in the working RGB space, so it shows as the mix.
+    /// result is in the working RGB space, so it shows as the mix ([`Color::from_display_rgb`]);
+    /// between two RGB colors, the ends and a mix of two equal colors are the colors as they are.
     pub fn mix(self, a: &Color, b: &Color, t: f32) -> Color {
         match self {
             Self::Classic => Color::lerp(a, b, t),
-            _ => Color::from_display_rgb(self.mix_display(a, b, t)),
-        }
-    }
-    /// The display RGB of [`Self::mix`], without the conversion into the working space.
-    fn mix_display(self, a: &Color, b: &Color, t: f32) -> [f32; 3] {
-        match self {
-            Self::Classic => a.lerp_display(b, t),
             Self::Perceptual => {
-                use crate::libraries::{oklab_to_srgb, srgb_to_oklab};
-                let (p, q, t) = (srgb_to_oklab(a.to_rgb()), srgb_to_oklab(b.to_rgb()), f64::from(t));
-                oklab_to_srgb(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t)
-                    .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 })
+                if let Some(c) = a.unmixed(b, t) {
+                    return c;
+                }
+                Color::from_display_rgb(perceptual_mix_display(a, b, t))
             }
-            Self::HueClockwise => hue_mix_display(a, b, t, false),
-            Self::HueCounterclockwise => hue_mix_display(a, b, t, true),
+            Self::HueClockwise => hue_mix(a, b, t, false),
+            Self::HueCounterclockwise => hue_mix(a, b, t, true),
         }
     }
+}
+
+/// The OKLab mix of `a` and `b` at `t` in display RGB, before conversion to the working RGB space.
+fn perceptual_mix_display(a: &Color, b: &Color, t: f32) -> [f32; 3] {
+    use crate::libraries::{oklab_to_srgb, srgb_to_oklab};
+    let (p, q, t) = (srgb_to_oklab(a.to_rgb()), srgb_to_oklab(b.to_rgb()), f64::from(t));
+    let mixed = oklab_to_srgb(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t);
+    mixed.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 })
 }
 
 /// The brightness (0..1) at or below which a color is black for [`hue_mix`], and the spread
@@ -167,14 +169,13 @@ const SAME_HUE: f32 = 60.0 * 0.5 / 255.0;
 /// not turn the whole wheel. A color whose RGB numbers are less than half a color level apart
 /// ([`NO_HUE`]) has no hue and takes the other color's; black has no saturation either and takes
 /// the other color's too. Two colors without a hue mix as grays. A `t` that is not a number
-/// gives `a`.
+/// counts as 0. Between two RGB colors, the ends and a mix of two equal colors are the colors as
+/// they are.
 pub fn hue_mix(a: &Color, b: &Color, t: f32, rising: bool) -> Color {
-    Color::from_display_rgb(hue_mix_display(a, b, t, rising))
-}
-
-/// The display RGB of [`hue_mix`], without the conversion into the working space.
-fn hue_mix_display(a: &Color, b: &Color, t: f32, rising: bool) -> [f32; 3] {
     let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+    if let Some(c) = a.unmixed(b, t) {
+        return c;
+    }
     let ([mut h0, mut s0, v0], [mut h1, mut s1, v1]) = (a.to_hsb(), b.to_hsb());
     let (black0, black1) = (v0 <= NO_HUE, v1 <= NO_HUE);
     // The spread between each color's own largest and smallest RGB numbers.
@@ -204,9 +205,9 @@ fn hue_mix_display(a: &Color, b: &Color, t: f32, rising: bool) -> [f32; 3] {
     let at = |p: f32, q: f32| p + (q - p) * t;
     let (h, s, v) = (at(h0, h1), at(s0, s1), at(v0, v1));
     if !(h.is_finite() && s.is_finite() && v.is_finite()) {
-        return [0.0; 3];
+        return Color::BLACK;
     }
-    crate::hsb_to_rgb([h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
+    Color::from_display_rgb(crate::hsb_to_rgb([h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]))
 }
 
 /// What a linear, radial, conic or diamond gradient paints past the ends of its stops (the
@@ -753,11 +754,11 @@ impl Gradient {
     /// (offset, `i`, weight, opacity) at each stop on it, where the inks there are those of stop
     /// `i` and stop `i + 1` mixed linearly at the weight (0..1; 0 on the gradient's own stops).
     /// The weight is the one at which the two stops' colors mixed in display RGB have the OKLab
-    /// lightness of the color on the curve there, found to [`TINT_STEPS`] halvings, or the mix
-    /// position itself when the two colors' lightness differs by less than
-    /// [`MIN_INK_LIGHTNESS_SPAN`], or when the display RGB mix's lightness turns back somewhere
-    /// on the way from one color's lightness to the other's (checked at [`INK_MIX_STEPS`] even
-    /// steps), as from red to blue. `None` for a Classic gradient, for one mixed around the hue
+    /// lightness of the OKLab mix before conversion to the working RGB space, found to
+    /// [`TINT_STEPS`] halvings, or the mix position itself when the two colors' lightness differs
+    /// by less than [`MIN_INK_LIGHTNESS_SPAN`], or when the display RGB mix's lightness turns back
+    /// somewhere on the way from one color's lightness to the other's (checked at
+    /// [`INK_MIX_STEPS`] even steps), as from red to blue. `None` for a Classic gradient, for one mixed around the hue
     /// wheel (its colors between two stops are not mixes of the stops' inks), and when the curve
     /// has more than [`MAX_INK_TINTS`] stops ([`Self::fits_ink_tints`]).
     pub fn ink_mixes(&self) -> Option<Vec<(f32, usize, f32, f32)>> {
@@ -783,7 +784,7 @@ impl Gradient {
                 let weight = if by_position {
                     v
                 } else {
-                    let want = lightness(self.method.mix_display(&s.color, &n.color, v));
+                    let want = lightness(perceptual_mix_display(&s.color, &n.color, v));
                     let (mut lo, mut hi) = (0.0f32, 1.0f32);
                     for _ in 0..TINT_STEPS {
                         let mid = (lo + hi) / 2.0;
