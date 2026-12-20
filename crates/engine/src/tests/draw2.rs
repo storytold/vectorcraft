@@ -1166,6 +1166,71 @@ fn blob_brush_pressure_fill_ignores_stroke_trimming() {
     assert_eq!(draw(true), swept);
 }
 
+/// Rapid pressure changes along a Blob Brush stroke keep the full swept disk at each sample
+/// (including around the sides where a perpendicular width offset would pinch or kink) and
+/// duplicate positions produced by rounding stay smooth without dropping the peak disk.
+#[test]
+fn blob_brush_pressure_transitions_contain_full_swept_disks() {
+    let mut s = session();
+    let samples = [(100.0, 200.0, 0.0), (125.0, 200.0, 1.0), (150.0, 200.0, 0.0), (180.0, 200.0, 0.0), (205.0, 200.0, 1.0), (230.0, 200.0, 0.2)];
+    let points: Vec<_> = samples.iter().map(|&(x, y, p)| json!([x, y, p])).collect();
+    let (size, variation) = (20.0, 18.0);
+    let id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": points, "size": size, "sizeMode": "pressure", "sizeVariation": variation, "fidelity": 0.05, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let bp = path(&s, id).to_bezpath();
+    assert!(!bp.elements().is_empty());
+    // Every sample's disk must be contained inside the swept region.
+    for &(x, y, p) in &samples {
+        let r = vectorcraft_tools::draw2::pressure_size(size, variation, p) * 0.5;
+        let check_r = (r - 0.5).max(0.0);
+        for k in 0..16 {
+            let ang = f64::from(k) * std::f64::consts::TAU / 16.0;
+            let q = Point::new(x + check_r * ang.cos(), y + check_r * ang.sin());
+            assert!(
+                craft_geom::hit::fill_contains(&bp, FillRule::NonZero, q),
+                "sample ({x}, {y}) p={p} r={r} should contain ({:.2}, {:.2})",
+                q.x,
+                q.y
+            );
+        }
+    }
+    // Check that near-coincident samples whose normalized positions round to the same `1e-4`
+    // bucket keep the larger disk and do not collapse or produce empty output.
+    let close_points = json!([[100.0, 400.0, 0.1], [200.0, 400.0, 0.1], [200.001, 400.0, 1.0], [300.0, 400.0, 0.1],]);
+    let close_id = NodeId(
+        s.execute("path.blob", &json!({"points": close_points, "size": size, "sizeMode": "pressure", "sizeVariation": variation, "merge": false}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let close_bp = path(&s, close_id).to_bezpath();
+    assert!(
+        craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(200.0, 418.0)),
+        "near-coincident peak pressure disk must remain inside the blob"
+    );
+    assert!(
+        !craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(150.0, 410.0)),
+        "low-pressure span before a step must not widen into the peak disk"
+    );
+    assert!(!craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(100.0, 410.0)), "light-pressure end should stay thin");
+    // A tiny pressure-sized eraser drag whose endpoints merge into one sampled disk still erases.
+    rect(&mut s, 90.0, 90.0, 20.0, 20.0);
+    s.execute(
+        "path.eraseRegion",
+        &json!({"points": [[100.0, 100.0, 0.5], [100.0000005, 100.0, 0.5]], "size": 20, "sizeMode": "pressure", "sizeVariation": 18}),
+    )
+    .unwrap();
+    let still_filled = paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(100.0, 100.0)));
+    assert!(!still_filled, "tiny single-disk pressure eraser drag must still erase");
+}
+
 /// Blob Brush Tool Options' Size set to Stylus Wheel: the brush is Size − Variation wide where an
 /// airbrush pen's finger wheel was at 0 and Size + Variation where it was at 1, in a drag, a click
 /// and with a tip that is not round. A stroke without a wheel keeps the Size, pressure does not
