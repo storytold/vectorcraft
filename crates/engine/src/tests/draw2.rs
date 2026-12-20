@@ -1849,8 +1849,13 @@ fn scissors_alt_shift_splits_open_path_width_profile() {
     assert_eq!(ps.len(), 2);
     let left_prof = s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
     let right_prof = s.doc().unwrap().doc.node(ps[1].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
-    assert_eq!(left_prof.points, vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]);
-    assert_eq!(right_prof.points, vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)]);
+    let orig = vectorcraft_doc::WidthProfile { points: lens.clone() };
+    assert_eq!(left_prof.points.first(), Some(&(0.0, 0.0, 0.0)));
+    assert_eq!(left_prof.points.last(), Some(&(1.0, 1.0, 1.0)));
+    assert_eq!(right_prof.points.first(), Some(&(0.0, 1.0, 1.0)));
+    assert_eq!(right_prof.points.last(), Some(&(1.0, 0.0, 0.0)));
+    assert!((left_prof.at(0.5).0 - orig.at(0.25).0).abs() <= 0.005);
+    assert!((right_prof.at(0.5).0 - orig.at(0.75).0).abs() <= 0.005);
     // Undo restores the single path and original profile.
     s.execute("edit.undo", &json!({})).unwrap();
     let ps = paths(&s);
@@ -1877,8 +1882,14 @@ fn scissors_alt_shift_rotates_closed_path_width_profile() {
     assert!(!p.is_closed());
     let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
     assert_eq!(st.profile_start, 0.0);
-    let w25 = vectorcraft_doc::WidthProfile { points: bulge }.at(0.25);
-    assert_eq!(st.profile.unwrap().points, vec![(0.0, w25.0, w25.1), (0.25, 2.0, 2.0), (0.75, 1.0, 1.0), (1.0, w25.0, w25.1)]);
+    let orig = vectorcraft_doc::WidthProfile { points: bulge };
+    let w25 = orig.at(0.25);
+    let prof = st.profile.unwrap();
+    assert_eq!(prof.points.first(), Some(&(0.0, w25.0, w25.1)));
+    assert_eq!(prof.points.last(), Some(&(1.0, w25.0, w25.1)));
+    assert!((prof.at(0.125).0 - orig.at(0.375).0).abs() <= 0.005);
+    assert!((prof.at(0.25).0 - orig.at(0.5).0).abs() <= 0.005);
+    assert!((prof.at(0.75).0 - orig.at(0.0).0).abs() <= 0.005);
 }
 
 #[test]

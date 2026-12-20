@@ -332,9 +332,9 @@ impl WidthProfile {
         out.push((1.0, before_s.0, before_s.1));
         Self { points: out }
     }
-    /// Split this profile at `t` (`0..=1`) for an open subpath cut there, keeping only the
-    /// original width points on each side plus the cut boundary width(s) (preserving a step if
-    /// `t` lands on a discontinuous point).
+    /// Split this profile at `t` (`0..=1`) for an open subpath cut there, preserving the
+    /// original width points, cut boundary width(s) (including any step at `t`), and adding
+    /// minimal interior samples only where a curved span would otherwise deviate from `self`.
     pub fn split_at(&self, t: f64) -> (Self, Self) {
         let p = &self.points;
         if p.is_empty() {
@@ -351,7 +351,7 @@ impl WidthProfile {
                 pts.push((0.0, start.0, start.1));
             }
             pts.push((1.0, before.0, before.1));
-            pts
+            refine_profile(self, |x| x * cut, pts)
         };
         let right = if cut >= 1.0 - 1e-12 {
             vec![(0.0, after.0, after.1), (1.0, after.0, after.1)]
@@ -363,14 +363,15 @@ impl WidthProfile {
             if pts.len() == 1 {
                 pts.push((1.0, after.0, after.1));
             }
-            pts
+            refine_profile(self, |x| cut + x * rest, pts)
         };
         (Self { points: left }, Self { points: right })
     }
     /// Rotate this profile for a closed subpath opened at arc-length fraction `cut_path_t`
     /// (`0..=1`), given its previous `profile_start`, so every width point stays at its old
-    /// position on the newly open path (with `profile_start` reset to `0.0`). Keeps only the
-    /// original width points, the cut boundary width(s), and the old seam point(s).
+    /// position on the newly open path (with `profile_start` reset to `0.0`). Keeps the
+    /// original width points, cut boundary width(s), and old seam point(s), adding minimal
+    /// interior samples only where a curved span would otherwise deviate from `self`.
     pub fn rotated_to_open(&self, cut_path_t: f64, profile_start: f64) -> Self {
         let p = &self.points;
         if p.is_empty() {
@@ -401,7 +402,7 @@ impl WidthProfile {
             }
         }
         out.push((1.0, before_u.0, before_u.1));
-        Self { points: out }
+        Self { points: refine_profile(self, |x| if x < seam_t { x + u } else { x - seam_t }, out) }
     }
     /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
     /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
@@ -725,17 +726,60 @@ fn loop_span_at(p: &[(f64, f64, f64)], ends: (usize, usize), k: isize, t: f64) -
 }
 
 /// Width limits `(before, after)` at `u` in `profile`, plus the slice bounds `(left_end, right_start)`
-/// for points strictly before and strictly after `u`.
+/// for points strictly before and strictly after `u`. Prefers a cluster tightly at `u` (`<= 1e-9`)
+/// before falling back to a nearby knot within [`STEP`].
 fn split_limits(profile: &WidthProfile, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
     let p = &profile.points;
+    let tight = p.partition_point(|q| q.0 < u - 1e-9);
+    if let Some(first) = p.get(tight).filter(|q| (q.0 - u).abs() <= 1e-9) {
+        let j = tight + p[tight..].partition_point(|q| q.0 - first.0 <= 1e-9) - 1;
+        return ((first.1, first.2), (p[j].1, p[j].2), tight, j + 1);
+    }
     let i = p.partition_point(|q| q.0 < u && (q.0 - u).abs() > STEP);
     if let Some(first) = p.get(i).filter(|q| (q.0 - u).abs() <= STEP) {
         let j = i + p[i..].partition_point(|q| q.0 - first.0 <= 1e-9) - 1;
-        ((first.1, first.2), (p[j].1, p[j].2), i, j + 1)
-    } else {
-        let v = profile.at(u);
-        (v, v, i, i)
+        return ((first.1, first.2), (p[j].1, p[j].2), i, j + 1);
     }
+    let v = profile.at(u);
+    (v, v, i, i)
+}
+
+/// Adaptively insert midpoint knots into `pts` only on non-step spans where the rebuilt
+/// Fritsch–Carlson curve deviates from `orig` (mapped via `orig_t`) by more than `TOL`.
+/// Straight/linear spans keep zero extra knots.
+fn refine_profile(orig: &WidthProfile, orig_t: impl Fn(f64) -> f64, mut pts: Vec<(f64, f64, f64)>) -> Vec<(f64, f64, f64)> {
+    const TOL: f64 = 0.005;
+    const MAX_PASSES: usize = 6;
+    const MAX_ADDED: usize = 64;
+    let mut added = 0;
+    for _ in 0..MAX_PASSES {
+        let mut inserts: Vec<(usize, (f64, f64, f64))> = Vec::new();
+        for (i, w) in pts.windows(2).enumerate() {
+            let (a, b) = (w[0].0, w[1].0);
+            if b - a <= STEP {
+                continue;
+            }
+            let max_err = [0.25, 0.5, 0.75].into_iter().fold(0.0_f64, |acc, f| {
+                let x = a + (b - a) * f;
+                let (wl, wr) = WidthProfile::at_points(&pts, x);
+                let (ol, or) = orig.at(orig_t(x));
+                acc.max((wl - ol).abs()).max((wr - or).abs())
+            });
+            if max_err > TOL && added + inserts.len() < MAX_ADDED {
+                let mid = 0.5 * (a + b);
+                let (ol, or) = orig.at(orig_t(mid));
+                inserts.push((i + 1, (mid, ol, or)));
+            }
+        }
+        if inserts.is_empty() {
+            break;
+        }
+        added += inserts.len();
+        for (pos, pt) in inserts.into_iter().rev() {
+            pts.insert(pos, pt);
+        }
+    }
+    pts
 }
 /// The slope of one side (`v` reads it from a point) of width profile `p` at its point `j`, in
 /// width per unit of position: Fritsch–Carlson's choice for a monotone cubic curve. It is 0 where
@@ -1043,18 +1087,32 @@ mod tests {
 
     #[test]
     fn split_at_slices_clean_knots_and_preserves_steps() {
-        let (l, r) = WidthProfile::lens().split_at(0.5);
-        assert_eq!(l.points, vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]);
-        assert_eq!(r.points, vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)]);
+        let lens = WidthProfile::lens();
+        let (l, r) = lens.split_at(0.5);
+        assert_eq!(l.points.first(), Some(&(0.0, 0.0, 0.0)));
+        assert_eq!(l.points.last(), Some(&(1.0, 1.0, 1.0)));
+        assert_eq!(r.points.first(), Some(&(0.0, 1.0, 1.0)));
+        assert_eq!(r.points.last(), Some(&(1.0, 0.0, 0.0)));
+        for f in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            assert!((l.at(f).0 - lens.at(f * 0.5).0).abs() <= 0.005, "left at {f}: {:?} vs {:?}", l.at(f), lens.at(f * 0.5));
+            assert!((r.at(f).0 - lens.at(0.5 + f * 0.5).0).abs() <= 0.005, "right at {f}: {:?} vs {:?}", r.at(f), lens.at(0.5 + f * 0.5));
+        }
 
         let step = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.5, 0.5, 0.25), (1.0, 1.0, 1.0)] };
         let (l, r) = step.split_at(0.5);
         assert_eq!(l.points, vec![(0.0, 1.0, 1.0), (1.0, 2.0, 2.0)]);
         assert_eq!(r.points, vec![(0.0, 0.5, 0.25), (1.0, 1.0, 1.0)]);
 
+        // Linear taper keeps zero extra knots.
         let (l, r) = WidthProfile::taper_start().split_at(0.25);
         assert_eq!(l.points, vec![(0.0, 0.0, 0.0), (1.0, 0.25, 0.25)]);
         assert_eq!(r.points, vec![(0.0, 0.25, 0.25), (1.0, 1.0, 1.0)]);
+
+        // A nearby singleton at 0.5 - 5e-8 must not shadow the actual step cluster at 0.5.
+        let near = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 5e-8, 2.0, 2.0), (0.5, 3.0, 3.0), (0.5, 0.5, 0.25), (1.0, 1.0, 1.0)] };
+        let (l, r) = near.split_at(0.5);
+        assert_eq!(l.points.last(), Some(&(1.0, 3.0, 3.0)));
+        assert_eq!(r.points.first(), Some(&(0.0, 0.5, 0.25)));
     }
 
     #[test]
@@ -1063,7 +1121,7 @@ mod tests {
         // Cut at old seam: profile stays as-is (caller resets profile_start to 0).
         assert_eq!(taper.rotated_to_open(0.25, 0.25).points, taper.points);
 
-        // Stepped seam at profile_start=0.0 cut at 0.25 lands at new t=0.75.
+        // Stepped seam at profile_start=0.0 cut at 0.25 lands at new t=0.75 with no extra knots.
         let r = taper.rotated_to_open(0.25, 0.0);
         assert_eq!(r.points, vec![(0.0, 0.25, 0.25), (0.75, 1.0, 1.0), (0.75, 0.0, 0.0), (1.0, 0.25, 0.25)]);
 
@@ -1071,11 +1129,31 @@ mod tests {
         let bulge = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] };
         let r = bulge.rotated_to_open(0.5, 0.25);
         let w25 = bulge.at(0.25);
-        assert_eq!(r.points, vec![(0.0, w25.0, w25.1), (0.25, 2.0, 2.0), (0.75, 1.0, 1.0), (1.0, w25.0, w25.1)]);
+        assert_eq!(r.points.first(), Some(&(0.0, w25.0, w25.1)));
+        assert_eq!(r.points.last(), Some(&(1.0, w25.0, w25.1)));
+        for f in [0.1, 0.125, 0.25, 0.5, 0.75, 0.875, 0.9] {
+            let orig_u = (f + 0.25) % 1.0;
+            assert!((r.at(f).0 - bulge.at(orig_u).0).abs() <= 0.005, "rotated at {f}: {:?} vs {:?}", r.at(f), bulge.at(orig_u));
+        }
 
-        // Interior discontinuous point right at the cut puts outgoing width at 0.0 and incoming width at 1.0.
+        // Interior discontinuous point right at the cut puts outgoing width at 0.0 and incoming width at 1.0,
+        // and keeps interpolated widths across the old seam (whose slopes differ on each side).
         let step = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.5, 0.5, 0.25), (1.0, 1.0, 1.0)] };
         let r = step.rotated_to_open(0.5, 0.0);
-        assert_eq!(r.points, vec![(0.0, 0.5, 0.25), (0.5, 1.0, 1.0), (1.0, 2.0, 2.0)]);
+        assert_eq!(r.points.first(), Some(&(0.0, 0.5, 0.25)));
+        assert_eq!(r.points.last(), Some(&(1.0, 2.0, 2.0)));
+        assert!(r.points.contains(&(0.5, 1.0, 1.0)));
+        for f in [0.1, 0.25, 0.4, 0.6, 0.75, 0.9] {
+            let orig_u = (f + 0.5) % 1.0;
+            let (rl, rr) = r.at(f);
+            let (ol, or) = step.at(orig_u);
+            assert!((rl - ol).abs() <= 0.005 && (rr - or).abs() <= 0.005, "step rotated at {f}: ({rl}, {rr}) vs ({ol}, {or})");
+        }
+
+        // Nearby singleton does not shadow the actual cut step on rotation either.
+        let near = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 5e-8, 2.0, 2.0), (0.5, 3.0, 3.0), (0.5, 0.5, 0.25), (1.0, 1.0, 1.0)] };
+        let r = near.rotated_to_open(0.5, 0.0);
+        assert_eq!(r.points.first(), Some(&(0.0, 0.5, 0.25)));
+        assert_eq!(r.points.last(), Some(&(1.0, 3.0, 3.0)));
     }
 }
