@@ -924,10 +924,12 @@ fn surface_meshes(
     (paint, opacity, member, blend): (&Paint, f32, f32, vectorcraft_doc::color::BlendMode),
     graphics: bool,
 ) -> Result<Vec<crate::SolidMesh>, String> {
-    let material = crate::solids::material::of(&fx.id, &merged_params(&fx.id, &fx.params));
+    let params = merged_params(&fx.id, &fx.params);
+    let material = crate::solids::material::of(&fx.id, &params);
+    let surface = crate::solids::material::surface(&fx.id, &params).map(Arc::new);
     let projection = Some(vectorcraft_three_d::revolve_mesh_projection(b, options));
     surface_meshes_of(path, rule, b, fx, options, (paint, opacity, member), graphics)
-        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, projection, blend, ..m }).collect())
+        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, surface: surface.clone(), projection, blend, ..m }).collect())
 }
 
 /// [`surface_meshes`] in the default material.

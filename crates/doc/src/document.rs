@@ -49,6 +49,7 @@ impl Document {
             swatches,
             swatch_groups,
             graphic_styles,
+            materials,
             char_styles,
             para_styles,
             composite_fonts,
@@ -124,6 +125,7 @@ impl Document {
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
             && *graphic_styles == other.graphic_styles
+            && *materials == other.materials
             && *char_styles == other.char_styles
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
@@ -276,6 +278,7 @@ impl Document {
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
             graphic_styles: default_graphic_styles().into(),
+            materials: Vec::new().into(),
             char_styles: Default::default(),
             para_styles: Default::default(),
             composite_fonts: Default::default(),

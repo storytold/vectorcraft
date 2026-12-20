@@ -1156,6 +1156,7 @@ fn main() -> std::process::ExitCode {
                 app.session.style_libraries.set_user_dir(folder("Graphic Styles"));
                 app.session.symbol_libraries.set_user_dir(folder("Symbols"));
                 app.session.brush_libraries.set_user_dir(folder("Brushes"));
+                app.session.material_library_dir = folder("Materials");
                 // With the User Defined libraries listed, the persistent library panels reopen.
                 vectorcraft_ui_egui::panels::library_panel::restore(&mut app);
                 // So do the Libraries panel's libraries; runs without preferences (agents' test
