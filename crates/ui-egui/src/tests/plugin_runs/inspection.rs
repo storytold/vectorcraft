@@ -61,4 +61,16 @@ fn ui_inspection_tracks_existing_plugin_run_progress_and_retirement() {
     assert_eq!(app.session.doc().unwrap().history.undo.len(), before + 1, "only the actual successful completion applies one edit");
     assert!(fake.worker(2).terminated.get());
     app.run("plugin.remove", json!({"id": id})).unwrap();
+
+    hold(&mut app);
+    assert!(plugin_runs::holds_documents(&app), "the command-calling worker really holds the document");
+    let holding = inspected(&app);
+    assert_eq!(holding.as_array().unwrap().len(), 1);
+    assert_eq!(holding[0]["holdsDocuments"], true);
+    assert_eq!(holding[0]["hidden"], false);
+    assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
+    assert!(inspected(&app).as_array().unwrap().is_empty());
+    assert!(!plugin_runs::holds_documents(&app));
+    assert!(fake.worker(3).terminated.get());
+    app.run("plugin.remove", json!({"id": "test.ui.web.holds.documents"})).unwrap();
 }
