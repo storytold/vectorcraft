@@ -444,7 +444,7 @@ fn even_widths_follow_the_paths_own_start() {
     let even = json!([[0, 1, 1], [0.25, 1, 1], [1, 1, 1]]);
     s.execute("stroke.widthProfile.set", &json!({"ids": [square.0, round.0], "points": even})).unwrap();
     s.execute("stroke.widthPoint.copy", &json!({"id": square.0, "index": 1, "t": 0})).unwrap();
-    assert!(profile(&s, square).unwrap().iter().all(|q| q.0 == 0.0 || q.0 >= 0.25), "{:?}", profile(&s, square));
+    assert_eq!(profile(&s, square).unwrap().iter().map(|q| q.0).collect::<Vec<_>>(), [0.0, 0.0, 0.25, 1.0]);
     s.execute("stroke.widthProfile.set", &json!({"ids": [square.0], "points": even})).unwrap();
     s.execute("stroke.widthPoint.remove", &json!({"id": square.0, "index": 1})).unwrap();
     assert_eq!(profile(&s, square), None, "only the stroke's own weight is left");
