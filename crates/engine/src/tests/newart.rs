@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, Dash, LineCap, Node};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Dash, LineCap, Node};
 
 use crate::*;
 
@@ -142,6 +142,33 @@ fn a_graphic_style_clicked_with_nothing_selected_styles_the_next_object() {
     let q = run(&mut s, "appearance.newArt", json!({}));
     assert_eq!((q["appearance"]["items"].as_array().unwrap().len(), q["graphicStyle"].clone()), (6, Value::Null));
     assert!(s.execute("graphicStyle.apply", &json!({"name": name, "ids": []})).is_err(), "explicit ids that match nothing");
+}
+
+/// A style added (Alt-click) with nothing selected goes on top of the fill and stroke new art has.
+#[test]
+fn a_style_added_to_new_art_keeps_the_paints_under_it_and_its_own() {
+    let mut s = session();
+    painted(&mut s, 0.0, "#ff8800", "#0000ff", 3.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "Orange"}));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 7}));
+    run(&mut s, "graphicStyle.apply", json!({"name": "Orange", "add": true}));
+    let id = rect(&mut s, 120.0);
+    let ap = &node(&s, id).appearance;
+    let paints = |fill: bool| ap.items.iter().filter(|it| it.is_fill() == fill).map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let solid = |hex: &str| Paint::solid(Color::from_hex(hex).unwrap());
+    assert_eq!(paints(true), [solid("#00ff00"), solid("#ff8800")]);
+    assert_eq!(paints(false), [solid("#ff0000"), solid("#0000ff")]);
+    let widths: Vec<f64> = ap.items.iter().filter_map(|it| if let AppearanceItem::Stroke(st) = it { Some(st.width) } else { None }).collect();
+    assert_eq!(widths, [7.0, 3.0]);
+
+    // An `add` that is not true or false is refused, not read as false.
+    run(&mut s, "select.none", json!({}));
+    let before = run(&mut s, "appearance.newArt", json!({}));
+    assert!(s.execute("graphicStyle.apply", &json!({"name": "Orange", "add": "true"})).is_err());
+    assert_eq!(run(&mut s, "appearance.newArt", json!({})), before);
 }
 
 /// A rectangle with this fill, stroke and weight, selected.

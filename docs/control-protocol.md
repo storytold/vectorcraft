@@ -449,8 +449,9 @@ and suggests `name` with the format's extension as the file name; the web downlo
 
 Graphic style libraries open in the same panel: `window.graphicStyleLibrary {library}` (`library_panel: {kind:
 "graphicStyles", id}`; `library: null` closes it). Clicking a style there runs `graphicStyle.addFromLibrary {library,
-name, apply: true, add}` (`add` with Alt), adding and applying it in one undo step; Shift/Cmd-clicks select styles
-for Add to Graphic Styles. `window.graphicStyleLibrary.other {path?}` loads a `.vcstyles` file (or another
+name, apply: true, add}` (`add` with Alt), adding and applying it in one undo step, or, with nothing selected, adding
+it and setting it for the next object drawn; Shift/Cmd-clicks select styles for Add to Graphic Styles.
+`window.graphicStyleLibrary.other {path?}` loads a `.vcstyles` file (or another
 document's graphic styles) and opens it there; opening a `.vcstyles` file with `app.open` does the same. The User
 Defined libraries are `window.userGraphicStyleLibrary1`…`10` in Window → Graphic Style Libraries.
 `ui.saveGraphicStyleLibrary {names?}` opens the `saveGraphicStyleLibrary` dialog (fields `name`, `user`: save to the

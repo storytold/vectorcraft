@@ -10164,9 +10164,14 @@ styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphic
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
 the patterns the styles paint with come along. `apply: true` also applies the first one to `ids` or the selection
-(`add: true` adds its appearance on top instead), in the same undo step: what clicking a style in the library panel
-does. Library styles keep placed gradients in unit-box space, so each object gets them at the same place relative to
-its bounds.
+(`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
+`applied`. With nothing selected or targeted and no `ids`, the next object drawn takes the style instead, as with
+`graphicStyle.apply`, and the result has `newArt: true` in place of `applied`. Undoing the add then takes the style out
+of the document; the next object still takes the look that was set, and is not linked to the style. A pattern that the
+undo takes out with the style is not drawn on that object. Setting a style the
+document already has is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
+Clicking a style in the library panel runs this with `apply: true`. Library styles keep placed gradients in unit-box
+space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
 Contour, Wet Ink and Fine Pen. Each is a solid fill (Bristle Ochre and Ink Contour add a 1 pt stroke) under one object
@@ -18791,7 +18796,7 @@ are too complex to apply in full or their plug-in fails, is missing or is turned
 A fill or stroke of such type with a random Transform effect has its
 geometry effects applied too. Its inline graphics become symbol instances drawn on the plane: a Transform effect moves
 them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
-type becomes its flat outlines, which are what it clips by. Type with a visible 3D effect is drawn from its flat
+type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
