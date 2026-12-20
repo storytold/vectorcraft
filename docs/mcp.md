@@ -13589,7 +13589,13 @@ order. Before each redirected export runs, Batch tries the unnumbered name, then
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
 names without case. It skips names reserved for saves
 or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
-linked images and image maps. An export that writes one file compares only that file's name, so after an export that
+linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
+URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
+for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
+sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
+`document.exportSelection`, `document.exportFont`, `document.exportFontSpecimen`, `document.exportForScreens` and
+`assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
 directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
 `file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
@@ -14650,7 +14656,9 @@ returns `{changed}`, false when the next object would look the same.
 
 A linear or radial gradient on a stroke lies within it (placed on the page like a fill's gradient: the default), along
 it (from the start of each subpath to its end) or across it (from the stroke's left edge to its right edge, left of the
-path's direction; an inside or outside stroke spans the side it shows on). `paint.editGradient {stroke: true,
+path's direction; an inside or outside stroke spans the side it shows on). Across, the colors turn a corner as the
+stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
+start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
 as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
@@ -16126,7 +16134,8 @@ only during the picture read and the text still matches, Paste accepts the pictu
 supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
 Different, empty or missing text can reveal a new copy. Identical text can hide one. If the text transfer fails,
 Paste can report a read error instead of a clipboard change.
-On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
+On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image).
+A picture or file pasted into the page while a modal dialog or a menu is open does not change the document. A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
 
@@ -21802,8 +21811,17 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 {"name":"run_command","arguments":{"command":"object.blend.setEasing","params":{"id":40,"ramp":35}}}
 ```
 
-How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors. When both
-keys consist entirely of open contours, each key runs one way as a whole: a picked end sets its key's direction,
+How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
+`object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
+segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
+changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
+or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
+stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
+on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
+matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
+Closed contours with a picked start keep the segments they were split along too. When both keys consist entirely
+of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
 paired contours, which pairs the ends with the

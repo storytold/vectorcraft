@@ -39,8 +39,8 @@ pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_
 use status_bar::{color_profile_name, date_time_label};
 #[cfg(test)]
 use tabs::tab_title;
+pub(crate) use tabs::{TabClose, document_window_title, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
-pub(crate) use tabs::{document_window_title, show_document, window_tab};
 
 /// The application bar's height, in points (compact).
 pub const APP_BAR_HEIGHT: f32 = 32.0;

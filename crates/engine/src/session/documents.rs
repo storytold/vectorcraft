@@ -201,6 +201,8 @@ impl Session {
             pointer_held: false,
             holds_previews: false,
             sampled_preview: None,
+            tool_drag: None,
+            ended_gesture: false,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,

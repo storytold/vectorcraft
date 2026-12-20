@@ -107,9 +107,9 @@ pub(crate) struct Runtime {
     drawing_layers: Vec<egui::Id>,
 }
 
-/// Is `id` an overlay layer that a panel body showed in during the last pass (an icon column's flyout)?
-pub(crate) fn panel_layer(app: &VectorcraftApp, id: egui::Id) -> bool {
-    app.dock_rt.panel_layers.contains(&id)
+/// The overlay layers that panel bodies showed in during the last pass (an icon column's flyout).
+pub(crate) fn panel_layers(app: &VectorcraftApp) -> &[egui::Id] {
+    &app.dock_rt.panel_layers
 }
 
 /// `ui.docking`: the layout in use, the hidden panels, the open flyout, the focused panel, the

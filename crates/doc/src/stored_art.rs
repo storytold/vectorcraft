@@ -162,13 +162,15 @@ fn renumber(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut usize
     if let (Some(art), Some(m)) = (mask, node.extras_if_any().and_then(|e| e.mask.as_mut())) {
         m.art = art;
     }
-    if let Some(children) = node.children_mut() {
-        for (i, c) in slots {
-            if let Some(slot) = children.get_mut(i) {
-                *slot = c;
+    node.remap_blend_child_ids(|node| {
+        if let Some(children) = node.children_mut() {
+            for (i, c) in slots {
+                if let Some(slot) = children.get_mut(i) {
+                    *slot = c;
+                }
             }
         }
-    }
+    });
     if !renamed.is_empty()
         && let Some(on_path) = node.extras_if_any().and_then(|e| e.objects_on_path.as_mut())
     {
