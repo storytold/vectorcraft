@@ -673,6 +673,14 @@ fn hyphenated_font_names_resolve_to_the_longest_available_family() {
     assert_eq!(f.resolve("Vctest,Bold", None, false), ok("Vctest", "Bold"));
 }
 
+/// LibHaru can repeat the face style after a comma in the subset's BaseFont name.
+#[test]
+fn repeated_pdf_style_keeps_the_same_family_and_face() {
+    for families in [crate::import_text::Families::of(&[]), crate::import_text::Families::of(&["Vctest Sans"])] {
+        assert_eq!(families.resolve("HPDFAB+VctestSans-Bold,Bold", None, false), families.resolve("VctestSans-Bold", None, false));
+    }
+}
+
 /// A missing font's name is split only at a comma (`Arial,Bold`) or before the first part that is
 /// a style (`Family-BoldOblique`); otherwise the whole name is the family, so the missing font is
 /// reported as `Vcmissing Sans`, not `Vcmissing`.
