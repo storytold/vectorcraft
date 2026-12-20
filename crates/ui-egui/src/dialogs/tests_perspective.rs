@@ -337,7 +337,13 @@ fn a_blank_define_grid_accessible_edit_restores_required_numbers() {
         };
         panel.frame_with(vec![Event::AccessKitActionRequest(request)]);
         assert_eq!(fields(&panel), before, "a blank accessible replacement restores {name}");
-        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(focused.as_str()), "the restored {name} is immediately displayed");
+        // The shared text editor may publish the rejected draft in the input pass. The
+        // restored value must be painted by the next requested frame without another action.
+        if panel.value_role(name, Role::SPIN_BUTTON).as_deref() != Some(focused.as_str()) {
+            assert!(panel.next_frame_asked(), "restoring {name} requests its next frame");
+            panel.frame();
+        }
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(focused.as_str()), "the restored {name} is displayed");
         panel.key(Key::Tab, Modifiers::NONE);
         assert_eq!(fields(&panel), before, "leaving {name} after the blank replacement keeps the original value");
         assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(displayed.as_str()), "leaving {name} displays its original value");
