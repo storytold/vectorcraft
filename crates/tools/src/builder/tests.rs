@@ -950,7 +950,7 @@ fn shape_builder_merge_bounds_the_unions_of_nested_loops() {
     let n = super::map::MAX_LEVELS + 4;
     let nested = |k: usize| shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-(k as f64)));
     let path = PathData::new((0..n).flat_map(|k| nested(k).subpaths).collect());
-    let shape = po::Shape::new(path, FillRule::NonZero, 0);
+    let mut shape = po::Shape::new(path, FillRule::NonZero, 0);
     let regions = po::shape_builder(std::slice::from_ref(&shape), false).regions;
     assert_eq!(regions.len(), n);
     let (groups, limited) = super::map::by_winding(&shape, &regions.iter().collect::<Vec<_>>());
@@ -958,6 +958,18 @@ fn shape_builder_merge_bounds_the_unions_of_nested_loops() {
     assert_eq!(groups.len(), super::map::MAX_LEVELS);
     assert_eq!(groups[0].1.len(), n, "every face is in the first");
     assert_eq!(groups.last().unwrap().1.len(), 5, "the faces past the bound are in the last");
+
+    for k in 0..n {
+        let mut other = shapes::rectangle(Rect::new(1500.0, 0.0, 2100.0, 600.0).inset(-(k as f64)));
+        other.reverse();
+        shape.path.subpaths.extend(other.subpaths);
+    }
+    let regions = po::shape_builder(std::slice::from_ref(&shape), false).regions;
+    assert_eq!(regions.len(), 2 * n);
+    let (groups, limited) = super::map::by_winding(&shape, &regions.iter().collect::<Vec<_>>());
+    assert!(limited);
+    assert!(groups.len() <= super::map::MAX_LEVELS + 1);
+    assert!(regions.iter().all(|r| groups.iter().any(|(_, group)| group.iter().any(|&f| std::ptr::eq(f, r)))));
 }
 
 /// Faces of a path that only another shape's edge divides are still united.
@@ -971,6 +983,25 @@ fn shape_builder_merge_unites_the_faces_another_shape_divides() {
     assert!(gap > 5.0, "the star's rest has no edge along the rectangle: {gap} pt");
     let off = distance_to_outline(&rest.path, star_crossing(1));
     assert!(off < 0.01, "the star's own edge stays: {off} pt");
+}
+
+/// An open line of a compound path beside some of its faces does not set them apart from the
+/// others, so another shape's edge between them is not kept.
+#[test]
+fn shape_builder_merge_ignores_open_subpaths_when_grouping_faces() {
+    let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    for x in [-20.0, 120.0] {
+        path.subpaths.push(SubPath::polyline(&[Point::new(x, 40.0), Point::new(x, 0.0)], false));
+    }
+    let shapes =
+        [po::Shape::new(path, FillRule::NonZero, 0), po::Shape::new(shapes::rectangle(Rect::new(-50.0, 50.0, 150.0, 150.0)), FillRule::NonZero, 1)];
+    let regions = po::shape_builder(&shapes, false).regions;
+    let kept: Vec<_> = regions.iter().filter(|r| r.sources.contains(&0)).collect();
+    assert_eq!(kept.len(), 2);
+    let (groups, limited) = super::map::by_winding(&shapes[0], &kept);
+    assert!(!limited);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1.len(), 2);
 }
 
 /// An edge deleted between two faces a path that crosses itself keeps goes from both of them, and

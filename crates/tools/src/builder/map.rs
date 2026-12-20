@@ -535,7 +535,8 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
     MergeGeometry { union, rests, winding_limited }
 }
 
-/// The most unions the faces an input keeps are merged into ([`by_winding`]).
+/// The limit on unions of the faces an input keeps, with one extra allowed to keep both winding
+/// directions ([`by_winding`]).
 pub(super) const MAX_LEVELS: usize = 256;
 
 /// `faces`, faces of input `shape`, by how many times its outline winds round each: for each
@@ -547,12 +548,17 @@ pub(super) const MAX_LEVELS: usize = 256;
 /// remnant winds round its faces as differently as the input did, and the next gesture finds them
 /// divided by the same edges. The edge that closes a filled open path counts as one of its edges,
 /// as it does round the outside of its faces. A face with no count goes with those nearest to 0.
-/// Each group merges over the whole map, so an input that winds round its faces in more than
-/// [`MAX_LEVELS`] ways keeps no edges of its own past that many. The second result says whether
-/// any levels are dropped.
+/// Only closed subpaths contribute to the winding counts.
+/// Each group merges over the whole map, so only the first [`MAX_LEVELS`] levels are kept, plus
+/// the first level in either direction if needed to cover every face. The second result says
+/// whether any levels are dropped.
 pub(super) fn by_winding<'a>(shape: &po::Shape, faces: &[&'a po::Region]) -> (Vec<(i32, Vec<&'a po::Region>)>, bool) {
     let points: Vec<Option<Point>> = faces.iter().map(|f| po::interior_point(&f.path)).collect();
-    let counts: Vec<Option<i32>> = windings(&shape.path.to_bezpath(), &points).into_iter().map(|w| w.filter(|w| *w != 0)).collect();
+    let mut closed = BezPath::new();
+    for sp in shape.path.subpaths.iter().filter(|sp| sp.closed) {
+        sp.to_bezpath_into(&mut closed);
+    }
+    let counts: Vec<Option<i32>> = windings(&closed, &points).into_iter().map(|w| w.filter(|w| *w != 0)).collect();
     let mut levels: Vec<i32> = counts.iter().flatten().copied().collect();
     levels.sort_unstable_by_key(|w| (w.abs(), -w));
     levels.dedup();
