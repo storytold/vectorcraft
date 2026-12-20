@@ -447,8 +447,7 @@ fn merged_profile_positions(x: &WidthProfile, y: &WidthProfile) -> (Vec<f64>, bo
     // Merge only truly coincident positions (same step), keeping nearby shifted steps (e.g.
     // offsets differing by ~3e-8) at their own distinct positions.
     at.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-    let even = |w: &WidthProfile| w.points.windows(2).all(|q| q[0].1 == q[1].1 && q[0].2 == q[1].2);
-    let smooth = (x.smooth_seam() || y.smooth_seam()) && [x, y].iter().all(|w| w.smooth_seam() || even(w));
+    let smooth = (x.smooth_seam() || y.smooth_seam()) && [x, y].iter().all(|w| w.smooth_seam() || w.is_even());
     if smooth {
         at.retain(|p| off_seam_places(*p));
         at.insert(0, 0.0);

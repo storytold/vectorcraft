@@ -429,6 +429,30 @@ fn corner_starts_and_set_ends_keep_their_width_at_the_start() {
     assert_eq!(profile(&s, id).unwrap(), vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.75, 3.0, 3.0), (1.0, 1.0, 1.0)]);
 }
 
+/// Width points at the stroke's own weight on a path that starts at a corner don't make the width
+/// run on across the start: a later edit, copy or deletion leaves the width there as it is. On a
+/// circle it still runs on.
+#[test]
+fn even_widths_follow_the_paths_own_start() {
+    let (mut s, round, _) = circle();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap());
+    s.execute("stroke.set", &json!({"ids": [square.0], "weight": 20})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": square.0, "t": 0.25, "left": 10, "right": 10})).unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": square.0, "t": 0.25, "index": 1, "left": 20, "right": 20})).unwrap();
+    assert_eq!(profile(&s, square).unwrap(), vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (1.0, 1.0, 1.0)]);
+
+    let even = json!([[0, 1, 1], [0.25, 1, 1], [1, 1, 1]]);
+    s.execute("stroke.widthProfile.set", &json!({"ids": [square.0, round.0], "points": even})).unwrap();
+    s.execute("stroke.widthPoint.copy", &json!({"id": square.0, "index": 1, "t": 0})).unwrap();
+    assert!(profile(&s, square).unwrap().iter().all(|q| q.0 == 0.0 || q.0 >= 0.25), "{:?}", profile(&s, square));
+    s.execute("stroke.widthProfile.set", &json!({"ids": [square.0], "points": even})).unwrap();
+    s.execute("stroke.widthPoint.remove", &json!({"id": square.0, "index": 1})).unwrap();
+    assert_eq!(profile(&s, square), None, "only the stroke's own weight is left");
+
+    s.execute("stroke.widthPoint.set", &json!({"id": round.0, "t": 0.25, "index": 1, "left": 20, "right": 20})).unwrap();
+    assert!(WidthProfile::has_smooth_seam(&profile(&s, round).unwrap()));
+}
+
 /// A width point dragged out at the very start of a circle with the Width tool is drawn and
 /// selected as a point of its own: it shows a handle there, and Delete removes it.
 #[test]

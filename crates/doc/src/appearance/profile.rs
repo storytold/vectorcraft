@@ -194,6 +194,10 @@ impl WidthProfile {
     pub fn has_smooth_seam(points: &[(f64, f64, f64)]) -> bool {
         smooth_seam_of(points).is_some()
     }
+    /// Whether every point has the same widths.
+    pub fn is_even(&self) -> bool {
+        self.points.windows(2).all(|q| q[0].1 == q[1].1 && q[0].2 == q[1].2)
+    }
     /// Whether the profile of a closed path has a seam pair with no width a user placed:
     /// [`Self::seam_is_weight`] or [`Self::smooth_seam`]. The Width tool shows no point at such a
     /// seam. It always shows the ends of an open path.

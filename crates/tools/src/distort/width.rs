@@ -776,6 +776,16 @@ pub fn smooth_closed_start(doc: &Document, owner: NodeId) -> bool {
         })
 }
 
+/// Whether an edit of `owner`'s widths keeps them running round its closed subpaths as one loop:
+/// its profile has a smooth seam ([`WidthProfile::smooth_seam`]). Points that all have the same
+/// widths don't tell a smooth seam from ends of the same width, so those follow the path
+/// ([`smooth_closed_start`]).
+pub fn runs_round(doc: &Document, owner: NodeId) -> bool {
+    doc.node(owner)
+        .and_then(|n| n.appearance.stroke()?.profile.as_ref())
+        .is_some_and(|pr| pr.smooth_seam() && if pr.is_even() { smooth_closed_start(doc, owner) } else { closed_stroke(doc, owner) })
+}
+
 /// Whether `owner` (a path or compound path) has at least one closed subpath: `profile_start`
 /// applies to its closed subpaths and open subpaths ignore it.
 pub fn has_closed_subpath(doc: &Document, owner: NodeId) -> bool {
@@ -859,7 +869,7 @@ impl WidthTool {
             }
             let sp = path.subpaths.get(sub)?;
             let mut at = (st.profile_t(t, sp.closed), q, left_normal(tan));
-            if Self::runs_round(cx, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
+            if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
                 at = Self::off_seam(st, sp, at);
             }
             let (prof_t, q, n) = at;
@@ -898,12 +908,6 @@ impl WidthTool {
         let (a, b) = pr.seam()?;
         let (p, q) = (pr.points[a], pr.points[b]);
         (p.1 == q.1 && p.2 == q.2 && closed_stroke(cx.doc, owner)).then_some((a, b))
-    }
-
-    /// Whether `owner`'s widths run round its closed subpaths as one loop: its profile has a smooth
-    /// seam ([`WidthProfile::smooth_seam`]).
-    fn runs_round(cx: &ToolContext, owner: NodeId) -> bool {
-        stroke_of(cx.doc, owner).and_then(|st| st.profile.as_ref()).is_some_and(WidthProfile::smooth_seam) && closed_stroke(cx.doc, owner)
     }
 
     /// The seam entries omitted from every subpath of this stroke.
@@ -1201,7 +1205,7 @@ impl WidthTool {
             moving,
             fixed,
             half: st.width / 2.0,
-            smooth: Self::runs_round(cx, id),
+            smooth: runs_round(cx.doc, id),
         })
     }
 
@@ -1322,7 +1326,7 @@ impl WidthTool {
 
     /// Stop the slid point at the profile limits.
     fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
-        if Self::runs_round(cx, d.spot.owner)
+        if runs_round(cx.doc, d.spot.owner)
             && let Some(st) = stroke_of(cx.doc, d.spot.owner)
         {
             (next_t, nq, nn) = Self::off_seam(st, sp, (next_t, nq, nn));
