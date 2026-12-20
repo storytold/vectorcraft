@@ -867,7 +867,7 @@ impl WidthTool {
             let closed = path.subpaths.get(sub).is_some_and(|sp| sp.closed);
             let mut prof_t = st.profile_t(t, closed);
             if Self::runs_round(cx, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
-                prof_t = WidthProfile::off_seam(prof_t);
+                prof_t = st.profile.as_ref().map_or_else(|| WidthProfile::off_seam(prof_t), |pr| pr.place_off_seam(prof_t));
             }
             let (left, right) = sides_at(st, prof_t);
             Some((d, Spot { owner, id, sub, t: prof_t, p: q, n: left_normal(tan), left, right }))
@@ -1321,8 +1321,10 @@ impl WidthTool {
 
     /// Stop the slid point at the profile limits.
     fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
-        if Self::runs_round(cx, d.spot.owner) {
-            next_t = WidthProfile::off_seam(next_t);
+        if Self::runs_round(cx, d.spot.owner)
+            && let Some(pr) = stroke_of(cx.doc, d.spot.owner).and_then(|st| st.profile.as_ref())
+        {
+            next_t = pr.place_off_seam(next_t);
         }
         if d.mode == Mode::Move
             && let Some(g) = &d.group

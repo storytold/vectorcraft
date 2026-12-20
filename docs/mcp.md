@@ -14541,9 +14541,10 @@ On a stroke whose subpaths are all closed and start at smooth anchors, the first
 the stroke's weight half a turn away (`(t + 0.5) mod 1`, scaled with the new point if `adjustAdjoining` is true),
 and the seam is smooth: both seam points take the width that the curve through the other points has at the start,
 and the width and its slope run on across the start. Later edits, copies and deletions keep the seam smooth.
-A point set or moved within 0.0001 of the start is placed 0.0001 from it, `adjustAdjoining` takes the nearest point
-on each side round the loop past the start, and deleting points until every one left has the stroke's weight leaves a
-uniform stroke. A point next to both halves of a discontinuous point changes once.
+A point set or moved within 0.0001 of the start is placed 0.0001 from it, unless another point is already at that
+`t`. `adjustAdjoining` takes the nearest point on each side round the loop past the start, and deleting points until
+every one left has the stroke's weight leaves a uniform stroke. A point next to both halves of a discontinuous point
+changes once.
 A width set on a seam point by its `index` sets both seam points, and deleting one sets both back to
 the stroke's weight; the seam is then no longer smooth unless that width matches the curve there. Adding a width
 point to an open path, a closed path that starts at a corner, a built-in profile, or a stroke whose ends were set

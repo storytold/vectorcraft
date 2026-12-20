@@ -444,6 +444,42 @@ fn a_width_point_at_the_start_keeps_its_handle() {
     assert_eq!(profile(&s, id), None);
 }
 
+/// A width point moved, copied, added or dragged onto one nearer the start than a new point can be
+/// lands exactly on it: a move, a copy and a drag make a discontinuous point there, and a new point
+/// replaces it.
+#[test]
+fn a_width_point_lands_on_one_next_to_a_smooth_start() {
+    let v = ViewInfo::default();
+    let near = || {
+        let (mut s, id, u) = circle();
+        let mut points = vec![(0.0, 1.0, 1.0), (5e-5, 2.0, 2.0), (0.25, 1.0, 1.0), (0.5, 3.0, 3.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": points})).unwrap();
+        (s, id, u)
+    };
+    let check = |s: &Session, id: NodeId, want: &[(f64, f64, f64)], how: &str| {
+        let p = profile(s, id).unwrap();
+        assert_eq!(p[1..p.len() - 1], *want, "{how}");
+        assert!(WidthProfile::has_smooth_seam(&p), "{how}: {p:?}");
+    };
+    let moved = [(5e-5, 2.0, 2.0), (5e-5, 3.0, 3.0), (0.25, 1.0, 1.0)];
+
+    let (mut s, id, _) = near();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "index": 3, "t": 5e-5, "left": 30, "right": 30})).unwrap();
+    check(&s, id, &moved, "set");
+    let (mut s, id, _) = near();
+    s.execute("stroke.widthPoint.copy", &json!({"id": id.0, "index": 3, "t": 5e-5})).unwrap();
+    check(&s, id, &[moved[0], moved[1], moved[2], (0.5, 3.0, 3.0)], "copy");
+    let (mut s, id, _) = near();
+    s.execute("stroke.widthPoint.set", &json!({"id": id.0, "t": 5e-5, "left": 40, "right": 40})).unwrap();
+    check(&s, id, &[(5e-5, 4.0, 4.0), (0.25, 1.0, 1.0), (0.5, 3.0, 3.0)], "add");
+    // From half a turn away, by its center.
+    let (mut s, id, (ux, uy)) = near();
+    s.select_tool("width", v).unwrap();
+    drag(&mut s, v, (200.0 - 100.0 * ux, 200.0 - 100.0 * uy), (200.0 * ux, 200.0 * uy));
+    check(&s, id, &moved, "drag");
+}
+
 /// A single interior point adjusts its matched seam neighbor once.
 #[test]
 fn an_interior_point_adjusts_the_seam_once() {
