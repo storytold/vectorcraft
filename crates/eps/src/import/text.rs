@@ -159,9 +159,15 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
                 continue;
             }
             let font = *known.entry((s.font_family.clone(), s.font_style.clone(), s.font_version.clone())).or_insert_with(|| {
-                let (_, found) = db.resolve(&s.font_family, &s.font_style)?;
-                let face = db.face_version(&s.font_family, &s.font_style, s.font_version.as_deref())?;
-                let widths = page.widths(&face.postscript_name()).filter(|_| found == vectorcraft_text::FontMatch::Exact)?.clone();
+                let (face, found) = db.resolve(&s.font_family, &s.font_style)?;
+                if found != vectorcraft_text::FontMatch::Exact {
+                    return None;
+                }
+                let face = match &s.font_version {
+                    Some(version) => db.face_version(&s.font_family, &s.font_style, Some(version))?,
+                    None => face,
+                };
+                let widths = page.widths(&face.postscript_name())?.clone();
                 fonts.push(Compared { name: format!("{} {}", s.font_family, s.font_style), face, widths, on_page: 0.0, apart: 0.0 });
                 Some(fonts.len() - 1)
             });

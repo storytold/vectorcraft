@@ -167,6 +167,27 @@ mod tests {
     }
 
     #[test]
+    fn type_in_resources_and_opacity_masks_names_its_fonts() {
+        let mut d = document(&[
+            ("Unavtest Symbol", "Regular", "Symbol"),
+            ("Unavtest Graph", "Regular", "Graph"),
+            ("Unavtest Pattern", "Regular", "Pattern"),
+            ("Unavtest Mask", "Regular", "Mask"),
+        ]);
+        let mask = d.layers.pop().unwrap();
+        let pattern = d.layers.pop().unwrap();
+        let graph = d.layers.pop().unwrap();
+        let symbol = d.layers.pop().unwrap();
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Symbol".into(), art: symbol, dynamic: false });
+        d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Graph".into(), art: graph });
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Pattern", vec![pattern]));
+        let mut masked = Node::group(NodeId(104), vec![]);
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*mask).clone(), true)));
+        d.layers.push(Arc::new(masked));
+        assert_eq!(db().unavailable_fonts(&d).missing, ["Unavtest Mask", "Unavtest Symbol", "Unavtest Graph", "Unavtest Pattern"]);
+    }
+
+    #[test]
     fn a_style_drawn_in_the_files_own_font_is_listed_as_carried_until_the_text_changes() {
         let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 400.0, 700.0).to_path(0.1), advance: 500.0 };
         let info = FileFontInfo { family: "Unavtest Sans".into(), style: "Black".into(), ..Default::default() };

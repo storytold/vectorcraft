@@ -1018,6 +1018,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // The type read from the editing copy names its own fonts, which can differ from those the
             // PDF part's import noted.
             if editing_data {
+                read.0.limit_depth_noting(&mut read.1);
                 read.1.retain(|w| !vectorcraft_text::UnavailableFonts::is_note(w));
                 read.1.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&read.0).notes());
                 // A placeholder page's fonts aren't the art's. A page that states where its art is isn't

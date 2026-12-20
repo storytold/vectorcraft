@@ -638,11 +638,11 @@ fn read_opened(
     if b.colors.mixed {
         b.warn("colours mixing several inks (DeviceN) were imported as RGB");
     }
-    warn_missing_fonts(&mut b, &doc);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
     let mut depth_notes = vec![];
     doc.limit_depth_noting(&mut depth_notes);
+    warn_missing_fonts(&mut b, &doc);
     doc.fix_next_id();
     doc.reserve_ids(b.next);
 

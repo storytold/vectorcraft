@@ -2789,10 +2789,11 @@ size opens the same way, and its warning gives both sizes in points, with the sc
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
 `warnings` also names the fonts of the type read from the editing data that aren't available: families shown in the
 fallback font, styles an available family lacks (shown in the closest style of the family), and those drawn in the
-fonts the file embeds. It names an installed font too when its characters' widths differ from those the file's pages
-give the font of that PostScript name by more than 1% of its type's width (VectorCraft's own limit), since that type can
-be longer or shorter than on the page. Vertical type, All Caps, Small Caps and type with OpenType features or variable
-font settings of its own isn't compared.
+fonts the file embeds. For horizontal type in an installed font of the same family, style and PostScript name,
+it also names the font when the sum of character width differences exceeds 1% of the type's width on the page
+(VectorCraft's own limit), since that type can be longer or shorter than on the page. Differences of at most 1/1000 em per character, characters without a glyph or page width, and type drawn in
+fonts the file embeds don't count. All Caps, Small Caps, OpenType features, variable font settings and files
+saved with only a placeholder page are excluded from the comparison.
 Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character drawn, other than whitespace: for All Caps type and the lowercase letters of Small Caps type, the capitals instead of the letters as typed. A threaded story uses one only when a single kept subset covers all of the story's text in that font. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.

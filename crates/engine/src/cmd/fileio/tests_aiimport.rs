@@ -2948,7 +2948,7 @@ fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
 
 /// A `.ai` whose type is set in an installed font of the name its PDF part gives, with characters
 /// of other widths there, opens with a note that names the font; widths rounded to whole numbers
-/// give none, nor do those of type drawn in capitals its text doesn't hold.
+/// give none.
 #[test]
 fn ai_type_in_an_installed_font_of_other_widths_is_named_in_a_warning() {
     let db = vectorcraft_text::FontDb::global();
@@ -2981,26 +2981,67 @@ fn ai_type_in_an_installed_font_of_other_widths_is_named_in_a_warning() {
             assert_eq!(font_notes(&loaded), want, "square {square}, {:?}", opts.crop);
         }
     }
-    // The comparison is of characters drawn in their own glyphs.
-    let file = type_in_copy_ai("WidthgapSans-Regular", true, 200.0, |c| if c == 'a' { own(c).round() } else { own(c) * 0.8 });
-    let widths = vectorcraft_pdf::open_pdf(&file, None).unwrap().page_widths();
-    let mut doc = load_with("widths.ai", &file, &LoadOptions::default()).unwrap().doc;
-    assert_eq!(vectorcraft_eps::page_widths_note(&doc, &widths).as_deref(), Some(note));
-    let mut text = None;
-    doc.walk(|n| text = text.or(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
-    let NodeKind::Text(t) = &mut doc.node_mut(text.unwrap()).unwrap().kind else { panic!("type") };
-    t.runs[0].style.all_caps = true;
-    assert_eq!(vectorcraft_eps::page_widths_note(&doc, &widths), None);
+}
+
+/// The width note compares the total difference for each font, weighted by type size.
+#[test]
+fn page_widths_note_compares_only_type_in_its_own_glyphs() {
+    use vectorcraft_eps::page_widths_note;
+    use vectorcraft_doc::{CharStyle, NodeId, TextObject};
+
+    let db = vectorcraft_text::FontDb::global();
+    let family = "Widthnotetest Sans";
+    let name = "WidthnotetestSans-Regular";
+    let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "1.0", name)).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.resolve(family, "Regular").unwrap().0;
+    let own = |c| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let style = CharStyle { font_family: family.into(), font_style: "Regular".into(), ..Default::default() };
+    let t = TextObject::point(craft_geom::Point::ZERO, "Ha", style);
+    let document = |t: TextObject| {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.layers.push(Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(t)))));
+        doc
+    };
+    let widths = |width: &dyn Fn(char) -> f64| {
+        vectorcraft_pdf::open_pdf(&type_in_copy_ai(name, true, 200.0, width), None).unwrap().page_widths()
+    };
+    let under = widths(&|c| own(c) / 1.009);
+    let over = widths(&|c| own(c) / 1.011);
+    assert!(own('H') - own('H') / 1.009 > 1.0);
+    assert!(own('a') - own('a') / 1.009 > 1.0);
+    let note = "type in these fonts can be longer or shorter than on the file's page, as the installed fonts set its characters at other widths: \
+                Widthnotetest Sans Regular";
+    assert_eq!(page_widths_note(&document(t.clone()), &under), None);
+    assert_eq!(page_widths_note(&document(t.clone()), &over).as_deref(), Some(note));
+
+    let mut vertical = t.clone();
+    vertical.vertical = true;
+    assert_eq!(page_widths_note(&document(vertical), &over), None);
+    let mut caps = t.clone();
+    caps.runs[0].style.all_caps = true;
+    assert_eq!(page_widths_note(&document(caps), &over), None);
+    let mut small_caps = t.clone();
+    small_caps.runs[0].style.small_caps = Some(75.0);
+    assert_eq!(page_widths_note(&document(small_caps), &over), None);
+    let mut feature = t.clone();
+    feature.runs[0].style.features.push("dlig".into());
+    assert_eq!(page_widths_note(&document(feature), &over), None);
+    let mut axes = t.clone();
+    axes.runs[0].style.font_axes.insert("wght".into(), 500.0);
+    assert_eq!(page_widths_note(&document(axes), &over), None);
+
     // Small type at matching widths doesn't hide large type at other widths.
-    let NodeKind::Text(t) = &mut doc.node_mut(text.unwrap()).unwrap().kind else { panic!("type") };
-    t.runs[0].style.all_caps = false;
+    let mixed = widths(&|c| if c == 'a' { own(c).round() } else { own(c) * 0.8 });
+    assert_eq!(page_widths_note(&document(t.clone()), &mixed).as_deref(), Some(note));
+    let mut t = t;
     t.runs[0].text = "H".into();
     t.runs[0].style.size = 200.0;
     let mut small = t.runs[0].clone();
     small.text = "a".repeat(200);
     small.style.size = 1.0;
     t.runs.push(small);
-    assert_eq!(vectorcraft_eps::page_widths_note(&doc, &widths).as_deref(), Some(note));
+    assert_eq!(page_widths_note(&document(t), &mixed).as_deref(), Some(note));
 }
 
 /// Installs two copies of family `family` and PostScript name `name`: Inter as version 1.0, loaded

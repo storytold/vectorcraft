@@ -324,6 +324,7 @@ fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncodi
     // The PostScript reader can fall back to the page or preview when the editing data fails.
     vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let mut r = read?;
+    r.document.limit_depth_noting(&mut r.warnings);
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
     // The fonts of the document's type, whether it came from the page or from an editing copy: none
     // for type only measured or outlined.
