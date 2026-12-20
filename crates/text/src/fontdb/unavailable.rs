@@ -158,10 +158,7 @@ mod tests {
         };
         assert_eq!(fonts, want);
         let notes = fonts.notes();
-        assert_eq!(
-            notes,
-            [format!("{MISSING_FONTS_NOTE}: Unavtest Nowhere"), format!("{MISSING_STYLES_NOTE}: Unavtest Sans Condensed Black")]
-        );
+        assert_eq!(notes, [format!("{MISSING_FONTS_NOTE}: Unavtest Nowhere"), format!("{MISSING_STYLES_NOTE}: Unavtest Sans Condensed Black")]);
         assert!(notes.iter().all(|n| UnavailableFonts::is_note(n)));
         assert!(!UnavailableFonts::is_note("the file draws nothing"));
     }

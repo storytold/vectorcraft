@@ -113,8 +113,8 @@ pub use native::{
     layered_ai, layered_ai_from,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
-pub use text::{family_style, page_widths_note};
 pub(crate) use text::{document_font, postscript_face};
+pub use text::{family_style, page_widths_note};
 
 /// The page of a PostScript file without a bounding box (US Letter).
 const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0];

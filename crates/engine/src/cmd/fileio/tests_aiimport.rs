@@ -2986,8 +2986,8 @@ fn ai_type_in_an_installed_font_of_other_widths_is_named_in_a_warning() {
 /// The width note compares the total difference for each font, weighted by type size.
 #[test]
 fn page_widths_note_compares_only_type_in_its_own_glyphs() {
-    use vectorcraft_eps::page_widths_note;
     use vectorcraft_doc::{CharStyle, NodeId, TextObject};
+    use vectorcraft_eps::page_widths_note;
 
     let db = vectorcraft_text::FontDb::global();
     let family = "Widthnotetest Sans";
@@ -3003,9 +3003,7 @@ fn page_widths_note_compares_only_type_in_its_own_glyphs() {
         doc.layers.push(Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(t)))));
         doc
     };
-    let widths = |width: &dyn Fn(char) -> f64| {
-        vectorcraft_pdf::open_pdf(&type_in_copy_ai(name, true, 200.0, width), None).unwrap().page_widths()
-    };
+    let widths = |width: &dyn Fn(char) -> f64| vectorcraft_pdf::open_pdf(&type_in_copy_ai(name, true, 200.0, width), None).unwrap().page_widths();
     let under = widths(&|c| own(c) / 1.009);
     let over = widths(&|c| own(c) / 1.011);
     assert!(own('H') - own('H') / 1.009 > 1.0);
