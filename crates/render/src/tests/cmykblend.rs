@@ -347,6 +347,252 @@ fn a_transparent_bitmap_cutoff_ignores_the_soft_proof() {
 }
 
 #[test]
+fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let light_cyan = (60..=100)
+        .map(|c| Color::cmyk(c as f32 / 100.0, 0.0, 0.0, 0.0))
+        .find(|c| luma(c.to_rgb()) > 0.55)
+        .expect("the cyan plate makes some light source colors dark in grayscale");
+    let dark_red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let neutral = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let image = craft_image_codecs::Image::from_raw(
+        10,
+        10,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [0, 0, 0, 255].repeat(100),
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut frozen = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    frozen.images.insert("bitmap".into(), ImageBlob::new("image/png", png));
+    let n = Node::new(
+        frozen.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "bitmap".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::translate((5.0, 5.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    add(&mut frozen, n);
+    for (source, alpha) in [(light_cyan, 0), (dark_red, 255), (Color::gray(1.0), 255)] {
+        for placement in ["object", "fill", "group", "symbol", "nested group"] {
+            let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
+            let layer = document.layers[0].id;
+            match placement {
+                "fill" => {
+                    Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.items[0].effects_mut().push(transparent_bitmap())
+                }
+                "group" => {
+                    let members = std::mem::take(document.children_mut(Some(layer)).unwrap());
+                    let mut group = Node::group(document.alloc_id(), members);
+                    group.appearance.effects.push(transparent_bitmap());
+                    add(&mut document, group);
+                }
+                "nested group" => {
+                    let mut art = document.children_mut(Some(layer)).unwrap().pop().unwrap();
+                    Arc::make_mut(&mut art).appearance.effects.push(transparent_bitmap());
+                    let mut group = Node::group(document.alloc_id(), vec![art]);
+                    group.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "blur.gaussian".into(),
+                        visible: true,
+                        params: serde_json::json!({"radius": 0.1}),
+                    });
+                    add(&mut document, group);
+                }
+                "symbol" => {
+                    let art = document.children_mut(Some(layer)).unwrap().pop().unwrap();
+                    document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bitmap source".into(), art });
+                    let mut instance =
+                        Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Bitmap source".into(), xf: Affine::IDENTITY });
+                    instance.appearance.effects.push(transparent_bitmap());
+                    add(&mut document, instance);
+                }
+                _ => Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(transparent_bitmap()),
+            }
+            let mut renderer = Renderer::new();
+            let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 20, 20, Affine::IDENTITY, options).pixel(10, 10);
+            assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "{placement}: {source:?}");
+            for plate in ["Cyan", "Magenta", "Yellow", "Black"] {
+                for colored in [false, true, false] {
+                    let options = RenderOptions {
+                        proof: Some(ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+                        color_single_plate: colored,
+                        ..neutral.clone()
+                    };
+                    let pixel = draw(&mut renderer, &options);
+                    assert_eq!(pixel[3], alpha, "{placement}: {source:?}, {plate}, colored={colored}: {pixel:?}");
+                    if alpha == 255 {
+                        let expected = Renderer::new().render(&frozen, 20, 20, Affine::IDENTITY, &options).pixel(10, 10);
+                        assert!(near(pixel, expected, 2), "{placement}: {plate}, colored={colored}: {pixel:?} vs {expected:?}");
+                    }
+                    assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "switching the proof must not leave a stale raster");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overprinting_bitmap_fill_keeps_prepared_darkening_in_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::AppearanceItem;
+
+    let mut document = doc(ColorMode::Cmyk, Some(CYAN), Color::cmyk(0.0, 0.0, 0.0, 1.0), Blend::Normal, 1.0);
+    let layer = document.layers[0].id;
+    let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
+    let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
+    fill.overprint = true;
+    fill.effects.push(transparent_bitmap());
+    let opts = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let prepared = crate::proof::prepare(&document, &opts, &mut None);
+    let original = &document.children(Some(layer)).unwrap()[1].appearance.items[0];
+    let item = &prepared.children(Some(layer)).unwrap()[1].appearance.items[0];
+    assert_eq!(item.paint(), original.paint(), "the Bitmap source paint is preserved");
+    assert_eq!(item.blend(), Blend::Darken, "the Bitmap retains the blend prepared for its overprint");
+    drop(prepared);
+    let draw = |d: &Document| Renderer::new().render(d, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    let actual = draw(&document);
+    let top = Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[1]);
+    let AppearanceItem::Fill(fill) = &mut top.appearance.items[0] else { panic!("the rectangle has a fill") };
+    fill.overprint = false;
+    fill.blend = Blend::Darken;
+    let darkened = draw(&document);
+    assert!(near(actual, darkened, 2), "the overprinting Bitmap must keep Darken: {actual:?} vs {darkened:?}");
+}
+
+#[test]
+fn nested_bitmap_subtree_uses_overprinting_source_colors_before_the_cutoff() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    for discard_white in [false, true] {
+        let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        document.setup.discard_white_overprint = discard_white;
+        let black = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mut white = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        *white.appearance.items[0].overprint_mut() = true;
+        let mut inner = Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+        inner.appearance.effects.push(transparent_bitmap());
+        let mut outer = Node::group(document.alloc_id(), vec![Arc::new(inner)]);
+        outer.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            visible: true,
+            params: serde_json::json!({"radius": 0.1}),
+        });
+        add(&mut document, outer);
+        let opts = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+        let draw = |opts: &RenderOptions| Renderer::new().render(&document, 20, 20, Affine::IDENTITY, opts).pixel(10, 10);
+        let expected = if discard_white { 0 } else { 255 };
+        assert_eq!(draw(&opts)[3], expected, "normal overprint preview, discard white={discard_white}");
+        let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
+        assert_eq!(draw(&separated)[3], expected, "Black separation, discard white={discard_white}");
+    }
+}
+
+#[test]
+fn transparent_bitmap_uses_overprinting_symbol_definitions_in_source_colors() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    for discard_white in [false, true] {
+        for nested in [false, true] {
+            let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+            document.setup.discard_white_overprint = discard_white;
+            let black = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+            let mut white = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+            *white.appearance.items[0].overprint_mut() = true;
+            let art = Arc::new(Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]));
+            document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Overprint source".into(), art });
+            let instance = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Overprint source".into(), xf: Affine::IDENTITY });
+            let mut bitmap = if nested { Node::group(document.alloc_id(), vec![Arc::new(instance)]) } else { instance };
+            bitmap.appearance.effects.push(transparent_bitmap());
+            if nested {
+                let mut outer = Node::group(document.alloc_id(), vec![Arc::new(bitmap)]);
+                outer.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "blur.gaussian".into(),
+                    visible: true,
+                    params: serde_json::json!({"radius": 0.1}),
+                });
+                add(&mut document, outer);
+            } else {
+                add(&mut document, bitmap);
+            }
+            let opts = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+            let draw = |opts: &RenderOptions| Renderer::new().render(&document, 20, 20, Affine::IDENTITY, opts).pixel(10, 10);
+            let expected = if discard_white { 0 } else { 255 };
+            assert_eq!(draw(&opts)[3], expected, "normal overprint, nested={nested}, discard white={discard_white}");
+            let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
+            assert_eq!(draw(&separated)[3], expected, "Black separation, nested={nested}, discard white={discard_white}");
+        }
+    }
+}
+
+#[test]
+fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let draw = |discard_white: bool, separated: bool| {
+        let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+        document.setup.discard_white_overprint = discard_white;
+        let black = rect(&mut document, Rect::new(5.0, 5.0, 95.0, 75.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let text = TextObject::point(
+            craft_geom::Point::new(20.0, 60.0),
+            "H",
+            CharStyle { size: 50.0, fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() },
+        );
+        let white = Node::new(document.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut group = Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+        group.appearance.effects.push(transparent_bitmap());
+        add(&mut document, group);
+        let opts = RenderOptions {
+            background: None,
+            artboards: false,
+            overprint_preview: true,
+            proof: separated.then(|| ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+            ..Default::default()
+        };
+        let raster = Renderer::new().render(&document, 100, 80, Affine::IDENTITY, &opts);
+        (10..70).flat_map(|y| (10..90).map(move |x| (x, y))).filter(|&(x, y)| raster.pixel(x, y)[3] == 0).count()
+    };
+    let overprinting = draw(false, false);
+    let knocked_out = draw(true, false);
+    assert_eq!(overprinting, 0, "white overprinting characters leave the black Bitmap intact");
+    assert!(knocked_out > 100, "the white characters cut out the Bitmap when their overprint is discarded");
+    assert_eq!(draw(false, true), overprinting, "Black separation keeps overprinting characters' source coverage");
+    assert_eq!(draw(true, true), knocked_out, "Black separation also keeps the knockout control");
+}
+
+#[test]
+fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
+    let options = RenderOptions { background: None, artboards: false, ..Default::default() };
+    for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
+        let mut document = Document::new_with_mode(100.0, 50.0, ColorMode::Rgb);
+        let mut art = rect(&mut document, Rect::new(10.0, 10.0, 30.0, 30.0), source);
+        art.appearance.effects.push(transparent_bitmap());
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            visible: true,
+            params: serde_json::json!({"shade":"darkness", "darkness":60, "x":40, "y":0, "blur":0, "opacity":100, "mode":"normal"}),
+        });
+        add(&mut document, art);
+        let raster = Renderer::new().render(&document, 100, 50, Affine::IDENTITY, &options);
+        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}");
+        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}");
+    }
+}
+
+#[test]
 fn opacity_mixes_inks() {
     let got = centre(&doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5));
     assert!(near(got, shown([0.5, 0.0, 0.0, 0.0]), 2), "{got:?}");
@@ -1165,5 +1411,186 @@ fn display_inks_matches_canvas_between_table_nodes() {
         let d = doc(ColorMode::Cmyk, Some(Color::cmyk(inks[0], inks[1], inks[2], inks[3])), Color::WHITE, Blend::Normal, 0.0);
         let expected = display_inks(inks).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         assert_eq!(&centre(&d)[..3], &expected);
+    }
+}
+
+#[test]
+fn transparent_bitmap_pattern_source_preserves_white_overprint() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::AppearanceItem;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    for discard_white in [false, true] {
+        let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        document.setup.discard_white_overprint = discard_white;
+        let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mut white = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        *white.appearance.items[0].overprint_mut() = true;
+        let mut pattern = PatternDef::new("Overprint tile", vec![Arc::new(black), Arc::new(white)]);
+        pattern.tile = area;
+        document.patterns.push(pattern);
+        let mut owner =
+            Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Overprint tile"), Paint::None, 0.0));
+        let AppearanceItem::Fill(fill) = &mut owner.appearance.items[0] else { panic!("pattern fill") };
+        fill.effects.push(transparent_bitmap());
+        add(&mut document, owner);
+        let opts = RenderOptions {
+            background: None,
+            artboards: false,
+            overprint_preview: true,
+            proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut renderer = Renderer::new();
+        let ordinary = RenderOptions { proof: None, ..opts.clone() };
+        for options in [&ordinary, &opts, &ordinary] {
+            let actual = renderer.render(&document, 20, 20, Affine::IDENTITY, options).pixel(10, 10);
+            assert_eq!(actual[3], if discard_white { 0 } else { 255 }, "pattern Bitmap, discard white={discard_white}");
+        }
+    }
+}
+
+#[test]
+fn separation_masks_keep_original_overprinting_symbol_luminance() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    document.setup.discard_white_overprint = false;
+    let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut white = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    *white.appearance.items[0].overprint_mut() = true;
+    let art = Arc::new(Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]));
+    document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mask source".into(), art });
+    let mask = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask source".into(), xf: Affine::IDENTITY });
+    let mut owner = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    add(&mut document, owner);
+    let opts = RenderOptions { artboards: false, background: None, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let expected = renderer.render(&document, 20, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+    assert_eq!(expected[3], 255, "white mask makes its owner opaque");
+    let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
+    assert_eq!(renderer.render(&document, 20, 20, Affine::IDENTITY, &separated).pixel(10, 10)[3], expected[3]);
+}
+
+#[test]
+fn separation_keeps_original_mask_luminance_inside_a_bitmap() {
+    use vectorcraft_color::cms::ProofSetup;
+    let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    document.setup.discard_white_overprint = false;
+    let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut white = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    *white.appearance.items[0].overprint_mut() = true;
+    let art = Arc::new(Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]));
+    document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bitmap mask".into(), art });
+    let mask = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Bitmap mask".into(), xf: Affine::IDENTITY });
+    let mut owner = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let group = Node::group(document.alloc_id(), vec![Arc::new(owner)]);
+    let group_id = group.id;
+    add(&mut document, group);
+    let options = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let before = renderer.render(&document, 20, 20, Affine::IDENTITY, &options).pixel(10, 10);
+    assert_eq!(before[3], 255, "the original white mask is opaque");
+    document.node_mut(group_id).unwrap().appearance.effects.push(transparent_bitmap());
+    let bitmap = renderer.render(&document, 20, 20, Affine::IDENTITY, &options).pixel(10, 10);
+    assert_eq!(bitmap[3], before[3], "the white mask remains opaque inside the Bitmap");
+}
+
+#[test]
+fn pattern_text_overprint_cache_follows_discard_white_setting() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+    let area = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let text = TextObject::point(
+        craft_geom::Point::new(20.0, 60.0),
+        "H",
+        CharStyle { size: 50.0, fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() },
+    );
+    let white = Node::new(document.alloc_id(), NodeKind::Text(Box::new(text)));
+    let mut pattern = PatternDef::new("Overprinting type", vec![Arc::new(black), Arc::new(white)]);
+    pattern.tile = area;
+    document.patterns.push(pattern);
+    let owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Overprinting type"), Paint::None, 0.0));
+    add(&mut document, owner);
+    let options = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let light = |renderer: &mut Renderer, document: &Document| {
+        let image = renderer.render(document, 100, 80, Affine::IDENTITY, &options);
+        (10..70).flat_map(|y| (10..90).map(move |x| (x, y))).filter(|&(x, y)| image.pixel(x, y)[0] > 180).count()
+    };
+    document.setup.discard_white_overprint = false;
+    let honored = light(&mut renderer, &document);
+    assert_eq!(honored, 0, "white overprinting type leaves the black tile visible");
+    document.setup.discard_white_overprint = true;
+    assert!(light(&mut renderer, &document) > 100, "the cached tile must redraw with white knockout type");
+    document.setup.discard_white_overprint = false;
+    assert_eq!(light(&mut renderer, &document), honored);
+}
+
+#[test]
+fn pattern_inline_mask_cache_matches_each_proof_mode() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+    document.setup.discard_white_overprint = false;
+    let area = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let text = TextObject::point(
+        craft_geom::Point::new(20.0, 60.0),
+        "H",
+        CharStyle { size: 50.0, fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() },
+    );
+    let white = Node::new(document.alloc_id(), NodeKind::Text(Box::new(text)));
+    let mask = Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+    let mut art = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let mut pattern = PatternDef::new("Masked type", vec![Arc::new(art)]);
+    pattern.tile = area;
+    document.patterns.push(pattern);
+    let mut owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Masked type"), Paint::None, 0.0));
+    let vectorcraft_doc::AppearanceItem::Fill(fill) = &mut owner.appearance.items[0] else { panic!("pattern fill") };
+    fill.effects.push(transparent_bitmap());
+    add(&mut document, owner);
+    let overprint = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+    let separate = RenderOptions {
+        background: None,
+        artboards: false,
+        overprint_preview: true,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 100, 80, Affine::IDENTITY, options).pixels;
+    // Tile caches are thread local and survive creating a new Renderer.
+    // Isolate the reference renders and each switch order on separate threads.
+    let fresh = |options| std::thread::scope(|scope| scope.spawn(|| draw(&mut Renderer::new(), options)).join().unwrap());
+    let expected_overprint = fresh(&overprint);
+    let expected_separate = fresh(&separate);
+    assert!(expected_overprint != expected_separate, "the mask coverage differs between proof modes");
+    for (first, expected_first, second, expected_second) in
+        [(&overprint, &expected_overprint, &separate, &expected_separate), (&separate, &expected_separate, &overprint, &expected_overprint)]
+    {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let mut renderer = Renderer::new();
+                    assert!(draw(&mut renderer, first) == *expected_first, "fresh mode");
+                    assert!(draw(&mut renderer, second) == *expected_second, "switched mode must use its own tile");
+                })
+                .join()
+                .unwrap()
+        });
     }
 }

@@ -13,6 +13,8 @@ use egui::emath::GuiRounding;
 use egui::{Color32, Mesh, Rect, Shape, Stroke, pos2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
+use crate::panels::color::printable_paint;
+
 /// A face drawing `gradient` as it would look on an object of the well's shape: linear along its
 /// angle, radial from the centre, freeform from its colour points. The rect is rounded to whole
 /// pixels, as filled rectangles are when drawn, so the face lines up with a colour well beside it
@@ -158,13 +160,14 @@ fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
             continue;
         }
         // Past the last stop the gradient keeps that stop's color. The sampler gives a Classic mix
-        // at the stop itself, which differs from the stop's own color under a non-sRGB profile, so
-        // the padded strip takes the stop's color throughout instead of fading across it.
+        // at the stop itself, an RGB color, which can't show the color of a CMYK or Lab stop
+        // outside a narrow working RGB space, so the padded strip takes the stop's color
+        // throughout instead of fading across it.
         let padded = last.filter(|&(offset, _)| low >= offset).map(|(_, color)| color);
         // The sampler takes the earlier color at a hard stop, and the first stop's own color at
-        // the first stop, where the mix after it starts from a converted color under a non-sRGB
-        // profile. Start the following strip with the first sample on the other side, at the very
-        // same geometric position.
+        // the first stop, where the mix after it can start from another color for the same reason.
+        // Start the following strip with the first sample on the other side, at the very same
+        // geometric position.
         let hard = low.is_finite() && (first == Some(low) || hard_stops.get(hard_stops.partition_point(|t| *t < low)) == Some(&low));
         let base = mesh.vertices.len() as u32;
         for &(p, t) in &strip {
@@ -206,6 +209,16 @@ pub fn rect_face(paint: &Paint) -> FacePaint {
     serde_json::to_string(paint).unwrap_or_default().hash(&mut hasher);
     let paint = paint.clone();
     FacePaint::new(hasher.finish(), move |cx, rect| paint_rect(cx, rect, &paint))
+}
+
+/// [`rect_face`] showing `paint` as [`printable_paint`] gives it, mapped when the face is drawn, so a list that draws a
+/// few of its faces maps those alone. `cmyk` is as `printable_paint` takes it, and `colors` is the key of the color
+/// settings in use ([`crate::panels::color_key`]).
+pub(crate) fn printable_rect_face(cmyk: bool, colors: u64, paint: &Paint) -> FacePaint {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (cmyk, colors, serde_json::to_string(paint).unwrap_or_default()).hash(&mut hasher);
+    let paint = paint.clone();
+    FacePaint::new(hasher.finish(), move |cx, rect| paint_rect(cx, rect, &printable_paint(cmyk, &paint)))
 }
 
 /// Paints `paint` into `rect` of a content painter (a `Picture::painter` body). Nothing is drawn
@@ -773,7 +786,7 @@ mod tests {
     }
 
     /// Past a last stop before 100% the face keeps that stop's own color, also under a working
-    /// RGB profile other than sRGB, where the sampler's mix at the stop itself differs from it.
+    /// RGB profile other than sRGB, and the span before it ends at that color.
     #[test]
     fn linear_face_holds_the_last_stop_color_past_it() {
         use vectorcraft_color::cms::{Cms, ColorSettings, PROPHOTO_RGB, with_active};
@@ -787,7 +800,7 @@ mod tests {
             let mesh = linear_chip_mesh(&gp, rect).expect("a Classic linear face is cut into strips");
             (mesh, rgba((end, 1.0)), rgba(gp.gradient.sampler()(last)))
         });
-        assert_ne!(want, at_stop, "the profile separates the stop's color from the mix at it");
+        assert_eq!(want, at_stop, "the span ends at the stop's color");
         let edge = last * rect.width();
         let tail: Vec<_> = mesh
             .indices
@@ -803,10 +816,9 @@ mod tests {
     }
 
     /// Before a first stop after 0% the face shows that stop's own color, and the strip after it
-    /// starts from the sampler's mix just past the stop, also under a working RGB profile other
-    /// than sRGB, where the two differ.
+    /// starts from the same color, also under a working RGB profile other than sRGB.
     #[test]
-    fn linear_face_starts_the_first_span_from_the_mix_past_the_first_stop() {
+    fn linear_face_starts_the_first_span_from_the_first_stop_color() {
         use vectorcraft_color::cms::{Cms, ColorSettings, PROPHOTO_RGB, with_active};
         let first = 0.4;
         let start = Color::rgb(0.9, 0.1, 0.1);
@@ -818,15 +830,70 @@ mod tests {
             let mesh = linear_chip_mesh(&gp, rect).expect("a Classic linear face is cut into strips");
             (mesh, rgba((start, 1.0)), rgba(gp.gradient.sampler()(first.next_up())))
         });
-        assert_ne!(own, mix, "the profile separates the stop's color from the mix after it");
+        let near = |a: Color32, b: Color32| a.to_array().into_iter().zip(b.to_array()).all(|(a, b)| a.abs_diff(b) <= 1);
+        assert!(near(own, mix), "no step just past the stop: {own:?} then {mix:?}");
         let edge = first * rect.width();
         let triangles: Vec<_> = mesh.indices.as_chunks::<3>().0.iter().map(|triangle| triangle.map(|index| mesh.vertices[index as usize])).collect();
         let before: Vec<_> = triangles.iter().filter(|t| t.iter().all(|v| v.pos.x <= edge + 1e-3)).collect();
         let after: Vec<_> = triangles.iter().filter(|t| t.iter().all(|v| v.pos.x >= edge - 1e-3)).collect();
         assert!(!before.is_empty() && !after.is_empty());
         assert!(before.iter().all(|t| t.iter().all(|v| v.color == own)), "{before:?} vs {own:?}");
-        assert!(after.iter().all(|t| t.iter().all(|v| v.color != own)), "{after:?} keeps {own:?}");
-        assert!(after.iter().any(|t| t.iter().any(|v| (v.pos.x - edge).abs() < 1e-3 && v.color == mix)));
+        let at_edge: Vec<_> = after.iter().flat_map(|t| t.iter()).filter(|v| (v.pos.x - edge).abs() < 1e-3).collect();
+        assert!(!at_edge.is_empty() && at_edge.iter().all(|v| near(v.color, own)), "{at_edge:?} vs {own:?}");
+        assert!(after.iter().any(|t| t.iter().any(|v| !near(v.color, own))), "the span then leaves the stop's color");
+    }
+
+    /// The sRGB profile with its primaries moved toward gray: a working space that can't hold
+    /// saturated sRGB colors.
+    fn narrow_rgb_icc() -> Vec<u8> {
+        let mut icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).unwrap().to_vec();
+        let word = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap());
+        let tags = word(&icc, 128) as usize;
+        let colorants = [b"rXYZ", b"gXYZ", b"bXYZ"].map(|sig| {
+            let entry = (0..tags).map(|i| 132 + i * 12).find(|e| &icc[*e..*e + 4] == sig).unwrap();
+            word(&icc, entry + 4) as usize + 8
+        });
+        for axis in [0, 4, 8] {
+            let values = colorants.map(|at| f64::from(word(&icc, at + axis) as i32));
+            let mean = values.iter().sum::<f64>() / 3.0;
+            for (at, value) in colorants.into_iter().zip(values) {
+                icc[at + axis..at + axis + 4].copy_from_slice(&((0.7 * value + 0.3 * mean).round() as i32).to_be_bytes());
+            }
+        }
+        icc
+    }
+
+    /// Lab stops outside a narrow working RGB space keep their own color before the first stop and
+    /// past the last one, though the mix beside them can't reach it.
+    #[test]
+    fn linear_face_keeps_end_colors_outside_the_working_space() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, register_icc, unregister_icc, with_active};
+        let (first, last) = (0.3, 0.6);
+        let (red, green) = (Color::lab(54.3, 80.8, 69.9), Color::lab(87.8, -79.3, 81.0));
+        let mut gp = paint(GradientKind::Linear, 0.0);
+        gp.gradient.stops = vec![GradientStop::new(first, red), GradientStop::new(last, green)];
+        let name = register_icc(&narrow_rgb_icc(), Some("Gradient Face Narrow RGB".into())).unwrap().name;
+        let settings = ColorSettings { rgb: name.clone(), ..Default::default() };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::Vec2::splat(24.0));
+        let (mesh, ends, mixes) = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+            let sample = gp.gradient.sampler();
+            let mixes = [rgba(sample(first.next_up())), rgba(sample(last))];
+            (linear_chip_mesh(&gp, rect).expect("a Classic linear face is cut into strips"), [red, green].map(|c| rgba((c, 1.0))), mixes)
+        });
+        assert!(unregister_icc(&name));
+        assert!(ends[0] != mixes[0] && ends[1] != mixes[1], "the space can't hold the stops: {ends:?}, {mixes:?}");
+        let (from, to) = (first * rect.width(), last * rect.width());
+        let triangles: Vec<_> = mesh.indices.as_chunks::<3>().0.iter().map(|triangle| triangle.map(|index| mesh.vertices[index as usize])).collect();
+        let all = |inside: &dyn Fn(f32) -> bool| triangles.iter().filter(|t| t.iter().all(|v| inside(v.pos.x))).flatten().collect::<Vec<_>>();
+        let (before, after) = (all(&|x| x <= from + 1e-3), all(&|x| x >= to - 1e-3));
+        assert!(!before.is_empty() && before.iter().all(|v| v.color == ends[0]), "{before:?} vs {:?}", ends[0]);
+        assert!(!after.is_empty() && after.iter().all(|v| v.color == ends[1]), "{after:?} vs {:?}", ends[1]);
+        let between = all(&|x| from - 1e-3 <= x && x <= to + 1e-3);
+        let near = |a: Color32, b: Color32| a.to_array().into_iter().zip(b.to_array()).all(|(a, b)| a.abs_diff(b) <= 1);
+        for (edge, mix) in [(from, mixes[0]), (to, mixes[1])] {
+            let at_edge: Vec<_> = between.iter().filter(|v| (v.pos.x - edge).abs() < 1e-3).collect();
+            assert!(!at_edge.is_empty() && at_edge.iter().all(|v| near(v.color, mix)), "{at_edge:?} vs {mix:?}");
+        }
     }
 
     /// A linear gradient at 90 degrees runs from its start stop at the bottom to its end stop at the
