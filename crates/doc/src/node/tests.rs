@@ -363,6 +363,22 @@ fn a_whole_ellipse_keeps_its_anchor_count() {
     assert!(chord.subpaths[0].closed && chord.subpaths[0].anchors.len() == 7);
 }
 
+/// An arc uses the angles within one turn, even when their difference would overflow.
+#[test]
+fn an_ellipse_arc_wraps_large_angles() {
+    use craft_geom::shapes::EllipseMode;
+    let r = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let arc = |start, end| ellipse_arc_with_anchors(r, start, end, EllipseMode::Arc, 6);
+    let extreme = arc(-1e308, 1e308);
+    assert_eq!(extreme.anchor_count(), 6);
+    for a in &extreme.subpaths[0].anchors {
+        for p in [a.p, a.h_in, a.h_out] {
+            assert!(p.x.is_finite() && p.y.is_finite(), "{p:?}");
+        }
+    }
+    assert_eq!(arc(3_600_090.0, 3_600_180.0), arc(90.0, 180.0));
+}
+
 /// An ellipse's anchor count is saved unless it is 4, so a file with 4 is what it was before the
 /// count was kept. A file without one reads as 4, and one out of range is brought into 2 to 1000.
 #[test]

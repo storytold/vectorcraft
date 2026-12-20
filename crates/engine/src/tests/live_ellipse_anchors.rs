@@ -216,3 +216,28 @@ fn a_recorded_ellipse_does_not_depend_on_the_preference() {
     let id = NodeId(s.replay("shape.ellipse", &six(6)).unwrap()["id"].as_u64().unwrap());
     assert_eq!(live(&s, id), None);
 }
+
+/// A recorded trail keeps each ellipse live on replay, even with the preference off.
+#[test]
+fn a_recorded_shape_trail_keeps_its_ellipses_live() {
+    let trail = json!({"commands": [
+        {"command": "shape.ellipse", "params": six(6)},
+        {"command": "shape.ellipse", "params": with(six(6), "x", json!(80))}
+    ]});
+    let batch = json!({"commands": [{"command": "shape.drawTrail", "params": trail}]});
+    for (id, params) in [("shape.drawTrail", &trail), ("command.batch", &batch)] {
+        let mut s = session(true);
+        s.execute(id, params).unwrap();
+        let (command, params) = s.journal.last().unwrap();
+        assert_eq!(command.as_str(), id);
+
+        let mut other = session(false);
+        other.replay(command, params).unwrap();
+        let ellipses = other.doc().unwrap().doc.layers[0].children().unwrap();
+        assert_eq!(ellipses.len(), 2);
+        for ellipse in ellipses {
+            assert_eq!(live(&other, ellipse.id), Some(((0.0, 360.0), 6)), "{id}");
+            assert_eq!(path(&other, ellipse.id).anchor_count(), 6);
+        }
+    }
+}

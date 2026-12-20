@@ -478,7 +478,7 @@ fn is_four(n: &u32) -> bool {
 /// on an arc it puts `n` anchors on the arc, evenly by angle from one end to the other. An arc too
 /// wide for 2 or 3 anchors has one more, so that no curve turns more than one between anchors of
 /// the whole ellipse does. A slice's center anchor comes on top of the count, as does the second
-/// end of an open arc that runs all the way around.
+/// end of an open arc that runs all the way around. A non-finite angle draws the whole ellipse.
 pub fn ellipse_arc_with_anchors(r: Rect, start: f64, end: f64, mode: EllipseMode, n: u32) -> PathData {
     let n = n.clamp(2, 1000);
     if n == 4 {
@@ -487,6 +487,9 @@ pub fn ellipse_arc_with_anchors(r: Rect, start: f64, end: f64, mode: EllipseMode
     if mode == EllipseMode::Whole || !(start.is_finite() && end.is_finite()) {
         return shapes::ellipse_with_anchors(r, n);
     }
+    // Within one turn, so that the difference of two large angles neither overflows nor loses the
+    // steps between anchors.
+    let (start, end) = (start.rem_euclid(360.0), end.rem_euclid(360.0));
     let raw_span = (end - start).rem_euclid(360.0);
     let full = raw_span < 1e-9 || 360.0 - raw_span < 1e-9;
     if full && mode != EllipseMode::Arc {
