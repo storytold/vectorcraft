@@ -2177,7 +2177,7 @@ fn a_flattened_overprinting_stencil_keeps_hard_pixels_in_print_previews() {
     original.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
     let children = original.layers[0].children().unwrap();
     let (band, id) = (children[0].id, children[1].id);
-    original.node_mut(band).unwrap().appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+    original.node_mut(band).unwrap().appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0).into();
     original.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
     let mut flattened = original.clone();
     {
