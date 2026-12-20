@@ -1893,7 +1893,10 @@ mod tests {
         let shown = vectorcraft_doc::source_icc::in_srgb(decoded, Some(&src)).into_rgba8();
         let [r, g, b, _] = shown.get_pixel(0, 0).0;
         let [r2, g2, b2, _] = shown.get_pixel(1, 0).0;
-        let expected = [r, g, b].map(f32::from).into_iter().zip([r2, g2, b2].map(f32::from))
+        let expected = [r, g, b]
+            .map(f32::from)
+            .into_iter()
+            .zip([r2, g2, b2].map(f32::from))
             .map(|(a, b)| ((a * 255.0 + b * 128.0) / 383.0).round() / 255.0)
             .collect::<Vec<_>>();
         let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };

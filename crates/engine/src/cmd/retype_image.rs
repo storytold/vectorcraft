@@ -147,7 +147,12 @@ pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath])
     profiled_ink_color(raster, threshold, letters, &vectorcraft_doc::source_icc::SampleProfile::resolve(None, true))
 }
 
-fn profiled_ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath], profile: &vectorcraft_doc::source_icc::SampleProfile) -> Result<Color> {
+fn profiled_ink_color(
+    raster: &tr::Raster,
+    threshold: u8,
+    letters: &[BezPath],
+    profile: &vectorcraft_doc::source_icc::SampleProfile,
+) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
     for path in letters {
