@@ -666,8 +666,7 @@ mod deferred_tests {
 
     use super::{
         BITMAP, BUSY, ClipboardError, ClipboardReadError, Flavor, Flavour, MakeFlavour, OBJECTS, OFFER_CHANGED, PNG, PUBLIC_ORDER, SVG, SystemPaste,
-        TEXT, UNREADABLE, VectorcraftApp, channel,
-        defer_system_flavour, non_bitmap_paste_order,
+        TEXT, UNREADABLE, VectorcraftApp, channel, defer_system_flavour, non_bitmap_paste_order,
     };
 
     /// Like an X11 owner offering a Craft Objects clipboard while a read of its other formats fails at preparation.
@@ -693,7 +692,9 @@ mod deferred_tests {
             self.held.has(mimes)
         }
         fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterRead>, ClipboardError> {
-            if mimes == PUBLIC_ORDER && let Some(error) = &self.failure {
+            if mimes == PUBLIC_ORDER
+                && let Some(error) = &self.failure
+            {
                 return Err(error.clone());
             }
             self.held.try_read_later(mimes, limit)
