@@ -1100,8 +1100,8 @@ fn normal_style_redefinition_and_clear_overrides_share_the_document_default_colo
     for (mode, black) in [("cmyk", Color::cmyk(0.0, 0.0, 0.0, 1.0)), ("rgb", Color::BLACK)] {
         let mut s = new_doc(json!({"colorMode": mode}));
         let inherited = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
-        let explicit = s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Override", "color": "#00ff00", "keepModel": true})).unwrap()["id"]
-            .clone();
+        let explicit =
+            s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Override", "color": "#00ff00", "keepModel": true})).unwrap()["id"].clone();
         let green = Paint::solid(Color::rgb8(0, 255, 0));
         let own = Paint::solid(black);
         let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));

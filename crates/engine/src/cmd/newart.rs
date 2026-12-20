@@ -710,11 +710,9 @@ pub(crate) fn default_black(mode: ColorMode) -> Color {
 pub(crate) fn default_paints(mode: ColorMode) -> PaintDefaults {
     match mode {
         ColorMode::Rgb => PaintDefaults::default(),
-        ColorMode::Cmyk => PaintDefaults {
-            fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)),
-            stroke: Paint::solid(default_black(mode)),
-            ..Default::default()
-        },
+        ColorMode::Cmyk => {
+            PaintDefaults { fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), stroke: Paint::solid(default_black(mode)), ..Default::default() }
+        }
     }
 }
 
