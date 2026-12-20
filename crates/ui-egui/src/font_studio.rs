@@ -3271,8 +3271,7 @@ mod tests {
         Ok(doc)
     }
 
-    #[test]
-    fn linked_metrics_update_explicitly_and_survive_saved_settings() -> Result<(), String> {
+    fn linked_metrics_document() -> Result<Document, String> {
         let mut doc = metrics_document(600.)?;
         let mut other = doc.artboards[0].clone();
         other.id += 1;
@@ -3283,6 +3282,12 @@ mod tests {
         let outline = shapes::rectangle(Rect::new(680., 50., 880., 420.));
         let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+        Ok(doc)
+    }
+
+    #[test]
+    fn linked_metrics_update_explicitly_and_survive_saved_settings() -> Result<(), String> {
+        let doc = linked_metrics_document()?;
         let mut studio = Studio {
             family: "Linked Proof".into(), metric_character: "B".into(), metric_link_source: "A".into(), metric_link_offset: 20,
             ..Default::default()
@@ -3309,6 +3314,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn linked_metric_controls_apply_updates_in_the_font_studio_panel() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(linked_metrics_document()?, None);
+        let uid = session.active().map(|state| state.uid);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Linked Proof".into(), ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Linked glyph metrics");
+        panel.frame();
+        panel.set_text("Target character", "B");
+        panel.set_text("Source character", "A");
+        panel.click("Set metric link");
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
+        assert_eq!(studio.features.glyph_metric_links.len(), 1);
+        panel.click("Update linked metrics");
+        panel.frame();
+        let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
+        let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
+        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
+        assert_eq!(reopened.features.glyph_metric_links, studio.features.glyph_metric_links);
+        Ok(())
+    }
     #[test]
     fn custom_metrics_can_replace_an_out_of_range_default_advance() -> Result<(), String> {
         let doc = metrics_document(16_001.)?;
