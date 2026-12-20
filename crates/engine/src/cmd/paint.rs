@@ -1124,8 +1124,8 @@ pub(crate) fn names_swatch(p: &Value) -> bool {
     p.get("swatch").is_some_and(|v| !v.is_null())
 }
 
-/// Parse a paint from params (color / none / swatch / gradient). None = no paint given: none of
-/// those keys, `none` as false, or `swatch` as null. A color or gradient (its stops and freeform
+/// Parse a paint from params (color / none / swatch / gradient). None = no paint given: no color,
+/// no gradient, no swatch name and no `none` of true. A color or gradient (its stops and freeform
 /// points) given in RGB takes the document's color model ([`new_color_model`]), converted through
 /// the color settings. A `none` or `keepModel` other than true or false is an error, and so is a
 /// `swatch` that is neither a string nor null ([`swatch_name`]), also next to another paint.
@@ -1139,15 +1139,16 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
     }
     if let Some(name) = swatch {
         let d = &s.doc()?.doc;
+        let tint = tint_param(p, "paint")?;
+        let no_tint = || bad("paint", "`tint` applies to global and spot colours");
         // A pattern definition works as its swatch even without a swatch entry.
         if d.swatch(name).is_none() && d.pattern(name).is_some() {
-            return Ok(Some(vectorcraft_doc::pattern::pattern_paint(name)));
+            return if tint.is_some() { Err(no_tint()) } else { Ok(Some(vectorcraft_doc::pattern::pattern_paint(name))) };
         }
         let sw = d.swatch(name).ok_or_else(|| EngineError::Other(format!("no swatch `{name}`")))?;
-        let tint = tint_param(p, "paint")?;
         return match &sw.paint {
             Paint::Solid { .. } => swatch_solid(d, name, tint).map(Some).map_err(|e| bad("paint", e)),
-            _ if tint.is_some() => Err(bad("paint", "`tint` applies to global and spot colours")),
+            _ if tint.is_some() => Err(no_tint()),
             Paint::Gradient(g) => {
                 super::gradient::check_contour_enabled(s, g.gradient.kind, "paint")?;
                 Ok(Some(Paint::Gradient(Box::new(GradientPaint { swatch: Some(name.to_string()), ..(**g).clone() }))))
@@ -1203,7 +1204,8 @@ pub(crate) fn swatch_solid(d: &Document, name: &str, tint: Option<f32>) -> std::
 
 fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
-    if p.get("tint").is_some() && !names_swatch(p) {
+    let swatch = swatch_name(p, cmd)?;
+    if tint_param(p, cmd)?.is_some() && swatch.is_none() {
         return Err(bad(cmd, "`tint` goes with a global or spot `swatch`"));
     }
     check_keep_model(p, cmd)?;
@@ -1214,7 +1216,7 @@ fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     }
     // As `paint.editGradient`: a `dither` given applies to gradient fills only. A gradient swatch
     // (named) keeps its own dither; `"swatch": null` names none.
-    if !fill && matches!(&paint, Some(Paint::Gradient(g)) if g.gradient.dither) && !names_swatch(p) {
+    if !fill && matches!(&paint, Some(Paint::Gradient(g)) if g.gradient.dither) && swatch.is_none() {
         return Err(bad(cmd, "`dither` applies to gradient fills (paint.setFill)"));
     }
     apply_paint_opacity(s, p, paint, opacity, fill)

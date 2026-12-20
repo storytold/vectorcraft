@@ -274,7 +274,7 @@ fn add_used_colors_global_leaves_registration_links_alone() {
     assert_eq!(fill(&s, plain), Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(name), tint: 1.0 });
 }
 
-/// A `swatch` that is not a string is an error in the commands that take a paint and in
+/// A `swatch` that is neither a string nor null is an error in the commands that take a paint and in
 /// `library.add`, also when another paint or an edit is given with it. The document, its undo
 /// history and the paint for new art stay as they were.
 #[test]
@@ -349,6 +349,53 @@ fn a_null_swatch_reads_as_one_left_out() {
     run(&mut s, "paint.setFill", json!({"swatch": "Teal"}));
     let name = run(&mut s, "swatch.new", json!({"swatch": null, "tint": 50}))["name"].as_str().unwrap().to_string();
     assert!(matches!(&doc(&s).swatch(&name).unwrap().paint, Paint::Solid { swatch: Some(l), tint, .. } if l == "Teal" && *tint == 0.5));
+}
+
+/// With a null `swatch`, `library.add` adds what it adds with `swatch` left out.
+#[test]
+fn library_add_with_a_null_swatch_adds_the_selected_paint() {
+    let mut s = session();
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let solid = rect_filled(&mut s, json!({"color": "#123456"}));
+    let ramp = rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    for (kind, id) in [("fillColor", solid), ("fillGradient", ramp), ("fillPattern", tiled)] {
+        let library = |s: &mut Session, p: Value| {
+            run(s, "library.add", p);
+            let got = run(s, "library.get", json!({}));
+            run(s, "library.delete", json!({}));
+            got
+        };
+        let want = library(&mut s, json!({"kind": kind, "ids": [id.0]}));
+        assert_eq!(library(&mut s, json!({"kind": kind, "ids": [id.0], "swatch": null})), want, "{kind}");
+    }
+}
+
+/// A saved step plays with a null `tint` read as left out, also next to a null `swatch`. A direct
+/// call refuses the null `tint`.
+#[test]
+fn a_saved_paint_step_with_a_null_swatch_and_tint_still_plays() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let step = json!({"ids": [a.0], "color": "#ff0000", "swatch": null, "tint": null});
+    assert!(s.execute("paint.setFill", &step).is_err());
+    s.replay("paint.setFill", &step).unwrap();
+    assert_eq!(fill(&s, a), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+}
+
+/// A pattern has no tints, with or without an entry in the Swatches panel.
+#[test]
+fn a_tint_of_a_pattern_without_a_swatch_entry_is_refused() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [a.0], "edit": false}))["name"].as_str().unwrap().to_string();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove_swatch(&dots);
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": dots, "tint": 50})).is_err());
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": dots}));
+    assert!(matches!(fill(&s, a), Paint::Pattern { pattern, .. } if pattern == dots));
 }
 
 #[test]
