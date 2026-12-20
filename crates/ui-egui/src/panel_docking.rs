@@ -1659,14 +1659,10 @@ impl Specs {
         if panel == CANVAS {
             return tl!("Canvas").to_string();
         }
-        let mut owner = rail_owner_among(self.toolbars.iter().map(|(id, _)| *id), panel);
-        // A strip is named for the toolbar it was torn off.
-        while let Some(Owner::Strip(parent, _)) = owner {
-            owner = Some(*parent);
-        }
-        match owner {
-            Some(Owner::Toolbar(id)) => self.toolbars.iter().find(|(bar, _)| *bar == id).map_or_else(|| panel.to_owned(), |(_, name)| name.clone()),
-            Some(_) => tl!("Tools").to_string(),
+        match rail_owner_among(self.toolbars.iter().map(|(id, _)| *id), panel) {
+            Some(owner) => {
+                owner.name(&|id| self.toolbars.iter().find(|(bar, _)| *bar == id).map(|(_, name)| name.clone())).unwrap_or_else(|| panel.to_owned())
+            }
             None => self
                 .libraries
                 .iter()
