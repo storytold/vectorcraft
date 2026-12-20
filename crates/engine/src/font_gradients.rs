@@ -358,9 +358,9 @@ mod tests {
             gradient.repeats = repeats;
             for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
                 gradient.spread = spread;
-                for off_center in [false, true] {
+                for (radius, off_center) in [(100., false), (100., true), (1024., false), (1024., true)] {
                     let mut paint = GradientPaint::new(gradient.clone());
-                    paint.pin(Rect::new(0., 0., 2048., 2048.));
+                    paint.pin(Rect::new(0., 0., radius * 2., radius * 2.));
                     let mut geom = paint.geom.ok_or("Expected placed gradient")?;
                     if off_center {
                         let frame = geom.unit_frame().ok_or("Expected radial frame")?;
@@ -377,10 +377,10 @@ mod tests {
                     let outer = matrix * Point::new(f64::from(centers[1][0]) + f64::from(radii[1]), f64::from(centers[1][1]));
                     assert!((start - geom.focal_point()).hypot() < 0.02);
                     let level = geom.param_at(GradientKind::Radial, outer) * f64::from(repeats);
-                    assert!((level - 1.).abs() < 0.002, "{repeats} {off_center}: {level}");
+                    assert!((level - 1.).abs() < 0.002, "radius {radius}, {repeats} {off_center}: {level}");
                     let last_period = start + (outer - start) * f64::from(repeats - 1);
                     let level = geom.param_at(GradientKind::Radial, last_period) * f64::from(repeats);
-                    assert!((level - f64::from(repeats - 1)).abs() < 0.05, "{repeats} {off_center}: {level}");
+                    assert!((level - f64::from(repeats - 1)).abs() < 0.05, "radius {radius}, {repeats} {off_center}: {level}");
                 }
             }
         }
@@ -400,7 +400,7 @@ mod tests {
                 let mut paint = GradientPaint::new(gradient.clone());
                 paint.pin(Rect::new(0., 0., 1000., 1000.));
                 let result = layer(&paint, 1, &indices)?;
-                let craft_font_color::Fill::Sweep { angles, gradient } = result.fill else { return Err("Expected sweep gradient".into()) };
+                let craft_font_color::Fill::Sweep { angles, gradient, .. } = result.fill else { return Err("Expected sweep gradient".into()) };
                 assert_eq!(angles, [-16384, 16384]);
                 assert_eq!(gradient.extend, craft_font_color::Extend::Pad);
                 assert_eq!(gradient.stops.len(), repeats as usize * 2);
@@ -430,7 +430,8 @@ mod tests {
 
     #[test]
     fn palette_gradient_colors_ignore_temporary_edit_mode_layers() -> Result<(), String> {
-        use vectorcraft_doc::{Appearance, MaskEdit, PathData};
+        use craft_geom::PathData;
+        use vectorcraft_doc::{Appearance, MaskEdit};
         let mut session = crate::Session::new();
         run(&mut session, "file.new", json!({"width": 600, "height": 1000, "artboards": 2}))?;
         run(&mut session, "artboard.setProps", json!({"index": 0, "name": "A", "x": 0, "y": 0}))?;
