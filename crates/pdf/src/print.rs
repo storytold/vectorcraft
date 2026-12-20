@@ -1107,8 +1107,9 @@ fn upright(mut s: PlannedSheet) -> PlannedSheet {
 pub fn print(doc: &Document, opts: &PrintOptions) -> Result<PrintReport, PdfError> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (report, fallback) =
-        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))));
+    let (report, fallback) = crate::output::in_document_spaces(doc, || {
+        with_lobe_fallback(|| craft::pdf::write::guard(|| leaving_out_undecodable(doc, |left_out| print_inner(doc, opts, left_out))))
+    });
     let mut report = report?;
     if fallback {
         report.warnings.push(STROKE_OUTLINE_LOBES.into());

@@ -31,6 +31,18 @@ std::thread_local! {
     static LAYOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static INK_OUTLINES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DECORATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many items this thread has read through [`ByRun`](crate::ByRun) ([`run_items_on_this_thread`]).
+    static RUN_ITEMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn count_run_item() {
+    RUN_ITEMS.with(|n| n.set(n.get() + 1));
+}
+
+/// How many glyphs and bars this thread has read by run: each one when a
+/// [`ByRun`](crate::ByRun) is made, and each one it gives.
+pub fn run_items_on_this_thread() -> u64 {
+    RUN_ITEMS.with(std::cell::Cell::get)
 }
 
 pub(crate) fn count_ink_outline() {

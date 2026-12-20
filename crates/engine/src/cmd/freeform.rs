@@ -10,7 +10,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
-use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, number_or, point_indices, point_param, str_param, switch_or};
+use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, number_or, point_indices, point_param, switch_or};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -246,7 +246,7 @@ pub(crate) fn parse_freeform(v: &Value) -> std::result::Result<Freeform, String>
             f.add_line(ix).map_err(|e| format!("freeform line {i}: {e}"))?;
         }
     }
-    if let Some(m) = str_param(v, "mode") {
+    if let Some(m) = super::gradient::text(v, "mode").map_err(|e| format!("freeform: {e}"))? {
         f.mode = parse_mode(m)?;
     }
     Ok(f)
