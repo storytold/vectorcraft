@@ -374,7 +374,6 @@ impl Appearance {
                     let mut gradients = stroke.drawing_gradients_mut();
                     [gradients.next(), gradients.next()]
                 }
-                _ => [None, None],
             }
             .into_iter()
             .flatten()

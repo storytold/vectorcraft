@@ -16,10 +16,11 @@
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //!   Gradients move with the steps: a placed one keeps its place relative to the step, and its
 //!   angle turns the shorter way round. Two freeform gradients with the same number of points
-//!   interpolate point by point. A solid or a linear, radial, conic or diamond gradient with no
-//!   linked stops or plates against a freeform one is sampled at its points. Gradients of other
-//!   kinds with linked stops or plates switch halfway against a freeform one to preserve their
-//!   inks, as do other pairs of gradient kinds.
+//!   interpolate point by point. A solid against a freeform gradient is sampled at its points,
+//!   as is a linear, radial, conic or diamond gradient against a freeform one when neither
+//!   gradient has linked stops or plates. When exactly one gradient is freeform, the pair switches
+//!   halfway if either has linked stops or plates, preserving their inks. Other pairs of gradient
+//!   kinds also switch halfway.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
 //!   out of the other group's centre. Compound paths stay compound paths unless one key is a
 //!   single point; a step of one subpath is a plain path.
@@ -308,10 +309,11 @@ fn has_ink_stops(g: &Gradient) -> bool {
 /// Interpolate two gradients: their colors at `tc` and, with `boxes`, their placement at the
 /// step's shape position. `None` when they don't interpolate: they differ in kind and neither is
 /// freeform, exactly one is a contour gradient, one is freeform and the other runs along or across
-/// its stroke or has a stop with a swatch link or plates, or their freeform points differ in
-/// number when either key has its own points. With `boxes`, two freeform gradients without
-/// points interpolate their automatic key points if the counts agree and no stop has a swatch
-/// link or plates; otherwise the colors interpolate and the points fit each step automatically.
+/// its stroke, exactly one is freeform and either has a stop with a swatch link or plates, or
+/// their freeform points differ in number when either key has its own points. With `boxes`, two
+/// freeform gradients without points interpolate their automatic key points if the counts agree
+/// and no stop has a swatch link or plates; otherwise the colors interpolate and the points fit
+/// each step automatically.
 /// Without `boxes`, gradients are placed in one space, and one that fits its object takes the
 /// other's place.
 fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&StepBoxes>) -> Option<GradientPaint> {
@@ -323,8 +325,7 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&S
             if !(if side == Side::A { boxes.in_box.1 } else { boxes.in_box.0 }) {
                 return None;
             }
-            let other = if side == Side::A { b } else { a };
-            if has_ink_stops(&other.gradient) {
+            if has_ink_stops(&a.gradient) || has_ink_stops(&b.gradient) {
                 return None;
             }
             let mut own = (if side == Side::A { a } else { b }).clone();
@@ -9023,6 +9024,20 @@ mod tests {
         let geom = step_geom(&step);
         assert!(geom.start.distance(Point::new(225.0, 50.0)) < 1e-6, "{geom:?}");
         assert!(geom.end.distance(Point::new(325.0, 50.0)) < 1e-6, "{geom:?}");
+
+        let mut g = red_to_blue(GradientKind::Freeform);
+        g.gradient.stops[0].swatch = Some("Ink".into());
+        g.gradient.stops[0].tint = 0.5;
+        g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
+        let free = filled_square(50.0, gradient_fill(g));
+        let linear = filled_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        for (lerp, t) in [(Lerp::new(&free, &linear, (None, None)), 0.25), (Lerp::new(&linear, &free, (None, None)), 0.75)] {
+            let gradient = step_gradient(&lerp.at(t));
+            assert_eq!(gradient.gradient.kind, GradientKind::Freeform);
+            assert!(!gradient.has_freeform_points());
+            assert_eq!(gradient.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+            assert_eq!(gradient.gradient.stops[0].tint, 0.5);
+        }
     }
 
     #[test]
