@@ -422,20 +422,27 @@ mod tests {
         panel.room(egui::vec2(250.0, dock_height));
         panel.frame();
         panel.frame();
-        let import_visible = |panel: &Panel| {
-            panel.shows("Import…") && panel.rect("Import…").bottom() <= dock_height && panel.in_view("Import…")
+        let visible = |panel: &Panel, name: &str| {
+            if !panel.shows(name) {
+                return false;
+            }
+            let rect = panel.rect(name);
+            rect.top() >= 0.0 && rect.bottom() <= dock_height && panel.in_view(name)
         };
-        assert!(!import_visible(&panel), "the narrow dock needs scrolling to reach the import row");
-        for _ in 0..30 {
-            panel.scroll_at(egui::pos2(225.0, 100.0), -120.0);
-            if import_visible(&panel) {
+        assert!(!visible(&panel, "Import…"), "the narrow dock needs scrolling to reach the import row");
+        for _ in 0..60 {
+            panel.scroll_at(egui::pos2(225.0, 100.0), -45.0);
+            for _ in 0..4 {
+                panel.frame();
+            }
+            if visible(&panel, "Import…") && visible(&panel, "New Material") {
                 break;
             }
         }
-        assert!(import_visible(&panel), "the material import row must be reachable by scrolling the dock body");
-        panel.click("Import…");
-        assert!(panel.shows("Material File…"), "the visible Import control must open its menu");
-        assert!(panel.shows("Texture Folder…"));
+        assert!(visible(&panel, "Import…"), "the material import row must be reachable by scrolling the dock body");
+        assert!(visible(&panel, "New Material"), "the material creation button must be fully visible too");
+        panel.click("New Material");
+        assert!(panel.app().session.doc().unwrap().doc.material("Material 1").is_some());
     }
 
     #[test]
