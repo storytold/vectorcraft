@@ -1331,18 +1331,8 @@ impl WidthTool {
 
     /// Finish a press and retain the selection using the planned drag, even with deferred previews.
     fn release(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        let p = ev.pos;
         match (self.drag.take(), self.before_press.take()) {
-            (Some(mut d), before_press) => {
-                // When the host absorbs a small move into its click slop and sends only Down + Up,
-                // a release past the 2 pt click threshold still applies as a final width drag.
-                if d.add_on_click && !d.moved && p.distance(d.press) >= cx.tol(2.0) {
-                    if let Mode::Width(side) = d.mode {
-                        d.apply_width(cx, &self.snap, p, side);
-                    }
-                    self.selected = Some((d.spot.owner, vec![d.t]));
-                    return vec![Self::preview(&d, cx.select_width_edited_paths), Action::Commit];
-                }
+            (Some(d), before_press) => {
                 let dt = d.move_dt;
                 self.selected = match (d.group.is_some(), d.moved, self.selected.take()) {
                     // A click on one of several selected points selects just that one, even
@@ -1412,11 +1402,13 @@ impl WidthTool {
         }
     }
 
-    /// [`Self::release`], after one more drag sample at the release when Alt was pressed or let
-    /// go after the last sample of a center drag that switches with Alt, so the release decides
-    /// between a copy and a move, and where it lands.
-    fn release_after_alt(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        if self.drag.as_ref().is_some_and(|d| d.live_alt && d.moved && (d.mode == Mode::Copy) != ev.mods.alt) {
+    /// Use the ordinary drag path if the host sent only Down and Up for a width change,
+    /// or if Alt changed after the last sample of a center drag that switches with Alt.
+    fn release_with_final_sample(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        if self.drag.as_ref().is_some_and(|d| {
+            (!d.moved && matches!(d.mode, Mode::Width(_)) && ev.pos.distance(d.press) >= cx.tol(2.0))
+                || (d.live_alt && d.moved && (d.mode == Mode::Copy) != ev.mods.alt)
+        }) {
             let mut acts = self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, ..*ev });
             acts.extend(self.release(cx, ev));
             return acts;
@@ -1742,7 +1734,7 @@ impl Tool for WidthTool {
                     self.hover_start = Some((h, p));
                     return vec![Action::Commit];
                 }
-                self.release_after_alt(cx, ev)
+                self.release_with_final_sample(cx, ev)
             }
         }
     }
@@ -2390,6 +2382,14 @@ mod tests {
         assert!((preview(&acts).1["left"].as_f64().unwrap() - 13.0).abs() < 1e-5);
         let acts = tool.pointer(&c, &ev(PointerKind::Drag, 200.0, 201.0, alt));
         assert_eq!(preview(&acts).1["left"], 0.0, "the opposite side cannot pull an Alt drag back across the stroke");
+
+        let mut tool = WidthTool::default();
+        tool.pointer(&c, &ev(PointerKind::Down, 200.0, 195.0, alt));
+        assert_eq!(tool.pointer(&c, &ev(PointerKind::Up, 200.0, 194.0, alt)), vec![Action::Commit]);
+        tool.pointer(&c, &ev(PointerKind::Down, 200.0, 195.0, alt));
+        let up = tool.pointer(&c, &ev(PointerKind::Up, 204.0, 182.0, alt));
+        let [Action::Preview(_, released), Action::Commit] = up.as_slice() else { panic!("{up:?}") };
+        assert_eq!(released, v, "an existing handle lands as it would with a drag sample");
 
         let (mut d, id) = doc_line();
         add_line(&mut d, (180.0, 160.0), (220.0, 200.0));

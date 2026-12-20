@@ -521,6 +521,31 @@ fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
     (bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) })
 }
 
+/// At a shallow angle the projections in [`meeting`] can approach the crossing too slowly.
+/// Intersect the two tangents to refine both parameters, accepting only a meeting on both curves.
+fn shallow_crossing(a: &PathSeg, b: &PathSeg, p: Point) -> Option<Point> {
+    let mut s = a.nearest(p, 1e-9).t;
+    let mut t = b.nearest(p, 1e-9).t;
+    for _ in 0..8 {
+        let q = a.eval(s);
+        let gap = b.eval(t) - q;
+        if gap.hypot() <= 1e-9 {
+            return Some(q);
+        }
+        let (da, db) = (seg_direction(a, s), seg_direction(b, t));
+        let det = da.cross(db);
+        if det.abs() <= 1e-12 * da.hypot() * db.hypot() {
+            return None;
+        }
+        s += gap.cross(db) / det;
+        t += gap.cross(da) / det;
+        if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Crossings of two segments, preferring the one near `p` for two curves.
 fn crossings(a: &PathSeg, b: &PathSeg, p: Point) -> Vec<Point> {
     // Alternating projections can miss shallow crossings even when both curves run straight.
@@ -529,7 +554,7 @@ fn crossings(a: &PathSeg, b: &PathSeg, p: Point) -> Vec<Point> {
     } else if let Some(l) = straight(*b) {
         (l, a)
     } else {
-        return meeting(a, b, p).into_iter().collect();
+        return meeting(a, b, p).or_else(|| shallow_crossing(a, b, p)).into_iter().collect();
     };
     curve.intersect_line(line).iter().map(|x| line.eval(x.line_t)).collect()
 }
@@ -2429,6 +2454,21 @@ fn scale_landed(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine) -> R
 mod angled_crossing_tests {
     use super::*;
     use vectorcraft_doc::Guide;
+
+    #[test]
+    fn shallow_curved_crossing_stays_on_both_segments() {
+        use craft_geom::kurbo::QuadBez;
+        let arc = |y0, y1, y2| PathSeg::Quad(QuadBez::new((0.0, y0), (50.0, y1), (100.0, y2)));
+        let a = arc(2.5, -2.5, 2.5);
+        let b = arc(-7.5, -2.5, 12.5);
+        let p = a.eval(0.52);
+        let mut paths = Targets::default();
+        paths.segments.push((Rect::new(0.0, -7.5, 100.0, 12.5), b));
+        assert!(paths.crossing_on(a, p, 4.0).unwrap().distance(Point::new(50.0, 0.0)) < 1e-6);
+        assert!(paths.crossing_on(a, p, 1.0).is_none());
+        assert!(crossings(&a, &arc(3.5, -1.5, 3.5), p).is_empty(), "separated arcs");
+        assert!(crossings(&a, &arc(2.7, 7.7, 22.7), a.eval(0.01)).is_empty(), "the extensions meet beyond the endpoints");
+    }
 
     #[test]
     fn shallow_crossing_of_straight_cubics_respects_snap_distance() {
