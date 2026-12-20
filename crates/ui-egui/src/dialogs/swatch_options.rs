@@ -1454,8 +1454,11 @@ mod tests {
         fixture.settle();
         let first = fixture.by_label("Color stop 1 of 2").expect("the ramp stop is keyboard accessible");
         fixture.click(&first).key(egui::Key::Insert, egui::Modifiers::NONE).idle(2);
+        // Distinct clicks on the same stop must not become the editor's double-click gesture.
+        fixture.advance(0.6).settle();
         let first = fixture.by_label("Color stop 1 of 3").expect("the ramp adds the new stop");
         fixture.click(&first).settle();
+        assert!(fixture.by_label("Saturation and brightness").is_none(), "a single stop click does not open a color popover");
         let swatches = fixture.by_label("Color swatch").expect("the stop's swatch choices are accessible");
         let swatches = fixture.visible(&swatches).expect("the swatch selector is visible inside the dialog");
         fixture.click(&swatches).settle();
