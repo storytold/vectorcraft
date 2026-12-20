@@ -604,7 +604,8 @@ pub(crate) fn style_attrs(d: &Document, para: bool, name: &str) -> Option<Map<St
 /// pass its checks leave the defaults.
 pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
     let normal = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
-    with_attrs(&CharStyle::default(), &normal, "text.create").unwrap_or_default()
+    let base = CharStyle { fill: vectorcraft_color::Paint::solid(super::newart::default_black(d.color_mode)), ..CharStyle::default() };
+    with_attrs(&base, &normal, "text.create").unwrap_or(base)
 }
 
 /// `attrs` in the form `charStyle.new` (`para`: `paraStyle.new`) stores them in `d`, or `None`
