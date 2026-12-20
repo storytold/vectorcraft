@@ -1,4 +1,4 @@
-//! Matching two closed contours that have different anchor counts.
+//! Matching two closed contours by position, including ones with equal anchor counts.
 //!
 //! Corners of both contours that lie near each other pair up. Each other anchor pairs with the
 //! place on the other contour that lies as far on from one such pair to the next, and that contour
@@ -105,8 +105,9 @@ pub(super) fn split_contour(sp: &mut SubPath, splits: &[BlendSplit]) {
 }
 
 /// Match closed contours `a` and `b`, which run the same way round. With `picked`, their first
-/// anchors pair up. `None` when a contour has no size, has coordinates that are not finite, or has
-/// more than [`MAX_ANCHORS`] anchors.
+/// anchors pair up. `None` when a contour has no size, has coordinates that are not finite, has
+/// more than [`MAX_ANCHORS`] anchors, or both contours have the same number of anchors and every
+/// anchor is a corner. The latter keeps the existing one-to-one corner correspondence.
 pub(super) fn match_contours(a: &SubPath, b: &SubPath, picked: bool) -> Option<ContourMatch> {
     if a.anchors.len().max(b.anchors.len()) > MAX_ANCHORS {
         return None;
@@ -120,6 +121,11 @@ pub(super) fn match_contours(a: &SubPath, b: &SubPath, picked: bool) -> Option<C
             (ca, cb, shift)
         }
     };
+    // With a corner at every anchor on both sides, a rotation can pair every corner with a
+    // corner. Keep that correspondence for equal-count polygons, including picked starts.
+    if ca.len() == cb.len() && ca.corners().len() == ca.len() && cb.corners().len() == cb.len() {
+        return None;
+    }
     let shift = if picked { cb.anchor(0) - ca.anchor(0) } else { shift };
     Some(Walk::new(ca, cb).run(shift, picked))
 }
@@ -696,6 +702,107 @@ mod tests {
                 }
                 assert_eq!(centers, 1, "{name}");
                 assert_steps_do_not_cross(&pair, &name);
+            }
+        }
+    }
+
+    /// A semicircle has as many drawn anchors as a circle, but its diameter ends and
+    /// the middle of its mouth occupy different angular positions around its area centroid.
+    #[test]
+    fn equal_count_semicircle_blends_without_pulling_its_mouth_sideways() {
+        let radius = 100.0;
+        let circle = shapes::ellipse(disk(0.0, radius));
+        for start in [45.0_f64, 0.0] {
+            let pie = shapes::ellipse_pie(disk(0.0, radius), start, start + 180.0);
+            let mouth = Vec2::new(start.to_radians().sin(), start.to_radians().cos());
+            assert_eq!(pie.subpaths[0].anchors.len(), 4);
+            assert_eq!(circle.subpaths[0].anchors.len(), 4);
+            assert!(pie.subpaths[0].closed && circle.subpaths[0].closed);
+            let ends: Vec<_> = pie.subpaths[0]
+                .anchors
+                .iter()
+                .filter(|a| a.p.to_vec2().hypot() > 0.9 * radius && a.p.to_vec2().dot(mouth).abs() < 1e-6)
+                .map(|a| a.p)
+                .collect();
+            assert_eq!(ends.len(), 2, "the fixture has two diameter ends");
+            for first in 0..4 {
+                let (mut pie, mut circle) = (pie.clone(), circle.clone());
+                pie.subpaths[0].anchors.rotate_left(first);
+                circle.subpaths[0].anchors.rotate_left((first + 1) % 4);
+                for pie_first in [true, false] {
+                    let name = format!("semicircle at {start}, start {first}, pie first {pie_first}");
+                    let pair = if pie_first { PathPair::new(&pie, &circle, (None, None)) } else { PathPair::new(&circle, &pie, (None, None)) };
+                    let key = pair.at(if pie_first { 0.0 } else { 1.0 });
+                    let index = |p: Point| key.subpaths[0].anchors.iter().position(|a| a.p.distance(p) < 1e-6).unwrap();
+                    let middle = index(Point::ZERO);
+                    let tips = [index(ends[0]), index(ends[1])];
+                    for toward_circle in [0.25, 0.5, 0.75] {
+                        let step = pair.at(if pie_first { toward_circle } else { 1.0 - toward_circle });
+                        let anchors = &step.subpaths[0].anchors;
+                        let p = anchors[middle].p.to_vec2();
+                        // Both keys are symmetric about the mouth axis. Its middle should
+                        // move along that axis as the circle fills the missing half.
+                        assert!(p.cross(mouth).abs() < 0.05 * radius * toward_circle, "{name}: mouth moves sideways at {toward_circle}: {p:?}");
+                        assert!(p.dot(mouth) > 0.9 * radius * toward_circle, "{name}: mouth opens outward");
+                        // The diameter ends lie toward the mouth from the pie's area centroid.
+                        // Their corresponding circle points should make substantial progress
+                        // into the missing half, rather than pulling one side around the arc.
+                        for tip in tips {
+                            assert!(
+                                anchors[tip].p.to_vec2().dot(mouth) > 0.15 * radius * toward_circle,
+                                "{name}: diameter end at {toward_circle}: {:?}",
+                                anchors[tip].p
+                            );
+                        }
+                        assert!(!crosses_itself(&step), "{name}: crossing at {toward_circle}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Centered squares grow into circles without collapsing or crossing, including when
+    /// their corners already face the circle's anchors.
+    #[test]
+    fn equal_count_squares_blend_to_circles_without_collapsing() {
+        let circle = shapes::ellipse(disk(0.0, 100.0));
+        for first in [0.0, 45.0] {
+            let square = polygon(Point::ZERO, &[100.0; 4], first);
+            assert_eq!(square.subpaths[0].anchors.len(), 4);
+            assert_eq!(circle.subpaths[0].anchors.len(), 4);
+            let square_area = square.subpaths[0].area().abs();
+            let circle_area = circle.subpaths[0].area().abs();
+            for square_first in [true, false] {
+                let pair = if square_first { PathPair::new(&square, &circle, (None, None)) } else { PathPair::new(&circle, &square, (None, None)) };
+                for t in [0.25, 0.5, 0.75] {
+                    let step = pair.at(t);
+                    let area = step.subpaths[0].area().abs();
+                    assert!(area > 0.9 * square_area && area < circle_area, "square at {first}, t {t}: area {area}");
+                    assert!(!crosses_itself(&step), "square at {first}, t {t}");
+                    if first == 0.0 {
+                        // Both outlines already reach the same four cardinal extrema.
+                        let bounds = step.bounds().unwrap();
+                        let key_bounds = circle.bounds().unwrap();
+                        assert!(bounds.width() > 0.99 * key_bounds.width() && bounds.height() > 0.99 * key_bounds.height());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_count_picked_starts_pair_in_intermediate_steps() {
+        let pie = shapes::ellipse_pie(disk(0.0, 100.0), 0.0, 180.0);
+        let circle = shapes::ellipse(disk(400.0, 80.0));
+        assert_eq!(pie.subpaths[0].anchors.len(), 4);
+        assert_eq!(circle.subpaths[0].anchors.len(), 4);
+        for picks in [(Some(2), Some(1)), (None, Some(2)), (Some(3), None)] {
+            let pair = PathPair::new(&pie, &circle, picks);
+            let a = pie.subpaths[0].anchors[picks.0.unwrap_or(0)].p;
+            let b = circle.subpaths[0].anchors[picks.1.unwrap_or(0)].p;
+            for t in [0.25, 0.5, 0.75] {
+                let step = pair.at(t);
+                assert!(step.subpaths[0].anchors[0].p.distance(a.lerp(b, t)) < 1e-6, "picked starts {picks:?} at {t}");
             }
         }
     }
