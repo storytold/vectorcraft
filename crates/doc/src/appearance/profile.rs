@@ -725,8 +725,9 @@ fn loop_span_at(p: &[(f64, f64, f64)], ends: (usize, usize), k: isize, t: f64) -
     span_at(&window, 1, t)
 }
 
-/// Expand the consecutive `<= 1e-9` knot run containing `idx` and return `(before, after, left_end, right_start)`,
-/// preferring the nearest exact-duplicate sub-cluster (`<= 1e-12`) just as [`WidthProfile::step_clusters`] does.
+/// Expand the consecutive `<= 1e-9` knot run containing `idx` and return `(before, after, left_end, right_start)`.
+/// Exact-duplicate sub-clusters (`<= 1e-12`) supply boundary limits only when covering `u`;
+/// otherwise off-cut exact steps stay on their own piece. Runs without exact steps keep the whole run.
 fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
     let mut lo = idx;
     while lo > 0 && (p[lo].0 - p[lo - 1].0).abs() <= 1e-9 {
@@ -736,7 +737,7 @@ fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f
     while hi + 1 < p.len() && (p[hi + 1].0 - p[hi].0).abs() <= 1e-9 {
         hi += 1;
     }
-    let mut best_exact: Option<(usize, usize, f64)> = None;
+    let mut has_exact = false;
     let mut k = lo;
     while k <= hi {
         let t = p[k].0;
@@ -745,15 +746,18 @@ fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f
             m += 1;
         }
         if m - k > 1 {
-            let d = (u - t).abs();
-            if best_exact.is_none_or(|(_, _, bd)| d < bd) {
-                best_exact = Some((k, m, d));
+            has_exact = true;
+            if (u - t).abs() <= 1e-12 {
+                return ((p[k].1, p[k].2), (p[m - 1].1, p[m - 1].2), k, m);
             }
         }
         k = m;
     }
-    if let Some((k, m, _)) = best_exact {
-        return ((p[k].1, p[k].2), (p[m - 1].1, p[m - 1].2), k, m);
+    if has_exact {
+        let at_u = p.partition_point(|q| q.0 < u - 1e-12);
+        let end_u = p.partition_point(|q| q.0 <= u + 1e-12).max(at_u);
+        let v = p.get(at_u).filter(|q| (q.0 - u).abs() <= 1e-12).map_or((p[idx].1, p[idx].2), |q| (q.1, q.2));
+        return (v, v, at_u, end_u);
     }
     ((p[lo].1, p[lo].2), (p[hi].1, p[hi].2), lo, hi + 1)
 }
@@ -1168,6 +1172,22 @@ mod tests {
         let (l, r) = separate.split_at(0.125 + 5e-10);
         assert_eq!(l.points.last(), Some(&(1.0, 0.5, 0.5)));
         assert_eq!(r.points.first(), Some(&(0.0, 0.0, 0.0)));
+
+        // An off-cut exact step inside the same consecutive run stays on its own piece.
+        let off_cut = WidthProfile {
+            points: vec![
+                (0.0, 1.0, 1.0),
+                (0.5, 1.0, 1.0),
+                (0.5000000008, 1.0, 1.0),
+                (0.5000000016, 1.0, 1.0),
+                (0.5000000016, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+            ],
+        };
+        let (l, r) = off_cut.split_at(0.5);
+        assert_eq!(l.points.last(), Some(&(1.0, 1.0, 1.0)));
+        assert_eq!(r.points.first(), Some(&(0.0, 1.0, 1.0)));
+        assert!(r.points.iter().any(|&(_, wl, _)| wl == 0.0));
     }
 
     #[test]
