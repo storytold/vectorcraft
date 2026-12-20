@@ -44,11 +44,17 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     if live.radii_relative() == relative {
         return;
     }
-    let base = match live {
-        LiveShape::Rectangle { w, h, .. } => shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)),
-        LiveShape::Polygon { .. } | LiveShape::Star { .. } => live.polygon_outline(),
-        LiveShape::Path { base, .. } => base.clone(),
-        LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
+    let shear = live.sheared_rectangle_outline();
+    let scale = shear.as_ref().map_or(1.0, |(_, scale)| *scale);
+    let base = if let Some((base, _)) = shear {
+        base
+    } else {
+        match live {
+            LiveShape::Rectangle { w, h, .. } => shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)),
+            LiveShape::Polygon { .. } | LiveShape::Star { .. } => live.polygon_outline(),
+            LiveShape::Path { base, .. } => base.clone(),
+            LiveShape::Ellipse { .. } | LiveShape::Line { .. } => return,
+        }
     };
     let corners = path_corners(&base);
     let dormant_scale = dormant_radius_scale(&base);
@@ -60,7 +66,7 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
     };
     for (index, r) in radii.iter_mut().enumerate() {
         let corner = corners.binary_search_by_key(&index, |c| c.index).ok().map(|i| &corners[i]);
-        let max = corner.map_or(dormant_scale, Corner::max_radius);
+        let max = corner.map_or(dormant_scale, Corner::max_radius) / scale;
         if relative {
             if max > 0.0 {
                 *r = if corner.is_some() { (*r / max).clamp(0.0, 1.0) } else { (*r / max).max(0.0) };
@@ -84,7 +90,8 @@ pub fn convert_radii_relative(live: &mut LiveShape, relative: bool) {
 #[derive(Clone, Debug)]
 pub struct LiveCorners<'a> {
     /// The path with its corners uncut, in the corners' own space: a live rectangle's (its size
-    /// and radii in document units, see [`LiveShape::folded`]), else the document's.
+    /// and radii in document units, see [`LiveShape::folded`]) for unsheared rectangles,
+    /// and the document's for sheared rectangles and other paths.
     pub base: Cow<'a, PathData>,
     /// Maps `base` into the document.
     pub xf: Affine,
@@ -107,7 +114,15 @@ impl<'a> LiveCorners<'a> {
         let (base, xf, stored, kinds, relative) = match live {
             None => (Cow::Borrowed(path), Affine::IDENTITY, vec![], vec![], false),
             Some(l @ LiveShape::Rectangle { .. }) => {
-                let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = l.folded() else { return None };
+                let folded = l.folded();
+                // A sheared rectangle's corners are cut on its outline in the document
+                // so they are measured and shown there too (#12608).
+                let shear = folded.sheared_rectangle_outline();
+                let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = folded else { return None };
+                if let Some((base, scale)) = shear {
+                    let radii = radii.map(|r| if radii_relative { r } else { r * scale });
+                    return Some(Self::from_outline(Cow::Owned(base), Affine::IDENTITY, radii.to_vec(), kinds.to_vec(), radii_relative));
+                }
                 (Cow::Owned(shapes::rectangle(Rect::new(0.0, 0.0, w, h))), xf, radii.to_vec(), kinds.to_vec(), radii_relative)
             }
             Some(l @ (LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. })) => {
@@ -222,6 +237,13 @@ impl<'a> LiveCorners<'a> {
         &self.sources
     }
 
+    /// Whether `path`, the path as drawn, has the anchors [`LiveCorners::sources`] lists in each
+    /// subpath. A rectangle saved with skewed corners and sheared almost flat has corners cut that
+    /// its outline in the document has no room for, so its anchors can't be matched to them.
+    fn lays_out(&self, path: &PathData) -> bool {
+        self.sources.len() == path.subpaths.len() && self.sources.iter().zip(&path.subpaths).all(|(from, sp)| from.len() == sp.anchors.len())
+    }
+
     /// Whether any corner has a radius stored, so the path as drawn has its corners cut (or
     /// cuts them again when an edit bends a straightened corner back).
     pub fn is_cut(&self) -> bool {
@@ -278,8 +300,9 @@ impl<'a> LiveCorners<'a> {
 /// Set `radius` (document units; negative: 0) and/or `kind` on the `corners` (anchor indices of
 /// the uncut outline, see [`LiveCorners`]) of a path and its live shape, then cut the path again.
 /// A path that isn't a live shape keeps its uncut outline as a [`LiveShape::Path`], which is a
-/// plain path again once no radius or nondefault corner kind is stored. A straight anchor keeps
-/// its stored radius. Ellipses and lines have no corners: they stay as they are.
+/// plain path again once no radius or nondefault corner kind is stored. A sheared rectangle cuts
+/// its corners on its outline in the document, storing absolute radii in its own units.
+/// A straight anchor keeps its stored radius. Ellipses and lines have no corners: they stay as they are.
 pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corners: &BTreeSet<usize>, radius: Option<f64>, kind: Option<CornerKind>) {
     fn edit(
         base: &PathData,
@@ -318,9 +341,12 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
     // an uneven scale in its transform (#442).
     l.fold_scale();
     let relative = l.radii_relative();
+    let shear = l.sheared_rectangle_outline();
     match &mut **l {
         LiveShape::Rectangle { w, h, radii, kinds, .. } => {
-            let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+            let (base, scale) = shear.unwrap_or_else(|| (shapes::rectangle(Rect::new(0.0, 0.0, *w, *h)), 1.0));
+            // A scale below 1 takes a huge radius past what a number holds.
+            let radius = radius.map(|r| if relative { r } else { (r / scale).min(f64::MAX) });
             edit(&base, relative, radii, kinds, corners, radius, kind);
         }
         LiveShape::Polygon { radius: poly_r, sides, xf, radii, kinds, .. } => {
@@ -381,8 +407,11 @@ pub fn rebase_relative_radii(before: &PathData, after: &PathData, radii: &mut [f
 /// and the path is cut again with the same radii and kinds. A live rectangle or polygon becomes a
 /// [`LiveShape::Path`] with that outline. [`LiveCorners::sources`] before and after the edit map
 /// the anchors as drawn to the corners they come from.
+/// A sheared rectangle is cut again on its outline in the document, so one saved with skewed
+/// corners gets circular ones.
 /// Returns `None`, leaving the path unchanged, when the path has no live shape or
-/// no corner with a radius, or is a rectangle sheared or scaled unevenly.
+/// no corner with a radius, is a rectangle saved with an uneven scale or flattened, or is drawn
+/// with other cuts than its live shape gives ([`LiveCorners::lays_out`]).
 pub fn edit_corner_anchors(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
@@ -396,7 +425,7 @@ pub fn edit_corner_anchors(
         let lc = LiveCorners::new(path, live.as_deref())?;
         // The stored radii decide, not the drawn ones: a corner the edit straightened draws no
         // arc but keeps its radius, and rounds again when a later edit bends it.
-        if !lc.radii.iter().any(|r| *r > 0.0) {
+        if !lc.is_cut() || !lc.lays_out(path) {
             return None;
         }
         let moved: BTreeSet<usize> = anchors.iter().filter_map(|(si, ai)| lc.sources.get(*si)?.get(*ai).copied()).collect();
@@ -428,9 +457,17 @@ pub fn edit_corner_anchors(
     Some(())
 }
 
-/// Whether `live` is a rectangle whose transform shears it or scales it unevenly.
+/// Whether `live` is a rectangle whose transform scales it unevenly without a shear, so its
+/// corners are drawn elliptical, or flattens it onto a line or a point. A sheared rectangle's corners are cut on its
+/// outline in the document ([`LiveShape::sheared_rectangle_outline`]), so it is not one.
 fn uneven_rectangle(live: &LiveShape) -> bool {
     let LiveShape::Rectangle { xf, .. } = live else { return false };
+    if live.sheared_rectangle_outline().is_some() {
+        return false;
+    }
+    if xf.determinant() == 0.0 {
+        return true;
+    }
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
     ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale
@@ -454,7 +491,7 @@ fn rebuild_corner_outline(
     }
     let (mut base, lengths, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
-        if !lc.is_cut() {
+        if !lc.is_cut() || !lc.lays_out(path) {
             return None;
         }
         let base = lc.base.transformed(lc.xf);
@@ -579,7 +616,7 @@ pub fn remove_corner_anchors(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use craft_geom::{Point, SubPath};
 
@@ -779,5 +816,216 @@ mod tests {
         assert_eq!(path.anchor_count(), 4);
         assert_eq!(path.subpaths[0].anchors[0].p, Point::new(0.0, 0.0));
         assert_eq!(path.subpaths[0].anchors[3].p, Point::new(100.0, 80.0));
+    }
+
+    /// A 45° shear: x moves by y.
+    const SHEAR: Affine = Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+
+    fn square(radii: [f64; 4], radii_relative: bool, xf: Affine) -> LiveShape {
+        LiveShape::Rectangle { w: 200.0, h: 200.0, radii, kinds: Default::default(), radii_relative, xf }
+    }
+
+    /// The centre of the circle through `a`, `b` and `c`.
+    fn circumcentre(a: Point, b: Point, c: Point) -> Point {
+        let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+        let (a2, b2, c2) = (a.to_vec2().hypot2(), b.to_vec2().hypot2(), c.to_vec2().hypot2());
+        Point::new((a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d, (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d)
+    }
+
+    /// Checks that every curved segment of `path` lies on a circle of radius `r`, and returns how
+    /// many there are.
+    pub(crate) fn circular_arcs(path: &PathData, r: f64) -> usize {
+        let mut arcs = 0;
+        for sp in &path.subpaths {
+            for i in (0..sp.segment_count()).filter(|i| !sp.segment_is_line(*i)) {
+                let seg = sp.segment(i);
+                let centre = circumcentre(seg.eval(0.0), seg.eval(0.5), seg.eval(1.0));
+                for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let d = seg.eval(t).distance(centre);
+                    assert!((d - r).abs() < 0.01 * r, "segment {i} at {t} is {d} from its centre, want {r}");
+                }
+                arcs += 1;
+            }
+        }
+        arcs
+    }
+
+    /// #12608: rounding a sheared rectangle cuts circular corners on its outline in the document.
+    #[test]
+    fn rounding_a_sheared_rectangle_cuts_circular_corners() {
+        let l = square([0.0; 4], false, SHEAR);
+        let (mut path, mut live) = (l.to_path(), Some(Box::new(l)));
+        // The corners are measured where they are cut: on the outline in the document.
+        let before = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert_eq!((before.xf, &*before.base), (Affine::IDENTITY, &shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)).transformed(SHEAR)));
+        let all = before.all();
+        set_corners(&mut path, &mut live, &all, Some(50.0), None);
+        assert_eq!(circular_arcs(&path, 50.0), 4);
+        assert_eq!(live.as_deref(), Some(&square([50.0; 4], false, SHEAR)));
+        let c = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert_eq!((c.xf, c.style(&c.all()).0), (Affine::IDENTITY, Some(50.0)));
+
+        // One corner: the others stay uncut.
+        let l = square([0.0; 4], false, SHEAR);
+        let (mut path, mut live) = (l.to_path(), Some(Box::new(l)));
+        set_corners(&mut path, &mut live, &set(&[1]), Some(50.0), None);
+        assert_eq!((circular_arcs(&path, 50.0), path.anchor_count()), (1, 5));
+        assert_eq!(live.as_deref(), Some(&square([0.0, 50.0, 0.0, 0.0], false, SHEAR)));
+    }
+
+    #[test]
+    fn sheared_rectangle_radius_modes_preserve_drawn_radii() {
+        let mut l = square([0.0; 4], false, Affine::scale(2.0) * SHEAR);
+        let mut path = l.to_path();
+        let mut live = Some(Box::new(l));
+        for (i, radius) in [20.0, 30.0, 40.0, 50.0].into_iter().enumerate() {
+            set_corners(&mut path, &mut live, &set(&[i]), Some(radius), None);
+        }
+        l = *live.unwrap();
+        assert_eq!(l, square([10.0, 15.0, 20.0, 25.0], false, Affine::scale(2.0) * SHEAR));
+        let drawn = |l: &LiveShape| {
+            let path = l.to_path();
+            let c = LiveCorners::new(&path, Some(l)).unwrap();
+            std::array::from_fn::<_, 4, _>(|i| c.drawn_radius(i))
+        };
+        let before = drawn(&l);
+        for (a, b) in before.into_iter().zip([20.0, 30.0, 40.0, 50.0]) {
+            assert!((a - b).abs() < 1e-9);
+        }
+        for relative in [true, false] {
+            convert_radii_relative(&mut l, relative);
+            assert_eq!(l.radii_relative(), relative);
+            for (a, b) in drawn(&l).into_iter().zip(before) {
+                assert!((a - b).abs() < 1e-9, "{a} vs {b}");
+            }
+        }
+    }
+
+    /// A sheared rectangle left without a corner radius keeps its transform.
+    #[test]
+    fn a_sheared_rectangle_without_a_radius_stays_a_rectangle() {
+        let l = square([0.0; 4], false, SHEAR);
+        let (mut path, mut live) = (l.to_path(), Some(Box::new(l)));
+        set_corners(&mut path, &mut live, &set(&[0, 1, 2, 3]), Some(0.0), None);
+        set_corners(&mut path, &mut live, &set(&[0]), None, Some(CornerKind::Chamfer));
+        let Some(LiveShape::Rectangle { kinds, xf, .. }) = live.as_deref() else { panic!("not a rectangle: {live:?}") };
+        assert_eq!((kinds[0], *xf), (CornerKind::Chamfer, SHEAR));
+        let mut plain = square([0.0; 4], false, Affine::IDENTITY);
+        assert!(!plain.transform(SHEAR), "the path is the old one sheared");
+        assert_eq!(plain, square([0.0; 4], false, SHEAR));
+    }
+
+    /// #12608: shearing a rounded rectangle keeps its corners circular, as for a polygon.
+    #[test]
+    fn shearing_a_rounded_rectangle_keeps_circular_corners() {
+        let mut l = square([50.0; 4], false, Affine::IDENTITY);
+        assert!(l.transform(SHEAR), "the path is cut again");
+        assert_eq!(circular_arcs(&l.to_path(), 50.0), 4);
+        assert_eq!(l, square([50.0; 4], false, SHEAR));
+        assert!(l.transform(SHEAR.inverse()), "removing the shear recuts the corners too");
+        assert_eq!(circular_arcs(&l.to_path(), 50.0), 4);
+        // The radii scale by the mean scale of the transform.
+        let mut l = square([50.0, 0.0, 0.0, 0.0], false, Affine::IDENTITY);
+        assert!(l.transform(Affine::scale(2.0) * SHEAR));
+        assert_eq!(circular_arcs(&l.to_path(), 100.0), 1);
+        // Relative radii stay fractions of each corner's largest radius.
+        let mut l = square([0.25; 4], true, Affine::IDENTITY);
+        assert!(l.transform(SHEAR));
+        assert_eq!(l, square([0.25; 4], true, SHEAR));
+        // A later uneven scale cuts them again too, rather than stretching the arcs.
+        assert!(l.transform(Affine::scale_non_uniform(2.0, 1.0)), "the path is cut again");
+        assert_eq!(l, square([0.25; 4], true, Affine::scale_non_uniform(2.0, 1.0) * SHEAR));
+        // A move leaves the corner geometry intact.
+        let mut l = square([50.0; 4], false, SHEAR);
+        assert!(!l.transform(Affine::translate((10.0, 0.0))));
+        assert!(matches!(l, LiveShape::Rectangle { .. }));
+    }
+
+    /// An uneven scale cuts a path's relative corners again at their fractions, and a move
+    /// leaves them as they are.
+    #[test]
+    fn scaling_a_path_with_relative_radii_unevenly_cuts_its_corners_again() {
+        let base = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let mut l = LiveShape::Path { base, radii: vec![0.25; 4], kinds: vec![], radii_relative: true };
+        assert!(!l.transform(Affine::translate((10.0, 0.0))));
+        assert!(l.transform(Affine::scale_non_uniform(2.0, 1.0)), "the path is cut again");
+        let LiveShape::Path { radii, .. } = &l else { panic!("not a path: {l:?}") };
+        assert_eq!(*radii, [0.25; 4]);
+        assert_eq!(circular_arcs(&l.to_path(), 25.0), 4);
+
+        let mut polygon =
+            LiveShape::Polygon { radius: 100.0, sides: 6, xf: Affine::IDENTITY, radii: vec![0.25; 6], kinds: vec![], radii_relative: true };
+        assert!(polygon.transform(SHEAR), "the polygon is cut again");
+        let LiveShape::Polygon { radii, .. } = &polygon else { panic!("not a polygon: {polygon:?}") };
+        assert_eq!(*radii, [0.25; 6]);
+    }
+
+    /// #12608: every kind of corner on a sheared rectangle, mirrored ones included, is cut as on a
+    /// path with the same outline and the same radii in the document.
+    #[test]
+    fn a_sheared_rectangles_corners_match_a_path_with_its_outline() {
+        let kinds = [CornerKind::Round, CornerKind::InvertedRound, CornerKind::Chamfer, CornerKind::Round];
+        let mirrored = Affine::scale_non_uniform(-2.0, 2.0) * SHEAR;
+        let outline = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)).transformed(mirrored);
+        let pairs = [(false, [10.0, 20.0, 30.0, 0.0], [20.0, 40.0, 60.0, 0.0]), (true, [0.1, 0.2, 0.5, 0.0], [0.1, 0.2, 0.5, 0.0])];
+        for (relative, radii, drawn) in pairs {
+            let l = LiveShape::Rectangle { w: 200.0, h: 200.0, radii, kinds, radii_relative: relative, xf: mirrored };
+            let path = LiveShape::Path { base: outline.clone(), radii: drawn.to_vec(), kinds: kinds.to_vec(), radii_relative: relative };
+            let (cut, expected) = (l.to_path(), path.to_path());
+            assert_eq!((cut.anchor_count(), expected.anchor_count()), (7, 7));
+            for ((_, _, a), (_, _, b)) in cut.anchors().zip(expected.anchors()) {
+                assert!(a.p.distance(b.p) < 1e-9 && a.h_in.distance(b.h_in) < 1e-9 && a.h_out.distance(b.h_out) < 1e-9, "{a:?} vs {b:?}");
+            }
+        }
+    }
+
+    /// A rectangle saved with corners its outline in the document can't be cut with (sheared almost
+    /// flat), one scaled unevenly and a flattened one can't be edited by their corners, so their
+    /// paths and live shapes stay as they are; a sheared one saved with skewed corners can.
+    #[test]
+    fn only_rectangles_drawn_with_the_corners_of_their_outline_take_anchor_edits() {
+        let flat = Affine::new([1.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let almost_flat = Affine::new([1.0, 0.0, 1e7, 1.0, 0.0, 0.0]);
+        let uneven = Affine::scale_non_uniform(2.0, 1.0);
+        let xfs = [(almost_flat, false), (uneven, false), (flat, false), (Affine::scale(0.0), false), (SHEAR, true)];
+        for (xf, kept) in xfs {
+            let l = square([10.0; 4], false, xf);
+            let saved = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, 200.0, 200.0), [10.0; 4], Default::default()).transformed(xf);
+            let before = (saved, Some(Box::new(l)));
+            let picked = anchors(&[1]);
+
+            let (mut path, mut live) = before.clone();
+            let edited = edit_corner_anchors(&mut path, &mut live, &picked, |base, set| {
+                for &(si, ai) in set {
+                    base.anchor_mut(si, ai).unwrap().translate(craft_geom::Vec2::new(5.0, 5.0));
+                }
+            });
+            assert_eq!((edited.is_some(), (path, live) != before), (kept, kept), "move, {xf:?}");
+
+            let (mut path, mut live) = before.clone();
+            let inserted = insert_corner_anchor(&mut path, &mut live, 0, 0, 0.5);
+            assert_eq!((inserted.is_some(), (path, live) != before), (kept, kept), "insert, {xf:?}");
+
+            let (mut path, mut live) = before.clone();
+            let removed = remove_corner_anchors(&mut path, &mut live, &picked, |sp, gone| {
+                for ai in gone.iter().rev() {
+                    sp.anchors.remove(*ai);
+                }
+            });
+            assert_eq!((removed.is_some(), (path, live) != before), (kept, kept), "remove, {xf:?}");
+        }
+    }
+
+    /// A radius too large for a shrunk sheared rectangle's own units stays a finite number, and a
+    /// flattened rectangle has no outline to cut corners on.
+    #[test]
+    fn extreme_sheared_rectangles_keep_finite_corners() {
+        let l = square([0.0; 4], false, Affine::scale(0.5) * SHEAR);
+        let (mut path, mut live) = (l.to_path(), Some(Box::new(l)));
+        set_corners(&mut path, &mut live, &set(&[0]), Some(f64::MAX), None);
+        let Some(LiveShape::Rectangle { radii, .. }) = live.as_deref() else { panic!("not a rectangle: {live:?}") };
+        assert!(radii[0].is_finite() && radii[0] > 0.0);
+        assert!(path.bounds().is_some_and(|b| b.width().is_finite() && b.width() > 0.0));
+        assert!(square([10.0; 4], false, Affine::new([1.0, 0.0, 1.0, 0.0, 0.0, 0.0])).sheared_rectangle_outline().is_none());
     }
 }

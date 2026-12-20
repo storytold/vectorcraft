@@ -2796,6 +2796,61 @@ fn backquote_box_scale_and_rotate_use_pattern_matrix_at_release() {
     }
 }
 
+#[test]
+fn ctrl_shift_reserves_pattern_art_and_its_box_without_stealing_other_cmd_presses() {
+    let (mut d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let tool = SelectionTool::default();
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    assert!(!tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(150.0, 150.0), chord));
+    d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tiles"));
+    let c = cx(&d, &s, &p);
+    for at in [Point::new(150.0, 150.0), Point::new(200.0, 200.0), Point::new(210.0, 210.0)] {
+        assert!(tool.keeps_cmd_press(&c, at, chord), "the patterned art or its transform box at {at:?}");
+        assert!(!tool.keeps_cmd_press(&c, at, Mods { shift: false, ..chord }));
+        assert!(!tool.keeps_cmd_press(&c, at, Mods { alt: true, ..chord }));
+    }
+    assert!(!tool.keeps_cmd_press(&c, Point::new(350.0, 350.0), chord));
+    let mut mask = d.node(id).unwrap().clone();
+    mask.id = d.alloc_id();
+    let n = d.node_mut(id).unwrap();
+    n.appearance = vectorcraft_doc::Appearance::default_art().into();
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::node::OpacityMask::new(mask, true)));
+    assert!(tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
+    d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().linked = false;
+    assert!(!tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
+}
+
+#[test]
+fn ctrl_shift_links_patterns_during_move_scale_and_rotation_and_replays_release() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    for (from, to) in [((150.0, 150.0), (170.0, 150.0)), ((200.0, 200.0), (300.0, 300.0)), ((210.0, 210.0), (150.0, 230.0))] {
+        for release_chord in [true, false] {
+            let mut tool = SelectionTool::default();
+            tool.pointer(&c, &ev(PointerKind::Down, from.0, from.1));
+            let drag = tool.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(chord));
+            assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["patterns"] == true && v.get("objects").is_none())), "{drag:?}");
+            let mods = if release_chord { chord } else { Mods::default() };
+            let up = tool.pointer(&c, &ev(PointerKind::Up, to.0, to.1).with_mods(mods));
+            let [Action::Preview(_, params), Action::Commit] = up.as_slice() else { panic!("one final preview and commit: {up:?}") };
+            assert!(params.get("objects").is_none());
+            assert_eq!(params.get("patterns").and_then(Value::as_bool), release_chord.then_some(true));
+        }
+    }
+    // Backquote still moves just pattern tiles, even with the link chord held.
+    let mut tool = SelectionTool::default();
+    tool.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    let drag = tool.pointer(&c, &PointerEvent { backquote: true, ..ev(PointerKind::Drag, 170.0, 150.0).with_mods(chord) });
+    assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["patterns"] == true && v["objects"] == false)));
+}
+
 /// Escape during a bounding-box scale or rotation cancels it, and the release after it commits
 /// nothing.
 #[test]
@@ -3019,6 +3074,54 @@ fn move_follows_the_while_moving_option() {
     assert!(Targets::for_move(&back, &back.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), back.snap_tol()).is_some());
     let pixels = ToolContext { pixel_snap: PixelSnap::default(), ..back };
     assert!(Targets::for_move(&pixels, &pixels.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), pixels.snap_tol()).is_none());
+}
+
+/// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
+/// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
+/// to Point, moved or copied, freely or along Shift's line.
+#[test]
+fn a_move_leaves_hidden_guide_objects_alone() {
+    let (mut d, id) = doc_with_rect();
+    let corner = Point::new(310.0, 320.0);
+    let triangle = [corner, Point::new(410.0, 380.0), Point::new(330.0, 440.0)];
+    add_guide_object(&mut d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&triangle, true)));
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 550.0));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let smart = cx(&d, &s, &p);
+    let points = ToolContext { smart_guides: false, ..smart };
+    let held = Point::new(100.0, 100.0);
+    // The held corner 1.4 pt from the guide object's anchor, the left side 2 pt from its left edge,
+    // and the held corner beside its first edge.
+    let onto_anchor = corner + Vec2::new(1.0, 1.0) - held;
+    let beside = Vec2::new(212.0, 60.0);
+    let on_edge = corner.lerp(triangle[1], 0.3) + Vec2::new(-1.0, 1.7) - held;
+    for (shown, by_anchor, by) in [(&smart, false, onto_anchor), (&smart, false, beside), (&smart, true, on_edge), (&points, false, onto_anchor)] {
+        let gather = |c: &ToolContext| if by_anchor { MoveSnap::by_anchor(c) } else { MoveSnap::new(c) };
+        let hidden = guides_hidden(shown);
+        for copy in [false, true] {
+            let mut snap = gather(shown);
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown: {by:?}, copy {copy}");
+            assert_eq!(snap.snap(&hidden, held, by, copy), (by, vec![]), "hidden during the move: {by:?}, copy {copy}");
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown again: {by:?}, copy {copy}");
+            let mut snap = gather(&hidden);
+            assert_eq!(snap.snap(&hidden, held, by, copy), (by, vec![]), "hidden before it: {by:?}, copy {copy}");
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown during the move: {by:?}, copy {copy}");
+        }
+    }
+    let level = Vec2::new(212.0, 0.0);
+    let mut snap = MoveSnap::new(&smart);
+    assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    assert_eq!(snap.snap_along(&guides_hidden(&smart), held, level, false), (level, vec![]));
+    assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    let towards_ruler = Vec2::new(449.0, 0.0);
+    for shown in [&smart, &points] {
+        let mut snap = MoveSnap::new(shown);
+        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+        assert_eq!(snap.snap(&guides_hidden(shown), held, towards_ruler, false).0.x, towards_ruler.x);
+        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+    }
 }
 
 /// #2054: with Smart Guides off, View › Snap to Point lands a dragged handle on another
@@ -4806,4 +4909,23 @@ fn empty_selection_cursor_checks_art_only_with_alt() {
     assert_eq!(t.cursor(&c, art, alt), Cursor::SelectionMove);
     assert!(locked_artboard_measures() > before, "Alt measures art against the locked artboard");
     assert_eq!(t.cursor(&c, empty, alt), Cursor::Arrow);
+}
+
+/// Our two overlapping paths are isolated inside a blend key that turns them a quarter turn.
+#[test]
+fn select_behind_reaches_the_drawn_bounds_of_an_isolated_turned_blend_key() {
+    use std::sync::Arc;
+    let mut d = Document::new(500.0, 500.0);
+    let (key, back, front) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let path = craft_geom::shapes::rectangle(Rect::new(70.0, 90.0, 130.0, 110.0));
+    let art = vectorcraft_doc::Appearance::default_art();
+    let group = Node::group(key, vec![Arc::new(Node::path(back, path.clone(), art.clone())), Arc::new(Node::path(front, path, art))]);
+    let transform = add_turned_blend_key(&mut d, group);
+    let at = transform * Point::new(122.0, 100.0);
+    assert!(!d.node(front).unwrap().geometric_bounds().unwrap().contains(at));
+    let (mut selected, paint) = (Selection::default(), paint());
+    selected.set([front]);
+    let c = ToolContext { isolation: Some(key), select_behind: true, behind_armed: true, ..cx(&d, &selected, &paint) };
+    assert_eq!(object_behind(&c, at), Some(back), "the drawn stack contains the back path");
+    assert!(selects_behind_at(&c, at), "the bounds admission must reach the drawn key, outside its stored bounds");
 }

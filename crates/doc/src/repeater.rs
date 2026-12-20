@@ -19,7 +19,7 @@ mod path_layout;
 mod radial_layout;
 mod scatter_layout;
 
-use crate::repeater_path::nearest_steps;
+use crate::repeater_path::{POSITION_SLACK, covering_steps, nearest_steps};
 use crate::repeater_recursion::{RepeaterRecursion, checked_recursion_tiles};
 use crate::repeater_shapes::RepeaterShapes;
 use crate::repeater_template::{NamedTile, RepeaterTemplate};
@@ -445,6 +445,32 @@ impl crate::repeater_radial::GuideWork for LayoutWork<'_> {
     }
 }
 
+/// Which side of the boundary a copy on its edge falls on. Turning a Repeater moves its copies by a
+/// few units in the last place, far less than `slack`, so the copies on the edge keep their side.
+#[derive(Clone, Copy, Debug, Default)]
+struct EdgeRule {
+    /// Positions closer than this count as the same position.
+    slack: f64,
+    /// Added to a point before its winding is read. A point on a left or top edge is then inside and
+    /// one on a right or bottom edge outside, as winding reads exact coordinates.
+    nudge: Vec2,
+}
+
+impl EdgeRule {
+    /// The rule for a boundary whose bounds in the grid's axes are `bounds`. A reflection reverses the
+    /// down axis (`reversed`), and the nudge with it.
+    fn new(bounds: Rect, reversed: bool) -> Self {
+        // The farthest the boundary can reach from the origin, which a turn around its center keeps.
+        let reach = bounds.center().to_vec2().hypot() + bounds.width().hypot(bounds.height()) / 2.0;
+        let slack = (reach * POSITION_SLACK).min(bounds.width().min(bounds.height()) * 1e-4);
+        // Winding puts a point on a sloped edge at its right, so the nudge across outweighs the one down.
+        // A nudge along an edge would leave the point on it, so the ratio is flatter than the edges that a
+        // drawing uses, and still many units in the last place.
+        let down = slack / 1024.0;
+        Self { slack, nudge: Vec2::new(slack, if reversed { -down } else { down }) }
+    }
+}
+
 /// A spatial index of exact curve segments. Point queries sum only ray crossings, while
 /// overlap queries descend only into boxes that meet the candidate cell.
 struct BoundaryIndex {
@@ -454,6 +480,7 @@ struct BoundaryIndex {
     segments: Vec<(craft_geom::kurbo::PathSeg, BezPath)>,
     rule: FillRule,
     components: Vec<Rect>,
+    edge: EdgeRule,
 }
 impl BoundaryIndex {
     fn new(mut segments: Vec<craft_geom::kurbo::PathSeg>, rule: FillRule) -> Self {
@@ -478,7 +505,7 @@ impl BoundaryIndex {
                 (segment, path)
             })
             .collect();
-        Self { bounds, children, segments, rule, components: vec![bounds] }
+        Self { bounds, children, segments, rule, components: vec![bounds], edge: EdgeRule::default() }
     }
     fn visit(&self, query: Rect, work: &mut LayoutWork<'_>, f: &mut impl FnMut(&craft_geom::kurbo::PathSeg, &BezPath) -> bool) -> Option<bool> {
         use craft_geom::kurbo::Shape;
@@ -535,8 +562,13 @@ impl BoundaryIndex {
             FillRule::EvenOdd => winding % 2 != 0,
         })
     }
+    /// Whether a copy's center is inside, with a center on the edge placed by the edge rule.
+    fn holds_center(&self, center: Point, work: &mut LayoutWork<'_>) -> Option<bool> {
+        self.inside_limited(self.rule, center + self.edge.nudge, work)
+    }
+    /// Whether a box meets the bounds of a boundary segment. Touching them counts.
     fn overlaps(&self, cell: Rect, work: &mut LayoutWork<'_>) -> Option<bool> {
-        self.visit(cell, work, &mut |_, _| true)
+        self.visit(cell.inflate(self.edge.slack, self.edge.slack), work, &mut |_, _| true)
     }
     /// Keep a box inside the fill or one that a boundary segment may cross.
     fn overlaps_fill(&self, bounds: Rect, work: &mut LayoutWork<'_>) -> Option<bool> {
@@ -661,7 +693,7 @@ fn cell_axis(fixed: bool, half: f64, extent: f64, step: f64, shift: f64, reverse
         let fitted = if half > 0.0 { 2.0 * half / n as f64 } else { step };
         Some(if reverse { (fitted, half - fitted / 2.0, 1 - n, 0) } else { (fitted, -half + fitted / 2.0, 0, n - 1) })
     } else {
-        let k = cell_index((half / step).ceil() + (extent / 2.0 / step).ceil() + (shift.abs() / 100.0).ceil())?;
+        let k = cell_index(covering_steps(half / step) + covering_steps(extent / 2.0 / step) + (shift.abs() / 100.0).ceil())?;
         Some((step, 0.0, -k, k))
     }
 }
@@ -707,7 +739,9 @@ fn cells_indexed(
     if !(shift_x.is_finite() && shift_y.is_finite()) {
         return None;
     }
-    let (hw, hh) = (grid.extent_w / 2.0, grid.extent_h / 2.0);
+    let edge = index.map_or(EdgeRule::default(), |index| index.edge);
+    // Half a cell across and down, with the slack that keeps a cell touching the bounds.
+    let (hw, hh) = (grid.extent_w / 2.0 + edge.slack, grid.extent_h / 2.0 + edge.slack);
     // Whether a cell centered `d` from the center along an axis can reach the bounds.
     let near = |d: f64, cell: f64, half: f64| d.abs() - cell <= half;
     // Intersect an index range with the cells that can reach one axis of the bounds.
@@ -730,10 +764,10 @@ fn cells_indexed(
             .components
             .iter()
             // Unclipped cells need their center inside, so skip a component that holds no
-            // center along the inner axis before charging its rows.
+            // center along the inner axis, where the edge rule reads it, before charging its rows.
             .filter(|r| {
-                let (lo, hi) = if grid.vertical_first { (r.y0, r.y1) } else { (r.x0, r.x1) };
-                let (center, half) = (lo / 2.0 + hi / 2.0, (hi - lo) / 2.0);
+                let (lo, hi, nudge) = if grid.vertical_first { (r.y0, r.y1, edge.nudge.y) } else { (r.x0, r.x1, edge.nudge.x) };
+                let (center, half) = (lo / 2.0 + hi / 2.0 - nudge, (hi - lo) / 2.0);
                 grid.clipped || [interval(inner, b0 - center, bs, half), interval(inner, b0 + bd - center, bs, half)].iter().any(|(a, b)| a <= b)
             })
             .flat_map(|r| {
@@ -777,15 +811,15 @@ fn cells_indexed(
         // parity in order, skipping rejected cells without scanning the entire index range.
         let outer_at = o0 + a as f64 * os;
         let spans = if let Some(index) = index {
-            let (op, ip) = if !grid.clipped {
-                (0.0, 0.0)
-            } else if grid.vertical_first {
-                (hw, hh)
-            } else {
-                (hh, hw)
+            // Unclipped rows are read where the edge rule reads their centers.
+            let (at, op, ip) = match (grid.clipped, grid.vertical_first) {
+                (false, true) => (outer_at + edge.nudge.x, 0.0, edge.slack),
+                (false, false) => (outer_at + edge.nudge.y, 0.0, edge.slack),
+                (true, true) => (outer_at, hw, hh),
+                (true, false) => (outer_at, hh, hw),
             };
             index
-                .shifted_spans(outer_at, od, grid.vertical_first, (op, ip), &mut work)?
+                .shifted_spans(at, od, grid.vertical_first, (op, ip), &mut work)?
                 .into_iter()
                 .map(|(a, b)| (lo.max(((a - origin) / bs).ceil() as i64), hi.min(((b - origin) / bs).floor() as i64)))
                 .filter(|(a, b)| a <= b)
@@ -1013,7 +1047,7 @@ fn recursion_instances(
     for (ordinal, tile) in tiles.into_iter().enumerate() {
         work.charge(1)?;
         let at = from_layout.transform_rect_bbox(tile.bounds).center();
-        if !grid.clipped && !index.inside_limited(index.rule, at, &mut work)? {
+        if !grid.clipped && !index.holds_center(at, &mut work)? {
             continue;
         }
         let center = frame * at;
@@ -1086,7 +1120,7 @@ fn template_instances(
     for placement in template.placements(candidates, sources, grid.reverse_rows)? {
         work.charge(1)?;
         let area = placement.area_transform.transform_rect_bbox(template.areas().get(placement.area)?.bounds);
-        if !grid.clipped && !index.inside_limited(index.rule, area.center(), &mut work)? {
+        if !grid.clipped && !index.holds_center(area.center(), &mut work)? {
             continue;
         }
         let at = area.center().to_vec2();
@@ -1119,9 +1153,13 @@ fn guide_instances(
 ) -> Option<Vec<RepeatInstance>> {
     let p = &grid.path_options;
     let around_boundary = grid.geometry == RepeaterGeometry::AlongPath && p.shape == GuideShape::Default;
+    let nudge = index.edge.nudge;
+    let reach = index.edge.slack.max(1e-6);
+    // Accept points on the edge, where winding alone reports only one side. Each probe replaces the
+    // nudge along one axis, so a point farther outside than `reach` stays out.
+    let probes = [nudge, Vec2::new(reach, nudge.y), Vec2::new(-reach, nudge.y), Vec2::new(nudge.x, reach), Vec2::new(nudge.x, -reach)];
     let on_boundary = |at: Point, work_left: &mut LayoutWork<'_>| {
-        // Accept points on the exact edge, where winding alone can report either side.
-        for probe in [Vec2::ZERO, Vec2::new(1e-6, 0.0), Vec2::new(-1e-6, 0.0), Vec2::new(0.0, 1e-6), Vec2::new(0.0, -1e-6)] {
+        for probe in probes {
             if index.inside_limited(index.rule, at + probe, work_left)? {
                 return Some(true);
             }
@@ -1272,6 +1310,7 @@ pub(crate) fn measured_repeater_instances_with_sources(
     let local = Affine::translate(-bounds.center().to_vec2()) * local;
     LayoutWork::new(MAX_REPEATER_WORK, shared).prepare_index(local.elements().len())?;
     let mut index = BoundaryIndex::new(local.segments().collect(), rule);
+    index.edge = EdgeRule::new(bounds, grid.reverse_rows);
     let region = Rect::from_center_size(Point::ZERO, bounds.size());
     if grid.geometry == RepeaterGeometry::Template {
         return template_instances(grid, region, frame, &index, sources, shared);
@@ -1307,15 +1346,17 @@ pub(crate) fn measured_repeater_instances_with_sources(
     let (hw, hh) = (grid.extent_w / 2.0, grid.extent_h / 2.0);
     let samples = [(0.0, 0.0), (-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh), (0.0, -hh), (hw, 0.0), (0.0, hh), (-hw, 0.0)];
     let keep = |c: &Cell, work: &mut LayoutWork<'_>| {
-        let probes = if grid.clipped { &samples[..] } else { &samples[..1] };
-        for (dx, dy) in probes {
+        if !grid.clipped {
+            return index.holds_center(c.at, work);
+        }
+        for (dx, dy) in samples {
             if index.inside_limited(rule, Point::new(c.at.x + dx, c.at.y + dy), work)? {
                 return Some(true);
             }
         }
         // A clipped cell that a segment of the boundary may cross is kept too: the clip cuts it.
         let cell = Rect::new(c.at.x - hw, c.at.y - hh, c.at.x + hw, c.at.y + hh);
-        Some(grid.clipped && index.overlaps(cell, work)?)
+        index.overlaps(cell, work)
     };
     let s = fit_scale(grid, source)?;
     let to_origin = Affine::translate(-source.center().to_vec2());
@@ -1479,6 +1520,172 @@ mod tests {
             g.fixed_tile_count = true;
         });
         assert!(changed.is_empty(), "{}", changed.join("\n"));
+    }
+
+    #[test]
+    fn copies_on_the_boundarys_edge_follow_a_turn_and_a_mirror() {
+        use crate::repeater_shapes::ShapeGuide;
+
+        // Every layout here puts the center or the cell edge of some copies exactly on the edge of the
+        // boundary. `expected` is the number of copies in the unturned layout.
+        let source = Rect::new(0.0, 0.0, 10.0, 2.5);
+        let diamond = |r: Rect| {
+            let c = r.center();
+            let mut path = BezPath::new();
+            path.move_to((c.x, r.y0));
+            for corner in [(r.x1, c.y), (c.x, r.y1), (r.x0, c.y)] {
+                path.line_to(corner);
+            }
+            path.close_path();
+            path
+        };
+        let mut changed = vec![];
+        let mut check = |name: &str, (width, height): (f64, f64), expected: usize, set: &dyn Fn(&mut RepeaterGrid)| {
+            let mut grid = RepeaterGrid::for_source(source);
+            set(&mut grid);
+            // Documents place boundaries near the origin and far from it.
+            for origin in [Point::new(40.0, 25.0), Point::new(-9137.3, 7001.7)] {
+                let bounds = Rect::from_origin_size(origin, (width, height));
+                let boundary = if name.ends_with("diamond") { diamond(bounds) } else { square(bounds) };
+                let center = origin.to_vec2() + Vec2::new(width, height) / 2.0;
+                let layout = |xf: Affine| {
+                    let mut moved = grid.clone();
+                    moved.transform(xf);
+                    let placed = (moved.source_frame() * xf).transform_rect_bbox(source);
+                    let sources = [NamedTile { name: "tile", bounds: placed }];
+                    measured_repeater_instances_with_sources(&moved, placed, &(xf * boundary.clone()), FillRule::NonZero, &sources, None).unwrap()
+                };
+                let before = layout(Affine::IDENTITY);
+                if before.len() != expected {
+                    changed.push(format!("{name} at {origin:?}: {} copies instead of {expected}", before.len()));
+                }
+                let turns = [7.0_f64, 15.0, 30.0, 33.3, 45.0, 60.0, 90.0, 123.0, 180.0, 211.0, 270.0, 315.0].map(|d| Affine::rotate(d.to_radians()));
+                let mirrors =
+                    [Affine::scale_non_uniform(-1.0, 1.0), Affine::scale_non_uniform(1.0, -1.0), Affine::new([0.6, 0.8, 0.8, -0.6, 0.0, 0.0])];
+                for linear in turns.into_iter().chain(mirrors) {
+                    let xf = Affine::translate(center) * linear * Affine::translate(-center);
+                    let after = layout(xf);
+                    // Each copy moves and turns with the Repeater and keeps its place in the paint order.
+                    let same = before.len() == after.len()
+                        && before.iter().zip(&after).all(|(b, a)| {
+                            let moved = |p: Point| (a.transform * (xf * p) - xf * (b.transform * p)).hypot() < 1e-5;
+                            moved(source.center()) && moved(source.origin()) && a.ordinal == b.ordinal
+                        });
+                    if !same {
+                        changed.push(format!("{name} at {origin:?}: {} copies became {} under {linear:?}", before.len(), after.len()));
+                    }
+                }
+            }
+        };
+        for (name, extent, space, shift, clipped, expected) in [
+            ("centers on the edges", 20.0, 5.0, 0.0, false, 16),
+            ("shifted centers on the edges", 16.0, 4.0, 50.0, false, 25),
+            ("cells that end on the edges", 20.0, 0.0, 0.0, true, 49),
+            ("overlapping cells", 20.0, -10.0, 0.0, true, 169),
+        ] {
+            for vertical_first in [false, true] {
+                check(&format!("{name}, vertical first {vertical_first}"), (100.0, 100.0), expected, &|g| {
+                    (g.extent_w, g.extent_h, g.space_x, g.space_y) = (extent, extent, space, space);
+                    (g.shift_x, g.clipped, g.vertical_first) = (shift, clipped, vertical_first);
+                });
+            }
+        }
+        // 25 centers lie inside and 16 on the sloped edges, of which the edge rule keeps the 7 on the left.
+        check("diamond", (100.0, 100.0), 32, &|g| {
+            (g.extent_w, g.extent_h, g.space_x, g.space_y) = (10.0, 10.0, 2.5, 2.5);
+            g.clipped = false;
+        });
+        // Edges that fall 1 in 16: 21 centers inside and 5 of the 10 on the edges.
+        check("flat diamond", (200.0, 12.5), 26, &|g| {
+            (g.extent_w, g.extent_h, g.space_x, g.space_y) = (10.0, 2.0, 10.0, 0.5);
+            g.clipped = false;
+        });
+        // Edges that fall 2 in 33: 11 centers inside and 3 of the 6 on the edges.
+        check("flatter diamond", (165.0, 10.0), 14, &|g| {
+            (g.extent_w, g.extent_h, g.space_x, g.space_y) = (10.0, 2.0, 6.5, 2.0);
+            g.clipped = false;
+        });
+        // Edges that fall 1 in 160: 7 centers inside and 2 of the 4 on the edges.
+        check("flattest diamond", (1600.0, 10.0), 9, &|g| {
+            (g.extent_w, g.extent_h, g.space_x, g.space_y) = (10.0, 2.0, 310.0, 1.0);
+            g.clipped = false;
+        });
+        // The guides have a node on each corner, and the edge rule leaves out the bottom right one.
+        for (geometry, expected) in [(RepeaterGeometry::OffsetPath, 17), (RepeaterGeometry::ZigZag, 104), (RepeaterGeometry::Waves, 104)] {
+            check(&format!("{geometry:?} on its nodes"), (80.0, 60.0), expected, &|g| {
+                g.geometry = geometry;
+                g.path_options.mode = PathMode::Nodes;
+                g.path_options.gap = 5.0;
+                g.path_options.rotate_by_path = true;
+                g.clipped = false;
+            });
+        }
+        check("rectangle rings", (100.0, 100.0), 79, &|g| {
+            g.geometry = RepeaterGeometry::Shapes;
+            g.shape_options.guide = ShapeGuide::Rectangle;
+            g.clipped = false;
+        });
+        check("template", (80.0, 60.0), 12, &|g| {
+            let area = crate::repeater_template::TemplateArea { name: "tile".into(), bounds: Rect::new(-10.0, -10.0, 10.0, 10.0) };
+            g.geometry = RepeaterGeometry::Template;
+            g.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+            g.clipped = false;
+        });
+        assert!(changed.is_empty(), "{}", changed.join("\n"));
+    }
+
+    #[test]
+    fn copies_just_outside_the_boundary_stay_out_far_from_the_origin() {
+        // The outer columns are 0.0008 pt outside a boundary a million points from the origin.
+        let source = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let center = Vec2::new(1_000_000.0, 0.0);
+        let boundary = square(Rect::from_center_size(center.to_point(), (99.9984, 100.0)));
+        let mut grid = RepeaterGrid::for_source(source);
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (20.0, 20.0, 5.0, 5.0);
+        grid.clipped = false;
+        for degrees in [0.0_f64, 33.3, 45.0, 90.0] {
+            let xf = Affine::translate(center) * Affine::rotate(degrees.to_radians()) * Affine::translate(-center);
+            let mut turned = grid.clone();
+            turned.transform(xf);
+            let placed = (turned.source_frame() * xf).transform_rect_bbox(source);
+            let copies = measured_repeater_instances(&turned, placed, &(xf * boundary.clone()), FillRule::NonZero, None).unwrap();
+            assert_eq!(copies.len(), 12, "turned {degrees} degrees");
+        }
+    }
+
+    #[test]
+    fn guide_nodes_just_outside_the_boundary_stay_out_far_from_the_origin() {
+        // The zigzag's nodes are 0.0008 pt above and below the boundary.
+        let source = Rect::new(0.0, 0.0, 4.0, 4.0);
+        let mut grid = RepeaterGrid::for_source(source);
+        grid.geometry = RepeaterGeometry::ZigZag;
+        grid.clipped = false;
+        grid.path_options.mode = PathMode::Nodes;
+        (grid.path_options.fixed_segments, grid.path_options.frequency, grid.path_options.amplitude) = (1, 1.0, 10.0008);
+        let count = |x: f64| {
+            let boundary = square(Rect::from_center_size((x, 0.0), (60.0, 20.0)));
+            centers(&repeater_transforms(&grid, source, &boundary, FillRule::NonZero), source).len()
+        };
+        assert_eq!(count(1_000_000.0), count(0.0));
+    }
+
+    #[test]
+    fn a_narrow_strip_keeps_the_column_on_its_left_edge() {
+        // The strip starts at the column 9.9 pt left of the center. The two corner squares give the
+        // boundary its bounds.
+        let left = -99.0 * 0.1;
+        for vertical_first in [false, true] {
+            let mut boundary = square(Rect::new(-10.0, -10.0, -9.95, -9.95));
+            boundary.extend(square(Rect::new(9.95, 9.95, 10.0, 10.0)));
+            boundary.extend(square(Rect::new(left, -1.0, left + 0.03, 1.0)));
+            let g = RepeaterGrid { clipped: false, vertical_first, extent_w: 0.1, extent_h: 0.1, ..grid(0.1, 0.0) };
+            let source = Rect::new(0.0, 0.0, 0.1, 0.1);
+            let column = centers(&repeater_transforms(&g, source, &boundary, FillRule::NonZero), source)
+                .iter()
+                .filter(|p| (p.x + 9.9).abs() < 1e-6 && p.y.abs() < 0.95)
+                .count();
+            assert_eq!(column, 19, "vertical first {vertical_first}");
+        }
     }
 
     #[test]
@@ -1777,6 +1984,15 @@ mod tests {
         let v = repeater_transforms(&g, src, &strips, FillRule::NonZero);
         assert!(!v.is_empty());
         assert!(centers(&v, src).iter().all(|p| (0.0..=10.0).contains(&p.y)));
+        // Nor do strips that end at a column, closer to it than the rounding the edge rule allows.
+        for right in [5.999_999, 6.0, 6.000_2] {
+            let mut strips = square(Rect::new(0.0, 0.0, 10.0, 10.0));
+            strips.extend(square(Rect::new(5.2, -3_000_000.0, right, -1_500_000.0)));
+            strips.extend(square(Rect::new(5.2, 1_500_000.0, right, 3_000_000.0)));
+            let v = repeater_transforms(&g, src, &strips, FillRule::NonZero);
+            assert!(!v.is_empty(), "{right}");
+            assert!(centers(&v, src).iter().all(|p| (0.0..=10.0).contains(&p.y)), "{right}");
+        }
     }
 
     #[test]
@@ -1808,16 +2024,17 @@ mod tests {
                         let b = local.bounding_box();
                         let local = Affine::translate(-b.center().to_vec2()) * local;
                         let keep = |c: &Cell| {
-                            let n = if clipped { 9 } else { 1 };
+                            if !clipped {
+                                return inside(&local, FillRule::EvenOdd, c.at + EdgeRule::new(b, reverse_rows).nudge);
+                            }
                             let offsets =
                                 [(0.0, 0.0), (-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0), (0.0, -5.0), (5.0, 0.0), (0.0, 5.0), (-5.0, 0.0)];
-                            offsets[..n].iter().any(|(x, y)| inside(&local, FillRule::EvenOdd, c.at + Vec2::new(*x, *y)))
-                                || clipped
-                                    && local.segments().any(|s| {
-                                        let a = s.bounding_box();
-                                        let b = Rect::new(c.at.x - 5.0, c.at.y - 5.0, c.at.x + 5.0, c.at.y + 5.0);
-                                        a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
-                                    })
+                            offsets.iter().any(|(x, y)| inside(&local, FillRule::EvenOdd, c.at + Vec2::new(*x, *y)))
+                                || local.segments().any(|s| {
+                                    let a = s.bounding_box();
+                                    let b = Rect::new(c.at.x - 5.0, c.at.y - 5.0, c.at.x + 5.0, c.at.y + 5.0);
+                                    a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+                                })
                         };
                         let expected: Vec<Point> =
                             cells(&g, Vec2::new(b.width() / 2.0, b.height() / 2.0), keep).iter().map(|c| frame * c.at).collect();

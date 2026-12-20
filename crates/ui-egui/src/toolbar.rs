@@ -18,7 +18,7 @@ use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLoo
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
-use craft::ui::docking::{DockGrid, GroupAt};
+use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
@@ -67,6 +67,21 @@ impl Owner {
             Owner::Tools => TOOLS.to_string(),
             Owner::Toolbar(id) => format!("toolbar:{id}"),
             Owner::Strip(parent, first) => strip_id(parent, first),
+        }
+    }
+
+    /// The name of the owner's rail and of its panel in the dock: a toolbar made with New Toolbar has its own, which
+    /// `toolbar` gives for its id, and a strip has its group's, such as Pen Tool Group after the group's first tool. The
+    /// bar that drags a strip is a button with this name, so it differs from the names of the strip's tool buttons.
+    /// `None` for a toolbar that is gone. A strip whose key names no tool has the name of the toolbar it was torn off.
+    pub(crate) fn name(&self, toolbar: &impl Fn(u32) -> Option<String>) -> Option<String> {
+        match self {
+            Owner::Tools => Some(tl!("Tools").to_string()),
+            Owner::Toolbar(id) => toolbar(*id),
+            Owner::Strip(parent, first) => match tool_info(first) {
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                None => parent.name(toolbar),
+            },
         }
     }
 }
@@ -400,16 +415,27 @@ pub(crate) fn is_floating(app: &VectorcraftApp, toolbar: Option<&str>, key: &str
 }
 
 /// Float the group `first` of `owner` as a strip at `at`. Without `at` the strip opens at the canvas's corner, or,
-/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's.
+/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's. A strip that was not
+/// open lays its tools out in one row under User Interface › Torn-Off Tool Groups in a Row, else in one column; an
+/// open strip keeps its layout.
 fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<Pos2>) -> Result<(), String> {
     let id = strip_id(owner, first);
+    let opening = !crate::panel_docking::layout_of(&app.ui).contains(&id);
     let at = at
         .or_else(|| app.canvas_view().map(|v| v.rect.min))
         .or_else(|| crate::panel_docking::float_origin_beside(app, &id, &owner.panel()))
         .or_else(|| crate::panel_docking::float_origin_beside(app, &id, TOOLS))
         .unwrap_or(Pos2::ZERO);
     // A width of 0 leaves the window's width to the panel's grid.
-    crate::panel_docking::place_floating(app, &id, at, 0.0)
+    crate::panel_docking::place_floating(app, &id, at, 0.0)?;
+    let tools = strip_tools(app, owner, first).len();
+    if opening && app.session.prefs.tool_strips_in_row && tools > 1 {
+        // A column with a step for each tool lays them out side by side; the dock fits the window to that row.
+        let steps = u16::try_from(tools).unwrap_or(u16::MAX);
+        let ctx = app.ui_ctx.clone();
+        crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::set_column_steps(id, steps)])?;
+    }
+    Ok(())
 }
 
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
@@ -492,8 +518,9 @@ pub(crate) fn rail_version(app: &VectorcraftApp, ctx: &egui::Context, owner: &Ow
             (app.ui.palette_open, crate::menus::enabled(app, "window.editToolbar")).key(&mut key);
         }
         Owner::Toolbar(id) => {
-            let bar = bar_of(&app.ui, *id).filter(|bar| bar.commands.is_empty())?;
-            bar.name.key(&mut key);
+            if !bar_of(&app.ui, *id)?.commands.is_empty() {
+                return None;
+            }
         }
         Owner::Strip(..) => {}
     }
@@ -509,6 +536,8 @@ thread_local! {
 /// What a rail shows besides the controls under its tools. [`show_rail`] draws from it and [`rail_version`] holds it.
 #[derive(MemoProps)]
 struct RailInputs {
+    /// The rail's name ([`Owner::name`]).
+    name: String,
     #[memo_props(hash = "tool ids, captions and the language")]
     source: SlotSource,
     /// The tool each slot showed last.
@@ -550,6 +579,7 @@ impl RailInputs {
         };
         let located = locate::wanted(&app.ui, &Home::Rail(owner));
         Some(RailInputs {
+            name: owner.name(&|id| bar_of(&app.ui, id).map(|bar| bar.name.clone()))?,
             source,
             last_used,
             current: app.session.tool_id(),
@@ -628,7 +658,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     // What the rail reads of the app goes through `RailInputs`, so that its version holds it.
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
     let Some(inputs) = RailInputs::of(app, &owner) else { return 0.0 };
-    let RailInputs { source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
+    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
     model.refresh(source, last_used);
     let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
@@ -643,7 +673,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let reveal = (matches!(at, GroupAt::Show(_)) && !measuring).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
     // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
     // scroll bar with the pointer away too, so the hidden tools can be found.
-    let mut rail = ToolRail::new(tl!("Tools"), &model.slots, &current, &model.last_used)
+    let mut rail = ToolRail::new(name, &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
         .active_look(ActiveLook::Pressed)
@@ -688,7 +718,13 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         });
     };
     let rect = match at {
-        GroupAt::Measure(width) => return with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y,
+        GroupAt::Measure(width) => {
+            let height = with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y;
+            // The dock lays a group out at least a tab strip and its least body tall, while a strip's window is as tall
+            // as the measured rail: a strip of one row measures that tall too, so its window holds the whole group.
+            let sizes = DockSizes::of_scope(ui);
+            return if own_bar { height } else { height.max(sizes.strip + sizes.least) };
+        }
         GroupAt::Show(rect) => rect,
     };
     let mut out = with_rail_glyph(ui, |ui| rail.show_rail(ui, footer));

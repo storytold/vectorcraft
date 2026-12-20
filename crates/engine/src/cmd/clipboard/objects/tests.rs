@@ -15,9 +15,15 @@ use vectorcraft_doc::{
 };
 
 use super::super::Clipboard;
-use super::{from_objects, to_objects};
+use super::{Requirement, from_objects, requirement, to_objects};
 
 const ARTBOARD: Rect = Rect::new(100.0, 50.0, 700.0, 850.0);
+
+#[test]
+fn requirement_recognizes_the_clipboard_writers_names() {
+    assert_eq!(requirement("vectorcraft_effects"), Some(Requirement::Effects));
+    assert_eq!(requirement("outer_glow"), None);
+}
 
 fn round_trip(clip: &Clipboard) -> (Clipboard, Report) {
     let bytes = bundle::encode(&to_objects(clip), &Limits::DEFAULT).unwrap();
@@ -207,6 +213,25 @@ fn an_effect_pastes_as_its_fallback() {
     assert_eq!(effects, 0);
     let b = back.nodes[0].geometric_bounds().unwrap();
     assert!((b.x0 - 5.0).abs() < 0.5 && (b.y1 - 45.0).abs() < 0.5, "{b:?}");
+}
+
+/// An end arrowhead on a subpath other than the last, which the format cannot place, pastes as its
+/// fallback and the report names it.
+#[test]
+fn an_end_arrowhead_on_a_named_subpath_pastes_as_its_fallback() {
+    let mut lines = line((0.0, 0.0), (100.0, 0.0));
+    lines.subpaths.extend(line((0.0, 50.0), (100.0, 50.0)).subpaths);
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), 2.0);
+    stroke.end_arrow = Some(Arrowhead::Triangle);
+    let feature = Feature::Other("vectorcraft_arrowhead_subpath".into());
+    let dropped = |stroke: &StrokeLayer| {
+        let n = path(1, lines.clone(), vec![AppearanceItem::Stroke(stroke.clone())]);
+        round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() }).1.dropped().contains(&feature)
+    };
+    for (named, lost) in [(None, false), (Some(0), true), (Some(1), false), (Some(usize::MAX), false)] {
+        stroke.end_arrow_subpath = named;
+        assert_eq!(dropped(&stroke), lost, "{named:?}");
+    }
 }
 
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
@@ -516,6 +541,32 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
 }
 
+/// A gray stop among RGB ones is written in the RGB space the objects were copied in, whatever
+/// the active space is when the copy is written. Objects from outside a document are in sRGB.
+#[test]
+fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let cmyk = cms::working_settings().cmyk;
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let gray = Color::gray(0.4);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let blend = gradient(GradientKind::Linear, geom, vec![GradientStop::new(0.0, Color::rgb(0.5, 0.3, 0.4)), GradientStop::new(1.0, gray)]);
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+    let in_srgb = gray.to_rgb();
+    let in_p3 = cms::for_document(Some(cms::DISPLAY_P3), None).srgb_to_rgb(in_srgb);
+    for (source, want) in [(None, in_srgb), (Some(cms::SRGB), in_srgb), (Some(cms::DISPLAY_P3), in_p3)] {
+        let clip = Clipboard { nodes: vec![n.clone()], source_profiles: source.map(|rgb| [rgb.into(), cmyk.clone()]), ..Clipboard::default() };
+        let out = cms::with_active(Arc::clone(&wide), || to_objects(&clip));
+        let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+        let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        let colour = &g.stops[1].colour;
+        assert_eq!((colour.space, colour.components.len()), (ColourSpace::Rgb, 3), "from {source:?}");
+        for (got, want) in colour.components.iter().zip(want) {
+            assert!((got - f64::from(want)).abs() < 1e-3, "from {source:?}: {:?}, not {want}", colour.components);
+        }
+    }
+}
+
 /// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,
 /// pasted: the bounds of the table's cells.
 fn inline_table_in_columns(height: f64) -> Rect {
@@ -567,4 +618,478 @@ fn an_inline_table_goes_to_the_next_column_when_it_does_not_fit() {
     assert!((fits.x0 - 100.0).abs() < 1e-6 && fits.y0 > 305.0 && fits.y1 <= 340.0, "{fits:?}");
     let moved = inline_table_in_columns(30.0);
     assert!((moved.x0 - 205.0).abs() < 1e-6 && (moved.y0 - 300.0).abs() < 1e-6, "{moved:?}");
+}
+
+/// A table cell like DesignCraft's tightest (a 16.5 pt row, insets 4 at the top and bottom and 6
+/// at the sides, 8.5 pt text on 11 pt leading) pastes as type that shows its line where the
+/// cell's insets put it. Its exploded frame has no bottom inset, so the frame's inset is 0 and
+/// its other sides move in by their insets.
+#[test]
+fn a_tight_table_cell_pastes_with_its_text_shown_at_its_insets() {
+    use craft_objects::model::{CellFormat, CellFormatId, Insets, Leading, Table, TableRow};
+    let text = "Ink Plum";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    let attrs = CharAttrs { leading: Leading::Points(11.0), ..CharAttrs::new(FontId(0), 8.5) };
+    payload.stories =
+        vec![Story { text: text.into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(text.len(), attrs)], frames: vec![] }];
+    let mut table = Table::new(vec![80.0], vec![TableRow::new(16.5)]);
+    table.formats = vec![CellFormat { insets: Insets { top: 4.0, right: 6.0, bottom: 4.0, left: 6.0 }, ..CellFormat::default() }];
+    if let Some(cell) = table.cell_mut(0, 0) {
+        (cell.format, cell.story) = (Some(CellFormatId(0)), Some(StoryId(0)));
+    }
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Table(table))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    assert!(!report.dropped().contains(&Feature::TextInsets), "{:?}", report.dropped());
+    let mut texts = vec![];
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind {
+                texts.push((**t).clone());
+            }
+        });
+    }
+    let [t] = texts.as_slice() else { panic!("one cell's type: {texts:?}") };
+    assert_eq!(t.plain_text(), text);
+    assert!(t.area.inset.abs() < 1e-9, "{}", t.area.inset);
+    let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    let bounds = frame.bounds().unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    assert!(near(bounds.x0, 6.0) && near(bounds.x1, 74.0) && near(bounds.y0, 4.0) && near(bounds.y1, 16.5), "{bounds:?}");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert!(!layout.overflow && layout.lines.len() == 1, "overset: {} lines, overflow {}", layout.lines.len(), layout.overflow);
+}
+
+/// An area frame of `corners` (closed, straight) with `insets`, pasted: its frame's bounds, its
+/// inset and whether the insets were reported as dropped.
+fn pasted_area_frame(corners: &[(f64, f64)], insets: craft_objects::model::Insets) -> (Rect, f64, bool) {
+    let text = "Ink";
+    let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+    payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+    payload.stories = vec![Story {
+        text: text.into(),
+        paragraphs: vec![Paragraph::default()],
+        runs: vec![Run::new(text.len(), CharAttrs::new(FontId(0), 12.0))],
+        frames: vec![CoId(1)],
+    }];
+    let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+    let mut frame = Text::new(StoryId(0), Frame::Area { path });
+    frame.insets = insets;
+    payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(frame))];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (clip, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut found = None;
+    for n in &clip.nodes {
+        n.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind
+                && let TextKind::Area { frame } = &t.kind
+            {
+                found = Some((frame.bounds().unwrap(), t.area.inset));
+            }
+        });
+    }
+    let (bounds, inset) = found.expect("one area type");
+    (bounds, inset, report.dropped().contains(&Feature::TextInsets))
+}
+
+/// Unequal insets move only a true rectangle's sides, and only when the smallest is not
+/// negative: a negative inset, or a path that retraces its sides, keeps its frame and the top
+/// inset and reports the rest.
+#[test]
+fn unequal_insets_keep_the_frame_unless_it_is_a_rectangle_with_no_negative_inset() {
+    use craft_objects::model::Insets;
+    let rect = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
+    assert!(!dropped && (inset - 2.0).abs() < 1e-9 && bounds == Rect::new(4.0, 2.0, 76.0, 40.0), "{bounds:?} {inset}");
+    let (bounds, inset, dropped) = pasted_area_frame(&rect, Insets { top: 4.0, right: 6.0, bottom: -2.0, left: 6.0 });
+    assert!(dropped && (inset - 4.0).abs() < 1e-9 && bounds == Rect::new(0.0, 0.0, 80.0, 40.0), "{bounds:?} {inset}");
+    let retraced = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (80.0, 0.0)];
+    let (_, inset, dropped) = pasted_area_frame(&retraced, Insets { top: 4.0, right: 6.0, bottom: 2.0, left: 6.0 });
+    assert!(dropped && (inset - 4.0).abs() < 1e-9, "{inset}");
+}
+
+/// A session with a symbol instance and point type on the right plane of a two-point grid: the
+/// session, the instance's id and the type's id.
+fn in_perspective() -> (crate::Session, NodeId, NodeId) {
+    let (mut s, rect) = crate::tests_persp_select::persp_session();
+    s.execute("perspective.release", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    // The selection is the instance that replaced the square.
+    s.execute("edit.clear", &json!({})).unwrap();
+    let mut ids = vec![];
+    for (cmd, p) in
+        [("symbol.place", json!({"name": "Box", "x": 470, "y": 380})), ("text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))]
+    {
+        let id = s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap();
+        s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+        ids.push(NodeId(id));
+    }
+    (s, ids[0], ids[1])
+}
+
+/// The bounds of the art the exporters draw for `id` of `s`'s document, on its perspective plane.
+fn drawn_on_plane(s: &crate::Session, id: NodeId) -> Rect {
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(id).unwrap().projection().is_some());
+    vectorcraft_render::effects::bake_document(doc).unwrap().node(id).unwrap().geometric_bounds().unwrap()
+}
+
+fn assert_bounds_near(got: Rect, want: Rect, tol: f64) {
+    let near = (got.x0 - want.x0).abs() < tol && (got.y0 - want.y0).abs() < tol && (got.x1 - want.x1).abs() < tol && (got.y1 - want.y1).abs() < tol;
+    assert!(near, "{got:?} drawn {want:?}");
+}
+
+/// A symbol instance on a perspective plane, which other apps have no symbols for, copies as its
+/// art drawn on the plane.
+#[test]
+fn a_symbol_instance_in_perspective_copies_as_drawn_on_its_plane() {
+    let (s, instance, _) = in_perspective();
+    let want = drawn_on_plane(&s, instance);
+    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[instance], false));
+    assert_eq!(back.nodes.len(), 1);
+    let mut symbols = 0;
+    back.nodes[0].walk(&mut |c| symbols += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(symbols, 0);
+    assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// Type on a perspective plane pastes as the outlines drawn on the plane, which its fallback holds
+/// as paths.
+#[test]
+fn type_in_perspective_copies_as_drawn_on_its_plane() {
+    let (s, _, text) = in_perspective();
+    let want = drawn_on_plane(&s, text);
+    let (back, report) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false));
+    assert!(report.dropped().contains(&Feature::Other("vectorcraft_perspective".into())), "{:?}", report.dropped());
+    assert_eq!(back.nodes.len(), 1);
+    let (mut paths, mut others) = (0, 0);
+    back.nodes[0].walk(&mut |c| match c.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => paths += 1,
+        NodeKind::Group { .. } => {}
+        _ => others += 1,
+    });
+    assert!(paths > 0 && others == 0, "{paths} paths, {others} other objects");
+    assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// Type and a symbol instance on a perspective plane with an effect of their own paste as a picture
+/// of them drawn on the plane, which Object › Expand would outline off it.
+#[test]
+fn objects_in_perspective_with_effects_copy_as_drawn_on_their_plane() {
+    let (mut s, instance, text) = in_perspective();
+    for id in [instance, text] {
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "path.offsetPath", "params": {"offset": 2.0}, "item": null})).unwrap();
+        let st = s.doc().unwrap();
+        let want = vectorcraft_render::drawn_bounds(&st.doc, st.doc.node(id).unwrap()).unwrap();
+        let (back, report) = round_trip(&Clipboard::copy(st, &[id], false));
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_effects".into())), "{:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1);
+        assert!(matches!(back.nodes[0].kind, NodeKind::Image(_)), "{:?}", back.nodes[0].kind);
+        // The picture covers whole pixels at two a point.
+        assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 0.5);
+    }
+}
+
+/// Type on a perspective plane that clips a group, alone or in a group that is the clipping path,
+/// clips to its flat outlines, as the canvas draws the clip.
+#[test]
+fn type_in_perspective_that_clips_copies_flat() {
+    let (mut s, _, text) = in_perspective();
+    let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 900, "height": 900})).unwrap()["id"].as_u64().unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let text = doc.node(text).unwrap();
+    let art = doc.node(NodeId(art)).unwrap();
+    assert!(text.projection().is_some());
+    let mut flat = text.clone();
+    flat.extras_mut().perspective = None;
+    let flat_box = crate::cmd::flatten::outlined_text(&flat).unwrap().geometric_bounds().unwrap();
+
+    for grouped in [false, true] {
+        let mask = if grouped {
+            let mut mask = Node::group(NodeId(art.id.0 + 1), vec![Arc::new(text.clone())]);
+            mask.set_clipping_path(true);
+            mask
+        } else {
+            let mut mask = text.clone();
+            crate::cmd::object::as_clipping_path(&mut mask).unwrap();
+            mask
+        };
+        let mut group = Node::group(NodeId(art.id.0 + 2), vec![Arc::new(mask), Arc::new(art.clone())]);
+        if let NodeKind::Group { clip, .. } = &mut group.kind {
+            *clip = true;
+        }
+        let (back, report) = round_trip(&Clipboard::gather(doc, vec![group]));
+        assert_eq!(back.nodes.len(), 1);
+        let NodeKind::Group { children, clip: true } = &back.nodes[0].kind else {
+            panic!("expected a clip group");
+        };
+        // The type in the clipping path is written without its perspective.
+        assert!(!report.dropped().contains(&Feature::Other("vectorcraft_perspective".into())), "grouped {grouped}: {:?}", report.dropped());
+        let mask = &children[0];
+        if grouped {
+            assert!(matches!(&mask.kind, NodeKind::Group { children, clip: false } if children.len() == 1), "{:?}", mask.kind);
+        }
+        let (outline, _) = vectorcraft_render::effects::clip_outline(mask).unwrap();
+        assert_bounds_near(craft_geom::kurbo::Shape::bounding_box(&outline), flat_box, 1e-6);
+    }
+}
+
+/// Written with the format's core kinds only, as the members of a fallback are, type on a
+/// perspective plane is its outlines drawn on the plane.
+#[test]
+fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
+    let (s, _, text) = in_perspective();
+    let want = drawn_on_plane(&s, text);
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    let resources = Clipboard { nodes: vec![], ..clip.clone() };
+    let mut w = super::write::Writer::new(&resources);
+    let mut lost = vec![];
+    let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
+    assert!(lost.is_empty(), "{lost:?}");
+    let mut payload = w.payload();
+    payload.nodes = vec![node];
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut texts = 0;
+    back.nodes[0].walk(&mut |c| texts += usize::from(matches!(c.kind, NodeKind::Text(_))));
+    assert_eq!(texts, 0);
+    assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// `clip_path` clipping `art`, in a group `id`.
+fn clip_group(id: u64, clip_path: Node, art: Node) -> Node {
+    let mut group = Node::group(NodeId(id), vec![Arc::new(clip_path), Arc::new(art)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    group
+}
+
+/// `n` made a clipping path, then given a live effect.
+fn clipping_with_effect(mut n: Node, effect: &str, params: serde_json::Value) -> Node {
+    crate::cmd::object::as_clipping_path(&mut n).unwrap();
+    n.appearance.effects.push(Effect { id: effect.into(), params, visible: true });
+    n
+}
+
+/// Filled art from (0, 0) to (900, 900).
+fn large_square(id: u64) -> Node {
+    path(id, shapes::rectangle(Rect::new(0.0, 0.0, 900.0, 900.0)), vec![fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)))])
+}
+
+/// The bounds and the area of the region clip group `group`, with one clipped object, clips to.
+fn clip_region(group: &Node) -> (Rect, f64) {
+    use craft_geom::kurbo::Shape;
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("expected a clip group: {:?}", group.kind) };
+    assert_eq!(children.len(), 2);
+    vectorcraft_render::effects::clip_outline(&children[0]).map_or((Rect::ZERO, 0.0), |(outline, _)| (outline.bounding_box(), outline.area().abs()))
+}
+
+/// Is `p` in the region clip group `group` clips to?
+fn clips_at(group: &Node, p: Point) -> bool {
+    use craft_geom::kurbo::Shape;
+    vectorcraft_render::effects::clip_outline(&group.children().unwrap()[0]).is_some_and(|(outline, rule)| match rule {
+        FillRule::NonZero => outline.winding(p) != 0,
+        FillRule::EvenOdd => outline.winding(p) % 2 != 0,
+    })
+}
+
+/// The region `got` of case `name` has the bounds and the area of `want`.
+fn assert_region_near(name: &str, got: (Rect, f64), want: (Rect, f64)) {
+    let bounds = (got.0.origin() - want.0.origin()).hypot().max((got.0.size().to_vec2() - want.0.size().to_vec2()).hypot());
+    assert!(bounds < 1e-6 && (got.1 - want.1).abs() < 1e-3, "{name}: {got:?}, expected {want:?}");
+}
+
+/// A clipping path with an effect pastes clipping to the region the canvas clips to: a geometry
+/// effect reshapes it, on its own, in a group or compound path that is the clipping path, or on that
+/// group, and a shadow adds nothing to it.
+#[test]
+fn a_clipping_path_with_an_effect_pastes_as_the_region_it_clips_to() {
+    let mut t = TextObject::point(Point::ZERO, "HELLO", styled(48.0, Color::gray(1.0)));
+    // Rotated, so the fallback is placed by more than a move.
+    t.xf = Affine::translate((200.0, 400.0)) * Affine::rotate(0.4);
+    let text = text_node(1, t);
+    let square = path(1, shapes::rectangle(Rect::new(100.0, 300.0, 190.0, 390.0)), vec![fill(Paint::solid(Color::gray(1.0)))]);
+    let hole = path(2, shapes::rectangle(Rect::new(120.0, 320.0, 150.0, 350.0)), vec![]);
+    let apart = path(2, shapes::rectangle(Rect::new(500.0, 500.0, 550.0, 550.0)), vec![]);
+    let offset = |n: &Node| clipping_with_effect(n.clone(), "path.offsetPath", json!({ "offset": 2.0 }));
+    let shadow = |n: &Node| clipping_with_effect(n.clone(), "stylize.dropShadow", json!({}));
+    let mask = |kind| {
+        let mut mask = Node::new(NodeId(3), kind);
+        mask.set_clipping_path(true);
+        mask
+    };
+    let grouped = |n: Node| mask(NodeKind::Group { children: vec![Arc::new(n), Arc::new(apart.clone())], clip: false });
+    let compound = |n: Node| mask(NodeKind::Compound { children: vec![Arc::new(n), Arc::new(hole.clone())], rule: FillRule::EvenOdd });
+    let mut group_offset = grouped(text.clone());
+    group_offset.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 2.0 }), visible: true });
+    for (name, mask) in [
+        ("type, offset", offset(&text)),
+        ("type, shadow", shadow(&text)),
+        ("type in a group, offset", grouped(offset(&text))),
+        ("type in a group, shadow", grouped(shadow(&text))),
+        ("group of type, offset", group_offset),
+        ("path, offset", offset(&square)),
+        ("path, shadow", shadow(&square)),
+        ("path in a compound path, offset", compound(offset(&square))),
+        ("compound path, shadow", shadow(&compound(square.clone()))),
+    ] {
+        let group = clip_group(4, mask, large_square(5));
+        let want = clip_region(&group);
+        assert!(want.1 > 0.0, "{name}: {want:?}");
+        let (back, report) = round_trip(&Clipboard { nodes: vec![group.clone()], ..Clipboard::default() });
+        assert!(report.dropped().contains(&Feature::Other("vectorcraft_effects".into())), "{name}: {:?}", report.dropped());
+        assert_eq!(back.nodes.len(), 1);
+        assert_region_near(name, clip_region(&back.nodes[0]), want);
+        // The hole of a compound path stays a hole.
+        let in_hole = Point::new(135.0, 335.0);
+        assert_eq!(clips_at(&back.nodes[0], in_hole), clips_at(&group, in_hole), "{name}");
+    }
+}
+
+/// A clipping path with an effect that clips to nothing keeps hiding the art when it is pasted.
+#[test]
+fn a_clipping_path_with_an_effect_that_clips_to_nothing_pastes_hiding_the_art() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 900, "height": 900})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 300, "width": 90, "height": 90})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    let id = s.execute("symbol.place", &json!({"name": "Box", "x": 300, "y": 300})).unwrap()["id"].as_u64().unwrap();
+    let doc = &s.doc().unwrap().doc;
+    // Symbol instances have no outline to clip to.
+    let mut instance = doc.node(NodeId(id)).unwrap().clone();
+    instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 2.0 }), visible: true });
+    instance.set_clipping_path(true);
+    assert!(vectorcraft_render::effects::clip_outline(&instance).is_none());
+    let (back, _) = round_trip(&Clipboard::gather(doc, vec![clip_group(id + 1, instance, large_square(id + 2))]));
+    assert_eq!(back.nodes.len(), 1);
+    let (region, area) = clip_region(&back.nodes[0]);
+    assert_eq!(area, 0.0, "{region:?}");
+}
+
+/// The art in a clip group that is itself the clipping path of another keeps the look of its own
+/// fallback: only that clip group's clipping path is written as the region it clips to.
+#[test]
+fn the_art_of_a_nested_clip_group_keeps_its_fallback() {
+    let inner_path = clipping_with_effect(
+        path(1, shapes::rectangle(Rect::new(100.0, 300.0, 190.0, 390.0)), vec![fill(Paint::solid(Color::gray(1.0)))]),
+        "path.offsetPath",
+        json!({ "offset": 2.0 }),
+    );
+    let mut art = large_square(2);
+    art.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 2.0 }), visible: true });
+    let mut mask = clip_group(3, inner_path, art);
+    mask.set_clipping_path(true);
+    let group = clip_group(4, mask, large_square(5));
+    let want = clip_region(&group);
+    let (back, _) = round_trip(&Clipboard { nodes: vec![group], ..Clipboard::default() });
+    assert_region_near("nested clip group", clip_region(&back.nodes[0]), want);
+    let mask = &back.nodes[0].children().unwrap()[0];
+    let mut painted = 0;
+    mask.children().unwrap()[1].walk(&mut |c| painted += usize::from(c.appearance.items.iter().any(|i| !i.paint().is_none())));
+    assert!(painted > 0, "the clipped art lost its paint: {mask:?}");
+}
+
+/// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and
+/// `localhost`, the one-slash form, the fragment left out.
+#[cfg(not(windows))]
+#[test]
+fn a_file_link_names_its_local_path() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:///home/a/b%20c.png").as_deref(), Some("/home/a/b c.png"));
+    assert_eq!(file_path("FILE://LocalHost/x.png").as_deref(), Some("/x.png"));
+    assert_eq!(file_path("file:/x.png").as_deref(), Some("/x.png"));
+    assert_eq!(file_path("file:///a.png#page=2").as_deref(), Some("/a.png"));
+    // The link Copy writes reads back as the path it came from.
+    let path = "/home/a/my #1 50%?.png";
+    assert_eq!(file_path(&super::write::file_uri(path)).as_deref(), Some(path));
+}
+
+/// Windows drive and share paths survive pasting on any platform, in either URI spelling, with
+/// either separator, and as Copy writes them, a verbatim path in its plain form.
+#[test]
+fn a_file_link_keeps_a_windows_path_on_every_platform() {
+    use super::read::file_path;
+    use super::write::file_uri;
+    assert_eq!(file_path("file:///C:/a/b%20c.png").as_deref(), Some(r"C:\a\b c.png"));
+    assert_eq!(file_path("file://C:/a.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:///C:%5Ca.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file://server/share/f.png").as_deref(), Some(r"\\server\share\f.png"));
+    assert_eq!(file_path("file:////server/share/f.png").as_deref(), Some(r"\\server\share\f.png"));
+    assert_eq!(file_path(r"file:////server\share/photo.png").as_deref(), Some(r"\\server\share\photo.png"));
+    assert_eq!(file_path("file:////server/share%5Cphotos%5Ca.png").as_deref(), Some(r"\\server\share\photos\a.png"));
+    for path in [r"C:\a\my #1.png", r"\\server\my share\my #1.png"] {
+        assert_eq!(file_path(&file_uri(path)).as_deref(), Some(path));
+    }
+    assert_eq!(file_path(&file_uri(r"\\?\C:\a\b.png")).as_deref(), Some(r"C:\a\b.png"));
+    assert_eq!(file_path("file:////%3F/C:/").as_deref(), Some(r"C:\"));
+    assert_eq!(file_path(&file_uri(r"\\?\UNC\server\share\b.png")).as_deref(), Some(r"\\server\share\b.png"));
+}
+
+/// Pasting requires a file URI with a rooted path and no control characters.
+#[test]
+fn a_file_link_without_a_rooted_file_path_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:rel.png"), None);
+    assert_eq!(file_path("file:///a%00b.png"), None);
+    assert_eq!(file_path("https://h/a.png"), None);
+    assert_eq!(file_path("/a.png"), None);
+}
+
+/// A link whose escapes are not UTF-8 names a file whose name can't be stored, so it pastes
+/// without it.
+#[test]
+fn a_file_link_with_escapes_that_are_not_utf8_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file:///tmp/caf%E9.png"), None);
+    assert_eq!(file_path("file:///C:/caf%E9.png"), None);
+}
+
+/// A network link whose server or share is empty, `localhost`, escaped into another shape, or
+/// climbs out of the share pastes without its link.
+#[test]
+fn a_file_link_with_an_invalid_share_path_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file://C:/NUL/photo.png"), None);
+    assert_eq!(file_path("file:////C:/share/photo.png"), None);
+    assert_eq!(file_path("file:////%3F/UNC/localhost/share/b.png"), None);
+    assert_eq!(file_path("file:////server%5Cshare%5Cphoto.png"), None);
+    assert_eq!(file_path("file:///%5Cserver/share/photo.png"), None);
+    assert_eq!(file_path("file://server/share/a%00b.png"), None);
+    assert_eq!(file_path("file://server/share/../f.png"), None);
+    assert_eq!(file_path("file://localhost//server/share/x.png"), None);
+    assert_eq!(file_path("file://%6Cocalhost//server/share/photo.png"), None);
+}
+
+/// Windows allows none of `" * < > |` in a server or share name, written out or escaped, in any
+/// spelling of a network link. A name of only dots and spaces names no server or share either.
+#[test]
+fn a_file_link_with_a_server_or_share_name_windows_forbids_is_refused() {
+    use super::read::file_path;
+    for name in ["a|b", "a%7Cb", "a<b", "a%3cb", "a>b", "a*b", "a\"b", "a%22b", "a%3Fb", "..", "%2E%2e", "%20"] {
+        for authority in ["file://", "FILE:////", "file:////%3F/UNC/"] {
+            let server = format!("{authority}{name}/share/photo.png");
+            assert_eq!(file_path(&server), None, "{server}");
+            let share = format!("{authority}server/{name}/photo.png");
+            assert_eq!(file_path(&share), None, "{share}");
+        }
+    }
+    assert_eq!(file_path("file:////C|/share/photo.png"), None);
+    assert_eq!(file_path("file://C|/photo.png").as_deref(), Some(r"C:\photo.png"));
+    assert_eq!(file_path("file://files.example/art$/photo.png").as_deref(), Some(r"\\files.example\art$\photo.png"));
+}
+
+/// A name ending in a dot or space, or an empty name, would change in the plain form.
+#[test]
+fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
+    use super::read::file_path;
+    assert_eq!(file_path("file://%3F/C:/photo.png"), None);
+    assert_eq!(file_path("file:////%3F/C:/a/photo.png."), None);
+    assert_eq!(file_path("file:////%3F/UNC/server/share/photo.png%20"), None);
+    assert_eq!(file_path("file:////%3F/C:/a/./photo.png"), None);
+    assert_eq!(file_path("file:////%3F/UNC/server/share/a/../photo.png"), None);
+    assert_eq!(file_path("file:////%3F/C:/art//photo.png"), None);
+    assert_eq!(file_path("file:////%3F/C:"), None);
 }

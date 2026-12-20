@@ -342,6 +342,24 @@ fn a_swatch_folder_opens_on_click_or_enter_and_back_restores_the_root() {
     }
 }
 
+/// Small, Medium and Large Thumbnail View draw the swatches at three sizes, each smaller than the next, when the
+/// open panel switches between them, and switching back to Small draws the small size again.
+#[test]
+fn the_three_thumbnail_views_draw_three_swatch_sizes() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut panel = Panel::new(app(), show);
+    let mut width = |view: View| {
+        panel.app().ui.swatches_view = view;
+        panel.frame();
+        panel.rect("Red, #ed1c24").width()
+    };
+    let (small, medium, large) = (width(View::SmallThumb), width(View::MediumThumb), width(View::LargeThumb));
+    assert!(small < medium, "Small Thumbnail View draws smaller swatches than Medium ({small} and {medium})");
+    assert!(medium < large, "Medium Thumbnail View draws smaller swatches than Large ({medium} and {large})");
+    assert_eq!(width(View::SmallThumb), small, "switching back to Small Thumbnail View draws the small size again");
+}
+
 #[test]
 fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
     use crate::tests::panel_harness::Panel;
@@ -2459,6 +2477,74 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
     assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
+}
+
+/// In a CMYK document a color swatch's tile, a gradient swatch's and a Recent Colors cell show out-of-gamut colors as
+/// their nearest CMYK reproduction, and a change of the CMYK profile repaints them. The swatches and the recent color
+/// keep their own colors, and the RGB document shows those.
+#[test]
+fn a_cmyk_documents_swatches_and_recent_colors_show_printable_colors() {
+    use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+    use vectorcraft_color::cms;
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_cmyk_documents_swatches_and_recent_colors_show_printable_colors") {
+        return;
+    }
+    let (blue, green, magenta) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0), Color::rgb8(255, 0, 255));
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#00ff00"}]);
+    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff00ff", "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let before = doc(&app);
+    let mut panel = Panel::new(app, show);
+    let shown = [blue, green, magenta].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert!(panel.shows(&crate::panels::libraries::own_value(&magenta)), "the recent color is named by its own values");
+
+    panel.app().run("edit.colorSettings", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let again = [blue, green, magenta].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert_ne!(again, shown, "the other profile prints the colors differently");
+    assert_eq!(doc(&panel.app()).swatches, before.swatches, "the swatches keep their colors");
+    assert_eq!(panel.app().session.recent_colors.first(), Some(&magenta), "the recent color is kept as it is");
+
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb", "convert": false})).unwrap();
+    panel.frame();
+    for color in [blue, green, magenta] {
+        assert_eq!(previews_of(&mut panel, color), 1, "an RGB document shows {color:?} itself");
+    }
+}
+
+/// A swatch library's tiles show out-of-gamut colors as printable ones while a CMYK document is active. They repaint
+/// when the document's color mode or the CMYK profile changes.
+#[test]
+fn a_library_panels_tiles_show_printable_colors_for_a_cmyk_document() {
+    use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_library_panels_tiles_show_printable_colors_for_a_cmyk_document") {
+        return;
+    }
+    let blue = Color::rgb8(0, 0, 255);
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff"})).unwrap();
+    let data = app.run("swatch.library.save", json!({"names": ["Vivid Blue"], "name": "Vivid"})).unwrap()["data"].as_str().unwrap().to_owned();
+    let id = app.run("swatch.library.load", json!({"data": data, "name": "vivid.vcswatches"})).unwrap()["library"].as_str().unwrap().to_owned();
+    app.run("window.swatchLibrary", json!({"library": id})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    assert_eq!(previews_of(&mut panel, blue), 1, "an RGB document shows the blue itself");
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.frame();
+    let before = assert_shown_printable(&mut panel, blue, 1);
+
+    panel.app().run("edit.colorSettings", json!({"cmyk": vectorcraft_color::cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let after = assert_shown_printable(&mut panel, blue, 1);
+    assert_ne!(after.to_hex(), before.to_hex(), "the other profile prints the blue differently");
 }
 
 /// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's

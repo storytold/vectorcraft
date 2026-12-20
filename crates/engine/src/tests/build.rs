@@ -70,6 +70,36 @@ fn layer_children(s: &Session) -> usize {
 
 // ---------- Shape Builder ----------
 
+/// A merge warns when the remaining path loses edges between its winding levels.
+#[test]
+fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
+    for n in [4, 260] {
+        let mut s = session();
+        let path = PathData::new(
+            (0..n).flat_map(|k| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-f64::from(k))).subpaths).collect(),
+        );
+        let id = s
+            .edit("t", |d, sel| {
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))?;
+                sel.set([id]);
+                Ok(id)
+            })
+            .unwrap();
+        let params = json!({"ids": [id.0], "points": [[300, 300]]});
+        let r = s.execute("shapeBuilder.merge", &params).unwrap();
+        assert_eq!(r["regions"], 1);
+        if n > 256 {
+            assert_eq!(r["warning"], "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.");
+            s.execute("edit.undo", &json!({})).unwrap();
+            let ui = s.apply_actions(vec![vectorcraft_tools::Action::Exec("shapeBuilder.merge".into(), params)]).unwrap();
+            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warning"].as_str())));
+        } else {
+            assert!(r.get("warning").is_none());
+        }
+    }
+}
+
 #[test]
 fn shape_builder_drag_merges_touched_regions() {
     let mut s = session();
@@ -1735,11 +1765,44 @@ fn gap_search_runs_once_before_the_map() {
     }
     let d = &s.doc().unwrap().doc;
     let (shapes, _) = shape_builder_shapes(d, &sorted_roots(d, &ids), true);
-    let map = BuilderMap::of_shapes(shapes, false, 0.05);
     let searches = gap_searches();
+    let map = BuilderMap::of_shapes(shapes, false, 0.05);
+    assert_eq!(gap_searches() - searches, 1, "the map searches once while building");
     assert!(map.gaps_limited());
     assert!(map.gaps_limited());
-    assert_eq!(gap_searches() - searches, 1, "the map keeps the answer");
+    assert_eq!(gap_searches() - searches, 1, "asking the map does not search again");
+}
+
+#[test]
+fn fill_area_and_checked_shape_builder_keep_the_bridges_from_their_single_gap_search() {
+    use vectorcraft_tools::builder::{AreaFinder, BuilderMap, gap_searches, shape_builder_shapes};
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let made = s
+        .execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 0, "y": 2}, {"x": 0, "y": 10}, {"x": 10, "y": 10}, {"x": 10, "y": 0}, {"x": 0, "y": 0}
+            ]}),
+        )
+        .unwrap();
+    let roots = [NodeId(made["id"].as_u64().unwrap())];
+    let d = &s.doc().unwrap().doc;
+    let (shapes, _) = shape_builder_shapes(d, &roots, false);
+    let searches = gap_searches();
+    let map = BuilderMap::checked(shapes, false, 3.0);
+    assert_eq!(gap_searches() - searches, 1);
+    assert!(!map.gaps_limited());
+    assert_eq!(map.regions.len(), 1);
+    assert_eq!(gap_searches() - searches, 1);
+    let mut finder = AreaFinder::new(d, &roots, None, 3.0, false);
+    let searches = gap_searches();
+    for p in [Point::new(5.0, 5.0), Point::new(6.0, 6.0)] {
+        let enclosed = finder.find(p).expect("the gap is bridged");
+        assert!((craft_pathops::area(&enclosed.path, FillRule::NonZero).abs() - 100.0).abs() < 1e-6);
+        assert!(!finder.gaps_limited());
+        assert_eq!(gap_searches() - searches, 1, "the cached map and merge reuse the gap search");
+    }
 }
 
 #[test]

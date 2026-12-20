@@ -32,9 +32,8 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
-/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
-pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
@@ -322,8 +321,12 @@ pub(crate) struct Frame<'a> {
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
-    /// Original resources and their shared symbol index while drawing separated art.
+    /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
+    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
+    /// Original resources for opacity masks, also while drawing a Bitmap source.
+    pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,

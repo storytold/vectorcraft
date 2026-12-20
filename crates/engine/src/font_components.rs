@@ -374,13 +374,51 @@ pub(crate) fn apply(
 /// cannot be read.
 pub(crate) fn attached_marks(bases: &str, marks: &str) -> std::collections::BTreeSet<char> {
     let glyph = |text: &str| glyph_character(text).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
-    let anchors = read_anchors(bases, marks, &glyph).unwrap_or_default();
-    anchors.marks.keys().copied().filter(|&ch| anchors.attaches(ch)).collect()
+    attached_marks_for(bases, marks, &glyph).unwrap_or_default()
+}
+
+/// Identifies attached marks while retaining invalid-anchor errors for user-facing role queries.
+pub(crate) fn checked_attached_marks(bases: &str, marks: &str, mapped: &[(char, usize)]) -> Result<std::collections::BTreeSet<char>, String> {
+    attached_marks_for(bases, marks, &|text| mapped_character(text, mapped))
+}
+
+fn attached_marks_for(bases: &str, marks: &str, glyph: &impl Fn(&str) -> Result<char, String>) -> Result<std::collections::BTreeSet<char>, String> {
+    let anchors = read_anchors(bases, marks, glyph)?;
+    Ok(anchors.marks.keys().copied().filter(|&ch| anchors.attaches(ch)).collect())
 }
 
 /// Characters whose glyphs a component recipe builds.
 pub(crate) fn targets(components: &str) -> Result<std::collections::BTreeSet<char>, String> {
     Ok(rules(components)?.into_iter().filter_map(|(target, _)| glyph_character(target)).collect())
+}
+
+fn mapped_character(text: &str, mapped: &[(char, usize)]) -> Result<char, String> {
+    glyph_character(text)
+        .filter(|ch| mapped.binary_search_by_key(ch, |(character, _)| *character).is_ok())
+        .ok_or_else(|| format!("Use one mapped glyph character.\n{text}"))
+}
+
+/// Mapped component recipe targets and sources, including sources that are themselves composed glyphs.
+pub(crate) fn component_roles(
+    components: &str,
+    mapped: &[(char, usize)],
+) -> Result<(std::collections::BTreeSet<char>, std::collections::BTreeSet<char>), String> {
+    let mut targets = std::collections::BTreeSet::new();
+    let mut sources = std::collections::BTreeSet::new();
+    for (target, recipe) in rules(components)? {
+        let target = mapped_character(target, mapped)?;
+        if !targets.insert(target) || recipe.split('+').count() > 8 {
+            return Err("Use one recipe of up to eight components per glyph.".into());
+        }
+        for spec in recipe.split('+') {
+            let (source, offset) = spec.split_once('@').map_or((spec, None), |(source, offset)| (source, Some(offset)));
+            if offset.is_some_and(|offset| offset != "anchor" && point(offset).is_none()) {
+                return Err("Enter component offsets as x:y in font units.".into());
+            }
+            sources.insert(mapped_character(source, mapped)?);
+        }
+    }
+    Ok((targets, sources))
 }
 
 /// Maps each glyph to the glyph whose placement moves its outline and anchors: the first component, followed through

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, PathData, Point, Rect};
 use craft_objects::model::{
     self as co, Align, Arrowhead, ArrowheadShape, Arrowheads, Cap, ClipMode, Colour, ColourSpace, Fallback, Generator, GradientShape, Group,
     ImageLink, Join, NodeId as CoId, NodeKind as CoKind, Profile, ProfileId, Solid, Source, Stop, Stroke, SubPath, SwatchId,
@@ -46,6 +46,7 @@ pub(super) mod needs {
     pub const DASH_CORNERS: &str = "vectorcraft_dash_corners";
     pub const ARROWHEAD_SHAPE: &str = "vectorcraft_arrowhead_shape";
     pub const ARROWHEAD_TIP: &str = "vectorcraft_arrowhead_tip";
+    pub const ARROWHEAD_SUBPATH: &str = "vectorcraft_arrowhead_subpath";
     pub const LIVE_OBJECT: &str = "vectorcraft_live_object";
     pub const TEXT: &str = "vectorcraft_text";
     pub const VERTICAL_TEXT: &str = "vectorcraft_vertical_text";
@@ -94,6 +95,11 @@ pub(super) struct Writer<'a> {
     profiles: [Option<ProfileId>; 2],
     /// A session Object › Expand runs in for vector fallbacks, made on first use.
     session: Option<Session>,
+    /// Is the node being written a clipping path or in one? Type there is written with its flat
+    /// outlines, which the canvas clips to, and a node there with features the core can't carry has
+    /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
+    /// group clips is not in a clipping path, even when that clip group is one.
+    clipping: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -107,11 +113,20 @@ impl<'a> Writer<'a> {
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
+            clipping: false,
         };
         if let Some([rgb, cmyk]) = &clip.source_profiles {
             w.profiles = [w.profile(rgb), w.profile(cmyk)];
         }
         w
+    }
+
+    /// The color spaces the payload's colors are in, which the art's colors convert through while
+    /// it is written, whatever document is active then: the profiles the objects were copied with,
+    /// and sRGB for RGB without a profile in the payload.
+    pub(super) fn color_spaces(&self) -> Arc<cms::Cms> {
+        let [rgb, cmyk] = self.clip.source_profiles.as_ref().map_or([None, None], |p| p.each_ref().map(|name| Some(name.as_str())));
+        cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
     }
 
     pub(super) fn payload(mut self) -> Payload {
@@ -147,6 +162,16 @@ impl<'a> Writer<'a> {
     /// [`Mode::Full`] a node whose features the core can't carry lists them and gets a fallback;
     /// in [`Mode::Core`] they go to `lost`.
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
+        // Type in a clipping path is written, fallback included, without its perspective.
+        let flat;
+        let n = if self.clipping && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
+            let mut c = n.clone();
+            c.extras_mut().perspective = None;
+            flat = c;
+            &flat
+        } else {
+            n
+        };
         let mut own = Vec::new();
         let kind = self.kind(n, knockout, mode, &mut own)?;
         let mut node = co::Node::new(self.id(), kind);
@@ -171,12 +196,30 @@ impl<'a> Writer<'a> {
         if n.appearance.effects.iter().any(|e| e.visible) {
             own.push(needs::EFFECTS);
         }
+        if n.has_end_arrow_before_last() {
+            own.push(needs::ARROWHEAD_SUBPATH);
+        }
         own.sort_unstable();
         own.dedup();
+        let text = matches!(node.kind, CoKind::Text(_));
         match mode {
             Mode::Core => lost.extend(own),
+            Mode::Full if self.clipping && !own.is_empty() => {
+                node.fallback = self.clip_fallback(n, node.transform);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
+            // Type and symbol instances on a perspective plane show as they are drawn there. Type
+            // with inline graphics, which the outlines there leave out, keeps the text fallback.
+            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) && !own.contains(&needs::INLINE_ART) => {
+                node.fallback = self.on_plane_fallback(n, node.transform, &own);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
             // Every text node carries its look for readers without editable text.
-            Mode::Full if matches!(node.kind, CoKind::Text(_)) => {
+            Mode::Full if text => {
                 node.fallback = own_space(n, node.transform).and_then(|(local, unit)| text::fallback(self, &local, &own, unit));
                 if node.fallback.is_some() {
                     node.requires = own.into_iter().map(String::from).collect();
@@ -210,6 +253,10 @@ impl<'a> Writer<'a> {
                 CoKind::Path(co::Path { subpaths: SubPath::from_geom(path), fill_rule: (*rule).into(), fills, strokes })
             }
             NodeKind::Compound { children, rule } => {
+                // It clips by its paths as their own effects reshape them.
+                if self.clipping && children.iter().any(|c| c.appearance.effects.iter().any(|e| e.visible)) {
+                    own.push(needs::EFFECTS);
+                }
                 let subpaths = children
                     .iter()
                     .filter_map(|c| match &c.kind {
@@ -246,10 +293,14 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Text(t) => return text::to_objects(self, n, t, mode, own),
             NodeKind::SymbolInstance { .. } => {
-                // Other apps have no symbols: the instance is the art it shows.
-                let Some(mut art) = crate::cmd::flatten::instance_group(&self.doc, n) else { return Some(CoKind::Group(Group::default())) };
-                // The instance's name, transparency, mask and effects are this node's.
+                // Other apps have no symbols: the instance is the art it shows, on its perspective
+                // plane when it has one.
+                let shown = on_plane(&self.doc, n).or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
+                // The outer node carries the instance's name, visibility, transparency, mask and
+                // effects.
                 art.name = None;
+                art.visible = true;
                 art.opacity = 1.0;
                 art.blend = BlendMode::Normal;
                 art.appearance.effects.clear();
@@ -270,14 +321,19 @@ impl<'a> Writer<'a> {
     }
 
     fn group(&mut self, children: &[Arc<Node>], clip: bool, isolate: bool, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Group {
-        let mut out = Vec::new();
-        for c in children {
-            let mut lost = Vec::new();
-            out.extend(self.node(c, knockout, mode, &mut lost));
-            own.extend(lost);
-        }
         // A clip group whose clipping path draws nothing on the page clips nothing away.
         let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let mut out = Vec::new();
+        for (i, c) in children.iter().enumerate() {
+            let mut lost = Vec::new();
+            let around = self.clipping;
+            if clip_path.is_some() {
+                self.clipping = i == 0;
+            }
+            out.extend(self.node(c, knockout, mode, &mut lost));
+            self.clipping = around;
+            own.extend(lost);
+        }
         if let Some(c) = clip_path {
             // The core never draws the clipping path, and clips to the union of a group's members.
             let paint = c.clip_paint();
@@ -524,11 +580,7 @@ impl<'a> Writer<'a> {
     /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
     /// `unit`: the points one unit of `n`'s space covers on the page.
     pub(super) fn fallback(&mut self, n: &Node, unit: f64) -> Option<Fallback> {
-        let mut plain = n.clone();
-        plain.opacity = 1.0;
-        plain.blend = BlendMode::Normal;
-        plain.visible = true;
-        plain.locked = false;
+        let plain = unshown(n);
         if let Some(expanded) = self.expanded(&plain) {
             let mut lost = Vec::new();
             let nodes: Vec<co::Node> = expanded.iter().filter_map(|e| self.node(e, false, Mode::Core, &mut lost)).collect();
@@ -537,6 +589,53 @@ impl<'a> Writer<'a> {
             }
         }
         self.rendered(plain, unit)
+    }
+
+    /// The fallback of `n`, a clipping path or an object in one, in the space `transform` (the
+    /// node's) places it in: the region the canvas clips to, as a path without paint. Object ›
+    /// Expand and a PNG hold what `n` paints instead, which is usually nothing. The path is empty
+    /// when `n` clips to nothing, so the art it clips stays hidden. `None` when `transform`
+    /// collapses the node.
+    fn clip_fallback(&mut self, n: &Node, transform: Option<Affine>) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let (outline, rule) = vectorcraft_render::effects::clip_outline(n).unwrap_or_default();
+        let subpaths = SubPath::from_geom(&PathData::from_bezpath(&outline).transformed(to_local));
+        let path = co::Path { subpaths, fill_rule: rule.into(), fills: Vec::new(), strokes: Vec::new() };
+        Some(Fallback::Nodes(vec![co::Node::new(self.id(), CoKind::Path(path))]))
+    }
+
+    /// The fallback of type or a symbol instance `n` on a perspective plane, in the space
+    /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
+    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`) and the core
+    /// carries every member as it is; otherwise a PNG of `n` as drawn, which Object › Expand would
+    /// outline off the plane, or the node's flat fallback when the PNG cannot be made.
+    fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let plain = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK].contains(f));
+        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten()
+            && let Some((local, _)) = own_space(&drawn, transform)
+        {
+            let mut lost = Vec::new();
+            let nodes: Vec<co::Node> = local.children().into_iter().flatten().filter_map(|c| self.node(c, false, Mode::Core, &mut lost)).collect();
+            if lost.is_empty() && !nodes.is_empty() {
+                return Some(Fallback::Nodes(nodes));
+            }
+        }
+        // Drawn on the page, then placed in the node's space.
+        match self.rendered(unshown(n), 1.0) {
+            Some(Fallback::Image { asset, transform }) => Some(Fallback::Image { asset, transform: to_local * transform }),
+            Some(other) => Some(other),
+            None if matches!(n.kind, NodeKind::Text(_)) => own_space(n, transform).and_then(|(local, unit)| text::fallback(self, &local, own, unit)),
+            None => own_space(n, transform).and_then(|(local, unit)| self.fallback(&local, unit)),
+        }
     }
 
     /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
@@ -590,6 +689,36 @@ pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f6
         Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() },
     );
     Some((local, xf.determinant().abs().sqrt()))
+}
+
+/// Type or a symbol instance `n` of `doc` on a perspective plane, without its own effects, as the
+/// exporters draw it there ([`vectorcraft_render::effects::reshape`]): its outlines or art
+/// projected onto the plane. The node keeps its effects (and lists them in its `requires`) as it
+/// does for flat type and instances. A group with `n`'s transparency and opacity mask; `None` when
+/// `n` is not on a plane, when `doc` lacks the symbol of an instance, and for type with inline
+/// graphics, which the outlines leave out.
+pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
+    n.projection()?;
+    let art = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
+        }
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => return None,
+        _ => None,
+    };
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    vectorcraft_render::effects::reshape(Some(doc), &plain, art.as_ref())
+}
+
+/// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.
+fn unshown(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.opacity = 1.0;
+    plain.blend = BlendMode::Normal;
+    plain.visible = true;
+    plain.locked = false;
+    plain
 }
 
 pub(super) fn invertible(xf: Affine) -> bool {

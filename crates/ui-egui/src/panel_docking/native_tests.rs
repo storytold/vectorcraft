@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use egui::accesskit::Role;
 use egui::{Event, Key, Pos2, Rect, ViewportCommand, ViewportId, pos2, vec2};
 use vectorcraft_engine::Session;
 
@@ -41,8 +42,9 @@ struct Window {
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
-    /// The named nodes of its last frame's access tree, with their rects in the window.
-    nodes: Vec<(String, Rect)>,
+    /// The named nodes of the last access tree it gave, with their roles and their rects in the window. Their order
+    /// follows their ids, which differ between builds: [`Harness::control`] finds one whatever the order.
+    nodes: Vec<(Role, String, Rect)>,
 }
 
 /// The texts a frame copied.
@@ -156,7 +158,7 @@ impl Host {
             .collect();
         let nodes = full.platform_output.accesskit_update.as_ref().map_or_else(Vec::new, |update| {
             let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
-            update.nodes.iter().filter_map(|(_, node)| Some((node.label()?.to_string(), rect(node.bounds()?)))).collect()
+            update.nodes.iter().filter_map(|(_, node)| Some((node.role(), node.label()?.to_string(), rect(node.bounds()?)))).collect()
         });
         let mut host = host.borrow_mut();
         if let Some(window) = host.windows.get_mut(&id) {
@@ -219,6 +221,17 @@ impl Harness {
     /// The viewport of the floating window holding `panel`.
     fn viewport(&self, panel: &str) -> ViewportId {
         window_viewport(&self.app, panel).expect("the panel floats in a window of its own")
+    }
+
+    /// The rect, in the native window `viewport`, of the one node of its access tree with `role` named `name`: a panel
+    /// can give a field and the list it fills the same name. The context has accessibility on.
+    fn control(&self, viewport: ViewportId, role: Role, name: &str) -> Rect {
+        let host = self.host.borrow();
+        let named: Vec<(Role, Rect)> =
+            host.windows[&viewport].nodes.iter().filter(|(_, n, _)| n == name).map(|(role, _, rect)| (*role, *rect)).collect();
+        let found: Vec<Rect> = named.iter().filter(|(r, _)| *r == role).map(|(_, rect)| *rect).collect();
+        assert_eq!(found.len(), 1, "the window shows one {role:?} named {name:?}; the nodes with that name: {named:?}");
+        found[0]
     }
 
     /// Float `panel` into a native window and give that window the keyboard.
@@ -1116,7 +1129,7 @@ fn canvas_alternates_refresh_an_already_floating_glyphs_panel() {
     let bounds = update
         .nodes
         .iter()
-        .find(|(_, node)| node.label() == Some("Show all alternates in the Glyphs panel"))
+        .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Show all alternates in the Glyphs panel"))
         .and_then(|(_, node)| node.bounds())
         .expect("the selected character offers more alternates on the canvas");
     let arrow = pos2(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
@@ -1213,14 +1226,10 @@ fn art_dragged_from_the_canvas_onto_a_native_panel_window_drops_there() {
     let before = art(&h);
     let view = h.app.canvas_view().expect("the canvas was drawn");
     let from = view.to_screen(craft_geom::Point::new(35.0, 30.0));
-    // The first style's tile, found by its name: the panel takes art dropped onto a style or between styles.
+    // The first style's tile, found by its role and name: the panel takes art dropped onto a style or between styles.
     let first = h.app.session.active().unwrap().doc.graphic_styles[0].name.clone();
-    let to = {
-        let host = h.host.borrow();
-        let window = &host.windows[&viewport];
-        let tile = window.nodes.iter().find(|(name, _)| *name == first).map(|(_, r)| *r).expect("the first style's tile");
-        window.rect.min + tile.center().to_vec2() - ORIGIN.to_vec2()
-    };
+    let tile = h.control(viewport, Role::ListItem, &first);
+    let to = h.host.borrow().windows[&viewport].rect.min + tile.center().to_vec2() - ORIGIN.to_vec2();
     assert!(view.rect.contains(to), "the window lies over the canvas");
     h.frame(vec![Event::PointerMoved(from), button(from, true)]);
     for k in 1..=8 {
@@ -1283,12 +1292,7 @@ fn holding_the_eye_button_in_a_floating_image_trace_window_shows_the_source_imag
     let id = place_and_trace(&mut h);
     let viewport = h.float("imageTrace");
     h.frames(3);
-    let eye = h.host.borrow().windows[&viewport]
-        .nodes
-        .iter()
-        .find(|(name, _)| name == "Press and hold to view the source image")
-        .map(|(_, r)| r.center())
-        .expect("the eye button");
+    let eye = h.control(viewport, Role::Button, "Press and hold to view the source image").center();
     frame_in(&mut h, viewport, vec![Event::PointerMoved(eye)]);
     frame_in(&mut h, viewport, vec![button(eye, true)]);
     for held in 0..3 {
@@ -1570,19 +1574,14 @@ fn a_minimized_palette_window_does_not_cover_the_canvas() {
 /// popover in a popup window, and the popover stays open once that window takes the focus (#11217).
 #[test]
 fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_focus() {
-    for opener in ["Fill swatch", "Opacity:"] {
+    for (role, opener) in [(Role::ColorWell, "Fill swatch"), (Role::Link, "Opacity:")] {
         let mut h = Harness::new();
         h.ctx.enable_accesskit();
         h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
         h.app.run("select.all", json!({})).unwrap();
         let viewport = h.float("appearance");
         h.frames(2);
-        let at = {
-            let host = h.host.borrow();
-            let window = &host.windows[&viewport];
-            window.nodes.iter().chain(&window.texts).find(|(name, _)| name == opener).map(|(_, rect)| rect.center())
-        };
-        let at = at.unwrap_or_else(|| panic!("the window shows {opener}"));
+        let at = h.control(viewport, role, opener).center();
         let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
         frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
         frame_in(&mut h, viewport, vec![button(at, false)]);
@@ -1699,8 +1698,7 @@ fn a_native_window_the_os_moves_while_its_panel_shows_the_next_library_stays_put
     let panel = opened["panel"].as_str().expect("the library's panel id").to_string();
     h.frames(3);
     let viewport = h.viewport(&panel);
-    let next =
-        h.host.borrow().windows[&viewport].nodes.iter().find(|(name, _)| name == "Next Library").map(|(_, r)| r.center()).expect("Next Library");
+    let next = h.control(viewport, Role::Button, "Next Library").center();
     for events in [vec![Event::PointerMoved(next)], vec![button(next, true)]] {
         frame_in(&mut h, viewport, events);
     }
@@ -1750,12 +1748,7 @@ fn a_palette_that_requests_close_as_it_moves_remembers_the_move() {
     h.ctx.enable_accesskit();
     let panel = crate::panels::discover::ID;
     let viewport = h.float(panel);
-    let search = h.host.borrow().windows[&viewport]
-        .nodes
-        .iter()
-        .find(|(name, _)| name == "Search")
-        .map(|(_, rect)| rect.center())
-        .expect("Discover has a search field");
+    let search = h.control(viewport, Role::TextInput, "Search").center();
     for events in [vec![Event::PointerMoved(search)], vec![button(search, true)], vec![button(search, false)]] {
         frame_in(&mut h, viewport, events);
     }

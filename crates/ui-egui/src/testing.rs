@@ -11,6 +11,7 @@ use craft::ui::shell::embed;
 /// gets the fonts alone.
 pub(crate) fn install(ctx: &egui::Context) {
     let fonts = crate::ui_fonts();
+    crate::VectorcraftApp::install_failed_copy_pastes(ctx);
     if embed::install(ctx, craft::ui::testing::install_spec(), &fonts).is_err() {
         fonts.install(ctx);
     }
@@ -116,6 +117,14 @@ pub(crate) fn part_frame_uploads(
     let out = ctx.run_ui(raw, |ui| draw(app, ui));
     run_fired(app, ctx);
     out
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+/// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
+/// report of a difference (`craft::ui::testing::audit_replays`) included.
+#[track_caller]
+pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
+    panic!("the app caught a panic: {msg}")
 }
 
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the

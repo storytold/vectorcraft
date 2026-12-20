@@ -16,7 +16,7 @@ mod assets_3d;
 mod attributes;
 mod bboxrotate;
 mod bevels;
-mod blendfidelity;
+pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendspine;
 mod brushlib;
@@ -91,6 +91,7 @@ mod gradpresets;
 mod gradspan;
 mod guide_clipboard;
 mod halftone;
+mod history_bookmarks;
 mod history_document;
 mod history_mem;
 mod ids_without_selection;
@@ -135,6 +136,7 @@ mod objexpand;
 mod opacitymask;
 mod outlineobject;
 pub(super) mod outlinestroke;
+mod outside_align;
 mod overprint;
 mod package;
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,6 +181,7 @@ mod printps;
 mod printtiling;
 mod proxyitems;
 mod puppetwarp;
+mod push_together;
 mod quickpen;
 mod rasterfilters;
 mod rastersettings;
@@ -235,6 +238,7 @@ mod slices;
 mod smartguides;
 mod smooth_path;
 mod spelling;
+mod step_subjects;
 mod store;
 mod stored_path;
 mod strokegeom;
@@ -269,6 +273,7 @@ mod transparencygrid;
 mod trap;
 mod turn_direction;
 mod typearea;
+pub(super) mod typeclip;
 mod typeglyphbounds;
 mod typepath;
 mod typescale;
@@ -293,6 +298,14 @@ fn session() -> Session {
 fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     let r = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": h})).unwrap();
     NodeId(r["id"].as_u64().unwrap())
+}
+
+/// Takes the typing in progress back out of the document, leaving its edit to be applied when it is kept.
+pub(crate) fn unapply_typing(s: &mut Session) {
+    let st = s.active_mut().unwrap();
+    let it = st.interaction.as_ref().unwrap();
+    st.doc = it.doc.clone();
+    st.revision = it.revision;
 }
 
 /// The active document's selected ruler guides, by their `guide.list` indexes.
@@ -986,16 +999,18 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     let undo = s.doc().unwrap().history.undo.len();
     let h = "`horizontal` must be one of left, center, right";
     let v = "`vertical` must be one of top, center, bottom";
+    let align_h = "`horizontal` must be one of left, center, right, outsideLeft, outsideRight";
+    let align_v = "`vertical` must be one of top, center, bottom, outsideTop, outsideBottom";
     let to = "`to` must be one of selection, artboard, key";
     let align_to = "`to` must be one of selection, artboard, key, auto";
     for (cmd, p, msg) in [
-        ("object.align", json!({"horizontal": "middle"}), h),
-        ("object.align", json!({"vertical": "centre"}), v),
-        ("object.align", json!({"horizontal": true}), h),
+        ("object.align", json!({"horizontal": "middle"}), align_h),
+        ("object.align", json!({"vertical": "centre"}), align_v),
+        ("object.align", json!({"horizontal": true}), align_h),
         ("object.align", json!({"horizontal": "left", "to": "page"}), align_to),
         ("object.align", json!({"horizontal": "left", "to": 0}), align_to),
         ("object.align", json!({"horizontal": "left", "bounds": false}), "`bounds` must be one of preview, geometric"),
-        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), v),
+        ("object.align", json!({"horizontal": "left", "vertical": "middle"}), align_v),
         ("object.distribute", json!({"horizontal": "middle"}), h),
         ("object.distribute", json!({"vertical": "centre"}), v),
         ("object.distribute", json!({"horizontal": "left", "vertical": "middle"}), v),

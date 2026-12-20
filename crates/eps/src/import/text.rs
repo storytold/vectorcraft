@@ -112,6 +112,88 @@ fn sets_page_widths(face: &vectorcraft_text::FontFace, widths: &vectorcraft_pdf:
     })
 }
 
+/// The start of the note on installed fonts that set the file's type at other widths than its pages
+/// do, before ": " and their names.
+const OTHER_WIDTHS_NOTE: &str =
+    "type in these fonts can be longer or shorter than on the file's page, as the installed fonts set its characters at other widths";
+/// Most fonts that note names.
+const MAX_OTHER_WIDTHS: usize = 64;
+/// The share of the type's width on the page by which an installed font's characters can differ from
+/// it, all together, before the note names the font.
+const OTHER_WIDTHS_SHARE: f64 = 0.01;
+
+/// The note on the installed fonts that the horizontal type of `d`
+/// ([`vectorcraft_text::for_each_text`]) is set in, available as named, whose characters' widths
+/// differ from those `page`, the file's pages, gives the font of the same PostScript name: by more
+/// than 1% of the type's width on the page, adding up every character's difference over 1/1000 em.
+/// `None` when no font's do. Type drawn in other glyphs than its characters' own (capitals, small
+/// capitals, OpenType features, a variable font's settings) isn't compared, nor are characters the
+/// font has no glyph for or the pages give no width.
+pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::PageWidths) -> Option<String> {
+    /// An installed font, the widths the pages give its characters, and the sums over its type.
+    struct Compared {
+        name: String,
+        face: Arc<vectorcraft_text::FontFace>,
+        widths: Arc<vectorcraft_pdf::FontWidths>,
+        on_page: f64,
+        apart: f64,
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let mut fonts: Vec<Compared> = vec![];
+    // Each font type names, looked up once: where it is in `fonts`, when the pages have its widths.
+    let mut known: std::collections::HashMap<(String, String, Option<String>), Option<usize>> = Default::default();
+    vectorcraft_text::for_each_text(d, |t| {
+        if t.vertical {
+            return;
+        }
+        let Some(scale) = t.style_scale() else { return };
+        let carried = db.file_faces(t);
+        for (i, run) in t.runs.iter().enumerate() {
+            let s = &run.style;
+            let weight = s.size * s.position.scale_shift(s.size).0 * (s.h_scale / 100.0) * scale.points * scale.horizontal;
+            if !weight.is_finite() || weight <= 0.0 {
+                continue;
+            }
+            let own_glyphs = !s.all_caps && s.small_caps.is_none() && s.features.is_empty() && s.font_axes.is_empty();
+            if run.text.is_empty() || run.inline.is_some() || !own_glyphs || carried.get(i).is_some_and(Option::is_some) {
+                continue;
+            }
+            let font = *known.entry((s.font_family.clone(), s.font_style.clone(), s.font_version.clone())).or_insert_with(|| {
+                let (face, found) = db.resolve(&s.font_family, &s.font_style)?;
+                if found != vectorcraft_text::FontMatch::Exact {
+                    return None;
+                }
+                let face = match &s.font_version {
+                    Some(version) => db.face_version(&s.font_family, &s.font_style, Some(version))?,
+                    None => face,
+                };
+                let widths = page.widths(&face.postscript_name())?.clone();
+                fonts.push(Compared { name: format!("{} {}", s.font_family, s.font_style), face, widths, on_page: 0.0, apart: 0.0 });
+                Some(fonts.len() - 1)
+            });
+            let Some(font) = font.and_then(|i| fonts.get_mut(i)) else { continue };
+            let k = 1000.0 / font.face.units_per_em();
+            for c in run.text.chars() {
+                let (Some(width), gid) = (font.widths.get(&c), font.face.glyph_for(c)) else { continue };
+                if gid == 0 {
+                    continue;
+                }
+                let width = f64::from(*width);
+                let apart = (font.face.advance(gid) * k - width).abs();
+                font.on_page += width * weight;
+                font.apart += if apart > PAGE_WIDTH_SLACK { apart * weight } else { 0.0 };
+            }
+        }
+    });
+    let mut names: Vec<String> = vec![];
+    for f in fonts.into_iter().filter(|f| f.apart > OTHER_WIDTHS_SHARE * f.on_page) {
+        if names.len() < MAX_OTHER_WIDTHS && !names.contains(&f.name) {
+            names.push(f.name);
+        }
+    }
+    (!names.is_empty()).then(|| format!("{OTHER_WIDTHS_NOTE}: {}", names.join(", ")))
+}
+
 /// The installed face of PostScript name `name` (without a subset prefix), among the installed
 /// faces that answer to it ([`FontDb::postscript_faces`]): those of exactly that name when there
 /// are any (PostScript names are case-sensitive, so `SampleSans` isn't the face named

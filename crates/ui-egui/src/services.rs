@@ -63,8 +63,11 @@ pub struct Services {
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     /// Takes a clipboard snapshot whose data can be read on the paste worker.
     pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
-    /// The system clipboard's change counter, sampled around a paste of a picture beside its address.
-    /// The counter can also move when an app supplies a format on demand.
+    /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
+    /// and after a Copy that could not be written to notice a later copy of the same text.
+    /// The check beside a picture allows for a counter that also moves when an app supplies a format
+    /// on demand. The check after a failed Copy needs one that moves only when an app takes the
+    /// clipboard, as the macOS pasteboard's change count does.
     pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
