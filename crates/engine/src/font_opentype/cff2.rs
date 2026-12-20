@@ -150,7 +150,7 @@ impl Regions {
 
 /// Compute the residual for each axis combination. At a combined peak, summing the
 /// individual and residual regions reproduces the positioned master's rounded cubic
-/// outline and metrics, including changes to the extremal points of side bearings.
+/// outline and advance. Positive width scaling also reproduces the side bearings.
 fn variations(
     plan: &Plan,
     base: &BTreeMap<u8, Design>,
@@ -175,7 +175,12 @@ fn variations(
                 terms.push((default, factor));
             }
         }
-        let delta = Design::combine(&terms)?;
+        let mut delta = Design::combine(&terms)?;
+        if plan.slant_axis || !plan.masters.is_empty() {
+            // The point defining an outline extremum can change between masters.
+            // CFF2 provides the actual side bearings from the interpolated outline.
+            delta.metrics[1..].fill(0);
+        }
         if delta.metrics == [0; 3] && delta.points.iter().all(|&point| point == 0) {
             continue;
         }
@@ -251,7 +256,8 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         }
         glyphs.push(glyph);
     }
-    let tables = craft_font_cff2::encode(axis_count, &regions.axes, &glyphs, crate::font_collection::MAX_FONT_COLLECTION_BYTES)?;
+    let encode = if plan.slant_axis || !plan.masters.is_empty() { craft_font_cff2::encode_advance_only } else { craft_font_cff2::encode };
+    let tables = encode(axis_count, &regions.axes, &glyphs, crate::font_collection::MAX_FONT_COLLECTION_BYTES)?;
     font.add_raw(Tag::new(b"CFF2"), tables.cff2);
     font.add_raw(Tag::new(b"HVAR"), tables.hvar);
     Ok((axis_count, caret_variations))
