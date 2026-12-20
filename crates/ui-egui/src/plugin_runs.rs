@@ -773,14 +773,20 @@ pub fn hide_all(app: &mut VectorcraftApp) -> Value {
 /// The filter runs still pending on this UI, without polling or applying their results. A module
 /// may have several runs; its `plugin` is not a run handle. Cancellation is a request, not an end.
 pub(crate) fn inspect(app: &VectorcraftApp) -> Value {
-    json!(app.plugin_runs.running.iter().map(|run| json!({
-        "plugin": run.plugin,
-        "label": run.label,
-        "progress": run.progress.fraction(),
-        "hidden": run.hidden,
-        "cancelRequested": run.progress.cancelled(),
-        "holdsDocuments": run.holds(),
-    })).collect::<Vec<_>>())
+    json!(
+        app.plugin_runs
+            .running
+            .iter()
+            .map(|run| json!({
+                "plugin": run.plugin,
+                "label": run.label,
+                "progress": run.progress.fraction(),
+                "hidden": run.hidden,
+                "cancelRequested": run.progress.cancelled(),
+                "holdsDocuments": run.holds(),
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// Is a filter running, or an install being checked? The frames go on then, to read their results

@@ -23,7 +23,14 @@ fn ui_inspection_tracks_existing_plugin_run_progress_and_retirement() {
     assert_eq!(app.plugin_runs.running.len(), 2, "two actual pending runs, not synthetic inspector rows");
     assert_eq!(fake.worker(0).sent.borrow().len(), 1);
     assert_eq!(fake.worker(1).sent.borrow().len(), 1);
-    let value = inspected(&app);
+    two_runs_are_inspected_separately(&mut app, &fake, id, before);
+    a_completed_run_retires(&mut app, &fake, id, before);
+    a_document_holding_run_is_inspected(&mut app, &fake);
+}
+
+/// Two pending runs of one module: progress, hiding and cancellation are reported per run.
+fn two_runs_are_inspected_separately(app: &mut VectorcraftApp, fake: &Fake, id: &str, before: usize) {
+    let value = inspected(app);
     let runs = value.as_array().expect("live plug-in filter runs must be present in UI inspection");
     assert_eq!(runs.len(), 2, "separate runs of the same module are not collapsed");
     for run in runs {
@@ -35,42 +42,48 @@ fn ui_inspection_tracks_existing_plugin_run_progress_and_retirement() {
         assert_eq!(run["holdsDocuments"], false);
     }
     fake.worker(0).inbox.borrow_mut().push(&FromWorker::Progress { done: 1, total: 4 }.encode());
-    plugin_runs::poll(&mut app);
-    let progress = inspected(&app);
+    plugin_runs::poll(app);
+    let progress = inspected(app);
     assert_eq!(progress[0]["progress"].as_f64(), Some(0.25), "the first worker's own progress is observed");
     assert!(progress[1]["progress"].is_null(), "another run of the same module keeps its own progress");
     assert_eq!(app.run("plugin.hideRuns", json!({})).unwrap()["hidden"], 2);
-    assert!(inspected(&app).as_array().unwrap().iter().all(|run| run["hidden"] == true));
+    assert!(inspected(app).as_array().unwrap().iter().all(|run| run["hidden"] == true));
     app.plugin_runs.running[0].progress.cancel();
-    let cancelling = inspected(&app);
+    let cancelling = inspected(app);
     assert_eq!(cancelling[0]["cancelRequested"], true, "a cancellation request is visible before the backend retires");
     assert_eq!(cancelling[1]["cancelRequested"], false);
     assert_eq!(app.session.doc().unwrap().history.undo.len(), before, "inspection never applies a run's pending output");
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1, "existing global cancellation still stops the remaining run");
-    assert!(inspected(&app).as_array().unwrap().is_empty());
+    assert!(inspected(app).as_array().unwrap().is_empty());
     assert!(fake.worker(0).terminated.get() && fake.worker(1).terminated.get());
     assert_eq!(app.session.doc().unwrap().history.undo.len(), before, "cancelled output was not applied");
+}
 
+/// A run that completes leaves the inspection and applies its one edit.
+fn a_completed_run_retires(app: &mut VectorcraftApp, fake: &Fake, id: &str, before: usize) {
     app.run("plugin.dialog", json!({"id": id})).unwrap();
     fake.ready(2);
-    plugin_runs::poll(&mut app);
-    assert_eq!(inspected(&app).as_array().unwrap().len(), 1);
+    plugin_runs::poll(app);
+    assert_eq!(inspected(app).as_array().unwrap().len(), 1);
     fake.serve(2);
-    plugin_runs::poll(&mut app);
-    assert!(inspected(&app).as_array().unwrap().is_empty(), "a completed run is no longer pending");
+    plugin_runs::poll(app);
+    assert!(inspected(app).as_array().unwrap().is_empty(), "a completed run is no longer pending");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), before + 1, "only the actual successful completion applies one edit");
     assert!(fake.worker(2).terminated.get());
     app.run("plugin.remove", json!({"id": id})).unwrap();
+}
 
-    hold(&mut app);
-    assert!(plugin_runs::holds_documents(&app), "the command-calling worker really holds the document");
-    let holding = inspected(&app);
+/// A run that calls commands holds the documents, and inspection says so until it is cancelled.
+fn a_document_holding_run_is_inspected(app: &mut VectorcraftApp, fake: &Fake) {
+    hold(app);
+    assert!(plugin_runs::holds_documents(app), "the command-calling worker really holds the document");
+    let holding = inspected(app);
     assert_eq!(holding.as_array().unwrap().len(), 1);
     assert_eq!(holding[0]["holdsDocuments"], true);
     assert_eq!(holding[0]["hidden"], false);
     assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
-    assert!(inspected(&app).as_array().unwrap().is_empty());
-    assert!(!plugin_runs::holds_documents(&app));
+    assert!(inspected(app).as_array().unwrap().is_empty());
+    assert!(!plugin_runs::holds_documents(app));
     assert!(fake.worker(3).terminated.get());
     app.run("plugin.remove", json!({"id": "test.ui.web.holds.documents"})).unwrap();
 }
