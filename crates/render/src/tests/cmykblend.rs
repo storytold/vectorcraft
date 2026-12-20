@@ -347,6 +347,59 @@ fn a_transparent_bitmap_cutoff_ignores_the_soft_proof() {
 }
 
 #[test]
+fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let light_cyan = (60..=100)
+        .map(|c| Color::cmyk(c as f32 / 100.0, 0.0, 0.0, 0.0))
+        .find(|c| luma(c.to_rgb()) > 0.55)
+        .expect("the cyan plate makes some light source colors dark in grayscale");
+    let dark_red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let neutral = RenderOptions { background: None, artboards: false, ..Default::default() };
+    for (source, alpha, plate) in [(light_cyan, 0, "Cyan"), (dark_red, 255, "Black")] {
+        let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
+        let layer = document.layers[0].id;
+        Arc::make_mut(&mut document.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(transparent_bitmap());
+        let mut renderer = Renderer::new();
+        let draw = |renderer: &mut Renderer, options: &RenderOptions| renderer.render(&document, 20, 20, Affine::IDENTITY, options).pixel(10, 10);
+        assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "the fixture straddles the Bitmap cutoff: {source:?}");
+        for colored in [false, true, false] {
+            let options = RenderOptions {
+                proof: Some(ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+                color_single_plate: colored,
+                ..neutral.clone()
+            };
+            let pixel = draw(&mut renderer, &options);
+            assert_eq!(pixel[3], alpha, "{source:?}, {plate}, colored={colored}: the displayed plate changed Bitmap coverage: {pixel:?}");
+            if alpha == 255 {
+                assert!(pixel[..3].iter().all(|&value| value < 128), "the final Bitmap should put black on the Black plate: {pixel:?}");
+            }
+            assert_eq!(draw(&mut renderer, &neutral)[3], alpha, "switching the proof must not leave a stale raster");
+        }
+    }
+}
+
+#[test]
+fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
+    let options = RenderOptions { background: None, artboards: false, ..Default::default() };
+    for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
+        let mut document = Document::new_with_mode(100.0, 50.0, ColorMode::Rgb);
+        let mut art = rect(&mut document, Rect::new(10.0, 10.0, 30.0, 30.0), source);
+        art.appearance.effects.push(transparent_bitmap());
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            visible: true,
+            params: serde_json::json!({"shade":"darkness", "darkness":60, "x":40, "y":0, "blur":0, "opacity":100, "mode":"normal"}),
+        });
+        add(&mut document, art);
+        let raster = Renderer::new().render(&document, 100, 50, Affine::IDENTITY, &options);
+        assert_eq!(raster.pixel(20, 20)[3], alpha, "Bitmap coverage for {source:?}");
+        assert_eq!(raster.pixel(60, 20)[3], alpha, "Darkness must use the finished Bitmap alpha for {source:?}");
+    }
+}
+
+#[test]
 fn opacity_mixes_inks() {
     let got = centre(&doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5));
     assert!(near(got, shown([0.5, 0.0, 0.0, 0.0]), 2), "{got:?}");
