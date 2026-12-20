@@ -1491,6 +1491,10 @@ fn paste_fired_with_an_unrelated_layer_open_leaves_the_value_box_alone() {
         assert!(app.session.tool_value_box_open(), "{layer} leaves the box open");
         let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
         assert!(!paste_command(&mut app, &ctx, &fired), "{layer} owns the keys");
+        for command in ["select.all", "edit.copy", "edit.cut"] {
+            let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+            assert!(!edit_command(&mut app, &ctx, &fired), "{layer} owns {command}");
+        }
         assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3", "{layer}");
     }
 }
@@ -1530,6 +1534,10 @@ fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
     assert_eq!(craft::ui::runtime::overlay::top(&ctx), Some(menu));
     let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
     assert!(!paste_command(&mut app, &ctx, &fired));
+    for command in ["select.all", "edit.copy", "edit.cut"] {
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        assert!(!edit_command(&mut app, &ctx, &fired), "another popup owns {command}");
+    }
     assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3");
 }
 
