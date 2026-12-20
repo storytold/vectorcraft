@@ -334,10 +334,12 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         return true;
     }
     // Area Type Options and Type on a Path Options: dialogs with the selected type's current
-    // values (the command's query), less those the dialog leaves alone.
+    // values (the command's query), less those the dialog leaves alone. The open dialog's preview goes
+    // first, so the values are the type's own; when the query fails, that dialog previews again.
     if let Some((label, hidden)) = queried_dialog(id)
         && p.as_object().is_none_or(|o| o.is_empty())
     {
+        crate::dialogs::command::cancel_open_preview(app);
         match app.session.execute(id, &json!({})) {
             Ok(mut fields) => {
                 if let Some(o) = fields.as_object_mut() {
@@ -487,7 +489,11 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         }
         return true;
     }
-    // Repeat Options opens with the first repeat's values and checks that the selected targets stay the same.
+    // Repeat Options opens with the first repeat's values and checks that the selected targets stay the same. With a
+    // repeat selected, the open dialog's preview goes first, so the values read are the repeat's own.
+    if crate::panels::pattern_options::repeat_fields(app).is_some() {
+        crate::dialogs::command::cancel_open_preview(app);
+    }
     if let Some(uid) = app.session.active().map(|st| st.uid)
         && let Some((_, mut fields)) = crate::panels::pattern_options::repeat_fields(app)
     {

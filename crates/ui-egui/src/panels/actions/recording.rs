@@ -187,7 +187,7 @@ impl WriteSnapshot {
 }
 
 /// The identity of the recording in progress, if any.
-fn recording_id(app: &VectorcraftApp) -> Option<u64> {
+pub(crate) fn recording_id(app: &VectorcraftApp) -> Option<u64> {
     app.ui.recording.as_ref().map(|_| app.ui.recording_id)
 }
 
@@ -439,6 +439,7 @@ fn put_recorded_in(list: &mut ActionList, flat: usize, steps: Vec<ActionStep>, a
 /// Stop Playing/Recording: ends the recording and keeps its steps (see [`start_recording`]). An
 /// action New Action made that was deleted while it recorded keeps nothing. Steps past the limits
 /// of an action set file ([`steps_that_fit`]) are left out, and the status bar names the limit.
+/// Repeat Options opened by a recorded make then keeps the repeat on Cancel ([`crate::dialogs::command::recording_kept`]).
 pub(super) fn stop_recording(app: &mut VectorcraftApp) {
     let Some(start) = recording_start(app) else { return };
     let mut steps = app.session.journal_for_action(start);
@@ -467,8 +468,9 @@ pub(super) fn stop_recording(app: &mut VectorcraftApp) {
             app.ui.actions.push(Action { set: Some(set_name), ..Action::new(name, steps) }).map(drop)
         }
     };
-    if let Err(e) = kept {
-        app.status(e.to_string());
+    match kept {
+        Ok(()) => crate::dialogs::command::recording_kept(app),
+        Err(e) => app.status(e.to_string()),
     }
 }
 

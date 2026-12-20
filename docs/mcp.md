@@ -13991,15 +13991,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
   inside an open undo group, they join the group's step. Cancel also undoes a standalone make while its document
   is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed
-  after a standalone make (another edit or an Undo), or an undo group or interaction is in progress, Cancel leaves the
-  document as it is and the status bar explains why. After File › Revert, Cancel only closes the dialog. An edit a tool
+  after a standalone make (another edit or an Undo), an undo group or interaction is in progress, or
+  Stop Playing/Recording has put the make in an Action, Cancel leaves the document as it is and the status bar explains why. After File › Revert, Cancel only closes the dialog. An edit a tool
   is still computing (a Shape Builder merge) is applied first and counts as a later edit. A make inside an open undo group joins the group's step and stays
   on Cancel. A dialog opened in place of this one keeps the make. Calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
   the repeat only. With no command run between the make and Cancel, Cancel takes the make and its Undo out of the
   journal, and so out of an Action being recorded, and removes the make from the redo stack. A selection change or
-  other journaled command in between keeps the make and Cancel's Undo in the journal and leaves the make available to
-  redo; when an Action recording is then at its step limit, Cancel keeps the repeat and the status bar shows the
+  other journaled command in between, or an undo group canceled in another document, keeps the make and Cancel's Undo
+  in the journal and leaves the make available to redo; when an Action recording is then at its step limit, Cancel keeps the repeat and the status bar shows the
   limit's error. The make clears the steps to redo as any edit does, and Cancel does not bring them back. A recording
   started after the make records Cancel's Undo as it records Edit › Undo, and the make
   stays available to redo.
@@ -14009,7 +14009,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   step. A selection change or repeat conversion made outside the dialog takes effect independently of the preview.
   Off, their fields apply on OK only.
 
-  Object › Repeat › Options… for radial, grid and mirror repeats shows the first target's values. Preview and OK use
+  Object › Repeat › Options… for radial, grid and mirror repeats shows the first target's values. Chosen
+  again while its dialog previews, it takes that preview off first and shows the values the repeat had before it, as
+  Type on a Path Options does. Preview and OK use
   the current selection after checking that the target IDs and kinds still match those at opening. Each selected
   object contributes its nearest repeat, including itself if it is a repeat. Shared targets are included once.
 

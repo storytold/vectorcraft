@@ -23,6 +23,12 @@ pub(crate) type UndoStep = (u64, u64, (u64, u64));
 struct CancelUndo {
     step: UndoStep,
     journal: Range<usize>,
+    /// The journal's rewrite count after the make. `journal` names the make's entries only while the count is the same.
+    rewrites: u64,
+    /// The recording in progress when the repeat was made, if any.
+    recording: Option<u64>,
+    /// Stop Playing/Recording put the steps of `recording`, the make among them, in an Action.
+    in_action: bool,
     command: String,
 }
 
@@ -212,9 +218,21 @@ pub(crate) fn cancel_undoes(app: &mut VectorcraftApp, before: Option<UndoStep>, 
         && (uid, reverts) == (made_uid, made_reverts)
         && made != 0
         && made != previous
-        && let Some(open) = app.command_dialog.open.as_mut()
     {
-        open.undoes = Some(CancelUndo { step, journal, command: id.to_owned() });
+        let (rewrites, recording) = (app.session.journal.rewrites(), crate::panels::actions::recording_id(app));
+        let Some(open) = app.command_dialog.open.as_mut() else { return };
+        open.undoes = Some(CancelUndo { step, journal, rewrites, recording, in_action: false, command: id.to_owned() });
+    }
+}
+
+/// After Stop Playing/Recording put the steps of the last recording in an Action: Cancel in the open dialog no longer
+/// undoes a make recorded among them ([`cancel_undoes`]).
+pub(crate) fn recording_kept(app: &mut VectorcraftApp) {
+    let last = app.ui.recording_id;
+    if let Some(undoes) = app.command_dialog.open.as_mut().and_then(|open| open.undoes.as_mut())
+        && undoes.recording == Some(last)
+    {
+        undoes.in_action = true;
     }
 }
 
@@ -330,14 +348,15 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 
 /// Cancel: rolls back the preview of the dialog `token` names, and then the edit it was opened after
 /// ([`cancel_undoes`]) while that document is active and the make is still its last edit. The status bar explains
-/// when another document is active, the history changed after the make, or another edit is in progress.
-/// When both the make and Undo will be taken out of the journal, Cancel needs no free recording step.
+/// when another document is active, the history changed after the make, another edit is in progress, or a
+/// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
+/// needs no free recording step.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
     if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
     }
-    let Some(CancelUndo { step: (uid, reverts, step), journal, command }) = open.undoes else { return };
+    let Some(CancelUndo { step: (uid, reverts, step), journal, rewrites, recording: _, in_action, command }) = open.undoes else { return };
     // An edit a tool computes on another thread is applied before the history is checked: Undo would apply it
     // first and then take it back instead of the make.
     let requests = app.session.finish_tool_edit();
@@ -357,11 +376,17 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         app.status(tl!("Cancel did not undo the repeat because another edit is in progress."));
         return;
     }
+    if in_action {
+        app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+        return;
+    }
     let undo_at = app.session.journal.len();
-    let discard_recorded_steps = crate::panels::actions::recording_start(app).is_some_and(|start| start <= journal.start)
+    // Whether the make is still the journal's last command, under the numbers noted after it.
+    let make_is_last = app.session.journal.rewrites() == rewrites
         && undo_at == journal.end
         && !journal.is_empty()
         && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command);
+    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= journal.start);
     // Neither step belongs in the recording in this case. Suspend its capacity checks during Undo
     // so a failed Undo can leave the original journal entry in place.
     let result = if discard_recorded_steps {
@@ -383,10 +408,8 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     }
     // Remove both commands and the redo entry. The history check above identifies the make. Undo gives it a fresh
     // serial, so look for a new redo tip.
-    if app.session.journal.len() == undo_at + 1
-        && undo_at == journal.end
-        && !journal.is_empty()
-        && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command)
+    if make_is_last
+        && app.session.journal.len() == undo_at + 1
         && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
         && app.session.take_back_journaled(journal.start, &command).is_some()
     {
@@ -1759,6 +1782,146 @@ mod tests {
         crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
         answer_cancel(&mut app);
         assert_eq!(app.session.doc().unwrap().doc, made);
+    }
+
+    /// Options chosen again while its dialog previews opens the new dialog at the repeat's own values, not the
+    /// previewed ones: OK without an edit keeps them.
+    #[test]
+    fn repeat_options_chosen_again_during_preview_open_at_the_repeats_own_values() {
+        for (make, key, own, previewed) in [
+            ("object.repeat.radial", "instances", json!(4), json!(7)),
+            ("object.repeat.grid", "cols", json!(2), json!(5)),
+            ("object.repeat.mirror", "angle", json!(90.0), json!(30.0)),
+        ] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatPreviewRadialMirror", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run(make, json!({"ids": [source["id"]], key: own})).unwrap();
+            let before = repeat_value(&app, key).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            set(&mut app, "preview", json!(true));
+            set(&mut app, key, previewed);
+            assert_ne!(repeat_value(&app, key).unwrap(), before, "{make}: the first dialog previews");
+
+            crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+            assert_eq!(app.command_dialog.open.as_ref().unwrap().opening[key], before, "{make}: the field opens at the repeat's value");
+            answer_ok(&mut app);
+            assert!(app.command_dialog.open.is_none(), "{make}");
+            assert_eq!(repeat_value(&app, key).unwrap(), before, "{make}: OK keeps the repeat's value");
+        }
+    }
+
+    /// Type on a Path Options chosen again while its dialog previews opens at the type's own values too.
+    #[test]
+    fn path_options_chosen_again_during_preview_open_at_the_types_own_values() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        crate::menus::invoke(&mut app, "type.pathOptions", json!({}));
+        let own = app.command_dialog.open.as_ref().unwrap().opening.clone();
+        set(&mut app, "preview", json!(true));
+        set(&mut app, "spacing", json!(12));
+        assert_ne!(app.session.doc().unwrap().doc, before, "the first dialog previews");
+
+        crate::menus::invoke(&mut app, "type.pathOptions", json!({}));
+        assert_eq!(app.command_dialog.open.as_ref().unwrap().opening, own, "the fields open at the type's values");
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+
+    /// Once the recording that holds the make has stopped, its Action keeps the make: Cancel leaves the repeat in the
+    /// document and the status bar says why, also while another recording is in progress.
+    #[test]
+    fn repeat_make_cancel_keeps_a_repeat_whose_recording_stopped() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+
+        for record_again in [false, true] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+            let recording = app.run(START_RECORDING, json!({})).unwrap();
+            crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+            app.run(STOP_RECORDING, json!({})).unwrap();
+            if record_again {
+                app.run(START_RECORDING, json!({})).unwrap();
+            }
+            let made = app.session.doc().unwrap().doc.clone();
+            let journal = app.session.journal.clone();
+
+            answer_cancel(&mut app);
+
+            assert!(app.command_dialog.open.is_none());
+            assert_eq!(app.session.doc().unwrap().doc, made, "the repeat stays");
+            assert_eq!(app.session.journal, journal);
+            assert_eq!(app.ui.status, "Cancel did not undo the repeat because an Action has recorded it.");
+            let name = recording["name"].as_str().unwrap();
+            let action = app.ui.actions.actions().iter().find(|action| action.name == name).unwrap();
+            let commands: Vec<&str> = action.steps.iter().map(|step| step.command.as_str()).collect();
+            assert_eq!(commands, ["object.repeat.grid"]);
+        }
+    }
+
+    /// Deleting the set being recorded into drops the recording and its steps, so no Action holds the make: Cancel
+    /// still undoes it.
+    #[test]
+    fn repeat_make_cancel_undoes_a_repeat_whose_recording_was_dropped() {
+        use crate::panels::actions::{DELETE_SETS, START_RECORDING};
+
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run(START_RECORDING, json!({})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        app.run(DELETE_SETS, json!({})).unwrap();
+        assert!(app.ui.recording.is_none(), "the recording is dropped");
+
+        answer_cancel(&mut app);
+
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel undoes the make");
+    }
+
+    /// A canceled undo group in another document takes its entries out of the journal and numbers the make's entry
+    /// down. Cancel then undoes the make and takes no entry out, so a repeat made in the other document since stays in
+    /// the journal.
+    #[test]
+    fn repeat_make_cancel_keeps_journal_entries_numbered_down_since_the_make() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [source["id"]]})).unwrap();
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let other = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let start = app.session.journal.len();
+        app.session.begin_undo_group();
+        app.run("shape.rectangle", json!({"x": 80, "y": 80, "width": 20, "height": 20})).unwrap();
+
+        // A click on a document's tab switches to it without a journal entry.
+        assert!(app.session.set_active(0));
+        crate::menus::invoke(&mut app, "object.repeat.grid", json!({}));
+        let end = app.session.journal.len();
+        app.session.end_undo_group(true);
+        assert!(app.session.set_active(1));
+        app.run("object.repeat.grid", json!({"ids": [other["id"]]})).unwrap();
+        assert!(app.session.set_active(0));
+        let commands = |app: &VectorcraftApp| app.session.journal.since(start).iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        assert_eq!(commands(&app), ["object.repeat.grid", "object.repeat.grid"]);
+        assert_eq!(app.session.journal.len(), end, "the journal is as long as it was after the make");
+
+        answer_cancel(&mut app);
+
+        assert_eq!(app.session.doc().unwrap().doc, before, "Cancel undoes the make");
+        assert_eq!(commands(&app), ["object.repeat.grid", "object.repeat.grid", "edit.undo"], "both makes stay in the journal");
+        assert_eq!(app.session.doc().unwrap().history.redo.len(), 1, "the make can be redone");
     }
 
     /// After an Undo and a Redo of another edit while Grid Repeat Options is open, Preview and OK leave the document as
