@@ -569,7 +569,9 @@ fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_slice(
                 *path = older;
             }
             let lengths = shape_of(&s, id).corner_lengths().unwrap();
-            assert!(relative || lengths.iter().all(|l| (l - length).abs() < 1e-9), "{what}: {lengths:?}");
+            for l in lengths {
+                assert!(relative || (l - length).abs() < 1e-9, "{what}: {lengths:?}");
+            }
             for (target, updated) in [(id, 1), (id, 0), (today, 0)] {
                 assert_eq!(s.execute(c, &json!({"ids": [target.0], "radii": lengths})).unwrap()["updated"], updated, "{what}");
             }
