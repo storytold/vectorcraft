@@ -1143,9 +1143,11 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
 /// The key that supplies a step's arrowhead, with that key's stroke's `end_arrow_subpath`.
 type HeadSource = (Side, Option<usize>);
 
-/// The keys that supply the arrowheads of a step's strokes.
+/// The keys that supply a step's strokes and their arrowheads.
 #[derive(Default)]
-struct HeadSources {
+struct StrokeSources {
+    /// The key whose strokes the drawn ones mostly are: the nearer one, if it supplies any.
+    stroke: Option<Side>,
     /// The start and the end head that place the step's contours, which all its strokes share.
     start: Option<HeadSource>,
     end: Option<HeadSource>,
@@ -1153,14 +1155,18 @@ struct HeadSources {
     ends: Vec<(usize, HeadSource)>,
 }
 
-/// Find the key that supplies each drawn arrowhead end. When both keys supply the same end,
-/// use the key nearer in the color transition (`tc`) because all strokes share one contour order.
-fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> HeadSources {
+/// Find the key that supplies the drawn strokes and each drawn arrowhead end. When both keys supply
+/// the same end, use the key nearer in the color transition (`tc`) because all strokes share one
+/// contour order.
+fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> StrokeSources {
     let near = if tc < 0.5 { Side::A } else { Side::B };
-    let mut heads = HeadSources::default();
+    let mut heads = StrokeSources::default();
     let mut add = |i: usize, item: &AppearanceItem, stroke: &StrokeLayer, side| {
         let source = (side, stroke.end_arrow_subpath);
         let drawn = draws_in_composite(item, stroke);
+        if drawn && (heads.stroke.is_none() || side == near) {
+            heads.stroke = Some(side);
+        }
         if drawn && stroke.start_arrow.is_some() && (heads.start.is_none() || side == near) {
             heads.start = Some(source);
         }
@@ -2564,14 +2570,14 @@ impl PathPair {
         }
     }
 
-    /// Start the contours of the step at `t` where the nearer key's own do, and run them its way,
+    /// Start the contours of a step where the own ones of `side`'s key do, and run them its way,
     /// where that key's stroke did not turn with them. A contour only the other key has follows
     /// that key.
-    fn start_as_drawn(&self, path: &mut PathData, t: f64) {
+    fn start_as_drawn(&self, path: &mut PathData, side: Side) {
         let turned = [!self.orient.0.is_identity(), !self.orient.1.is_identity()];
-        let near = usize::from(t >= 0.5);
+        let key = usize::from(side == Side::B);
         for (sp, own) in path.subpaths.iter_mut().zip(&self.own_starts) {
-            let side = if own[near].is_some() { near } else { 1 - near };
+            let side = if own[key].is_some() { key } else { 1 - key };
             let Some(own) = own[side].filter(|_| !turned[side]) else { continue };
             if sp.closed {
                 sp.anchors.rotate_left(own.anchor.min(sp.anchors.len()));
@@ -4023,8 +4029,11 @@ impl Lerp {
                     }
                     _ => false,
                 });
-                if keep_seam {
-                    pair.start_as_drawn(&mut path, t);
+                let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
+                // The contours start and run as in the key the strokes come from, the one with the
+                // arrowheads if they have any.
+                if keep_seam && let Some(side) = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke) {
+                    pair.start_as_drawn(&mut path, self.heads_from.unwrap_or(side));
                 }
                 if (t == 0.0 || t == 1.0)
                     && !pair.split_endpoints.is_empty()
@@ -4033,7 +4042,6 @@ impl Lerp {
                     pair.restore_endpoint(&mut path, &key, t, keep_seam);
                 }
                 let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
-                let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
                 let heads = (sources.start.is_some(), sources.end.is_some());
                 let from = |(side, sub): HeadSource| (self.heads_from.unwrap_or(side), sub);
                 let mut order = pair.step_order(sources.start.map(from), sources.end.map(from));
@@ -8129,6 +8137,49 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The contours of a step start as in the key its stroke comes from: the nearer one in color,
+    /// or the only one with a stroke paint. Its arrowheads stay at that key's end of an open
+    /// contour picked to run the other way.
+    #[test]
+    fn contours_that_start_apart_follow_the_key_the_stroke_comes_from() {
+        let rect = |x: f64, turn: usize| {
+            let mut sp = shapes::rectangle(Rect::new(x, 0.0, x + 90.0, 40.0)).subpaths[0].clone();
+            sp.anchors.rotate_left(turn);
+            sp
+        };
+        let line = || SubPath::polyline(&[Point::new(0.0, 90.0), Point::new(50.0, 90.0)], false);
+        let dashed = |subpaths: Vec<SubPath>, paint: Paint| {
+            let mut ap = Appearance::basic(Paint::None, paint, 2.0);
+            ap.stroke_mut().unwrap().dash = Some(Dash { pattern: vec![14.0, 9.0], offset: 0.0, align_corners: false });
+            Node::path(NodeId(1), PathData::new(subpaths), ap)
+        };
+        let first = |n: &Node| n.path_data().unwrap().subpaths.iter().map(|sp| sp.anchors[0].p).collect::<Vec<_>>();
+        let black = || Paint::solid(Color::BLACK);
+        for (name, paint, t, tc, from_b) in [
+            ("shape near a, color near b", black(), 0.25, 0.75, true),
+            ("shape near b, color near a", black(), 0.75, 0.25, false),
+            ("only b has paint", Paint::None, 0.25, 0.25, true),
+        ] {
+            let a = dashed(vec![rect(0.0, 0), rect(200.0, 0)], paint);
+            let b = dashed(vec![rect(0.0, 1), rect(200.0, 2)], black());
+            let key = if from_b { &b } else { &a };
+            assert_eq!(first(&Lerp::new(&a, &b, (None, None)).at_eased(t, tc)), first(key), "{name}");
+        }
+        // The line of `a` is picked at its far end, so it runs the other way to pair with `b`'s.
+        let headed = || {
+            let mut n = dashed(vec![rect(0.0, 0), line()], black());
+            n.appearance.stroke_mut().unwrap().start_arrow = Some(Arrowhead::Triangle);
+            n
+        };
+        let blend = Lerp::new(&headed(), &headed(), (Some(5), None));
+        for (t, tc, head, tail) in [(0.1, 0.9, 45.0, 5.0), (0.1, 0.1, 5.0, 45.0), (0.9, 0.1, 45.0, 5.0)] {
+            let step = blend.at_eased(t, tc);
+            let sp = step.path_data().unwrap().subpaths.iter().find(|sp| !sp.closed).unwrap();
+            let ends = [sp.anchors[0].p.x, sp.anchors[1].p.x];
+            assert!((ends[0] - head).abs() < 1e-9 && (ends[1] - tail).abs() < 1e-9, "shape at {t}, color at {tc}: {ends:?}");
         }
     }
 
