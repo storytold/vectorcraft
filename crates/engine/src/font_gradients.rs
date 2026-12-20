@@ -326,6 +326,117 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn radial_gradient_repeats_keep_the_rendered_levels_and_focal_point() -> Result<(), String> {
+        use craft_geom::Point;
+        use vectorcraft_color::{Gradient, GradientStop};
+        let mut gradient =
+            Gradient::new(GradientKind::Radial, vec![GradientStop::new(0., Color::rgb8(255, 0, 0)), GradientStop::new(1., Color::rgb8(0, 0, 255))]);
+        let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
+        for repeats in [7, 100] {
+            gradient.repeats = repeats;
+            for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+                gradient.spread = spread;
+                for off_center in [false, true] {
+                    let mut paint = GradientPaint::new(gradient.clone());
+                    paint.pin(Rect::new(0., 0., 2048., 2048.));
+                    let mut geom = paint.geom.ok_or("Expected placed gradient")?;
+                    if off_center {
+                        let frame = geom.unit_frame().ok_or("Expected radial frame")?;
+                        geom.set_focal(Some(frame * Point::new(0.25, 0.125)));
+                    }
+                    paint.geom = Some(geom);
+                    let result = layer(&paint, 1, &indices)?;
+                    let craft_font_color::Fill::Radial { centers, radii, gradient } = result.fill else {
+                        return Err("Expected radial gradient".into());
+                    };
+                    assert_eq!(gradient.stops.iter().map(|stop| stop.offset).collect::<Vec<_>>(), [0, 16384]);
+                    let matrix = Affine::new(result.transform.ok_or("Expected gradient transform")?.map(|v| f64::from(v) / 65536.));
+                    let start = matrix * Point::new(f64::from(centers[0][0]), f64::from(centers[0][1]));
+                    let outer = matrix * Point::new(f64::from(centers[1][0]) + f64::from(radii[1]), f64::from(centers[1][1]));
+                    assert!((start - geom.focal_point()).hypot() < 0.02);
+                    let level = geom.param_at(GradientKind::Radial, outer) * f64::from(repeats);
+                    assert!((level - 1.).abs() < 0.002, "{repeats} {off_center}: {level}");
+                    let last_period = start + (outer - start) * f64::from(repeats - 1);
+                    let level = geom.param_at(GradientKind::Radial, last_period) * f64::from(repeats);
+                    assert!((level - f64::from(repeats - 1)).abs() < 0.05, "{repeats} {off_center}: {level}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conic_gradient_repeats_do_not_accumulate_rounded_turn_offsets() -> Result<(), String> {
+        use vectorcraft_color::{Gradient, GradientStop};
+        let mut gradient =
+            Gradient::new(GradientKind::Conic, vec![GradientStop::new(0., Color::rgb8(255, 0, 0)), GradientStop::new(1., Color::rgb8(0, 0, 255))]);
+        let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
+        for repeats in [7, 100] {
+            gradient.repeats = repeats;
+            for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+                gradient.spread = spread;
+                let mut paint = GradientPaint::new(gradient.clone());
+                paint.pin(Rect::new(0., 0., 1000., 1000.));
+                let result = layer(&paint, 1, &indices)?;
+                let craft_font_color::Fill::Sweep { angles, gradient } = result.fill else { return Err("Expected sweep gradient".into()) };
+                assert_eq!(angles, [-16384, 16384]);
+                assert_eq!(gradient.extend, craft_font_color::Extend::Pad);
+                assert_eq!(gradient.stops.len(), repeats as usize * 2);
+                for (run, stops) in gradient.stops.chunks_exact(2).enumerate() {
+                    let offset = |k: usize| (16384. * k as f64 / f64::from(repeats)).round() as i16;
+                    let expected = if spread == GradientSpread::Reflect && run % 2 == 1 { [1, 0] } else { [0, 1] };
+                    assert_eq!([stops[0].offset, stops[1].offset], [offset(run), offset(run + 1)]);
+                    assert_eq!([stops[0].palette_index, stops[1].palette_index], expected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conic_repeat_export_rejects_over_budget_runs_without_dropping_stops() {
+        use vectorcraft_color::{Gradient, GradientStop};
+        let stops = (0..200).map(|i| GradientStop::new(i as f32 / 199., Color::rgb8(255, 0, 0))).collect();
+        let mut gradient = Gradient::new(GradientKind::Conic, stops);
+        gradient.spread = GradientSpread::Repeat;
+        gradient.repeats = 100;
+        let mut paint = GradientPaint::new(gradient);
+        paint.pin(Rect::new(0., 0., 1000., 1000.));
+        let indices = BTreeMap::from([([255, 0, 0], 0)]);
+        assert!(layer(&paint, 1, &indices).is_err_and(|error| error.contains("fewer stops or repeats")));
+    }
+
+    #[test]
+    fn palette_gradient_colors_ignore_temporary_edit_mode_layers() -> Result<(), String> {
+        use vectorcraft_doc::{Appearance, MaskEdit, PathData};
+        let mut session = crate::Session::new();
+        run(&mut session, "file.new", json!({"width": 600, "height": 1000, "artboards": 2}))?;
+        run(&mut session, "artboard.setProps", json!({"index": 0, "name": "A", "x": 0, "y": 0}))?;
+        run(&mut session, "artboard.setProps", json!({"index": 1, "name": "B", "x": 1000, "y": 0}))?;
+        let id = run(&mut session, "shape.rectangle", json!({"x": 1025, "y": 150, "width": 400, "height": 650}))?["id"].clone();
+        run(&mut session, "paint.setStroke", json!({"ids": [id], "none": true}))?;
+        run(&mut session, "paint.setFill", json!({"ids": [id], "gradient": {
+            "kind": "linear", "start": [1025, 475], "end": [1425, 475],
+            "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
+        }}))?;
+        let features = crate::font_opentype::Features { layers: "A=B@gradient".into(), ..Default::default() };
+        let mut doc = (*session.doc().map_err(|error| error.to_string())?.doc).clone();
+        let expected = crate::font_export::color_layer_palette_colors(&doc, "AB", 800, &features)?;
+        assert_eq!(expected, [("0000FF".into(), [0, 0, 255]), ("FF0000".into(), [255, 0, 0])]);
+        let layer = doc.add_layer(Some("Temporary mask edit"));
+        let node = Node::path(
+            doc.alloc_id(),
+            PathData::from_bezpath(&Rect::new(1060., 200., 1100., 240.).to_path(0.1)),
+            Appearance::basic(Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.),
+        );
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+        let object = doc.alloc_id();
+        doc.mask_edit = Some(MaskEdit { object, layer });
+        assert_eq!(crate::font_export::color_layer_palette_colors(&doc, "AB", 800, &features)?, expected);
+        Ok(())
+    }
+
     #[derive(Default)]
     struct ExportedPaints<'a>(Vec<ttf_parser::colr::Paint<'a>>);
 

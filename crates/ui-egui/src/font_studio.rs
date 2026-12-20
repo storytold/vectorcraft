@@ -2293,7 +2293,7 @@ mod tests {
         panel.room(egui::vec2(800., 1000.));
         panel.click("Color palettes");
         panel.frame();
-        assert!(panel.shows("Enter one character for each artboard, in artboard order."));
+        assert!(panel.shows_assertive_alert("Enter one character for each artboard, in artboard order."));
         assert!(!panel.shows("Remove unused replacement #FF0000"));
         assert!(!panel.shows("Remove unused replacement #123456"));
         panel.app().ui.font_studio.as_mut().ok_or("Expected font studio")?.sequence = "AB".into();
@@ -2301,13 +2301,16 @@ mod tests {
         assert!(!panel.shows("Enter one character for each artboard, in artboard order."));
         assert!(!panel.shows("Remove unused replacement #FF0000"));
         assert!(panel.shows("Remove unused replacement #123456"));
-        let studio = panel.app().ui.font_studio.as_ref().ok_or("Expected font studio")?;
-        assert_eq!(studio.features.palettes[0]["FF0000"], [0, 255, 0]);
+        {
+            let app = panel.app();
+            let studio = app.ui.font_studio.as_ref().ok_or("Expected font studio")?;
+            assert_eq!(studio.features.palettes[0]["FF0000"], [0, 255, 0]);
+        }
         // The source can also be empty while the user is editing it or temporarily unmapped.
         for source in ['A', 'C'] {
             panel.app().ui.font_studio.as_mut().ok_or("Expected font studio")?.features.layers = format!("A={source}@gradient");
             panel.frame();
-            assert!(panel.shows(&format!("Draw a gradient on the layer artboard. {source}")));
+            assert!(panel.shows_assertive_alert(&format!("Draw a gradient on the layer artboard. {source}")));
             assert!(!panel.shows("Remove unused replacement #FF0000"));
             assert!(!panel.shows("Remove unused replacement #123456"));
         }
@@ -2326,7 +2329,7 @@ mod tests {
                 "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
             }}),
         )?;
-        let mut doc = app.session.active().ok_or("Expected font drawing")?.doc.clone();
+        let mut doc = (*app.session.active().ok_or("Expected font drawing")?.doc).clone();
         let mut studio =
             Studio { sequence: "A".into(), features: Features { layers: "A=A@gradient".into(), ..Default::default() }, ..Default::default() };
         studio.refresh_palette_colors(&doc);
