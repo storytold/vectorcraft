@@ -137,7 +137,9 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
     // single turn using its original geometry: store every ramp's positions across that turn
     // so F2Dot14 rounding of one period does not accumulate around the circle.
     let source = if source.kind == GradientKind::Conic && extend != Extend::Pad {
-        let padded = source.stops.len()
+        let padded = source
+            .stops
+            .len()
             .saturating_add(usize::from(source.stops.first().is_some_and(|stop| stop.offset > 0.)))
             .saturating_add(usize::from(source.stops.last().is_some_and(|stop| stop.offset < 1.)));
         if padded.saturating_mul(repeats as usize) > vectorcraft_color::gradient::MAX_SPREAD_STOPS {
@@ -151,12 +153,10 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
     let mut stops: Vec<_> = source
         .stops
         .iter()
-        .map(|stop| {
-            ColorStop {
-                offset: (stop.offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
-                palette_index: indices[&stop_rgb(stop)],
-                alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
-            }
+        .map(|stop| ColorStop {
+            offset: (stop.offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
+            palette_index: indices[&stop_rgb(stop)],
+            alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
         })
         .collect();
     if extend != Extend::Pad {
@@ -437,10 +437,14 @@ mod tests {
         run(&mut session, "artboard.setProps", json!({"index": 1, "name": "B", "x": 1000, "y": 0}))?;
         let id = run(&mut session, "shape.rectangle", json!({"x": 1025, "y": 150, "width": 400, "height": 650}))?["id"].clone();
         run(&mut session, "paint.setStroke", json!({"ids": [id], "none": true}))?;
-        run(&mut session, "paint.setFill", json!({"ids": [id], "gradient": {
-            "kind": "linear", "start": [1025, 475], "end": [1425, 475],
-            "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
-        }}))?;
+        run(
+            &mut session,
+            "paint.setFill",
+            json!({"ids": [id], "gradient": {
+                "kind": "linear", "start": [1025, 475], "end": [1425, 475],
+                "stops": [{"offset": 0, "color": "#FF0000"}, {"offset": 1, "color": "#0000FF"}]
+            }}),
+        )?;
         let features = crate::font_opentype::Features { layers: "A=B@gradient".into(), ..Default::default() };
         let mut doc = (*session.doc().map_err(|error| error.to_string())?.doc).clone();
         let expected = crate::font_export::color_layer_palette_colors(&doc, "AB", 800, &features)?;
