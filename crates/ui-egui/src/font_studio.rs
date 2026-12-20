@@ -2245,6 +2245,14 @@ mod tests {
         assert!(panel.shows("Remove unused replacement #123456"));
         let studio = panel.app().ui.font_studio.as_ref().ok_or("Expected font studio")?;
         assert_eq!(studio.features.palettes[0]["FF0000"], [0, 255, 0]);
+        // The source can also be empty while the user is editing it or temporarily unmapped.
+        for source in ['A', 'C'] {
+            panel.app().ui.font_studio.as_mut().ok_or("Expected font studio")?.features.layers = format!("A={source}@gradient");
+            panel.frame();
+            assert!(panel.shows(&format!("Draw a gradient on the layer artboard. {source}")));
+            assert!(!panel.shows("Remove unused replacement #FF0000"));
+            assert!(!panel.shows("Remove unused replacement #123456"));
+        }
         Ok(())
     }
 
