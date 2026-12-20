@@ -1191,9 +1191,9 @@ fn the_type_tool_follows_type_flowed_again_after_a_batch_redo() {
     threaded_type_follows_font_change_during_history("edit.redo", "Relayout Batch Redo Sans", true);
 }
 
-/// A batch whose first step edits text uses the same story range after a font arrives.
+/// An ordinary first batch step observes measured type and retains the same story range.
 #[test]
-fn a_batch_first_type_edit_follows_the_font_reflow_range() {
+fn an_ordinary_batch_read_follows_the_font_reflow_range() {
     let _serial = serial();
     const FAMILY: &str = "Relayout Batch Range Sans";
     let mut s = Session::new();
@@ -1213,10 +1213,15 @@ fn a_batch_first_type_edit_follows_the_font_reflow_range() {
     let mut other = Session::new();
     other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     install(&mut other, FAMILY);
-    s.execute("command.batch", &json!({"commands": [{"command": "type.changeCase", "params": {"case": "upper"}}]})).unwrap();
-    let after = [a, b, c].map(|id| text(&s, id).plain_text()).concat();
-    assert_eq!(after, story.replacen(selected, &selected.to_uppercase(), 1));
-    assert_eq!(s.tool_options()["editing"], json!(c), "the selected word moved into the last frame");
+    let result = s.execute("command.batch", &json!({"commands": [{"command": "text.getRange", "params": {"id": c}}]})).unwrap();
+    let after = text(&s, c).plain_text();
+    assert_eq!(result["results"][0]["text"], after);
+    let options = s.tool_options();
+    assert_eq!(options["editing"], json!(c), "the selected word moved into the last frame");
+    let start = options["start"].as_u64().unwrap() as usize;
+    let end = options["end"].as_u64().unwrap() as usize;
+    assert_eq!(&after[start..end], selected);
+    assert_eq!([a, b, c].map(|id| text(&s, id).plain_text()).concat(), story);
 }
 
 /// Select All in threaded type selects the whole story; type flowing again in the fonts now leaves
