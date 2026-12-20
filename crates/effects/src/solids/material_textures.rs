@@ -1,10 +1,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
-use craft_raster3d::{Material, TexInfo, Vertex, srgb_to_linear};
+use craft_raster3d::{Material, TexInfo, Vertex};
 use craft_texture::{Image, Kind, Limits};
-use image::{GenericImageView, Pixel, Primitive};
-use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
+use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapPixels, MaterialMapRole as Role, MaterialWrap, SurfaceMaterial};
 
 use super::SolidMesh;
 
@@ -55,99 +54,13 @@ fn size(w: u32, h: u32) -> (u32, u32) {
     ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
 }
 
-/// Read bounded linear or data samples without allocating a second full-size image.
-struct MapSamplesView<'a, I> {
-    image: &'a I,
-    srgb: bool,
-    premultiply: bool,
-    transpose: bool,
-}
-
 fn finite_unit(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
-impl<I> GenericImageView for MapSamplesView<'_, I>
-where
-    I: GenericImageView,
-    <I::Pixel as Pixel>::Subpixel: Into<f32>,
-{
-    type Pixel = image::Rgba<f32>;
-
-    fn dimensions(&self) -> (u32, u32) {
-        let (w, h) = self.image.dimensions();
-        if self.transpose { (h, w) } else { (w, h) }
-    }
-
-    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
-        let (x, y) = if self.transpose { (y, x) } else { (x, y) };
-        let max: f32 = <<I::Pixel as Pixel>::Subpixel as Primitive>::DEFAULT_MAX_VALUE.into();
-        let mut pixel = self.image.get_pixel(x, y).to_rgba().0.map(|v| {
-            let v: f32 = v.into();
-            finite_unit(v / max)
-        });
-        if self.srgb {
-            pixel[..3].iter_mut().for_each(|v| *v = srgb_to_linear(*v));
-        }
-        if self.premultiply {
-            let alpha = pixel[3];
-            pixel[..3].iter_mut().for_each(|v| *v *= alpha);
-        }
-        image::Rgba(pixel)
-    }
-}
-
-fn resized_map<I: GenericImageView>(image: &I, w: u32, h: u32, srgb: bool, premultiply: bool) -> image::Rgba32FImage
-where
-    <I::Pixel as Pixel>::Subpixel: Into<f32>,
-{
-    // The filter allocates an intermediate with the source width and destination height.
-    // For a wide source, present the shorter axis as its width to bound that allocation.
-    let transpose = image.width() > image.height() && image.dimensions() != (w, h);
-    let (rw, rh) = if transpose { (h, w) } else { (w, h) };
-    let mut pixels = image::imageops::resize(&MapSamplesView { image, srgb, premultiply, transpose }, rw, rh, image::imageops::FilterType::Triangle);
-    if premultiply {
-        for pixel in pixels.pixels_mut() {
-            let alpha = pixel.0[3];
-            if alpha > 0.0 {
-                pixel.0[..3].iter_mut().for_each(|v| *v /= alpha);
-            }
-        }
-    }
-    if transpose { image::Rgba32FImage::from_fn(w, h, |x, y| *pixels.get_pixel(y, x)) } else { pixels }
-}
-
-fn sampled_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool, premultiply: bool) -> image::Rgba32FImage {
-    use image::DynamicImage as D;
-    // DynamicImage's GenericImageView exposes 8-bit channels. Keep the original source
-    // precision by passing its typed buffer to the filter.
-    match image {
-        D::ImageLuma8(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageLumaA8(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageRgb8(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageRgba8(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageLuma16(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageLumaA16(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageRgb16(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageRgba16(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageRgb32F(buf) => resized_map(buf, w, h, srgb, premultiply),
-        D::ImageRgba32F(buf) => resized_map(buf, w, h, srgb, premultiply),
-        _ => resized_map(image, w, h, srgb, premultiply),
-    }
-}
-
-fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, alpha: MaterialAlpha) -> image::Rgba32FImage {
+fn render_texture_map(image: image::DynamicImage, role: Role, linear: bool, surface: &SurfaceMaterial) -> Result<MaterialMapPixels, String> {
     let (w, h) = size(image.width(), image.height());
-    let color = matches!(role, Role::BaseColor | Role::Emissive);
-    let float_data = matches!(&image, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
-    if color || float_data {
-        // Only base color on an alpha-consuming surface is filtered as premultiplied color.
-        // Keep the straight RGB of opaque and emissive textures, and of an unchanged image.
-        let premultiply = role == Role::BaseColor && alpha != MaterialAlpha::Opaque && (w, h) != image.dimensions();
-        sampled_map(&image, w, h, color && !linear, premultiply)
-    } else {
-        image.resize_exact(w, h, image::imageops::FilterType::Triangle).into_rgba32f()
-    }
+    surface.filtered_map(&image, role, linear, [w, h]).ok_or_else(|| INVALID.into())
 }
 
 fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result<Option<Image>, String> {
@@ -158,7 +71,7 @@ fn load(doc: Option<&Document>, surface: &SurfaceMaterial, role: Role) -> Result
     let image = if color && !reference.linear { vectorcraft_doc::source_icc::in_srgb(image, icc.as_deref()) } else { image };
     // Filter color in linear light, sanitize float data before filtering, and keep the
     // original image unchanged for export.
-    let image = render_texture_map(image, role, reference.linear, surface.alpha);
+    let image = render_texture_map(image, role, reference.linear, surface)?;
     let (w, h) = image.dimensions();
     let kind = if color || role == Role::Normal { Kind::Color } else { Kind::Gray };
     Image::try_generate(w, h, kind, &limits(), |x, y| {
@@ -269,8 +182,27 @@ impl Textures {
         let opacity = load(doc, surface, Role::Opacity)?;
         if base.is_some() || opacity.is_some() {
             let (w, h) = same_size(&[base.as_ref(), opacity.as_ref()]);
+            let premultiply = surface.alpha != MaterialAlpha::Opaque && base.as_ref().is_some_and(|image| (image.width(), image.height()) != (w, h));
+            let base = if premultiply {
+                base.map(|image| {
+                    Image::try_generate(image.width(), image.height(), Kind::Color, &limits(), |x, y| {
+                        let mut pixel = image.get(i64::from(x), i64::from(y), false);
+                        let alpha = pixel[3];
+                        pixel[..3].iter_mut().for_each(|v| *v *= alpha);
+                        pixel
+                    })
+                    .map_err(err)
+                })
+                .transpose()?
+            } else {
+                base
+            };
             let combined = Image::try_generate_uv(w, h, Kind::Color, &limits(), |u, v| {
                 let mut pixel = base.as_ref().map_or([1.0; 4], |image| image.sample_axes(u, v, tiling));
+                if premultiply && pixel[3] > 0.0 {
+                    let alpha = pixel[3];
+                    pixel[..3].iter_mut().for_each(|v| *v /= alpha);
+                }
                 pixel[3] *= opacity.as_ref().map_or(1.0, |image| image.sample_axes(u, v, tiling)[0]);
                 pixel
             })
@@ -391,6 +323,7 @@ pub(super) fn source_handles(doc: Option<&Document>, meshes: &[SolidMesh]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_raster3d::srgb_to_linear;
     use vectorcraft_doc::{ImageBlob, MaterialMap};
 
     fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: impl Into<image::DynamicImage>) {
@@ -475,7 +408,7 @@ mod tests {
             image::Rgba(if x.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
         });
         for role in [Role::Roughness, Role::Metallic, Role::Height, Role::AmbientOcclusion, Role::Opacity, Role::Normal] {
-            let image = render_texture_map(image::DynamicImage::ImageRgba32F(source.clone()), role, true, MaterialAlpha::Auto);
+            let image = render_texture_map(image::DynamicImage::ImageRgba32F(source.clone()), role, true, &SurfaceMaterial::default()).unwrap();
             let value = image.get_pixel(512, 0).0.map(finite_unit);
             assert!((value[0] - 0.5).abs() < 0.01, "{role:?}: {value:?}");
             if role == Role::Normal {
@@ -507,7 +440,8 @@ mod tests {
                 image::Rgba(if i.is_multiple_of(2) { [f32::NAN, f32::INFINITY, -1.0, f32::NAN] } else { [1.0, 0.5, 2.0, 1.0] })
             });
             let (rw, rh) = size(w, h);
-            let resized = sampled_map(&image::DynamicImage::ImageRgba32F(source), rw, rh, true, false);
+            let surface = SurfaceMaterial { alpha: MaterialAlpha::Opaque, ..Default::default() };
+            let resized = surface.filtered_map(&image::DynamicImage::ImageRgba32F(source), Role::BaseColor, false, [rw, rh]).unwrap();
             let value = resized.get_pixel(rw / 2, rh / 2).0;
             let expected = [0.5, srgb_to_linear(0.5) / 2.0, 0.5, 0.5];
             assert!(value.iter().zip(expected).all(|(actual, expected)| (*actual - expected).abs() < 0.00001), "{value:?}");

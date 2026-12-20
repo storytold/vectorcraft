@@ -179,7 +179,7 @@ mod canvas_range;
 mod document;
 mod document_ext;
 mod materials;
-pub use materials::{MaterialAlpha, MaterialMap, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
+pub use materials::{MaterialAlpha, MaterialMap, MaterialMapPixels, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
 mod document_guides;
 mod graphic_style;
 mod guides;

@@ -133,6 +133,32 @@ fn gltf_base_color_downsampling_is_linear_and_alpha_aware() {
 }
 
 #[test]
+fn gltf_combines_crossed_map_aspects_in_base_and_metallic_roughness() {
+    let mut s = set_up();
+    command(&mut s, "material.new", json!({"name":"Crossed","surface":{"alpha":"blend"}}));
+    for (role, w, h, sample) in
+        [("baseColor", 128, 1, [255, 0, 0, 255]), ("opacity", 1, 128, [128; 4]), ("roughness", 128, 1, [64; 4]), ("metallic", 1, 128, [192; 4])]
+    {
+        let pixels = image::RgbaImage::from_pixel(w, h, image::Rgba(sample));
+        let mut bytes = Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        command(&mut s, "material.setMap", json!({"name":"Crossed","role":role,"dataBase64":vectorcraft_format::base64_encode(&bytes.into_inner())}));
+    }
+    let exported = command(&mut s, "material.export", json!({"name":"Crossed","format":"gltf"}));
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    let scene = craft_mesh::gltf::read(&bytes, &craft_mesh::Limits::default(), &mut |_| None).unwrap();
+    let material = &scene.materials[0];
+    for (texture, expected) in [
+        (material.base_color_texture.as_ref().unwrap(), [255, 0, 0, 128]),
+        (material.metallic_roughness_texture.as_ref().unwrap(), [255, 64, 192, 255]),
+    ] {
+        let pixels = image::load_from_memory(scene.images[texture.image].data.as_ref().unwrap()).unwrap().to_rgba8();
+        assert_eq!(pixels.dimensions(), (128, 128));
+        assert!(pixels.pixels().all(|p| p.0 == expected), "{:?}", pixels.get_pixel(64, 64).0);
+    }
+}
+
+#[test]
 fn gltf_height_conversion_respects_each_surface_wrap_axis() {
     let mut s = set_up();
     let heights = [63, 126, 63, 0];

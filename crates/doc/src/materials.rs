@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use image::{GenericImageView, Pixel, Primitive};
 use serde::{Deserialize, Serialize};
 
 /// Image channels of a physically based surface. The image's samples are stored in the document.
@@ -95,12 +96,139 @@ impl Default for SurfaceMaterial {
     }
 }
 
+/// The triangle filter holds an RGBA32F plane of source width times destination height
+/// before its horizontal pass. Choose the cheaper of the two equivalent axis orders,
+/// including when the maps in an export have unrelated aspect ratios.
+fn filter_transpose([sw, sh]: [u32; 2], [w, h]: [u32; 2]) -> Option<bool> {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    // Material decode permits at most 256 MiB as RGBA8 and export at most 4096 squared samples.
+    // Their geometric mean bounds the cheaper intermediate to 32 Mi RGBA32F samples.
+    let pixels = |a, b| u64::from(a) * u64::from(b);
+    if pixels(sw, sh) > (256_u64 << 20) / 4 || pixels(w, h) > 4096 * 4096 {
+        return None;
+    }
+    let direct = pixels(sw, h);
+    let rotated = pixels(sh, w);
+    (direct.min(rotated) <= 32 * 1024 * 1024).then_some(rotated < direct)
+}
+
+/// Read bounded linear or data samples without allocating a second full-size image.
+struct MapSamplesView<'a, I> {
+    image: &'a I,
+    srgb: bool,
+    premultiply: bool,
+    transpose: bool,
+}
+
+fn finite_unit(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+impl<I> GenericImageView for MapSamplesView<'_, I>
+where
+    I: GenericImageView,
+    <I::Pixel as Pixel>::Subpixel: Into<f32>,
+{
+    type Pixel = image::Rgba<f32>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        let (w, h) = self.image.dimensions();
+        if self.transpose { (h, w) } else { (w, h) }
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let (x, y) = if self.transpose { (y, x) } else { (x, y) };
+        let max: f32 = <<I::Pixel as Pixel>::Subpixel as Primitive>::DEFAULT_MAX_VALUE.into();
+        let mut pixel = self.image.get_pixel(x, y).to_rgba().0.map(|v| {
+            let v: f32 = v.into();
+            finite_unit(v / max)
+        });
+        if self.srgb {
+            pixel[..3].iter_mut().for_each(|v| *v = vectorcraft_color::cms::lab::srgb_to_linear(*v));
+        }
+        if self.premultiply {
+            let alpha = pixel[3];
+            pixel[..3].iter_mut().for_each(|v| *v *= alpha);
+        }
+        image::Rgba(pixel)
+    }
+}
+
+/// Filtered material samples in the requested orientation. The backing plane may be
+/// transposed to bound the separable filter's intermediate without copying the result.
+pub struct MaterialMapPixels {
+    pixels: image::Rgba32FImage,
+    transpose: bool,
+}
+
+impl MaterialMapPixels {
+    /// Logical map dimensions before the filter's temporary axis swap.
+    pub fn dimensions(&self) -> (u32, u32) {
+        let (w, h) = self.pixels.dimensions();
+        if self.transpose { (h, w) } else { (w, h) }
+    }
+
+    /// Read a sample at the logical destination coordinates.
+    pub fn get_pixel(&self, x: u32, y: u32) -> image::Rgba<f32> {
+        let (x, y) = if self.transpose { (y, x) } else { (x, y) };
+        *self.pixels.get_pixel(x, y)
+    }
+}
+
+fn resized_map<I: GenericImageView>(image: &I, w: u32, h: u32, srgb: bool, premultiply: bool, transpose: bool) -> MaterialMapPixels
+where
+    <I::Pixel as Pixel>::Subpixel: Into<f32>,
+{
+    let (rw, rh) = if transpose { (h, w) } else { (w, h) };
+    let mut pixels = image::imageops::resize(&MapSamplesView { image, srgb, premultiply, transpose }, rw, rh, image::imageops::FilterType::Triangle);
+    if premultiply {
+        for pixel in pixels.pixels_mut() {
+            let alpha = pixel.0[3];
+            if alpha > 0.0 {
+                pixel.0[..3].iter_mut().for_each(|v| *v /= alpha);
+            }
+        }
+    }
+    MaterialMapPixels { pixels, transpose }
+}
+
+fn sampled_map(image: &image::DynamicImage, w: u32, h: u32, srgb: bool, premultiply: bool, transpose: bool) -> MaterialMapPixels {
+    use image::DynamicImage as D;
+    // DynamicImage's GenericImageView exposes 8-bit channels. Keep the original source
+    // precision by passing its typed buffer to the filter.
+    match image {
+        D::ImageLuma8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageLumaA8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageRgb8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageRgba8(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageLuma16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageLumaA16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageRgb16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageRgba16(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageRgb32F(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        D::ImageRgba32F(buf) => resized_map(buf, w, h, srgb, premultiply, transpose),
+        _ => resized_map(image, w, h, srgb, premultiply, transpose),
+    }
+}
+
 impl SurfaceMaterial {
     /// Map common glTF texture coordinates with scale, then counterclockwise rotation, then offset.
     pub fn map_uv(&self, [u, v]: [f32; 2]) -> [f32; 2] {
         let (sin, cos) = self.rotation.to_radians().sin_cos();
         let (u, v) = (u * self.repeat[0], v * self.repeat[1]);
         [cos * u - sin * v + self.offset[0], sin * u + cos * v + self.offset[1]]
+    }
+
+    /// Filter a decoded material image to the requested bounded map grid. RGB color is
+    /// returned in linear light, with straight alpha. Data channels stay linear and finite.
+    /// Base color for alpha-consuming surfaces is weighted by its alpha while filtering.
+    pub fn filtered_map(&self, image: &image::DynamicImage, role: MaterialMapRole, linear: bool, [w, h]: [u32; 2]) -> Option<MaterialMapPixels> {
+        let transpose = filter_transpose([image.width(), image.height()], [w, h])?;
+        let color = matches!(role, MaterialMapRole::BaseColor | MaterialMapRole::Emissive);
+        let premultiply = role == MaterialMapRole::BaseColor && self.alpha != MaterialAlpha::Opaque && image.dimensions() != (w, h);
+        Some(sampled_map(image, w, h, color && !linear, premultiply, transpose))
     }
 
     /// Samples the nonempty height map's 3×3 neighborhood for tangent-space normals, using
@@ -228,6 +356,32 @@ impl crate::Appearance {
                     if let Some(serde_json::Value::String(key)) = map.get_mut("key") {
                         f(key);
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn filter_axis_order_bounds_crossed_aspect_intermediates() {
+        assert_eq!(filter_transpose([16384, 1], [4096, 4096]), Some(true));
+        assert_eq!(filter_transpose([1, 16384], [4096, 4096]), Some(false));
+        assert_eq!(filter_transpose([8192, 8192], [4096, 4096]), Some(false));
+        assert_eq!(filter_transpose([8193, 8192], [4096, 4096]), None);
+        assert_eq!(filter_transpose([4, 4], [0, 1]), None);
+        let surface = SurfaceMaterial::default();
+        for [w, h] in [[128, 1], [1, 128]] {
+            let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([64, 128, 192, 255])));
+            let filtered = surface.filtered_map(&source, MaterialMapRole::Roughness, true, [32, 32]).unwrap();
+            assert_eq!(filtered.dimensions(), (32, 32));
+            let expected = [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0, 1.0];
+            for y in 0..32 {
+                for x in 0..32 {
+                    assert!(filtered.get_pixel(x, y).0.iter().zip(expected).all(|(v, e)| (*v - e).abs() < 0.00001));
                 }
             }
         }

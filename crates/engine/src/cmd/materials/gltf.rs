@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use craft_mesh::{AlphaMode, Scene, TextureRef, UvTransform, Wrap};
 use image::{DynamicImage, RgbaImage};
-use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialPreset, MaterialWrap};
+use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialPreset, MaterialWrap, SurfaceMaterial};
 
 use super::formats::{MAX_BYTES, ReadResult};
 use super::package::Exported;
@@ -82,9 +82,9 @@ impl Export<'_> {
             return Ok((None, false));
         }
         let (w, h) = dimensions(&[color.as_ref(), opacity.as_ref()]);
-        let mut color = resize(color, w, h, [255; 4]);
+        let mut color = resize(color, w, h, [255; 4], &self.preset.surface, Role::BaseColor)?;
         if let Some(opacity) = opacity {
-            let opacity = resize(Some(opacity), w, h, [255; 4]);
+            let opacity = resize(Some(opacity), w, h, [255; 4], &self.preset.surface, Role::Opacity)?;
             for (pixel, alpha) in color.pixels_mut().zip(opacity.pixels()) {
                 pixel.0[3] = ((u16::from(pixel.0[3]) * u16::from(alpha.0[0]) + 127) / 255) as u8;
             }
@@ -105,8 +105,8 @@ impl Export<'_> {
             return Ok(None);
         }
         let (w, h) = dimensions(&[rough.as_ref(), metal.as_ref()]);
-        let rough = resize(rough, w, h, [255; 4]);
-        let metal = resize(metal, w, h, [255; 4]);
+        let rough = resize(rough, w, h, [255; 4], &self.preset.surface, Role::Roughness)?;
+        let metal = resize(metal, w, h, [255; 4], &self.preset.surface, Role::Metallic)?;
         let packed = RgbaImage::from_fn(w, h, |x, y| image::Rgba([255, rough.get_pixel(x, y).0[0], metal.get_pixel(x, y).0[0], 255]));
         Ok(Some(self.texture("Metallic roughness", packed)?))
     }
@@ -120,7 +120,7 @@ impl Export<'_> {
         }
         let Some(height) = self.load(Role::Height)? else { return Ok(None) };
         let (w, h) = dimensions(&[Some(&height)]);
-        let height = resize(Some(height), w, h, [0; 4]);
+        let height = resize(Some(height), w, h, [0; 4], &self.preset.surface, Role::Height)?;
         let mut limits = craft_texture::Limits::default();
         limits.max_side = 4096;
         limits.max_pixels = 4096 * 4096;
@@ -158,11 +158,23 @@ fn dimensions(images: &[Option<&RgbaImage>]) -> (u32, u32) {
     ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
 }
 
-fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4]) -> RgbaImage {
-    image.map_or_else(
-        || RgbaImage::from_pixel(w, h, image::Rgba(default)),
-        |image| if image.dimensions() == (w, h) { image } else { image::imageops::resize(&image, w, h, image::imageops::FilterType::Triangle) },
-    )
+fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &SurfaceMaterial, role: Role) -> ReadResult<RgbaImage> {
+    let Some(image) = image else { return Ok(RgbaImage::from_pixel(w, h, image::Rgba(default))) };
+    if image.dimensions() == (w, h) {
+        return Ok(image);
+    }
+    // load has encoded color maps in sRGB for glTF. The common filter reads linear
+    // color and alpha-weighted base color, and chooses its intermediate axis before allocating.
+    let filtered =
+        surface.filtered_map(&DynamicImage::ImageRgba8(image), role, false, [w, h]).ok_or("Material texture scaling exceeds the image limits")?;
+    let color = matches!(role, Role::BaseColor | Role::Emissive);
+    Ok(RgbaImage::from_fn(w, h, |x, y| {
+        let mut pixel = filtered.get_pixel(x, y).0;
+        if color {
+            pixel[..3].iter_mut().for_each(|v| *v = craft_texture::linear_to_srgb(*v));
+        }
+        image::Rgba(pixel.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+    }))
 }
 
 /// A material with its glTF texture images, reused by material and 3D-object export.
