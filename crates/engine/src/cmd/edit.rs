@@ -1671,31 +1671,34 @@ fn clear_with(s: &mut Session, p: &Value, outlines: &[OutlinePicks]) -> Result<V
     if ids.is_empty() && outlines.is_empty() {
         return ok();
     }
-    s.edit("Clear", |d, sel| {
-        remove_outline_picks(d, outlines)?;
-        let clipped = clipped_ancestors(d, ids.iter().copied());
-        let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
-        // A compound path inside another emptied one leaves with it.
-        let outer: Vec<NodeId> = emptied
-            .iter()
-            .copied()
-            .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
-            .collect();
-        d.remove_many(&ids)?;
-        d.remove_many(&outer)?;
-        if with_guides {
-            let gone = sel.guides.clone();
-            d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
-        }
-        release_empty_clips(d, clipped);
-        if is_explicit {
-            sel.remove_all(ids.iter().copied());
-            sel.prune(d);
-        } else {
-            sel.clear();
-            sel.objects.extend(outlines.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
-        }
-        Ok(())
+    // The rest of an outline in a turned blend key stays where it is drawn.
+    super::oncanvas::holding(s, outlines.iter().map(|(id, _)| *id), |s| {
+        s.edit("Clear", |d, sel| {
+            remove_outline_picks(d, outlines)?;
+            let clipped = clipped_ancestors(d, ids.iter().copied());
+            let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
+            // A compound path inside another emptied one leaves with it.
+            let outer: Vec<NodeId> = emptied
+                .iter()
+                .copied()
+                .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
+                .collect();
+            d.remove_many(&ids)?;
+            d.remove_many(&outer)?;
+            if with_guides {
+                let gone = sel.guides.clone();
+                d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
+            }
+            release_empty_clips(d, clipped);
+            if is_explicit {
+                sel.remove_all(ids.iter().copied());
+                sel.prune(d);
+            } else {
+                sel.clear();
+                sel.objects.extend(outlines.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
+            }
+            Ok(())
+        })
     })?;
     ok()
 }

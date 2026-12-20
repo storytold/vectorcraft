@@ -11892,9 +11892,10 @@ the same canvas offset. `path.join` takes no `drawn`: it always joins the ends w
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
 nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
-the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
-its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
-`object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
+the path or of a top object envelope's outline where it is drawn. A deletion that splits a key into several paths adds
+keys to the blend, which then places its keys along the spine again. `object.mesh.addLine` takes its point in stored
+coordinates, and it and `object.mesh.deletePoint` leave the rest of the mesh or outline where it is drawn. These are
+VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
@@ -22409,6 +22410,8 @@ subpath of the outline the largest one; otherwise the corners are found from the
 at least 3 anchors in the outline's largest subpath, and another subpath left with one anchor is removed too. Delete
 with every anchor picked deletes the envelope. Each edit is one undo step, and an edit that moves nothing records none.
 While the contents are edited, the outline shows no anchors.
+In a blend key that the blend turns along its spine, both tools show and drag the anchors and handles where the canvas
+draws them, and `object.mesh.movePoint` and `object.mesh.movePoints` with `drawn: true` take those coordinates.
 Outline edits are refused while the contents are edited or the object is hidden or locked.
 
 The Control bar shows Edit Envelope / Edit Contents, the warp's
