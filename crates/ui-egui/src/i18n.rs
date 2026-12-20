@@ -535,6 +535,7 @@ fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
         "_1" if matches!(
             m.english,
             "Saved to User Defined: {_1}"
@@ -576,6 +577,23 @@ fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
+/// dropped. A label shows by its exact message row, else by its plain row. The name in
+/// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.
+pub(crate) fn note(lang: Lang, s: &str) -> String {
+    note_in(i18n(), lang, s)
+}
+
+fn note_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    if let Some(before) = crate::sysclip::UNKNOWN_FEATURE.strip_suffix("{name}")
+        && let Some(name) = s.strip_prefix(before)
+    {
+        return catalog.message_keeping(lang, before, name, "");
+    }
+    let exact = catalog.message_exact(lang, s).or_else(|| catalog.get(lang, "", s).map(str::to_string));
+    exact.unwrap_or_else(|| message_in(catalog, lang, s))
 }
 
 /// File access errors from scripts put the app's reason before the literal path.

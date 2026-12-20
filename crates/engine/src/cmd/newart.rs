@@ -501,14 +501,16 @@ impl Session {
     }
 
     /// A graphic style clicked with nothing selected: new art takes it (`add`: its fills, strokes
-    /// and effects on top of the template's, unlinked).
+    /// and effects on top of the look new art has, unlinked). The fill and stroke proxies show the
+    /// topmost fill and stroke that leaves.
     pub(crate) fn new_art_style(&mut self, g: &GraphicStyle, add: bool) {
         let ap = style_look(g);
         if add {
-            let t = self.new_art_template_mut();
-            t.items.extend(ap.items);
-            t.effects.extend(ap.effects);
-            self.paint.style = None;
+            let mut stacked = self.new_art();
+            stacked.items.extend(ap.items);
+            stacked.effects.extend(ap.effects);
+            let (opacity, blend, _) = self.new_art_transparency();
+            self.take_new_art(stacked, opacity, blend, None, false);
             return;
         }
         self.paint.patterns.all_chosen();
