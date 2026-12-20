@@ -189,8 +189,19 @@ pub(crate) fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return staged_reach(&maps, visual_bounds(symbols, &stage)?);
     }
     let bp = node_bezpath(n)?;
+    visual_path_bounds(symbols, n, &bp, None)
+}
+
+/// The path's ordinary visual bounds, optionally keeping the geometry already evaluated for its
+/// appearance items. The renderer supplies the exact same path and item inputs when drawing it.
+pub(super) fn visual_path_bounds(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    bp: &BezPath,
+    mut measured: Option<(&mut [Option<super::entries::ItemGeom>], &mut usize)>,
+) -> Option<Rect> {
     let ctx = GeomContext { doc: Some(symbols.document()), ..GeomContext::of(n) };
-    let (g, carry) = effected_path_carrying(symbols.document(), n, &bp);
+    let (g, carry) = effected_path_carrying(symbols.document(), n, bp);
     // The raster effects reach as far as they are drawn: following only the Transform effects
     // that moved the art ([`effects::Carry::hide_skipped`]).
     let mut ran = std::borrow::Cow::Borrowed(n);
@@ -201,13 +212,35 @@ pub(crate) fn visual_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     for (j, item) in n.appearance.items.iter().enumerate() {
         let fx = item_effects(item);
         if effects::has_geometry(fx) {
-            let (ig, c) = apply_carrying(fx, &g, &ctx.item(item));
+            let (ig, c, fallback) = if measured.is_some() {
+                let ((ig, c), fallback) = effects::stroke::with_lobe_fallback(|| apply_carrying(fx, &g, &ctx.item(item)));
+                if fallback {
+                    effects::stroke::note_lobe_fallback();
+                }
+                (ig, c, fallback)
+            } else {
+                let (ig, c) = apply_carrying(fx, &g, &ctx.item(item));
+                (ig, c, false)
+            };
             if c.skipped()
                 && let Some(it) = ran.to_mut().appearance.items.get_mut(j)
             {
                 c.hide_skipped(it.effects_mut());
             }
             r = craft_geom::union_opt(r, drawn_box(&ig, item_dots(item)));
+            if let Some((items, remaining)) = measured.as_mut()
+                && item.visible()
+                && !item.paint().is_none()
+                && let Some(slot) = items.get_mut(j)
+            {
+                let bytes = crate::lru::path_bytes(&ig) + std::mem::size_of::<BezPath>() + std::mem::size_of::<effects::Carry>() + c.allocated_bytes();
+                // Bound retained geometry as each item is evaluated. A later item may need
+                // more room than remains; drawing that item simply takes the ordinary route.
+                if bytes <= **remaining {
+                    **remaining -= bytes;
+                    *slot = Some((Arc::new(ig), Arc::new(c), fallback));
+                }
+            }
         }
     }
     let s = n.appearance.outset();
