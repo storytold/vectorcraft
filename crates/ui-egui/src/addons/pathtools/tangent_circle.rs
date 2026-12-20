@@ -1,4 +1,4 @@
-//! Tangent Circle in the interface: its dialog (the radius, with two shapes selected, and which
+//! Tangent Circle in the interface: its dialog (the diameter, with two shapes selected, and which
 //! circle to draw, or all), which previews the circles on the canvas and runs
 //! `addon.pathtools.tangentCircle` on OK.
 
@@ -16,8 +16,8 @@ pub const COMMAND: &str = "addon.pathtools.tangentCircle";
 const RADII: std::ops::RangeInclusive<f64> = 0.01..=1e6;
 /// The most circles the command lists.
 const MAX_CIRCLES: u64 = 64;
-/// The radius the dialog opens on (pt).
-const RADIUS: f64 = 36.0;
+/// The diameter the dialog opens on (pt).
+const DIAMETER: f64 = 72.0;
 
 /// How the dialog's values reach the command; the preview's answer says how many circles were found.
 pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: Some(found), pin_opening_artboard: false };
@@ -31,7 +31,7 @@ fn circle(fields: &DialogFields) -> u64 {
 fn params(fields: &DialogFields) -> Value {
     let mut p = json!({ "circle": circle(fields) });
     if fields.bool("twoShapes").unwrap_or(false) {
-        p["radius"] = json!(fields.number("radius").unwrap_or(RADIUS));
+        p["radius"] = json!(fields.number("diameter").unwrap_or(DIAMETER) / 2.0);
     }
     p
 }
@@ -48,13 +48,12 @@ fn found(dialog: &mut HostedParamDialog, answer: Result<&Value, &str>) {
     }
 }
 
-/// Opens Tangent Circle's dialog on a radius of 36 pt and every circle.
+/// Opens Tangent Circle's dialog on a diameter of 72 pt and every circle.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
-    // The preview selects the circles it draws, so the selection's size is counted once: two shapes take a radius,
-    // three set it themselves.
+    // The preview selects the circles it draws, so count the selection once. Three shapes determine the diameter.
     let two = app.session.active().is_some_and(|st| st.selection.objects.len() == 2);
     let fields = DialogFields::from_pairs([
-        ("radius", FieldValue::Number(RADIUS)),
+        ("diameter", FieldValue::Number(DIAMETER)),
         ("circle", FieldValue::Text("0".into())),
         ("twoShapes", FieldValue::Bool(two)),
         ("found", FieldValue::Int(0)),
@@ -66,9 +65,9 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let options =
             std::iter::once(("0".to_string(), tl!("All").into())).chain((1..=listed).map(|n| (n.to_string(), n.to_string().into()))).collect();
         let rows = vec![
-            Param::number("radius", tl!("Radius:"), RADIUS, 1.0, 2)
+            Param::number("diameter", tl!("Diameter:"), DIAMETER, 1.0, 2)
                 .length(lengths)
-                .bounds(Some(*RADII.start()), Some(*RADII.end()))
+                .bounds(Some(2.0 * RADII.start()), Some(2.0 * RADII.end()))
                 .enabled_when("twoShapes", FieldValue::Bool(true)),
             Param::new("circle", tl!("Circle:"), ParamKind::choice(options, Some("0".into()))),
         ];
@@ -89,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn actual_radius_and_circle_edits_control_preview_cancel_and_ok() {
+    fn actual_diameter_and_circle_edits_control_preview_cancel_and_ok() {
         use crate::tests::panel_harness::Panel;
         use craft::ui::contract::Role;
         use craft::ui::patterns::form_dialogs::HostedParamDialog;
@@ -142,11 +141,11 @@ mod tests {
             panel.click_role("Preview", Role::CHECK_BOX);
             assert!(!previewing(&panel.app()));
             assert_eq!(panel.app().session.active().unwrap().doc, original);
-            panel.click_role("Radius", Role::SPIN_BUTTON);
+            panel.click_role("Diameter", Role::SPIN_BUTTON);
             panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-            panel.type_text("20 pt");
+            panel.type_text("40 pt");
             panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-            assert_eq!(read(&panel.app(), id, |fields| fields.number("radius")), Some(20.0));
+            assert_eq!(read(&panel.app(), id, |fields| fields.number("diameter")), Some(40.0));
             assert_eq!(count(&panel.app()), 2, "editing with Preview off keeps the originals");
             panel.click_role("Preview", Role::CHECK_BOX);
             assert!(previewing(&panel.app()));
@@ -189,11 +188,12 @@ mod tests {
         menus::invoke(&mut app, super::COMMAND, Value::Null);
         let dialog = dialog_id(&app);
         let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
-        // Preview is on from the start: radius 36 gives eight circles, and the choice lists them.
+        // Preview starts at the same size as before (radius 36), with all eight circles listed.
         frame(&mut app);
+        assert_eq!(read(&app, dialog, |f| f.number("diameter")), Some(72.0));
         assert_eq!(count(&app), 10, "previewed on opening: {}", app.ui.status);
         assert_eq!(read(&app, dialog, |f| f.int("found")), Some(8));
-        set(&app, dialog, "radius", json!(20));
+        set(&app, dialog, "diameter", json!(40));
         frame(&mut app);
         // Six circles of radius 20 touch both: all previewed.
         assert_eq!(count(&app), 8, "previewed: {}", app.ui.status);
@@ -204,8 +204,8 @@ mod tests {
         // A pick past the circles found is refused: the choice holds only the circles it lists.
         let past = json!(u64::MAX.to_string());
         assert!(app.dialogs().unwrap().with(|h| h.set_json_field(&ctx(&app), dialog, "circle", past)).is_err());
-        // Radius 2 cannot reach across the 10 pt gap: no circles are found, and the choice goes back to All.
-        set(&app, dialog, "radius", json!(2));
+        // A 4 pt diameter cannot reach across the 10 pt gap, so the choice goes back to All.
+        set(&app, dialog, "diameter", json!(4));
         frame(&mut app);
         assert_eq!(
             read(&app, dialog, |f| (f.int("found"), f.text("circle").map(str::to_string))),
@@ -220,11 +220,11 @@ mod tests {
         menus::invoke(&mut app, super::COMMAND, Value::Null);
         let dialog = dialog_id(&app);
         let n = app.session.doc().unwrap().history.undo.len();
-        set(&app, dialog, "radius", json!(5));
+        set(&app, dialog, "diameter", json!(10));
         assert!(confirm(&app, dialog), "OK is on");
         frame(&mut app);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), n + 1);
-        // Radius 5: the one circle in the gap.
+        // A 10 pt diameter fits the gap exactly.
         assert_eq!(count(&app), 3);
     }
 }
