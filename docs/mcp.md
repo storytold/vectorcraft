@@ -10121,9 +10121,10 @@ names?}` copies styles into the document's Graphic Styles as one undo step (no n
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
 the patterns the styles paint with come along. `apply: true` also applies the first one to `ids` or the selection
 (`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
-`applied`. With nothing selected and no `ids`, the next object drawn takes the style instead, as with
-`graphicStyle.apply`, and the result has `newArt: true` in place of `applied`; undo takes the added style out of the
-document but does not change what new art takes. With `apply`, an empty `ids` list is refused before a style is added.
+`applied`. With nothing selected or targeted and no `ids`, the next object drawn takes the style instead, as with
+`graphicStyle.apply`, and the result has `newArt: true` in place of `applied`. Undo then takes the added style out of
+the document; the next object still takes its fills, strokes, effects, opacity and blend mode, and is not linked to a
+style. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
 Clicking a style in the library panel runs this with `apply: true`. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 

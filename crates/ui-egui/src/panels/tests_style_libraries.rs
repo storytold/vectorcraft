@@ -110,9 +110,10 @@ fn a_loaded_library_adds_its_styles_by_click_and_footer_button() {
     app.run("select.none", json!({})).unwrap();
     click(&mut app, &ctx, "Third Look", Modifiers::COMMAND, 0.0);
     assert!(!has(&app, "Third Look"), "a modifier click only selects");
+    let new_art = app.run("appearance.newArt", json!({})).unwrap();
     click(&mut app, &ctx, GraphicStyleLibraries::ADD, Modifiers::NONE, 0.0);
     assert!(has(&app, "Third Look"));
-    assert_eq!(app.run("appearance.newArt", json!({})).unwrap()["graphicStyle"], "First Look");
+    assert_eq!(app.run("appearance.newArt", json!({})).unwrap(), new_art);
 }
 
 #[test]
