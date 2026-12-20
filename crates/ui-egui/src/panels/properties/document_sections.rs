@@ -543,12 +543,15 @@ pub(super) mod tests {
         app.ui.view.grid = true;
         app.ui.view.guides = true;
         app.ui.view.smart_guides = true;
-        app.run("view.transparencyGrid", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
         let mut panel = Panel::new(app, document_sections);
         panel.room(egui::vec2(400.0, 1000.0));
         panel.frame();
         panel.frame();
-        let transparency_grid = |app: &VectorcraftApp| app.session.active().is_some_and(|d| d.transparency_grid);
+        let transparency_grid = |app: &VectorcraftApp| {
+            let session = &app.session;
+            session.active().is_some_and(|d| d.transparency_grid_enabled(session.prefs.transparency_grid_by_default))
+        };
         for (hide, show, shown) in [
             ("Hide Rulers", "Show Rulers", (|app: &VectorcraftApp| app.ui.view.rulers) as fn(&VectorcraftApp) -> bool),
             ("Hide Grid", "Show Grid", |app: &VectorcraftApp| app.ui.view.grid),

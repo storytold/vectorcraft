@@ -604,29 +604,46 @@ fn transparency_grid_round_trips_without_dirtying() {
     let mut s = session();
     let native = path(&d, "grid.vectorcraft");
     for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": !on})).unwrap();
         s.execute("view.transparencyGrid", &json!({"on": on})).unwrap();
         assert!(!s.doc().unwrap().is_dirty(), "the grid is view state, not an edit");
         s.execute("document.save", &json!({"path": native})).unwrap();
         s.execute("document.open", &json!({"path": native})).unwrap();
-        assert_eq!(s.doc().unwrap().transparency_grid, on);
+        assert_eq!(s.doc().unwrap().transparency_grid, Some(on));
+        assert_eq!(s.doc().unwrap().transparency_grid_enabled(!on), on);
         assert!(s.doc().unwrap().history.undo.is_empty());
         assert!(!s.doc().unwrap().is_dirty());
         if on {
             let svg = path(&d, "grid.svg");
             s.execute("file.saveCopy", &json!({"path": svg})).unwrap();
             s.execute("document.open", &json!({"path": svg})).unwrap();
-            assert!(!s.doc().unwrap().transparency_grid, "SVG does not store view state");
+            assert_eq!(s.doc().unwrap().transparency_grid, None, "SVG does not store view state");
             s.execute("document.open", &json!({"path": native})).unwrap();
-            assert!(s.doc().unwrap().transparency_grid);
+            assert_eq!(s.doc().unwrap().transparency_grid, Some(true));
         }
     }
-    // A native file written before this setting existed still opens with the grid hidden.
+    // A legacy native file lacks an override and uses the current preference.
     let old = path(&d, "old.vectorcraft");
     let bytes = vectorcraft_format::save(&Document::new(5.0, 5.0), false);
     assert!(!String::from_utf8_lossy(&bytes).contains("transparency_grid"));
     std::fs::write(&old, bytes).unwrap();
     s.execute("document.open", &json!({"path": old})).unwrap();
-    assert!(!s.doc().unwrap().transparency_grid);
+    assert_eq!(s.doc().unwrap().transparency_grid, None);
+    assert!(s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    let copy = path(&d, "inherited.vectorcraft");
+    s.execute("document.save", &json!({"path": copy})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
+    s.execute("document.open", &json!({"path": copy})).unwrap();
+    assert_eq!(s.doc().unwrap().transparency_grid, None);
+    assert!(!s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    assert!(!s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    rect(&mut s);
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    assert!(!s.doc().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(d);
 }
 
