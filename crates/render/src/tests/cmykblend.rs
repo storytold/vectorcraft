@@ -501,6 +501,79 @@ fn nested_bitmap_subtree_uses_overprinting_source_colors_before_the_cutoff() {
 }
 
 #[test]
+fn transparent_bitmap_uses_overprinting_symbol_definitions_in_source_colors() {
+    use vectorcraft_color::cms::ProofSetup;
+
+    for discard_white in [false, true] {
+        for nested in [false, true] {
+            let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+            document.setup.discard_white_overprint = discard_white;
+            let black = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+            let mut white = rect(&mut document, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+            *white.appearance.items[0].overprint_mut() = true;
+            let art = Arc::new(Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]));
+            document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Overprint source".into(), art });
+            let instance = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Overprint source".into(), xf: Affine::IDENTITY });
+            let mut bitmap = if nested { Node::group(document.alloc_id(), vec![Arc::new(instance)]) } else { instance };
+            bitmap.appearance.effects.push(transparent_bitmap());
+            if nested {
+                let mut outer = Node::group(document.alloc_id(), vec![Arc::new(bitmap)]);
+                outer.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "blur.gaussian".into(),
+                    visible: true,
+                    params: serde_json::json!({"radius": 0.1}),
+                });
+                add(&mut document, outer);
+            } else {
+                add(&mut document, bitmap);
+            }
+            let opts = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+            let draw = |opts: &RenderOptions| Renderer::new().render(&document, 20, 20, Affine::IDENTITY, opts).pixel(10, 10);
+            let expected = if discard_white { 0 } else { 255 };
+            assert_eq!(draw(&opts)[3], expected, "normal overprint, nested={nested}, discard white={discard_white}");
+            let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
+            assert_eq!(draw(&separated)[3], expected, "Black separation, nested={nested}, discard white={discard_white}");
+        }
+    }
+}
+
+#[test]
+fn transparent_bitmap_preserves_white_character_overprints_in_source_colors() {
+    use vectorcraft_color::cms::ProofSetup;
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let draw = |discard_white, separated| {
+        let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+        document.setup.discard_white_overprint = discard_white;
+        let black = rect(&mut document, Rect::new(5.0, 5.0, 95.0, 75.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let text = TextObject::point(
+            craft_geom::Point::new(20.0, 60.0),
+            "H",
+            CharStyle { size: 50.0, fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() },
+        );
+        let white = Node::new(document.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut group = Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+        group.appearance.effects.push(transparent_bitmap());
+        add(&mut document, group);
+        let opts = RenderOptions {
+            background: None,
+            artboards: false,
+            overprint_preview: true,
+            proof: separated.then(|| ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+            ..Default::default()
+        };
+        let raster = Renderer::new().render(&document, 100, 80, Affine::IDENTITY, &opts);
+        (10..70).flat_map(|y| (10..90).map(move |x| (x, y))).filter(|&(x, y)| raster.pixel(x, y)[3] == 0).count()
+    };
+    let overprinting = draw(false, false);
+    let knocked_out = draw(true, false);
+    assert_eq!(overprinting, 0, "white overprinting characters leave the black Bitmap intact");
+    assert!(knocked_out > 100, "the white characters cut out the Bitmap when their overprint is discarded");
+    assert_eq!(draw(false, true), overprinting, "Black separation keeps overprinting characters' source coverage");
+    assert_eq!(draw(true, true), knocked_out, "Black separation also keeps the knockout control");
+}
+
+#[test]
 fn darkness_shadow_uses_the_finished_transparent_bitmap_coverage() {
     let options = RenderOptions { background: None, artboards: false, ..Default::default() };
     for (source, alpha) in [(Color::rgb(0.75, 0.75, 0.75), 0), (Color::rgb(0.25, 0.25, 0.25), 255)] {
