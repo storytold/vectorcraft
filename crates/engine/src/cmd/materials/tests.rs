@@ -542,21 +542,34 @@ fn material_gltf_opens_adjacent_texture_images_but_refuses_traversal() {
     }
 }
 
-#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
 #[test]
-fn bare_wasm_materials_keep_glb_exchange_without_zip_archives() {
+fn material_glb_exchange_respects_archive_availability() {
     let mut s = set_up();
-    let original = s.doc().unwrap().doc.clone();
-    let undo = s.doc().unwrap().history.undo.len();
     let data = vectorcraft_format::base64_encode(&png());
-    let error = s.execute("material.import", &json!({"name":"Sample.zip","dataBase64":data})).unwrap_err();
-    assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
-    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
-    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original));
+    #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+    {
+        let original = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("material.import", &json!({"name":"Sample.zip","dataBase64":data})).unwrap_err();
+        assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original));
+    }
     let imported = command(&mut s, "material.import", json!({"name":"Sample.png","dataBase64":data}));
     let name = imported["name"].as_str().unwrap();
-    let error = s.execute("material.export", &json!({"name":name,"format":"zip"})).unwrap_err();
-    assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+    {
+        let original = s.doc().unwrap().doc.material(name).unwrap().surface.clone();
+        let archive = command(&mut s, "material.export", json!({"name":name,"format":"zip"}));
+        let imported = command(&mut s, "material.import", json!({"name":"Copy.zip","materialName":"ZIP Copy","dataBase64":archive["dataBase64"]}));
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.material(imported["name"].as_str().unwrap()).unwrap().surface, original);
+    }
+    #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+    {
+        let error = s.execute("material.export", &json!({"name":name,"format":"zip"})).unwrap_err();
+        assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+    }
     let exported = command(&mut s, "material.export", json!({"name":name,"format":"glb"}));
     let imported = command(&mut s, "material.import", json!({"name":"Copy.glb","dataBase64":exported["dataBase64"]}));
     let doc = &s.doc().unwrap().doc;
