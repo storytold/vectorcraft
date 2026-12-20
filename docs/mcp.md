@@ -13646,15 +13646,15 @@ linked images and image maps. An image map's name counts when the exported artbo
 URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
 for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
 sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
-`document.exportSelection`, `document.exportFont`, `document.exportFontSpecimen`, `document.exportForScreens` and
-`assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+`document.exportSelection`, `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`,
+`document.exportFontSpecimen`, `document.exportForScreens` and `assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
 one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
 directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
 `file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
 whose stem would write such a name moves to the next free suffix. For numbered
-names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
-skips the names of the original input file and both files of every open drawing (its own file and the file it was read
+names, Batch also skips candidates whose files already exist in the destination folder. A font, font feature, font collection or specimen
+export also skips the names of the original input file and both files of every open drawing (its own file and the file it was read
 from) when those files are in the destination folder. Batch estimates output names
 up front when choosing stems for later sources and data sets, and moves a later source file or data set whose stem
 would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
@@ -13693,8 +13693,11 @@ Batch checks explicit options for `document.exportFont` and `document.exportFont
 specimen sizes, the line and length limits of an explicit sample, family names, kerning pair syntax, the preview weight
 (400 to 900), alternate index (0 to 32), width (75 to 100), slant (-12 to 0) and feature tags, the italic angle, the font
 metadata, and a blank `path` that Override Export does not replace, before opening a
-source file or selecting a data set. It reports the command's error with the step number. Each step checks saved font
-settings, glyphs, and the output path when it runs.
+source file or selecting a data set. It checks the `format` (`ttc` or `otc`), `acknowledgeLoss`, `documents` and a
+blank `path` of `document.exportFontCollection` the same way. It reports the command's error with the step number.
+Each step checks saved font settings, glyphs, and the output path when it runs. Override Export writes a font
+collection step's file in the destination folder as `<stem>.ttc` or `<stem>.otc`, numbered like the other redirected
+exports.
 Override Open skips `document.open` steps, and Override Save points `document.save` and `file.saveAs` steps at the
 destination folder. `file.open` and `file.save` are the app's commands, not the engine's, so a step with one is
 refused as an unknown command. An action recorded in the Actions panel leaves the artboard out,
