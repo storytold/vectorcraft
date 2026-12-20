@@ -334,8 +334,8 @@ fn shaper_sources_are_no_targets() {
     assert!(!gives_corner(&Targets::for_handle(&d, face)));
     assert!(!object_boxes(&d, &[face]).contains(&Rect::new(0.0, 300.0, 150.0, 400.0)), "the source shapes' bounds");
     let near = Rect::new(146.0, 296.0, 154.0, 304.0);
-    assert!(!gives_corner(&Targets::near(&d, &[g], near, true, false)));
-    assert!(gives_corner(&Targets::near(&d, &[b], near, true, false)));
+    assert!(!gives_corner(&Targets::near(&d, &[g], near, true, false, false)));
+    assert!(gives_corner(&Targets::near(&d, &[b], near, true, false, false)));
 }
 
 /// Art inside a hidden group or layer is no target, even while its own visibility is on: not
@@ -365,7 +365,7 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     assert!(!gives(&Targets::for_drawing(&d, &[], None, None).anchors_and_paths(), corner));
     // From the shown group around it, and from the square itself, still selected.
     for root in [g, square_id] {
-        assert!(!gives(&Targets::near(&d, &[root], Rect::new(296.0, 296.0, 304.0, 304.0), true, false), corner));
+        assert!(!gives(&Targets::near(&d, &[root], Rect::new(296.0, 296.0, 304.0, 304.0), true, false, false), corner));
     }
     // The shown rectangle on the same layer still is one, until the layer is hidden.
     let shown = Point::new(100.0, 100.0);

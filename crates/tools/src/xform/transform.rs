@@ -1612,6 +1612,18 @@ mod tests {
             t.pointer(cx, &ev(PointerKind::Drag, at.x, at.y));
             lands("switched during a drag", t.drag.unwrap().pointer, want);
         }
+        // Selected: the art on the template, and a layer with the template as its sublayer.
+        let template = d.remove(d.layers.iter().find(|l| l.is_template()).unwrap().id).unwrap();
+        let line =
+            template.children().into_iter().flatten().find(|n| n.geometric_bounds() == Some(Rect::new(300.0, 100.0, 400.0, 200.0))).unwrap().id;
+        d.insert(Some(layer), 0, (*template).clone()).unwrap();
+        for id in [line, layer] {
+            let mut s = Selection::default();
+            s.add(id);
+            let shown = cx(&d, &s, &p);
+            lands("selected", clicked(TransformKind::Rotate, &shown, at), on_line);
+            lands("selected, hidden", clicked(TransformKind::Rotate, &ToolContext { hide_templates: true, ..shown }, at), at);
+        }
     }
 
     /// A transform drag pressed beside an edge or a ruler guide still starts from the pressed

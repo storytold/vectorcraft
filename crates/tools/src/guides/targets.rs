@@ -908,8 +908,19 @@ impl Targets {
     /// Anchors and centres of the visible leaves under `roots` (the roots included) whose bounds
     /// reach into `near`, and with `segments` the path segments that may reach into it. A leaf
     /// under two of the roots counts once, so its segments do not cross themselves. Nothing inside
-    /// a hidden group or layer counts, nor with `skip_guides` the guide objects.
-    pub(super) fn near(doc: &Document, roots: &[NodeId], near: Rect, segments: bool, skip_guides: bool) -> Self {
+    /// a hidden group or layer counts, nor with `skip_guides` the guide objects, nor with
+    /// `skip_templates` anything on a template layer.
+    pub(super) fn near(doc: &Document, roots: &[NodeId], near: Rect, segments: bool, skip_guides: bool, skip_templates: bool) -> Self {
+        let mut templates = HashSet::new();
+        let mut layers: Vec<_> = if skip_templates { doc.layers.iter().collect() } else { vec![] };
+        while let Some(l) = layers.pop() {
+            if l.is_template() {
+                templates.insert(l.id);
+            } else {
+                layers.extend(l.children().into_iter().flatten().filter(|c| c.is_layer()));
+            }
+        }
+        let on_template = |id: NodeId| !templates.is_empty() && doc.ancestry(id).is_some_and(|a| a.iter().any(|l| templates.contains(l)));
         let mut t = Targets::default();
         let mut seen = HashSet::new();
         let reaches = |b: &Rect| b.x0 <= near.x1 && b.x1 >= near.x0 && b.y0 <= near.y1 && b.y1 >= near.y0;
@@ -931,10 +942,10 @@ impl Targets {
             }
             t.points.push((b.center(), Kind::Center));
         };
-        for n in roots.iter().filter(|id| doc.is_visible(**id)).filter_map(|id| doc.node(*id)) {
+        for n in roots.iter().filter(|id| doc.is_visible(**id) && !on_template(**id)).filter_map(|id| doc.node(*id)) {
             push(n);
             if let Some(ch) = n.children() {
-                walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), &HashSet::new(), &mut push);
+                walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), &templates, &mut push);
             }
         }
         t.index()

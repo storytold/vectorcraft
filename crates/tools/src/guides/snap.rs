@@ -751,7 +751,8 @@ pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Ov
 /// Snap `p` to the anchors and centres (with `segments`, the path segments too) of the selection
 /// and of the object under the pointer (with `locked`, the topmost visible one too, which need not
 /// be editable), and to what `add` adds to those targets, when Snap to Point or Smart Guides is
-/// on. Guide objects count unless the guides are hidden.
+/// on. Guide objects count unless the guides are hidden, and art on template layers unless the
+/// templates are.
 fn snap_near(cx: &ToolContext, p: Point, locked: bool, segments: bool, add: impl FnOnce(Targets) -> Targets) -> (Point, Vec<Overlay>) {
     if !(cx.snap_to_point || cx.smart_guides) {
         return (p, vec![]);
@@ -766,7 +767,7 @@ fn snap_near(cx: &ToolContext, p: Point, locked: bool, segments: bool, add: impl
         roots.extend(hit_test_visible(cx.doc, p, opt).map(|h| h.leaf));
     }
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
-    add(Targets::near(cx.doc, &roots, near, segments, skip_guides)).styled(cx).snap_point(p, tol)
+    add(Targets::near(cx.doc, &roots, near, segments, skip_guides, cx.hide_templates)).styled(cx).snap_point(p, tol)
 }
 
 /// Distance Guides (Smart Guides → Invoke Distance Guides): how far the selection's bounds `from`
