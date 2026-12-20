@@ -1926,16 +1926,19 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         n.appearance.stroke_mut().unwrap().brush = brush.map(Into::into);
         n
     };
-    let text = |fill: Paint, stroke: Paint| {
+    let text = |fill: Paint, stroke: Paint, xf: Affine| {
         let style = vectorcraft_doc::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
-        Node::new(NodeId(865), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "A", style))))
+        let t = vectorcraft_doc::TextObject { xf, ..vectorcraft_doc::TextObject::point(Point::ZERO, "A", style) };
+        Node::new(NodeId(865), NodeKind::Text(Box::new(t)))
     };
+    let (even, uneven) = (Affine::scale(2.0), Affine::scale_non_uniform(2.0, 1.0));
     for (what, n, bent) in [
         ("a fill", square(paint("Tile"), Paint::None, None), true),
         ("a stroke", square(Paint::None, paint("Tile"), None), true),
         ("a brushed stroke", square(Paint::None, paint("Tile"), Some("Pen")), false),
-        ("the fill of type", text(paint("Tile"), Paint::None), true),
-        ("the stroke of type", text(Paint::None, paint("Tile")), false),
+        ("the fill of type", text(paint("Tile"), Paint::None, even), true),
+        ("the stroke of type", text(Paint::None, paint("Tile"), even), false),
+        ("the stroke of type scaled unevenly", text(Paint::None, paint("Tile"), uneven), true),
         ("a tile with hidden art", square(paint("Hidden"), Paint::None, None), false),
     ] {
         let n = envelope(n, true);

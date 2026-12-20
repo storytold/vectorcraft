@@ -226,9 +226,10 @@ impl Default for WrittenArt {
 /// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
 /// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
 /// linked and, with Distort Pattern Fills, the tiles of fills and of strokes that it outlines (not
-/// brushed ones or those of type). The symbols, masks and tiles that the expansion
-/// leaves in the art do not: the writer comes to each of them itself, bakes or places it or leaves it
-/// out within its own limits, and looks through the live objects in it then.
+/// brushed ones or those of type, except the characters' in type scaled unevenly or sheared). The
+/// symbols, masks and tiles that the expansion leaves in the art do not: the writer comes to each of
+/// them itself, bakes or places it or leaves it out within its own limits, and looks through the live
+/// objects in it then.
 ///
 /// Members that are hidden or at 0% opacity count when the writer writes them (`written`), and in a
 /// blend, whose steps can show them. Of another Repeater's boundary only the opacity mask counts, when
@@ -328,7 +329,12 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let rows = n.appearance.items.iter().chain(type_path);
             let is_text = matches!(n.kind, NodeKind::Text(_));
             let stays_a_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if is_text || s.brush.is_some());
-            let characters = runs.iter().map(|r| &r.style.fill);
+            // Type scaled unevenly or sheared has its characters' strokes as fills of their outlines.
+            let filled_strokes = matches!(&n.kind, NodeKind::Text(t) if !crate::reshape::is_similarity(t.xf));
+            let characters = runs
+                .iter()
+                .flat_map(|r| [Some(&r.style.fill), (filled_strokes && r.style.stroke_width > 0.0).then_some(&r.style.stroke)])
+                .flatten();
             // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
             let (members, clip) = match &n.kind {
                 NodeKind::Repeat(r) => {
