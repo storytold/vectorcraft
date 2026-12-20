@@ -55,6 +55,67 @@ pub struct OutlineAudit {
     pub component_error: Option<String>,
 }
 
+/// Readiness and OpenType roles used to narrow the mapped glyph list in Create Font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlyphFilter {
+    #[default]
+    All,
+    EmptyOutline,
+    AuditFindings,
+    ComponentSources,
+    ComposedGlyphs,
+    CustomMetrics,
+    AttachedMarks,
+    WeightMasters,
+    WeightMasterFindings,
+    WeightMastersClear,
+}
+
+impl GlyphFilter {
+    /// `None` means all mapped characters. Use the sorted result of `glyph_artboards` and the completed outline check.
+    pub fn characters(self, mapped: &[(char, usize)], features: &Features, audit: Option<&OutlineAudit>) -> Result<Option<BTreeSet<char>>, String> {
+        let audit = || audit.ok_or_else(|| "Run Check Outlines to use this filter.".to_owned());
+        let selected = match self {
+            Self::All => return Ok(None),
+            Self::EmptyOutline => audit()?.issues.iter().filter(|issue| issue.message == NO_OUTLINE).map(|issue| issue.character).collect(),
+            Self::AuditFindings => audit()?.issues.iter().map(|issue| issue.character).collect(),
+            Self::ComponentSources => crate::font_components::component_roles(&features.components, mapped)?.1,
+            Self::ComposedGlyphs => crate::font_components::component_roles(&features.components, mapped)?.0,
+            Self::CustomMetrics => features.glyph_metrics.keys().copied().collect(),
+            Self::AttachedMarks => crate::font_components::checked_attached_marks(&features.base_anchors, &features.mark_anchors, mapped)?,
+            Self::WeightMasters => weight_glyphs(mapped, features, None, false)?,
+            Self::WeightMasterFindings => weight_glyphs(mapped, features, Some(audit()?), true)?,
+            Self::WeightMastersClear => weight_glyphs(mapped, features, Some(audit()?), false)?,
+        };
+        Ok(Some(selected))
+    }
+}
+
+/// A comparison affects a family together. Include the regular glyph and all corresponding weight sources.
+fn weight_glyphs(mapped: &[(char, usize)], features: &Features, audit: Option<&OutlineAudit>, with_findings: bool) -> Result<BTreeSet<char>, String> {
+    let masters = features.metric_masters()?;
+    for ch in masters.iter().flat_map(|(base, sources)| std::iter::once(base).chain(sources)) {
+        if mapped.binary_search_by_key(ch, |(character, _)| *character).is_err() {
+            return Err(format!("Use one mapped character.\n{ch}"));
+        }
+    }
+    let findings = if let Some(audit) = audit {
+        if audit.weight_error.is_some() || (!with_findings && audit.component_error.is_some()) {
+            return Err("Correct the outline check errors before filtering weight master families.".into());
+        }
+        Some(audit.issues.iter().map(|issue| issue.character).collect::<BTreeSet<_>>())
+    } else {
+        None
+    };
+    Ok(masters
+        .into_iter()
+        .filter(|(base, sources)| {
+            findings.as_ref().is_none_or(|found| (found.contains(base) || sources.iter().any(|source| found.contains(source))) == with_findings)
+        })
+        .flat_map(|(base, sources)| std::iter::once(base).chain(sources))
+        .collect())
+}
+
 struct Issues(BTreeSet<(char, &'static str, String)>);
 
 impl Issues {
@@ -860,6 +921,61 @@ mod tests {
 
     fn audit(doc: &Document, auto_space: bool, features: &Features) -> crate::Result<OutlineAudit> {
         outline_audit(doc, "", 800, auto_space, 50, features).map_err(|error| bad("audit", error))
+    }
+
+    #[test]
+    fn glyph_filters_reuse_outline_findings_and_weight_master_comparison() -> crate::Result<()> {
+        let square = |x: f64| shapes::rectangle(Rect::new(x + 100., 100., x + 300., 300.));
+        let doc = glyph_doc(
+            &["A", "B", "C", "D", "E", "F"],
+            vec![square(0.), polygon(&[(740., 100.), (940., 100.), (840., 300.)]), square(2560.), square(3200.)],
+        )?;
+        let features = Features { components: "D=A".into(), weight_masters: "A=B,E=F".into(), ..Default::default() };
+        let mapped = glyph_artboards(&doc, "").map_err(|error| bad("audit", error))?;
+        let report = audit(&doc, false, &features)?;
+        for (filter, expected) in [
+            (GlyphFilter::EmptyOutline, "C"),
+            (GlyphFilter::AuditFindings, "AC"),
+            (GlyphFilter::WeightMasters, "ABEF"),
+            (GlyphFilter::WeightMasterFindings, "AB"),
+            (GlyphFilter::WeightMastersClear, "EF"),
+        ] {
+            assert_eq!(filter.characters(&mapped, &features, Some(&report)), Ok(Some(expected.chars().collect())), "{filter:?}: {report:?}");
+        }
+        assert!(GlyphFilter::EmptyOutline.characters(&mapped, &features, None).is_err());
+        assert!(GlyphFilter::WeightMastersClear.characters(&mapped, &features, None).is_err());
+        let incomplete = OutlineAudit { weight_error: Some("Invalid master rule".into()), ..report };
+        assert!(GlyphFilter::WeightMastersClear.characters(&mapped, &features, Some(&incomplete)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn glyph_filters_keep_nested_component_sources_and_custom_metrics() {
+        let mapped = [('+', 0), ('A', 1), ('B', 2), ('C', 3), ('\u{0301}', 4), ('\u{0316}', 5)];
+        let features = Features {
+            components: r"B=A+\u{002B}@5:0,C=B".into(),
+            glyph_metrics: [('A', crate::font_export::GlyphMetrics { advance: 500, left_bearing: 20 })].into(),
+            base_anchors: "A=top:200:700".into(),
+            mark_anchors: r"\u{0301}=top:100:0,\u{0316}=bottom:100:0".into(),
+            ..Default::default()
+        };
+        assert_eq!(GlyphFilter::All.characters(&mapped, &features, None), Ok(None));
+        assert_eq!(GlyphFilter::ComponentSources.characters(&mapped, &features, None), Ok(Some(['+', 'A', 'B'].into())));
+        assert_eq!(GlyphFilter::ComposedGlyphs.characters(&mapped, &features, None), Ok(Some(['B', 'C'].into())));
+        assert_eq!(GlyphFilter::CustomMetrics.characters(&mapped, &features, None), Ok(Some(['A'].into())));
+        assert_eq!(GlyphFilter::AttachedMarks.characters(&mapped, &features, None), Ok(Some(['\u{0301}'].into())));
+        for malformed in
+            [Features { mark_anchors: "invalid".into(), ..features.clone() }, Features { base_anchors: "Z=top:200:700".into(), ..features.clone() }]
+        {
+            assert!(GlyphFilter::AttachedMarks.characters(&mapped, &malformed, None).is_err());
+        }
+        for rule in ["B=A+invalid", "B=A+Z", "Z=A", "B=A@invalid", "B=A,B=C"] {
+            let malformed = Features { components: rule.into(), ..features.clone() };
+            assert!(GlyphFilter::ComponentSources.characters(&mapped, &malformed, None).is_err(), "{rule}");
+            assert!(GlyphFilter::ComposedGlyphs.characters(&mapped, &malformed, None).is_err(), "{rule}");
+        }
+        let malformed = Features { weight_masters: "A=Z".into(), ..features };
+        assert!(GlyphFilter::WeightMasters.characters(&mapped, &malformed, None).is_err());
     }
 
     #[test]

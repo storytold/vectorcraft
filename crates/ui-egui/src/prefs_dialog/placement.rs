@@ -58,6 +58,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreviewBounds",
                     "alignOpticalCenters",
                     "alignOutsideEdges",
+                    "alignPushTogether",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
@@ -72,7 +73,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             ),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section("Repeat", &["radialRepeatCenterHandle"]),
+            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",

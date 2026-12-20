@@ -290,16 +290,17 @@ pub(crate) fn run(_app: &mut VectorcraftApp, _id: &str, _params: &Value) -> Opti
     None
 }
 
-/// Current values of the selected repeat as Repeat Options dialog fields.
-pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
-    let st = app.session.active()?;
-    let spec = st.selection.objects.iter().find_map(|id| {
-        st.doc.ancestry(*id)?.into_iter().rev().find_map(|a| match &st.doc.node(a)?.kind {
-            NodeKind::Repeat(r) => Some(r.clone()),
-            _ => None,
-        })
-    })?;
-    Some(match spec.kind {
+/// The current selection's Repeat Options targets, with the first target's values for the dialog rows.
+pub(crate) fn repeat_fields(app: &VectorcraftApp) -> Option<(Vec<NodeId>, Value)> {
+    let ids = vectorcraft_engine::cmd::selected_repeats(&app.session);
+    let fields = repeat_fields_for(app, *ids.first()?)?;
+    Some((ids, fields))
+}
+
+/// Current Repeat Options fields for a specific repeat.
+pub(crate) fn repeat_fields_for(app: &VectorcraftApp, id: NodeId) -> Option<Value> {
+    let NodeKind::Repeat(spec) = &app.session.active()?.doc.node(id)?.kind else { return None };
+    Some(match &spec.kind {
         RepeatKind::Radial { instances, radius, reverse_overlap, start_angle, end_angle, .. } => {
             json!({"instances": instances, "radius": radius, "startAngle": start_angle, "endAngle": end_angle, "reverseOverlap": reverse_overlap})
         }

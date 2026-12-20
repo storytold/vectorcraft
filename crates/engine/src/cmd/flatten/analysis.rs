@@ -740,6 +740,11 @@ fn clips_by(d: &Document, id: NodeId) -> Clips {
     Clips::Nothing
 }
 
+/// Whether object `id` of `d` is the clipping path of a clip group or clipping layer, or in it.
+pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
+    !matches!(clips_by(d, id), Clips::Nothing)
+}
+
 /// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
     to.set_clipping_path(from.is_clipping_path());

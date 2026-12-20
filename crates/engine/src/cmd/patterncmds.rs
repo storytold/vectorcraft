@@ -224,9 +224,9 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
     if editing(s).is_some() { Err("finish editing the pattern first".into()) } else { Ok(()) }
 }
 
-/// The repeats of the selection: selected ones, and those around a selected object. None while
-/// an object of a dynamic symbol instance's art is selected.
-pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+/// Shared repeats appear once. The result is empty during dynamic symbol part selection.
+pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {

@@ -12,6 +12,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod bitmap;
+mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
@@ -39,6 +40,7 @@ pub mod test_fonts;
 pub mod thread;
 
 pub use bitmap::GlyphImage;
+pub use by_run::ByRun;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]

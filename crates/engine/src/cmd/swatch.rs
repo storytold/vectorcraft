@@ -152,6 +152,8 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = str_param(p, "mode");
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["spot", "global"], C)?;
+    // Checked here too: `colors` and `pattern` are used without reading `swatch`.
+    super::paint::swatch_name(p, C)?;
     let paints = match (p.get("colors").and_then(Value::as_array), str_param(p, "pattern")) {
         (Some(cs), _) => {
             let stored = |c: Color| if mode.is_some() { c } else { super::paint::new_color(s, p, c) };
@@ -177,10 +179,10 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             .unwrap_or_else(|| s.paint.fill.clone());
             // `tint` alone: that tint of the global colour the current fill links to.
             match (super::paint::tint_param(p, C)?, &paint) {
-                (Some(t), Paint::Solid { swatch: Some(l), .. }) if p.get("swatch").is_none() => {
+                (Some(t), Paint::Solid { swatch: Some(l), .. }) if !super::paint::names_swatch(p) => {
                     vec![s.doc()?.doc.tint_paint(l, t).ok_or_else(|| bad(C, format!("`{l}` isn't a global or spot colour")))?]
                 }
-                (Some(_), _) if p.get("swatch").is_none() => return Err(bad(C, "`tint` needs a global or spot colour")),
+                (Some(_), _) if !super::paint::names_swatch(p) => return Err(bad(C, "`tint` needs a global or spot colour")),
                 _ => vec![paint],
             }
         }
@@ -971,6 +973,8 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     super::paint::check_keep_model(p, C)?;
     if let Some(v) = p.get("paint") {
         super::paint::check_keep_model(v, C)?;
+        // A `pattern` is used without reading `swatch`.
+        super::paint::swatch_name(v, C)?;
     }
     // A replacement paint of the swatch's kind (a dropped colour or edited gradient).
     let paint = match p.get("paint").filter(|v| !v.is_null()) {
