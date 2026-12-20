@@ -358,7 +358,8 @@ fn warn_mixed_inks(b: &mut Builder) {
 }
 
 /// The notes on the fonts the file draws with that aren't available: type in a font the file
-/// carries keeps its look until it is edited; the rest shows in the fallback font.
+/// carries keeps its look until it is edited; the rest shows in the fallback font, or in the closest
+/// style of its family when only the style isn't available.
 fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
     let mut bound = std::collections::HashSet::new();
     doc.walk(|n| {
@@ -370,16 +371,12 @@ fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
             }
         }
     });
+    // The families are those the pages draw with, type that came in as outlines included. The styles
+    // are those of the document's type.
     let (carried, missing): (Vec<String>, Vec<String>) = std::mem::take(&mut b.missing_fonts).into_iter().partition(|family| bound.contains(family));
-    if !carried.is_empty() {
-        b.warn(&format!(
-            "fonts that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the fallback font): {}",
-            carried.join(", ")
-        ));
-    }
-    if !missing.is_empty() {
-        let list = missing.join(", ");
-        b.warn(&format!("fonts that aren't available show in the fallback font until they are: {list}"));
+    let fonts = vectorcraft_text::UnavailableFonts { carried, missing, ..vectorcraft_text::FontDb::global().unavailable_fonts(doc) };
+    for note in fonts.notes() {
+        b.warn(&note);
     }
 }
 
@@ -649,11 +646,11 @@ fn read_opened(
         doc.patterns.push(p);
     }
     warn_mixed_inks(&mut b);
-    warn_missing_fonts(&mut b, &doc);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
     let mut depth_notes = vec![];
     doc.limit_depth_noting(&mut depth_notes);
+    warn_missing_fonts(&mut b, &doc);
     doc.fix_next_id();
     doc.reserve_ids(b.next);
 
