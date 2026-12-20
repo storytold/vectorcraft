@@ -336,7 +336,8 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let hidden = blend || self.written.hidden;
             let inner = match &n.kind {
                 NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()),
-                NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => bent.deeper(),
+                NodeKind::Repeat(r) => Bent { uneven: bent.uneven || r.shears_copies(), ..bent.deeper() },
+                NodeKind::Blend { .. } | NodeKind::Intertwine { .. } => bent.deeper(),
                 _ => bent,
             };
             let (runs, type_path) = match &n.kind {

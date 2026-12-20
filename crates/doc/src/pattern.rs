@@ -991,8 +991,7 @@ impl Placing {
     /// turns them with the guide.
     fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
         let f = &grid.flips;
-        // A tone turn in stretched grid axes stretches the copy unevenly.
-        let even = !tone_turns(grid) || grid.backdrop.tone_aspect == 1.0;
+        let even = !tone_shears(grid);
         let scaled = Self { even, ..Self::of(Affine::scale(stretch)) };
         if grid.geometry != RepeaterGeometry::Grid {
             return if tone_turns(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
@@ -1182,6 +1181,12 @@ fn finite_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount) -> 
 fn tone_turns(grid: &RepeaterGrid) -> bool {
     let backdrop = &grid.backdrop;
     backdrop.rotate_by_tone && backdrop.tone_rotation != 0.0 && backdrop.sample.is_some()
+}
+
+/// Whether a Repeater's backdrop can shear its copies: a tone turn in stretched grid axes stretches
+/// the copy unevenly.
+fn tone_shears(grid: &RepeaterGrid) -> bool {
+    tone_turns(grid) && grid.backdrop.tone_aspect != 1.0
 }
 
 /// Reflection across the line through `c` with direction angle `deg`.
@@ -1625,6 +1630,11 @@ impl RepeatSpec {
         use crate::repeater::BackdropMode;
         matches!(&self.kind, RepeatKind::Repeater(g) if g.backdrop.colorizer == BackdropMode::BackdropContent
             || (g.geometry == RepeaterGeometry::Recursion && g.recursion_options.sample_colors))
+    }
+
+    /// Whether the copies can be scaled unevenly or sheared.
+    pub fn shears_copies(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(g) if tone_shears(g))
     }
 
     /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
