@@ -4019,6 +4019,47 @@ mod tests {
     }
 
     #[test]
+    fn collection_selection_outcome_clears_an_earlier_export_name() -> Result<(), String> {
+        use crate::tests::{panel_harness::Panel, picks};
+        use serde_json::json;
+
+        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing(&mut source, "regular")?;
+        family_drawing(&mut source, "bold")?;
+        let data = export_collection(&source.session, "ttc", None)?.bytes;
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let picker = picks::scripted_browser(&mut app);
+        app.run("type.createFont", json!({}))?;
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 800.));
+        panel.type_into("Characters to import", "A");
+        for chosen in [None, Some(1)] {
+            panel.click("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+            picker.answer_contents(&[("Poster.ttc", &data)]);
+            file_asks::poll(&mut panel.app());
+            let mut app = panel.app();
+            app.ui.font_import_collection.as_mut().ok_or("Missing collection picker")?.selected = chosen;
+            app.ui.font_import_error = Some("Previous failure".into());
+            app.ui.font_import_error_export = Some("PDF specimen");
+            app.ui.scroll_to_font_import_error = true;
+            apply_collection_action(&mut app, &egui::Context::default(), Some(true), true);
+            assert_eq!(app.ui.font_import_error_export, None);
+            assert!(!app.ui.scroll_to_font_import_error);
+            assert!(app.ui.font_import_collection.is_none());
+            if chosen.is_none() {
+                let error = app.ui.font_import_error.as_deref().ok_or("Missing collection selection error")?;
+                assert_eq!(error, "Choose a supported face from the font collection.");
+                assert_eq!(panel_error_text(crate::i18n::Lang::EN, app.ui.font_import_error_export, error), error);
+                assert!(app.session.documents().is_empty());
+            } else {
+                assert!(app.ui.font_import_error.is_none());
+                assert_eq!(app.session.documents().len(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn collection_import_rechecks_the_picked_file_and_its_access_scope() -> Result<(), String> {
         use vectorcraft_engine::file_access::{AutomationRoots, confine};
 
