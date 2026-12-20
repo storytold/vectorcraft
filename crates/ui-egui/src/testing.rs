@@ -11,6 +11,7 @@ use craft::ui::shell::embed;
 /// gets the fonts alone.
 pub(crate) fn install(ctx: &egui::Context) {
     let fonts = crate::ui_fonts();
+    crate::VectorcraftApp::install_failed_copy_pastes(ctx);
     if embed::install(ctx, craft::ui::testing::install_spec(), &fonts).is_err() {
         fonts.install(ctx);
     }
@@ -116,6 +117,14 @@ pub(crate) fn part_frame_uploads(
     let out = ctx.run_ui(raw, |ui| draw(app, ui));
     run_fired(app, ctx);
     out
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+/// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
+/// report of a difference (`craft::ui::testing::audit_replays`) included.
+#[track_caller]
+pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
+    panic!("the app caught a panic: {msg}")
 }
 
 /// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the
@@ -227,6 +236,31 @@ pub(crate) fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool
         String::from_utf8_lossy(&output.stderr),
     );
     false
+}
+
+/// Writes forty fonts, "Menu Face 00" to "Menu Face 39", to a folder of their own and has the font scan read it, so that
+/// a font menu has more rows than it shows. Each has the letter H alone, 500 thousandths of an em wide and ten more for
+/// each family after the first. The folder lasts as long as what this returns. The scanned folders are the whole
+/// process's: a caller runs in a process of its own ([`in_own_process`]).
+pub(crate) fn add_menu_faces() -> tempfile::TempDir {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    for n in 0..40 {
+        let mut glyph = FileGlyph { ch: 'H', outline: Default::default(), advance: 500.0 + 10.0 * f64::from(n) };
+        glyph.outline.move_to((50.0, 0.0));
+        glyph.outline.line_to((50.0, 700.0));
+        glyph.outline.line_to((450.0, 700.0));
+        glyph.outline.line_to((450.0, 0.0));
+        glyph.outline.close_path();
+        let info =
+            FileFontInfo { family: format!("Menu Face {n:02}"), style: "Regular".into(), ascent: 800.0, descent: -200.0, ..Default::default() };
+        let font = build_file_font(&info, &[glyph]).expect("the test font builds");
+        std::fs::write(dir.path().join(format!("{n:02}.ttf")), font).expect("the test font is written");
+    }
+    vectorcraft_text::set_user_font_dirs(vec![dir.path().to_path_buf()]);
+    let listed = FontDb::global().catalog().listed_families();
+    assert_eq!(listed.iter().filter(|family| family.starts_with("Menu Face ")).count(), 40, "the font scan lists the test fonts");
+    dir
 }
 
 /// The default proof view, held: View › Proof Colors, Overprint Preview and Separations Preview are the whole process's

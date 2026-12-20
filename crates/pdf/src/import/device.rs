@@ -11,6 +11,44 @@ use super::{
     ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, clipped, extend_clip, mesh_shading, tag_key,
 };
 
+/// Does an ordinary PDF stroke stretch differently along its axes? Hairlines have device width.
+fn nonuniform_stroke(transform: Affine, props: &craft::pdf::interpret::StrokeProps) -> bool {
+    let [a, b, c, d, ..] = transform.as_coeffs();
+    props.line_width > 0.0 && a.hypot(c).max(b.hypot(d)) > mean_scale(transform) * (1.0 + 1e-9)
+}
+
+/// Keep the original painted outline when a nonuniform stroke is the only artwork of its path
+/// that reaches the page. The path is in the stroke's own coordinate space, before the CTM.
+fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Affine, props: &craft::pdf::interpret::StrokeProps) -> Option<BezPath> {
+    let off_page = |b: craft_geom::Rect| b.x1 < page.x0 || b.x0 > page.x1 || b.y1 < page.y0 || b.y0 > page.y1;
+    if page.area() <= 0.0 {
+        return None;
+    }
+    if !off_page(transform.transform_rect_bbox(path.bounding_box())) {
+        use kurbo::{Line, ParamCurve};
+
+        let corners = [(page.x0, page.y0), (page.x1, page.y0), (page.x1, page.y1), (page.x0, page.y1)];
+        let edges = [
+            Line::new(corners[0], corners[1]),
+            Line::new(corners[1], corners[2]),
+            Line::new(corners[2], corners[3]),
+            Line::new(corners[3], corners[0]),
+        ];
+        // Include all four page edges so a path touching the page stays editable.
+        let touches = |point: kurbo::Point| !off_page(craft_geom::Rect::from_points(point, point));
+        // A path can wrap around a corner of the page without crossing it. Check each
+        // transformed segment, including curve intersections with the page boundary.
+        if path.segments().map(|segment| transform * segment).any(|segment| {
+            !off_page(craft_geom::path::segment_bounds(segment))
+                && (touches(segment.start()) || touches(segment.end()) || edges.iter().any(|edge| !segment.intersect_line(*edge).is_empty()))
+        }) {
+            return None;
+        }
+    }
+    let outline = stroke_outline(path, transform, props, false)?;
+    (!off_page(outline.bounding_box())).then_some(outline)
+}
+
 impl Builder<'_> {
     fn warn_nested_raster(&mut self, raster: &craft::pdf::interpret::RasterImage<'_>, key: u128) {
         if let Some(warning) = self.scan.nested_image_warning(self.image_scope, key) {
@@ -55,7 +93,14 @@ impl<'a> Device<'a> for Builder<'_> {
         self.flush_glyphs();
         self.flush_type3();
         let walked = self.walked(false);
-        if self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
+        // Check the actual stroke before trying to join it to a preceding text fill. That
+        // optimization keeps an average-width editable stroke, which may lose the visible part
+        // of a nonuniform stroke whose path is outside the artboard.
+        let visible_off_page = match draw_mode {
+            PathDrawMode::Stroke(props) if nonuniform_stroke(transform, props) => off_page_stroke_outline(self.page, path, transform, props),
+            _ => None,
+        };
+        if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
             return;
         }
         self.flush_text();
@@ -83,7 +128,7 @@ impl<'a> Device<'a> for Builder<'_> {
                 match stroke {
                     None => return self.draw_meshes(meshes, &bp, sp.opacity, false),
                     Some(p) => {
-                        if let Some(outline) = stroke_outline(path, transform, p) {
+                        if let Some(outline) = stroke_outline(path, transform, p, true) {
                             return self.draw_meshes(meshes, &outline, sp.opacity, true);
                         }
                     }
@@ -120,6 +165,21 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.push_node(n);
             }
             PathDrawMode::Stroke(props) => {
+                // Preserve a visible strip even if the average-width editable stroke would miss it.
+                if band.is_none()
+                    && let Some(outline) = visible_off_page
+                {
+                    self.last_fill = None;
+                    let mut fill = FillLayer::new(paint);
+                    (fill.opacity, fill.overprint) = (opacity, overprint);
+                    let art = Node::path(
+                        self.id(),
+                        PathData::from_bezpath(&outline),
+                        Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() },
+                    );
+                    self.push_node(art);
+                    return;
+                }
                 let mut st = stroke_layer(paint, opacity, props, mean_scale(transform));
                 st.overprint = overprint;
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke

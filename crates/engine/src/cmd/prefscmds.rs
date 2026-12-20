@@ -154,6 +154,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
+    p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
+    p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
     p!("showToolCards", "General", "Options", "Show Tool Cards", bool),
@@ -167,6 +169,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("alignOutsideEdges", "General", "Options", "Show Outside Edge Align Buttons", bool),
+    p!("alignPushTogether", "General", "Options", "Show Push Together Buttons", bool),
     p!("displayPrintSize", "General", "Options", "Display Print Size at 100% Zoom", bool),
     p!("doubleClickToIsolate", "General", "Options", "Double-Click to Isolate", bool),
     p!("ungroupKeepsClippingMasks", "General", "Options", "Ungroup Keeps Clipping Masks", bool),
@@ -201,6 +204,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
+    p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -415,6 +419,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("showArtboardShadows", "User Interface", "", "Show Artboard Shadows", bool),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
+    p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
@@ -520,6 +525,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appendConverted", "File Handling", "Files", "Mark Older Files as [Converted] When Opened", bool),
     // Native saves (`document.save {compress}`)
     p!("useCompression", "File Handling", "Files", "Use Compression", bool),
+    // Windows: carried to the Explorer thumbnail handler by the desktop app
+    p!("explorerAppIcon", "File Handling", "Files", "Show App Icon Instead of Artwork in File Explorer", bool),
     // Web: files the hosting page opens (`vectorcraft:open`, `window.vectorcraft.openFile`)
     p!("hostSaveInPlace", "File Handling", "Files", "Save Files Opened by the Host Page Back Under Their Name", bool),
     // The W/H link of the Transform panel, the Properties panel and the Control bar
@@ -892,7 +899,7 @@ impl Session {
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
-                st.history.trim();
+                st.trim_history();
             }
             if similar_turned_off {
                 super::globaledit::forget_similar(st);

@@ -158,7 +158,7 @@ fn create_new_set_names_a_set_that_recordings_go_into() {
 }
 
 /// `ui.action.rename` renames the action at its set and action indexes and refuses a missing
-/// index or a name with nothing but spaces, renaming nothing.
+/// index, a name with nothing but spaces or the name of an action in any set, renaming nothing.
 #[test]
 fn rename_action_renames_one_action_and_refuses_bad_params() {
     let mut app = app_with_sets();
@@ -175,7 +175,15 @@ fn rename_action_renames_one_action_and_refuses_bad_params() {
     }
     assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0, "name": "   "})).unwrap_err(), "name is empty");
     assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0})).unwrap_err(), "name is empty");
+    let other_set = action_names(&app, 0).remove(0);
+    for name in ["Nudge Again", " Nudge Again ", &other_set] {
+        for command in [RENAME_ACTION, ACTION_OPTIONS] {
+            let error = app.run(command, json!({"set": 1, "action": 0, "name": name})).unwrap_err();
+            assert_eq!(error, "an action with this name already exists", "{command} {name}");
+        }
+    }
     assert_eq!(action_names(&app, 1), ["Push", "Nudge Again"], "a refused rename renames nothing");
+    assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0, "name": "Push"})).unwrap(), json!({"name": "Push"}), "its own name");
 }
 
 /// OK in Action Options or Set Options whose `set` or `action` field `ui.dialog.set` changed to
@@ -430,6 +438,8 @@ fn reset_append_adds_the_built_in_set_with_a_free_number_and_keeps_the_rest() {
     assert_eq!(app.run(RESET, json!({"mode": "append"})).unwrap(), json!({"changed": true, "mode": "append", "set": 3}));
     assert_eq!(set_names(&app), ["Default Actions", "Mine", "Default Actions 3", "Default Actions 2"]);
     assert_eq!(counts(&app), [5, 2, 0, 6], "the sets there were stay as they were, the built-in actions are added");
+    let names: Vec<&str> = app.ui.actions.actions().iter().map(|action| action.name.as_str()).collect();
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len(), "every action has a name of its own: {names:?}");
     assert_eq!(current_set(&app), None, "still no current set");
     select_set(&mut app, "Mine");
     crate::dialogs::action_batch::open(&mut app, 1, 0).unwrap();

@@ -1819,6 +1819,7 @@ fn a_pdf_page_placed_in_an_ai_files_editing_data_opens_as_a_placed_document() {
 
     let r = open(&mut s, &doc_path);
     assert_eq!(r["missingLinks"][0]["name"].as_str(), Some("flyer.pdf"), "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("low-resolution preview")), "{r}");
     let (id, p, proxy) = one(&s);
     assert!(proxy, "the preview");
     assert_eq!((p.link.page, p.page_box, p.bounding), (Some(2), vectorcraft_doc::PageBox::Media, false));
@@ -1830,6 +1831,7 @@ fn a_pdf_page_placed_in_an_ai_files_editing_data_opens_as_a_placed_document() {
     pdf_source(&dir.file("src/flyer.pdf"), "pdf", &[BLUE, RED], 0);
     let r = open(&mut s, &doc_path);
     assert_eq!((r["missingLinks"].clone(), r["modifiedLinks"].clone()), (json!([]), json!([])), "{r}");
+    assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("low-resolution preview")), "{r}");
     let (id, p, proxy) = one(&s);
     assert!(!proxy, "the file's bytes, not the preview");
     assert_eq!((p.link.page, p.page_box, p.bounding), (Some(2), vectorcraft_doc::PageBox::Media, false));

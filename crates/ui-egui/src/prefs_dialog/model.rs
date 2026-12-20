@@ -308,6 +308,7 @@ impl Live<'_> {
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
             "linuxDisplayServer" => cfg!(target_os = "linux"),
+            "explorerAppIcon" => cfg!(windows),
             // The macOS menu bar is the system's, and Alt (Option) does not reach it.
             "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),

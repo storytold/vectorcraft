@@ -72,7 +72,9 @@ impl Exporter<'_> {
     /// samples (ISO 32000-1 §8.6.7). With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
     /// each pixel is the color at the tint its darkness gives, so a white pixel puts no ink down and
     /// knocks out the inks below, as an image in one ink does; its soft mask is the alpha of its own
-    /// pixels, and it has none when they are opaque.
+    /// pixels, and it has none when they are opaque. `preserved_stencil` keeps the hard sampling of
+    /// a stencil made opaque by Flatten Transparency with Preserve Overprints, while its resampled
+    /// image still holds fully opaque binary coverage.
     pub(super) fn colorized_image(
         &mut self,
         im: &vectorcraft_doc::ImageObject,
@@ -80,6 +82,7 @@ impl Exporter<'_> {
         interpolate: bool,
         overprint: bool,
         opaque: bool,
+        preserved_stencil: bool,
     ) -> Option<Image> {
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let size = self.image_size(im);
@@ -90,6 +93,9 @@ impl Exporter<'_> {
         }
         if opaque {
             cache.push_str("\u{0}opaque");
+        }
+        if preserved_stencil {
+            cache.push_str("\u{0}preserved-stencil");
         }
         if self.downsampled() {
             cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
@@ -121,8 +127,10 @@ impl Exporter<'_> {
         // never smoothed: a RIP that smooths it greys its edges, so where the same mask is drawn
         // over itself in another ink the ink below shows at the edges. krilla has no 1-bit soft
         // mask or /ImageMask, so it stays an 8-bit mask that isn't smoothed. An opaque image's
-        // samples are its tints, not a mask.
-        let interpolate = interpolate && (opaque || !vectorcraft_doc::bilevel_coverage(cover.iter().copied()));
+        // samples are its tints, except that a preserved overprinting stencil with fully opaque
+        // binary samples keeps the mask's interpolation policy.
+        let binary_stencil = !opaque || preserved_stencil && own_alpha.is_none();
+        let interpolate = interpolate && (!binary_stencil || !vectorcraft_doc::bilevel_coverage(cover.iter().copied()));
         let n = cover.len();
         let registration = swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
         let inks: Vec<(String, [f32; 4])> = if registration {
@@ -689,10 +697,10 @@ mod tests {
         for key in ["missing", "bad", "left-out"] {
             let image =
                 ImageObject { key: key.into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-            assert!(exporter.colorized_image(&image, &paint, true, false, false).is_none(), "{key}");
+            assert!(exporter.colorized_image(&image, &paint, true, false, false, false).is_none(), "{key}");
             let cache = format!("{key}\u{0}{paint:?}");
             assert!(matches!(exporter.images.get(&cache), Some(None)), "rejection for {key} was not cached");
-            assert!(exporter.colorized_image(&image, &paint, true, false, false).is_none(), "second call for {key}");
+            assert!(exporter.colorized_image(&image, &paint, true, false, false, false).is_none(), "second call for {key}");
         }
         assert_eq!(exporter.images.len(), 3);
     }
@@ -724,7 +732,7 @@ mod tests {
             pixels: None,
         };
         for scale in [10.0, 20.0] {
-            assert!(exporter.colorized_image(&image("pic", scale), &paint, true, false, false).is_some(), "colorized at {scale}");
+            assert!(exporter.colorized_image(&image("pic", scale), &paint, true, false, false, false).is_some(), "colorized at {scale}");
             let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(image("alpha", scale))));
             let mask = vectorcraft_doc::OpacityMask::new(art, true);
             let inks = image("inks", scale);

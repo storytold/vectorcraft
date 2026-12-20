@@ -1,3 +1,4 @@
+use super::contact::{self, Outline};
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
@@ -236,13 +237,19 @@ fn align_reference(s: &Session, p: &Value, ids: &[NodeId], m: Measure, own: Opti
     Ok((r, true, true))
 }
 
-/// Bounds of the selected ruler guides (each guide is a zero-thickness line), for Align to
-/// Selection when no objects are selected.
+/// Bounds of the selected ruler guides, for Align to Selection when no objects are selected: x from
+/// the first vertical guide to the last, y from the first horizontal guide to the last. An axis
+/// without guides is 0. `None` without a vertical or horizontal guide.
 fn selected_guides_bounds(st: &crate::DocState) -> Option<Rect> {
-    st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i).filter(|g| g.slant().is_none())).fold(None, |acc: Option<Rect>, g| {
-        let r = if g.vertical { Rect::new(g.pos, 0.0, g.pos, 0.0) } else { Rect::new(0.0, g.pos, 0.0, g.pos) };
-        Some(acc.map(|a| a.union(r)).unwrap_or(r))
-    })
+    let span = |vertical: bool| {
+        let guides = st.selection.guides.iter().filter_map(|&i| st.doc.ruler_guide(i));
+        let across = guides.filter(|g| g.slant().is_none() && g.vertical == vertical).map(|g| (g.pos, g.pos));
+        across.reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+    };
+    let (x, y) = (span(true), span(false));
+    x.or(y)?;
+    let ((x0, x1), (y0, y1)) = (x.unwrap_or_default(), y.unwrap_or_default());
+    Some(Rect::new(x0, y0, x1, y1))
 }
 
 fn reference_rect(s: &Session, p: &Value, ids: &[NodeId], m: Measure) -> Result<Rect> {
@@ -386,7 +393,8 @@ fn guide_moves(s: &Session, p: &Value, r: Rect, center: Point, h: Option<&str>, 
     let to = align_to(s, p);
     let move_guides = match to {
         Some("key" | "artboard") => true,
-        Some("selection") => st.selection.is_empty(),
+        // Without a key, an omitted `to` is the selection.
+        None | Some("selection") => st.selection.is_empty(),
         _ => false,
     };
     if !move_guides {
@@ -828,4 +836,41 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let fixed = spacing.and_then(|_| spaced_key(s, p, &ids, items.iter().map(|i| i.0))).and_then(|k| deltas.get(k)).map_or(0.0, |k| k.1);
     let deltas: Vec<(Spaced, f64)> = deltas.into_iter().map(|(it, d)| (it, d - fixed)).collect();
     apply_spaced(s, "Distribute Spacing", p, &ids, horiz, &deltas)
+}
+
+/// Push Together needs two or more objects selected whole: anchor points have no outline.
+pub(super) fn can_push_together(s: &Session) -> std::result::Result<(), String> {
+    has_multi(s)?;
+    if s.active().is_some_and(has_selected_points) { Err("select whole objects, not anchor points".into()) } else { Ok(()) }
+}
+
+/// Slides the selected objects along an axis until their outlines touch, plus `spacing`. They keep
+/// the order their outlines start in along the axis. The key object (or the selected group it is
+/// in) stays where it is and the others come to it from both sides; without one, the first stays.
+pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.pushTogether";
+    check_switches(p, &["patterns"], C)?;
+    let horiz = choice(p, C, "axis", &["horizontal", "vertical"])? != Some("vertical");
+    let preview = measure(s, p, C)?.preview;
+    let gap = spacing(p, C)?.unwrap_or(0.0);
+    let ids = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    let mut items: Vec<(NodeId, Outline)> = ids.iter().filter_map(|id| Some((*id, Outline::of(d, d.node(*id)?, preview, horiz)?))).collect();
+    if items.len() < 2 {
+        return Err(EngineError::Other("select at least two objects".into()));
+    }
+    items.sort_by(|a, b| a.1.order(&b.1));
+    let kept = key_root(s, &ids).and_then(|key| items.iter().position(|i| i.0 == key)).unwrap_or(0);
+    let (order, outlines): (Vec<NodeId>, Vec<Outline>) = items.into_iter().unzip();
+    let shifts = contact::shifts(&outlines, kept, gap);
+    let moves: Vec<(NodeId, Vec2)> =
+        order.into_iter().zip(shifts).map(|(id, d)| (id, if horiz { Vec2::new(d, 0.0) } else { Vec2::new(0.0, d) })).collect();
+    if !moves.iter().all(|(_, d)| d.is_finite()) {
+        return Err(EngineError::Other("the objects are too far apart".into()));
+    }
+    let mut reply = apply_moves(s, "Push Together", p, &ids, &moves, &[])?;
+    if outlines.iter().any(|o| o.limited) {
+        reply["warning"] = serde_json::json!("Some objects are too complex to follow and were measured by their bounding box");
+    }
+    Ok(reply)
 }

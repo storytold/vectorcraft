@@ -688,6 +688,10 @@ impl<'a> Scene<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
@@ -1091,6 +1095,8 @@ impl<'a> Scene<'a> {
         }
         self.line("q");
         let _ = writeln!(self.body, "{} cm", ps::matrix(t.xf));
+        let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
+        let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             // With the job's fonts, a run in a solid fill shows its glyphs through them; `art`
@@ -1098,7 +1104,7 @@ impl<'a> Scene<'a> {
             let fonts = if matches!(run.style.fill, Paint::Solid { .. }) { self.fonts } else { None };
             let mut shown = vec![];
             let mut art = BezPath::new();
-            for g in layout.glyphs.iter().filter(|g| g.run == i) {
+            for (_, g) in glyphs.of(i) {
                 bp.extend(g.outline.iter());
                 match fonts.and_then(|f| self.font_of(f, g)) {
                     Some((face, upem)) => shown.push((face, upem, g)),
@@ -1116,7 +1122,7 @@ impl<'a> Scene<'a> {
                 }
             }
             // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for g in layout.ruby.iter().filter(|g| g.run == i) {
+            for (_, g) in ruby.of(i) {
                 bp.extend(g.outline.iter());
                 if fonts.is_some() {
                     art.extend(g.outline.iter());

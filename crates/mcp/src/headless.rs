@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::rasterfx::with_render_warnings;
+use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
@@ -316,13 +316,28 @@ impl Headless {
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }
-        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app. Automation
-        // without the app has no system clipboard, so the key fails instead of pasting objects.
+        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app, and Select All,
+        // Copy and Cut keys act on the value it shows. Automation without the app has no system clipboard, so a paste
+        // key fails instead of pasting objects, and while the box shows a value a Copy or Cut key fails instead of
+        // acting on objects and Select All selects the typed value. With no value shown they act on the document.
         if self.session.tool_value_box_open()
             && let Some(c) = vectorcraft_engine::command_specs().iter().find(|c| c.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods)))
-            && matches!(c.id, "edit.paste" | "edit.pasteWithoutFormatting")
         {
-            return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+            let shows = self.session.overlays(self.view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::ValueBox { .. }));
+            match c.id {
+                "edit.paste" | "edit.pasteWithoutFormatting" => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+                }
+                "edit.copy" | "edit.cut" if shows => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box", c.id));
+                }
+                "select.all" if shows => {
+                    let edit = vectorcraft_tools::value_box::ValueEdit::SelectAll;
+                    self.session.tool_value_box_edit(edit, self.view).map_err(|e| e.to_string())?;
+                    return Ok(json!({"handledBy": "tool", "requests": []}));
+                }
+                _ => {}
+            }
         }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.
@@ -379,13 +394,14 @@ impl Headless {
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
         let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
         opts.trace_views = trace_views;
-        let (img, warnings) = with_render_warnings(|| self.renderer.render_region_with(&doc, r, scale, &opts));
+        // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+        let renderer = &mut self.renderer;
+        let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
         let mut out = json!({"width": img.width, "height": img.height});
-        // As a PNG export says: an image that couldn't be decoded is missing from the picture, and a
-        // Rasterize image was made at the resolution of the drawing around it.
+        // The notes a PNG export of the artboard gives, in its order.
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
         }

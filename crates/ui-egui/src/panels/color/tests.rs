@@ -237,6 +237,34 @@ fn a_recent_chip_shows_its_color_in_its_own_model() {
     }
 }
 
+/// A printable color is mapped once under the color settings in use, whatever asks for it, and again under others. RGB
+/// and Lab colors with the same components are kept apart, and a document that is not CMYK maps nothing.
+#[test]
+fn printable_colors_are_mapped_once_for_each_color_settings() {
+    // Another test that registers a profile changes the settings key.
+    if !crate::testing::in_own_process("panels::color::tests::printable_colors_are_mapped_once_for_each_color_settings") {
+        return;
+    }
+    let maps = |read: &dyn Fn()| {
+        let before = GAMUT_MAPS.get();
+        read();
+        GAMUT_MAPS.get() - before
+    };
+    let settings = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let (rgb, lab) = (Color::rgb(0.0, 0.0, 1.0), Color::lab(0.0, 0.0, 1.0));
+    let (first, second) = (settings(cms::GENERIC_CMYK), settings(cms::FOGRA52_CMYK));
+    let shown = cms::with_active(first.clone(), || {
+        assert_eq!(maps(&|| assert_eq!(printable_color(false, rgb), rgb)), 0);
+        assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), printable_color(true, lab))), 2);
+        assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), printable_color(true, lab))), 0, "kept from the last read");
+        printable_color(true, rgb)
+    });
+    cms::with_active(second, || {
+        assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), shown, "the other profile prints it differently")), 1);
+    });
+    cms::with_active(first, || assert_eq!(printable_color(true, rgb), shown, "the first settings show it as before"));
+}
+
 /// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).
 #[test]
 fn a_gray_recent_chip_keeps_the_rgb_sliders() {

@@ -17,7 +17,7 @@ use vectorcraft_doc::{AnchorRef, Node, NodeId, Selection};
 use super::{same_node, shared_node};
 use crate::draw2::{anchor_in, segment_in, shown_paths};
 use crate::guides::{PointSnap, Targets};
-use crate::{Action, Cursor, Overlay, ToolContext};
+use crate::{Action, Cursor, Overlay, ToolContext, drawn};
 
 /// The notice the tool asks for after each preview of a drag, to see the document's revision then.
 pub(super) const MOVED: &str = "moved";
@@ -57,7 +57,7 @@ impl Grab {
 pub(super) fn grab_at(cx: &ToolContext, p: Point, tol: f64) -> Option<Grab> {
     let shown = shown_paths(cx);
     if let Some((id, si, ai)) = anchor_in(cx, shown.iter().copied(), p, tol) {
-        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(si)?;
+        let sp = drawn::subpath(cx.doc, id, si)?;
         let at = sp.anchors.get(ai)?.p;
         let end = !sp.closed && (ai == 0 || ai + 1 == sp.anchors.len());
         return Some(Grab::Anchor { id, si, ai, at, end });
@@ -203,7 +203,10 @@ impl Edit {
         };
         if d.x.is_finite() && d.y.is_finite() {
             self.moved = d.x != 0.0 || d.y != 0.0;
-            out.push(Action::Preview("path.moveAnchors".into(), json!({"dx": d.x, "dy": d.y, "interpolate": true})));
+            // A drag that begins on a selected anchor moves the other selected paths' anchors too.
+            let moving = cx.selection.objects.iter().copied().chain([self.grab.id()]);
+            let params = json!({"dx": d.x, "dy": d.y, "interpolate": true});
+            out.push(Action::Preview("path.moveAnchors".into(), drawn::on_canvas(cx, moving, params)));
         }
         out.push(Action::Notify(MOVED.into()));
         out

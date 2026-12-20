@@ -4665,11 +4665,10 @@ fn inserted_characters_take_the_given_font() {
     assert_eq!(runs(&s, b), [run("n", VARIABLE_FAMILY, "Regular")]);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end: a
-/// character inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A character inserted while typing keeps the typing first, as a step of its own, and goes in at
+/// the caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_a_character_while_deferred_typing_keeps_the_typing() {
+fn inserting_a_character_while_typing_keeps_the_typing() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();
     s.prefs.real_time_drawing = false;
@@ -5486,8 +5485,8 @@ fn lock_guides_deselects_the_guides_of_every_open_document() {
     assert_eq!((selected(&s), selected_guides(&s)), (vec![], vec![]));
 }
 
-/// A failed batch and a canceled undo group bring back the selection from before them, without
-/// the guide paths that Lock Guides locked inside them.
+/// A failed batch, a batch whose step panics and a canceled undo group bring back the selection from
+/// before them, without the guide paths that Lock Guides locked inside them.
 #[test]
 fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     let mut s = session();
@@ -5497,6 +5496,13 @@ fn a_failed_batch_and_a_canceled_undo_group_leave_locked_guides_deselected() {
     assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
     assert!(s.guides_locked());
     assert!(selected(&s).is_empty(), "after the failed batch");
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    sel(&mut s, &[g]);
+    let steps = json!([{"command": "view.guides.lock", "params": {"locked": true}}, {"command": "view.capsLock", "params": {"on": true}}]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    assert!(matches!(s.execute("command.batch", &json!({"commands": steps})), Err(EngineError::Internal { .. })));
+    assert!(s.guides_locked());
+    assert!(selected(&s).is_empty(), "after the panic");
     s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
     sel(&mut s, &[g]);
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();

@@ -341,6 +341,41 @@ fn the_clipboard_keys_in_a_focused_field_edit_its_text() {
     }
 }
 
+/// A paste key into a focused field after a Copy whose formats could not be written: the field takes that copy's text,
+/// not the older text the paste event brought, and nothing, with the reason in the status bar, while another app holds
+/// the clipboard open. Other text is another app's copy and goes in.
+#[test]
+fn a_paste_key_into_a_focused_field_takes_a_failed_copy() {
+    use super::sysclip;
+    const BUSY: &str = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
+    let cases = [("99", false, "25", ""), ("99", true, "37 pt", BUSY), ("12", false, "12", ""), ("12", true, "12", "")];
+    let pasted = cases.map(|(delivered, busy, ..)| {
+        let text = |text: &str| vec![(vectorcraft_engine::cmd::clipboard::TEXT, text.as_bytes().to_vec())];
+        let (mut app, board) = sysclip::app();
+        sysclip::copy_elsewhere(&board, text("99"));
+        sysclip::refuse_writes(&board, true);
+        let copied = app.run("text.create", json!({"x": 20, "y": 250, "text": "25"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [copied]})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        crate::background::wait_all(&mut app);
+        let mut a = App::over(app);
+        let (id, rect) = a.field("37 pt");
+        a.frame(vec![Event::PointerMoved(rect.center()), click(rect.center(), true)]);
+        a.frame(vec![click(rect.center(), false)]);
+        a.frame(vec![press(Key::A, Modifiers::COMMAND)]);
+        assert!(a.has_keyboard(id), "the field has the keyboard");
+        if delivered != "99" {
+            sysclip::copy_elsewhere(&board, text(delivered));
+        }
+        sysclip::set_busy(&board, busy);
+        a.app.status("");
+        a.frame(vec![Event::Paste(delivered.into())]);
+        assert_eq!(a.selected(), 1, "nothing is pasted onto the canvas");
+        (delivered, busy, a.field_text(id).unwrap_or_default().to_owned(), a.app.ui.status.clone())
+    });
+    assert_eq!(pasted, cases.map(|(delivered, busy, shown, status)| (delivered, busy, shown.to_owned(), status.to_owned())));
+}
+
 /// The rectangle of the text `text` painted last in a frame's output.
 fn text_rect(out: &egui::FullOutput, text: &str) -> Rect {
     crate::tests_labels::text_shapes(out)

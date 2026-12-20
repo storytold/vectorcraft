@@ -31,6 +31,8 @@ use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, SolidMesh, SymbolArt};
 
+mod library_materials;
+
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
 /// The format a new 3D asset exports to.
@@ -139,11 +141,17 @@ pub(crate) fn image_maps(textures: &[Option<Texture>]) -> Vec<bool> {
     images(textures.len(), textures).0.iter().map(|(_, map)| map.is_some()).collect()
 }
 
+/// Named files of an exported 3D object, in write order.
+pub(crate) type MeshFiles = Vec<(String, Vec<u8>)>;
+
 /// The files of a 3D object named `stem` in `format` ([`FORMATS_3D`]): `(file name, bytes)`, the
 /// OBJ with its MTL after it and the PNG files of `textures` last (an OBJ's opacity maps each after
 /// its texture). `textures` holds the picture of each part that has one, in the order of `parts`.
-pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures: &[Option<Texture>]) -> Result<MeshFiles, String> {
     check_parts(parts)?;
+    if parts.iter().any(|part| part.surface.is_some()) {
+        return Err("A library surface needs the document texture resources for 3D export.".into());
+    }
     let (images, image) = images(parts.len(), textures);
     let maps: Vec<bool> = images.iter().map(|(_, map)| map.is_some()).collect();
     let names = mesh_file_names(stem, format, &maps)?;
@@ -166,6 +174,26 @@ pub(crate) fn mesh_files(stem: &str, format: &str, parts: &[SolidMesh], textures
         }
     };
     Ok(names.into_iter().zip(bytes).collect())
+}
+
+/// Export an asset with the document resources needed by its library material. glTF preserves
+/// its PBR maps, original mesh coordinates and material UV transform. Other mesh formats
+/// report that their material representation cannot carry this surface.
+pub(crate) fn mesh_files_in(
+    doc: &Document,
+    stem: &str,
+    format: &str,
+    parts: &[SolidMesh],
+    textures: &[Option<Texture>],
+) -> Result<(MeshFiles, Vec<String>), String> {
+    if parts.iter().any(|part| part.surface.is_some()) {
+        if format != "gltf" {
+            return Err("Export a 3D asset with a library material as glTF, or export its material separately from Materials.".into());
+        }
+        let (bytes, warnings) = library_materials::export(doc, stem, parts, textures)?;
+        return Ok((vec![(format!("{stem}.gltf"), bytes)], warnings));
+    }
+    Ok((mesh_files(stem, format, parts, textures)?, vec![]))
 }
 
 /// The parts of an object with their pictures: `image` is each part's index among `pictures`, and

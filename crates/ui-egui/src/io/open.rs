@@ -28,7 +28,7 @@ pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opti
 
 /// [`open_bytes`], a document opening with `document.open`'s params `p`.
 fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
-    let opens = opens_as(name);
+    let opens = opens_as_content(name, bytes);
     // A plug-in is installed: a JavaScript plug-in's manifest by its path, which the script it
     // names is read beside. Without a path the manifest's bytes alone are refused, since they hold
     // no script (`vectorcraft_plugins::js::SOURCE_RULE`).
@@ -56,6 +56,20 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
     if let Some(OpensAs::Presets { import, what }) = opens {
         import_presets(app, import, what, serde_json::json!({"dataBase64": vectorcraft_format::base64_encode(bytes)}))?;
         return Ok(Value::Null);
+    }
+    if opens == Some(OpensAs::Material) {
+        let params = match path.as_deref() {
+            Some(path) if fileio::extension(name) != "zip" && (app.services.read.is_some() || app.services.open_reader.is_some()) => {
+                json!({"path": path})
+            }
+            _ => {
+                if bytes.len() > vectorcraft_engine::cmd::materials::MAX_IMPORT_BYTES {
+                    return Err(tl!("Material data exceeds the size limit").into());
+                }
+                json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})
+            }
+        };
+        return open_material(app, params, path.as_deref());
     }
     if opens == Some(OpensAs::Library) {
         return crate::panels::libraries::import(app, json!({"dataBase64": vectorcraft_format::base64_encode(bytes)})).map(|_| Value::Null);
@@ -103,6 +117,8 @@ pub enum OpensAs {
     SwatchLibrary,
     /// A graphic style library: opened in the library panel.
     StyleLibrary,
+    /// A 3D material imported into the active document.
+    Material,
 }
 
 /// What the status bar calls the presets of an export presets file.
@@ -144,11 +160,39 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
         Some(OpensAs::Library)
     } else if vectorcraft_engine::cmd::swatchlib::LIBRARY_EXTS.contains(&ext.as_str()) {
         Some(OpensAs::SwatchLibrary)
+    } else if matches!(ext.as_str(), "mtlx" | "gltf" | "glb" | "zip") {
+        Some(OpensAs::Material)
     } else if ext == vectorcraft_doc::style_libs::STYLES_EXT {
         Some(OpensAs::StyleLibrary)
     } else {
         None
     }
+}
+
+/// Content wins for ZIP-based documents, including a PhotoCraft drawing with a generic ZIP name.
+fn opens_as_content(name: &str, bytes: &[u8]) -> Option<OpensAs> {
+    let opens = opens_as(name);
+    if opens == Some(OpensAs::Material) && fileio::extension(name) == "zip" && fileio::detect(name, bytes).is_some() { None } else { opens }
+}
+
+fn open_material(app: &mut VectorcraftApp, params: Value, path: Option<&str>) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err(tl!("Open a drawing before importing a material.").into());
+    }
+    let result = app.run("material.import", params)?;
+    let reveal_error = result["name"].as_str().and_then(|name| crate::panels::three_d::opened_material(app, name).err());
+    let reveal_message = reveal_error.map(|error| format!("{}. {}", tl!("Material imported"), error));
+    if let Some(path) = path {
+        note_recent(app, path);
+    }
+    let mut warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if let Some(error) = &reveal_message {
+        warnings.push(error);
+    }
+    if !warnings.is_empty() {
+        app.status(warnings.join("; "));
+    }
+    Ok(result)
 }
 
 /// Open a document through the engine loader with the `document.open` options in `p` →
@@ -178,11 +222,12 @@ pub(crate) fn open_document_then(
 }
 
 /// Does a caller of [`open_bytes`] that opens a path named `name` put it on the recent files
-/// itself? Only for a file that opens as no document ([`opens_as`]). A document opened from a path
+/// itself? Only for a file that opens as no document ([`opens_as`]), except materials which record
+/// their own successful imports. A document opened from a path
 /// is put there as it opens ([`open_document`]): at once, once its profile question is answered,
 /// or once its import options are confirmed, and not when they are canceled.
 pub(crate) fn caller_notes_recent(name: &str) -> bool {
-    opens_as(name).is_some()
+    opens_as(name).is_some_and(|opens| opens != OpensAs::Material)
 }
 
 /// A document just opened (`r`: `document.open`'s result): the views follow, the status bar says
@@ -507,7 +552,14 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.
     app.session.finish_plugin_loads();
-    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("document", open_dialog_folder(app), fileio::open_filters()) };
+    let request = PickRequest {
+        kind: PickKind::OpenMany,
+        ..open_request(
+            "document",
+            open_dialog_folder(app),
+            fileio::open_filters().chain(std::iter::once(("3D materials", &["zip", "mtlx", "gltf", "glb"][..]))),
+        )
+    };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
@@ -685,7 +737,7 @@ pub fn open_page_file_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u
         .filter(|file| {
             app.session.prefs.host_save_in_place
                 && file.chars().count() <= HOST_FILE_NAME_LIMIT
-                && opens_as(file).is_none()
+                && opens_as_content(file, bytes).is_none()
                 && !host_name_taken(app, file, None)
         })
         .cloned();
@@ -901,10 +953,14 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         note_recent(app, path);
         return Ok(Value::Null);
     }
+    // Material files may name textures beside them. The material importer reads them within its own limits.
+    if opens_as(path) == Some(OpensAs::Material) && fileio::extension(path) != "zip" {
+        return open_material(app, json!({"path": path}), Some(path));
+    }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
     let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
-    if background && opens_as(path).is_none() {
+    if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
         if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
             return Ok(Value::Null);
@@ -988,6 +1044,62 @@ fn oversized_freehand_keeps_the_unsaved_drawing() {
     }
     assert_eq!(new_from_path(&mut app, "renamed.bin".into()).unwrap_err(), "the FreeHand file is larger than can be read");
     assert_eq!(app.session.doc().unwrap().doc, before);
+}
+
+#[test]
+fn zipped_photocraft_content_opens_as_a_document() {
+    let manifest = r#"{"format_version":1,"generator":"test 0.1.0","document":{"id":1,"name":"Test","size":{"width":2,"height":2},"resolution_dpi":72.0,"mode":"Rgb","depth":"U8","icc_profile":null,"layers":[],"channels":[],"guides":{},"selection":null,"metadata":{},"global_light":{}},"thumbnail":null,"composite":"composite/preview.png","full_composite":"composite/full.png"}"#;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bytes = fileio::zip::store(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("composite/preview.png", png.get_ref().as_slice()),
+        ("composite/full.png", png.get_ref().as_slice()),
+    ])
+    .unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    assert_eq!(fileio::detect("art.zip", &bytes).unwrap().id, "pcraft");
+    let opened = open_bytes(&mut app, "art.zip", &bytes, None).unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(opened["format"], "pcraft");
+    let services = crate::Services { read: Some(Box::new(move |_| Ok(bytes.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    let opened = open_path(&mut app, "art.zip").unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(opened["format"], "pcraft");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_file_open_records_only_successful_recent_paths() {
+    let directory = vectorcraft_testkit::TempDir::new("material-open-recent");
+    let path = directory.join("surface.mtlx").to_string_lossy().into_owned();
+    let mtlx = br#"<materialx version="1.39"><standard_surface name="paint" type="surfaceshader"><input name="base_color" type="color3" value="0.1,0.2,0.3"/></standard_surface><surfacematerial name="Paint" type="material"><input name="surfaceshader" type="surfaceshader" nodename="paint"/></surfacematerial></materialx>"#;
+    std::fs::write(&path, mtlx).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({"width":100,"height":100})).unwrap();
+    let imported = open_path(&mut app, &path).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.materials[0].name, imported["name"].as_str().unwrap());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+    let failed = directory.join("missing.mtlx").to_string_lossy().into_owned();
+    assert!(open_path(&mut app, &failed).is_err());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_file_open_in_presentation_reports_the_committed_import_as_success() {
+    let directory = vectorcraft_testkit::TempDir::new("material-open-presentation");
+    let path = directory.join("surface.mtlx").to_string_lossy().into_owned();
+    let mtlx = br#"<materialx version="1.39"><standard_surface name="paint" type="surfaceshader"><input name="base_color" type="color3" value="0.1,0.2,0.3"/></standard_surface><surfacematerial name="Paint" type="material"><input name="surfaceshader" type="surfaceshader" nodename="paint"/></surfacematerial></materialx>"#;
+    std::fs::write(&path, mtlx).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({"width":100,"height":100})).unwrap();
+    app.ui.screen_mode = 3;
+    let imported = open_path(&mut app, &path).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.materials[0].name, imported["name"].as_str().unwrap());
+    assert_eq!(app.ui.screen_mode, 3);
+    assert!(app.ui.status.contains("Material imported"));
 }
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without

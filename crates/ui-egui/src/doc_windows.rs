@@ -139,6 +139,9 @@ pub struct Windows {
     /// The last density the host read for the main window's display; the main window's views
     /// count from it while its display has not answered.
     pub(crate) main_read: Option<crate::ScreenPpi>,
+    /// The viewport that last received OS hovered/dropped files, cleared when a canvas or window
+    /// target takes the drop.
+    pub(crate) os_drop_viewport: Option<egui::ViewportId>,
 }
 
 impl Windows {
@@ -447,7 +450,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let is_current = views::current(app) == Some(win);
         let live = is_current && !crate::menus::home_showing(app);
         let mut pressed = false;
-        let mut tab_close = false;
+        let mut tab_close = None;
         let mut found = (None, None, false);
         let window = DocumentWindow::new(title).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
         let window = if raise == Some((w.uid, w.view)) { window.raise() } else { window };
@@ -462,9 +465,15 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // window and its captions act on it. The fallback layer has a title row of its own.
             let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
-                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win, true);
+                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
+                    if let Some(request) = crate::chrome::window_tab(app, ui, win, true) {
+                        tab_close = Some(request);
+                    }
+                };
                 let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
-                tab_close |= bar.close_requested;
+                if bar.close_requested {
+                    tab_close.get_or_insert(crate::chrome::TabClose::Window);
+                }
             } else {
                 tab_close = crate::chrome::window_tab(app, ui, win, false);
             }
@@ -480,6 +489,9 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             } else {
                 pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
             }
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+                crate::place::window_files(app, ui);
+            }
             crate::canvas::panes::note_fits(app, &areas, &unfitted);
         });
         take_window_ppi(app, &ctx, ((w.uid, w.view), os_windows), win, found);
@@ -490,15 +502,21 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 x.place = placed.translate(-origin);
             }
         }
-        if out.close_requested.is_some() || tab_close {
-            close = Some(win);
+        if let Some(request) = tab_close.or_else(|| out.close_requested.is_some().then_some(crate::chrome::TabClose::Window)) {
+            if !matches!(close, Some((_, crate::chrome::TabClose::All))) {
+                close = Some((win, request));
+            }
         } else if (out.focus_gained || pressed) && !is_current && !app.any_dialog_open() {
             activate = Some(win);
         }
     }
-    if let Some(win) = close {
+    if let Some((win, request)) = close {
         // The save prompt opens in the main window.
-        if let Err(e) = close_window(app, win) {
+        let result = match request {
+            crate::chrome::TabClose::Window => close_window(app, win),
+            crate::chrome::TabClose::All => app.run("file.closeAll", json!({})),
+        };
+        if let Err(e) = result {
             app.status(e);
         }
         if os_windows && app.any_dialog_open() {

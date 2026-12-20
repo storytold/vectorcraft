@@ -13,6 +13,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
 
+use super::clipboard::resources::same_but_ids;
 use super::menucmds::squash;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
@@ -44,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, if any, as graphicStyle.apply), add?: false (with apply: add its appearance on top, as Alt-click), ids?} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns they paint with come along (a name taken by another pattern or swatch gets a number) → {library, added: [names in the document], existing: [names already there], applied?: name}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns they paint with come along (a name taken by another pattern or swatch gets a number) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn)}",
             has_doc,
             add
         ),
@@ -152,19 +153,18 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
     PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
 }
 
-fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    // A fresh document supplies the same IDs to identical sequences, including masks and their members.
-    copy_tile_art(&mut Document::new(1.0, 1.0), art)
+/// Is `ours` (a document tile's art) the library tile art `theirs` as [`bring_pattern`] adds it,
+/// detached from its drawing, whatever ids and type measurements each has?
+fn same_tile_art(ours: &[Arc<Node>], theirs: &[Arc<Node>]) -> bool {
+    let detached = |art: &[Arc<Node>]| copy_tile_art(&mut Document::new(1.0, 1.0), art);
+    ours == theirs || (ours.len() == theirs.len() && same_but_ids(&detached(ours), &detached(theirs)))
 }
 
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing.
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef) -> Option<&'a PatternDef> {
     let wanted = tile_options(def);
     let mut candidates = d.patterns.iter().filter(|p| p.art.len() == def.art.len() && tile_options(p) == wanted);
-    candidates.clone().find(|p| p.art == def.art).or_else(|| {
-        let mut wanted_art = None;
-        candidates.find(|p| tile_art_for_comparison(&p.art) == *wanted_art.get_or_insert_with(|| tile_art_for_comparison(&def.art)))
-    })
+    candidates.clone().find(|p| p.art == def.art).or_else(|| candidates.find(|p| same_tile_art(&p.art, &def.art)))
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
@@ -190,8 +190,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         checked_ids_param(s, p, "ids", C)?;
     }
     if apply {
-        // Objects that can't take a style are refused before any style is added.
-        super::appearance::edit_targets(s, &if ids_given { json!({"ids": p["ids"]}) } else { json!({}) }, C)?;
+        // Objects that can't take a style, and `ids` that name none, are refused before any style is added.
+        let targets = super::appearance::edit_targets(s, &if ids_given { json!({"ids": p["ids"]}) } else { json!({}) }, C)?;
+        if ids_given && super::appearance::rowless_series_marks(&s.doc()?.doc, &targets).is_empty() {
+            return Err(bad(C, "no such objects"));
+        }
     }
     let mut names = names_param(p, C)?;
     names.extend(text_param(p, "name", C)?.map(str::to_string));
@@ -203,6 +206,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Each once, in the order asked for.
     let mut seen = HashSet::new();
     picked.retain(|g| seen.insert(g.name.as_str()));
+    if apply && picked.is_empty() {
+        return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
+    }
     let undo_before = s.doc()?.history.undo.len();
     let placed = add_plain(s, &lib, &picked)?;
     let mut out = json!({
@@ -210,18 +216,19 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
         "existing": placed.iter().filter(|(_, added)| !*added).map(|(name, _)| name).collect::<Vec<_>>(),
     });
-    let first = placed.first().map(|(name, _)| name);
-    let ids = p.get("ids").filter(|v| !v.is_null());
-    let targets = ids.is_some() || !super::appearance::appearance_targets(s, &json!({}))?.is_empty();
-    if let Some(name) = first.filter(|_| apply && targets) {
+    if let Some((name, _)) = placed.first().filter(|_| apply) {
         let mut params = json!({"name": name, "add": add});
-        if let Some(ids) = ids {
-            params["ids"] = ids.clone();
+        if ids_given {
+            params["ids"] = p["ids"].clone();
         }
-        s.execute("graphicStyle.apply", &params)?;
-        // Adding and applying undo together.
-        squash(s, undo_before, "Add to Graphic Styles");
-        out["applied"] = json!(name);
+        if s.execute("graphicStyle.apply", &params)?["newArt"] == true {
+            // Nothing selected: the next object drawn takes the style.
+            out["newArt"] = json!(true);
+        } else {
+            // Adding and applying undo together.
+            squash(s, undo_before, "Add to Graphic Styles");
+            out["applied"] = json!(name);
+        }
     }
     Ok(out)
 }
@@ -262,11 +269,7 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, have: &GraphicStyle, st
         let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
         let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern) else { continue };
         let Paint::Pattern { pattern: kept, .. } = have_item.paint() else { return false };
-        if !d.pattern(kept).is_some_and(|p| {
-            p.art.len() == def.art.len()
-                && tile_options(p) == tile_options(def)
-                && (p.art == def.art || tile_art_for_comparison(&p.art) == tile_art_for_comparison(&def.art))
-        }) {
+        if !d.pattern(kept).is_some_and(|p| tile_options(p) == tile_options(def) && same_tile_art(&p.art, &def.art)) {
             return false;
         }
         pattern.clone_from(kept);
@@ -376,8 +379,39 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::styles_unread;
+    use super::{matches_plain_style, matching_pattern, styles_unread};
+    use craft_geom::{Point, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StyleLibrary, TextObject};
     use vectorcraft_eps::STYLES_UNREAD;
+
+    #[test]
+    fn library_patterns_match_measured_type_but_not_other_text() {
+        let text = |id, content, measured| {
+            let mut t = TextObject::point(Point::ZERO, content, CharStyle::default());
+            if measured {
+                t.cached_bounds = Some(Rect::new(0.0, 0.0, 20.0, 10.0));
+            }
+            Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+        };
+        let pattern = PatternDef::new("Letters", vec![text(10, "Hi", false)]);
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef { name: "Measured".into(), art: vec![text(20, "Hi", true)], ..pattern.clone() });
+        let style = |name| {
+            let mut appearance = Appearance::default();
+            appearance.set_fill(vectorcraft_doc::pattern::pattern_paint(name));
+            GraphicStyle::new("Letters", appearance)
+        };
+        let wanted = style("Letters");
+        let have = style("Measured");
+        let mut lib = StyleLibrary { patterns: vec![pattern], ..Default::default() };
+        assert_eq!(matching_pattern(&d, &lib.patterns[0]).map(|p| p.name.as_str()), Some("Measured"));
+        assert!(matches_plain_style(&d, &lib, &have, &wanted));
+
+        lib.patterns[0].art = vec![text(30, "Bye", false)];
+        assert!(matching_pattern(&d, &lib.patterns[0]).is_none());
+        assert!(!matches_plain_style(&d, &lib, &have, &wanted));
+    }
 
     #[test]
     fn only_the_files_own_unread_style_note_refuses_its_library() {
