@@ -337,7 +337,7 @@ fn blend_spec_bytes(spec: &BlendSpec) -> usize {
                 vec_bytes(&pair.layout)
                     + vec_bytes(&pair.members)
                     + vec_bytes(&pair.contours)
-                    + pair.contours.iter().map(|m| vec_bytes(&m.parts)).sum::<usize>()
+                    + pair.contours.iter().map(|m| vec_bytes(&m.parts) + m.splits.iter().map(vec_bytes).sum::<usize>()).sum::<usize>()
             })
             .sum::<usize>()
 }
@@ -527,7 +527,11 @@ mod tests {
         let mut after = before.clone();
         let NodeKind::Blend { spec, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("expected a blend") };
         assert!(!matches[0].members.is_empty());
-        assert!(!matches[0].contours[0].parts.is_empty());
+        assert!(matches[0].contours[0].splits.iter().any(|s| !s.is_empty()));
+        let spec_with = |matches| super::blend_spec_bytes(&BlendSpec { matches, ..BlendSpec::default() });
+        let mut unsplit = matches.clone();
+        unsplit[0].contours[0].splits = Default::default();
+        assert!(spec_with(matches.clone()) > spec_with(unsplit), "the splits are counted");
         spec.matches = matches;
         let (without, with) = before.retained_bytes_each(&after);
         assert!(with > without, "the stored matches own heap memory");

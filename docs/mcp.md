@@ -21912,7 +21912,8 @@ between two live rectangles with the same corner kinds and the same rotation and
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
 20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
-lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching, with up to 20,000 added anchors per
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. Closed paths with different anchor
+counts are matched by position ("How blends interpolate" below). Other pairs get up to 20,000 added anchors per
 side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
 point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
 closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
@@ -22012,15 +22013,27 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 ```
 
 How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
+Two closed contours with different anchor counts are matched by position, which is VectorCraft's own rule: each is split
+where the other has an anchor in the same direction from its centroid, so a pie blended to a circle keeps its mouth where
+it is and a star blended to a circle does not turn. Corners up to a quarter turn apart that are each other's nearest pair
+up, and the places between two such pairs spread evenly from one to the next. A contour that turns back as it goes round
+its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
+from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
+other's nearest pair up with no split. A step of such a pair can have as many anchors as both contours together. When either contour
+has more than 20,000 anchors, or an open contour pairs with a closed one, the contour with fewer anchors (an open
+contour's counted after it is folded out and back) gains up to 20,000 along its longest segments, and any still
+missing at its end.
 `object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
-segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+places contours are split to gain anchors. The blend keeps them when it is resized, repeated or
 expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
 changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
 or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
 stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
 on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
-Closed contours with a picked start keep the segments they were split along too. When both keys consist entirely
+Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
+whose stored match comes from a file written before they were matched by position are matched again, if both have 20,000
+anchors or fewer. When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
