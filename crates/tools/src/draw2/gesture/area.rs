@@ -17,9 +17,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Line, ParamCurve, PathData, PathEl, PathSeg, Point, SubPath};
+use craft_pathops as po;
+use craft_pathops::{Cap, Join};
 use vectorcraft_brush::Variation;
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{Cap, Join};
 
 use super::super::{MIN_BRUSH_SIZE, blob_tip, eraser_tip, pressure_size};
 

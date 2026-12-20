@@ -75,8 +75,31 @@ pub(crate) fn limit_key(app: &VectorcraftApp, l: &str) -> Result<String, String>
 /// Swatch libraries in library panels (engine: `swatch.library.*`).
 pub(crate) struct SwatchLibraries;
 
+#[cfg(test)]
+thread_local! {
+    static PREPARED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl SwatchLibraries {
+    pub(crate) fn prepared_rows() -> usize {
+        PREPARED_ROWS.with(std::cell::Cell::get)
+    }
+}
+
+/// What a library's tiles read besides its swatches.
+#[derive(MemoProps)]
+pub(crate) struct TileInputs {
+    /// Whether the active document, which a click adds the swatch to, is in CMYK color mode.
+    cmyk: bool,
+    /// The color settings and profiles in use, which decide how the swatches' colors show.
+    colors: u64,
+    /// The documents the pattern swatches draw from, by swatch name.
+    patterns: PatternSources,
+}
+
 /// The documents a library's pattern swatches draw from, by swatch name.
-pub(crate) struct PatternSources(HashMap<String, Arc<Document>>);
+struct PatternSources(HashMap<String, Arc<Document>>);
 
 /// Covered by the browser's rows: they name the library, whose pattern documents stay as it loaded them.
 impl MemoProps for PatternSources {
@@ -91,8 +114,9 @@ impl LibraryKind for SwatchLibraries {
     const MENU: &'static str = "Swatch Libraries Menu";
     const ADD: &'static str = "Add to Swatches";
     type Lib = Arc<SwatchLibrary>;
+    type Items = SwatchLibrary;
     type Item = Swatch;
-    type Thumbs = PatternSources;
+    type Thumbs = TileInputs;
 
     fn list(app: &VectorcraftApp) -> Vec<LibraryRef> {
         library_refs(swatchlib::libraries(&app.session))
@@ -112,15 +136,27 @@ impl LibraryKind for SwatchLibraries {
     /// Ungrouped swatches, then each colour group's folder and swatches, as in the Swatches panel; the browser's Find
     /// narrows them.
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, Swatch>> {
-        let row = |w: &'a Swatch| Row { name: &w.name, item: Some(w) };
-        let mut out: Vec<Row<Swatch>> = lib.swatches.iter().map(row).collect();
-        for g in &lib.groups {
+        use library_panel::ItemIndex;
+        let row = |w: &'a Swatch, index| Row { name: &w.name, item: Some((w, index)) };
+        let mut out: Vec<Row<Swatch>> = lib.swatches.iter().enumerate().map(|(i, w)| row(w, ItemIndex::Flat(i))).collect();
+        for (group, g) in lib.groups.iter().enumerate() {
             if !g.swatches.is_empty() {
                 out.push(Row { name: &g.name, item: None });
-                out.extend(g.swatches.iter().map(row));
+                out.extend(g.swatches.iter().enumerate().map(|(item, w)| row(w, ItemIndex::Grouped { group, item })));
             }
         }
+        #[cfg(test)]
+        PREPARED_ROWS.with(|rows| rows.set(rows.get() + out.len()));
         out
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        match index {
+            library_panel::ItemIndex::Flat(index) => items.swatches.get(index),
+            library_panel::ItemIndex::Grouped { group, item } => items.groups.get(group)?.swatches.get(item),
+        }
+    }
+    fn needs_thumb_context(item: &Self::Item) -> bool {
+        matches!(item.paint, vectorcraft_color::Paint::Pattern { .. })
     }
     /// A built-in library's swatch or color group in the UI language, a numbered one ("Warm Gray
     /// 3") with its number as it is; a User Defined or loaded library's as it is named.
@@ -137,12 +173,18 @@ impl LibraryKind for SwatchLibraries {
         row.search_name = Some(w.name.clone());
         row
     }
-    fn thumbs(app: &VectorcraftApp, lib: &Self::Lib) -> PatternSources {
-        PatternSources(lib.iter().filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|d| (w.name.clone(), d))).collect())
+    fn thumbs(app: &VectorcraftApp, lib: &Self::Lib, context_items: &[library_panel::ItemIndex]) -> TileInputs {
+        let sources = context_items
+            .iter()
+            .filter_map(|&index| Self::item_at(lib, index))
+            .filter_map(|w| swatchlib::pattern_source(&app.session, w).map(|doc| (w.name.clone(), doc)));
+        let patterns = PatternSources(sources.collect());
+        TileInputs { cmyk: crate::panels::color::cmyk_document(app), colors: crate::panels::color_key(), patterns }
     }
-    /// A pattern library's pattern, or a loaded library's, drawn from the library.
-    fn thumb(sources: &PatternSources, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
-        paint_swatch(cx, rect, &w.paint, false, (w.global, w.spot), sources.0.get(&w.name).map(|d| &**d));
+    /// The swatch's tile as the active document shows its colors; a pattern library's pattern, or a loaded library's,
+    /// drawn from the library.
+    fn thumb(inputs: &TileInputs, cx: &ContentPainterCx<'_>, rect: Rect, w: &Swatch) {
+        paint_swatch(cx, rect, &w.paint, inputs.cmyk, false, (w.global, w.spot), inputs.patterns.0.get(&w.name).map(|d| &**d));
     }
     fn drags() -> bool {
         true

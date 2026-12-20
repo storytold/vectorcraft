@@ -1,6 +1,6 @@
 //! The Actions panel's edit commands. Each one checks its params and the app's limits, then makes
-//! one [`ActionList`](craft::automation::actions::ActionList) call; the list keeps names unique and
-//! the order of its sets.
+//! one [`ActionList`](craft::automation::actions::ActionList) call. The list keeps set names unique
+//! and the order of its sets; the commands keep action names unique ([`model::action_name_taken`]).
 
 use std::collections::BTreeSet;
 
@@ -113,10 +113,8 @@ fn select(app: &mut VectorcraftApp, flat: usize, step: Option<usize>) {
     let set = app.ui.actions.set_of(flat).map(str::to_string);
     let panel = &mut app.ui.actions_panel;
     panel.selected_sets = set.iter().cloned().collect();
-    if step.is_some()
-        && let Some(action) = app.ui.actions.action(flat)
-    {
-        panel.expanded.insert(action.name.clone());
+    if step.is_some() {
+        panel.set_expanded(&app.ui.actions, flat, true);
     }
     panel.selected = Some(match step {
         Some(step) => ActionSelection::Step(flat, step),
@@ -125,16 +123,21 @@ fn select(app: &mut VectorcraftApp, flat: usize, step: Option<usize>) {
     app.ui.action_set = set;
 }
 
-/// Renames the action at `flat`; a recording into it and the panel's expansion follow the name.
+/// Renames the action at `flat`, unless another action has the name; a recording into it and the
+/// panel's expansion follow the name.
 fn rename(app: &mut VectorcraftApp, flat: usize, name: &str) -> Result<(), String> {
+    let name = name.trim();
     let old = app.ui.actions.action(flat).map(|a| a.name.clone()).ok_or("no such action")?;
-    app.ui.actions.rename(flat, name, |_, _, _| {}).map_err(list_error)?;
-    let new = app.ui.actions.action(flat).map_or_else(|| name.to_string(), |a| a.name.clone());
-    if app.ui.recording_into.as_deref() == Some(old.as_str()) {
-        app.ui.recording_into = Some(new.clone());
+    if model::action_name_taken(&app.ui.actions, flat, name) {
+        return Err(list_error(ActionListError::NameTaken(name.to_string())));
     }
-    if app.ui.actions_panel.expanded.remove(&old) {
-        app.ui.actions_panel.expanded.insert(new);
+    // An empty name is refused before the panel's expansion moves to it.
+    if !name.is_empty() {
+        app.ui.actions_panel.rename_expanded(&app.ui.actions, flat, name);
+    }
+    app.ui.actions.rename(flat, name, |_, _, _| {}).map_err(list_error)?;
+    if app.ui.recording_into.as_deref() == Some(old.as_str()) {
+        app.ui.recording_into = Some(name.to_string());
     }
     Ok(())
 }
@@ -486,11 +489,14 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 
 /// `ui.action.insertMenuItem {set?, action?, step?, command, params?}`: inserts the command of a
 /// menu item as a step, without running it. `command` and `params` (default: `{}`) are those of a
-/// menu item that can be a step ([`crate::menus::insertable_items`]); the step plays as the item
-/// runs. An Object › Align item's step holds the params that clicking the item sends now
+/// menu item that can be a step ([`crate::menus::insertable_items`]); Collect for Export inserts
+/// `assets.add` with the item's params, without the click's panel reveal. An Object › Align item's
+/// step holds the params that clicking the item sends now
 /// ([`crate::panels::align::menu_align_params`]), and an Effect › Pathfinder item's step holds the
-/// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]), so
-/// a later change of either does not change the step. A View menu item that the app runs itself
+/// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]).
+/// A command that journals `trimInnerStrokeLobes` holds the setting in force at insertion too, and
+/// an Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then.
+/// The step keeps these values for playback. A View menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
 /// item has, a param of another type, params that are not an object, or a place [`insert_stop`]
@@ -510,11 +516,21 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
     if !items.iter().any(|item| item.command == command && item.params == params) {
         return Err("no menu item that can be inserted runs this command".into());
     }
-    let params = match command {
+    let mut params = match command {
         "object.align" => crate::panels::align::menu_align_params(app, params),
         "effect.apply" => crate::dialogs::pathfinder_options::menu_effect_params(app, params),
         _ => params,
     };
+    if vectorcraft_engine::TRIM_PARAM_COMMANDS.contains(&command)
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("trimInnerStrokeLobes").or_insert_with(|| json!(vectorcraft_render::effects::stroke::trims_inner_lobes()));
+    }
+    if command == "object.ungroup"
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("includeClipGroups").or_insert_with(|| json!(!app.session.prefs.ungroup_keeps_clipping_masks));
+    }
     insert(app, p, ActionStep::new(command, params))
 }
 
@@ -984,6 +1000,7 @@ pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         for action in &mut defaults.actions {
             action.set = action.set.as_deref().map(|set| model::free_set_name(&app.ui.actions, set));
         }
+        model::give_free_action_names(&app.ui.actions, &mut defaults.actions);
         app.ui.actions.reset(defaults, true, |_, _| {});
         return Ok(json!({ "changed": true, "mode": "append", "set": first }));
     }

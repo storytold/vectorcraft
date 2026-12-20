@@ -11,6 +11,7 @@ use craft::ui::shell::embed;
 /// gets the fonts alone.
 pub(crate) fn install(ctx: &egui::Context) {
     let fonts = crate::ui_fonts();
+    crate::VectorcraftApp::install_failed_copy_pastes(ctx);
     if embed::install(ctx, craft::ui::testing::install_spec(), &fonts).is_err() {
         fonts.install(ctx);
     }
@@ -66,6 +67,18 @@ pub(crate) fn ui_context() -> egui::Context {
     ctx
 }
 
+/// What `run` gives in a run during which no placed file was read: tests run in parallel, and a read by another one makes
+/// the document be hit-tested again ([`vectorcraft_doc::placed_document::reads_revision`]), which a count must not include.
+pub(crate) fn without_placed_reads<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        let before = vectorcraft_doc::placed_document::reads_revision();
+        let out = run();
+        if vectorcraft_doc::placed_document::reads_revision() == before {
+            return out;
+        }
+    }
+}
+
 /// One frame of the whole app on `ctx` as the hosts run it (kb.C26): the app has the window's context, as the hosts
 /// hand it when they create the app, gives the input of the frame
 /// (`embed::before_input`, once, as the hosts call it), the window draws with `raw`, and the app takes what the runtime
@@ -75,6 +88,19 @@ pub(crate) fn app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, ra
     part_frame(app, ctx, raw, |app, ui| {
         app.tick(ui.ctx());
         app.ui(ui);
+    })
+}
+
+/// [`app_frame`], failing the test when the app panicked in it. The app catches a panic in its work or its UI (the
+/// replay audit's report of a difference among them) and shows it in the status bar. The status is read right after
+/// each of the two, before a command the frame fired can write another one.
+pub(crate) fn sound_app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, raw: egui::RawInput) -> egui::FullOutput {
+    let unpanicked = |app: &crate::VectorcraftApp| assert!(!app.ui.status.starts_with("Internal error:"), "{}", app.ui.status);
+    part_frame(app, ctx, raw, |app, ui| {
+        app.tick(ui.ctx());
+        unpanicked(app);
+        app.ui(ui);
+        unpanicked(app);
     })
 }
 
@@ -173,6 +199,17 @@ pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
     HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The built-in CMYK profile's file renamed `name`, padded with spaces that profile names drop.
+pub(crate) fn named_cmyk_profile(name: &str) -> Vec<u8> {
+    use vectorcraft_color::cms;
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let mut bytes = cms::icc_bytes(cms::DEVICE_CMYK).unwrap().to_vec();
+    let (from, to) = (utf16(cms::DEVICE_CMYK), utf16(&format!("{name:<width$}", width = cms::DEVICE_CMYK.len())));
+    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    bytes[at..at + to.len()].copy_from_slice(&to);
+    bytes
+}
+
 /// Runs the test `name` (its path in the crate, such as `canvas::tests::a_test`) alone in a child test process, for a
 /// test that loads or removes a color profile. The loaded profiles are the whole process's, and the canvas's frame key
 /// holds their generation ([`vectorcraft_color::cms::profiles_generation`]), so a profile loaded in this process while
@@ -182,12 +219,21 @@ pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
 /// it returns `true`, and the test goes on. Here it waits for the child, fails when the child's test fails, and returns
 /// `false`.
 pub(crate) fn in_own_process(name: &str) -> bool {
+    in_own_process_without_env(name, &[])
+}
+
+/// Runs [`in_own_process`] with the given environment variables removed from the child.
+pub(crate) fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool {
     const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
     if std::env::var_os(CHILD).is_some_and(|v| v == name) {
         return true;
     }
-    let output =
-        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]).env(CHILD, name);
+    for variable in variables {
+        command.env_remove(variable);
+    }
+    let output = command.output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
@@ -270,4 +316,17 @@ pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
         d.insert(layer, i + 1, n).unwrap();
     }
     d
+}
+
+/// The desktop exclusive writer for filesystem-backed export fixtures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_file_writer() -> crate::services::WriteNewFn {
+    std::sync::Arc::new(|path, bytes| {
+        use std::io::Write;
+        match vectorcraft_engine::cmd::fileio::write_new_file_with(path, |file| file.write_all(bytes)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    })
 }

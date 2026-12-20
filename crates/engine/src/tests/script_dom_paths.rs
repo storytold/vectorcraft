@@ -123,6 +123,66 @@ fn mixed_anchor_and_segment_picks_keep_independent_anchors() {
     }
 }
 
+/// Points written with fewer anchors take the anchors and segments the path no longer has out of
+/// the selection, also when the run's journal plays again, and undoing the run selects them again.
+#[test]
+fn point_writes_replay_with_the_selection_they_leave() {
+    let setup = || {
+        let (mut s, a, _) = doc();
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1], [0, 3]]})).unwrap();
+        s.execute("select.segments", &json!({"id": a.0, "segments": [[0, 2]], "mode": "add"})).unwrap();
+        (s, a)
+    };
+    let (mut s, a) = setup();
+    let before = s.active().unwrap().selection.clone();
+    let start = s.journal.len();
+    log(&mut s, "app.activeDocument.pathItems[0].setEntirePath([[0, 0], [10, 0]]);");
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1)]));
+    assert!(!s.active().unwrap().selection.segments.contains_key(&a));
+    let (mut replay, _) = setup();
+    for (id, params) in s.journal.since(start) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(art(&replay), art(&s));
+    assert_eq!(replay.active().unwrap().selection, s.active().unwrap().selection);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.active().unwrap().selection, before);
+}
+
+/// Replacing a Global Edit member's path can remove all of its selected anchors.
+#[test]
+fn point_writes_replay_with_the_trimmed_global_edit_selection() {
+    let setup = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let peer = rect(&mut s, 200.0, 100.0, 30.0, 40.0);
+        let a = rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 2);
+        s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 2], [0, 3]]})).unwrap();
+        (s, a, peer)
+    };
+    let (mut s, a, peer) = setup();
+    let before = s.active().unwrap().selection.clone();
+    let before_art = art(&s);
+    let original = node(&s, a);
+    let other = node(&s, peer);
+    let start = s.journal.len();
+    log(&mut s, "app.activeDocument.pathItems[0].setEntirePath([[0, 0], [10, 0]]);");
+    assert_ne!(node(&s, a).path_data(), original.path_data());
+    assert_eq!(node(&s, peer).path_data(), other.path_data());
+    assert!(!s.active().unwrap().selection.contains(a));
+    let (mut replay, _, _) = setup();
+    for (id, params) in s.journal.since(start) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(art(&replay), art(&s));
+    assert_eq!(replay.active().unwrap().selection, s.active().unwrap().selection);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(art(&s), before_art);
+    assert_eq!(s.active().unwrap().selection, before);
+}
+
 #[test]
 fn an_empty_path_keeps_closed_before_points_are_added() {
     for add in ["p.pathPoints.add(); p.pathPoints.add();", "p.setEntirePath([[0, 0], [10, 0], [10, 10]]);", "p.setEntirePath([]);"] {
@@ -2281,24 +2341,47 @@ fn scaling_an_empty_path_with_line_widths_scales_its_stroke() {
 
 #[test]
 fn filled_true_throws_for_a_new_art_pattern_it_cannot_give() {
-    let placed = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::scale(2.0) };
-    for (paint, says) in [(placed, "placement of its own"), (vectorcraft_doc::pattern::pattern_paint("Gone"), "not in this document")] {
-        for fill in [true, false] {
-            let (mut s, _) = doc_with_paints();
-            if fill {
-                s.paint.fill = paint.clone();
-            } else {
-                (s.paint.stroke, s.paint.stroke_width) = (paint.clone(), 1.0);
-            }
-            let (before, steps) = (art(&s), undo_steps(&s));
-            let e = failure(
-                &mut s,
-                if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" },
-            );
-            assert!(e.contains(says), "{e}");
-            assert_eq!((art(&s), undo_steps(&s)), (before, steps), "nothing changes");
+    let placed = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::scale(2.0) };
+    for fill in [true, false] {
+        let (mut s, _) = doc_with_paints();
+        if fill {
+            s.paint.fill = placed.clone();
+        } else {
+            (s.paint.stroke, s.paint.stroke_width) = (placed.clone(), 1.0);
         }
+        let (before, steps) = (art(&s), undo_steps(&s));
+        let e =
+            failure(&mut s, if fill { "app.activeDocument.pathItems[0].filled = true;" } else { "app.activeDocument.pathItems[0].stroked = true;" });
+        assert!(e.contains("placement of its own"), "{e}");
+        assert_eq!((art(&s), undo_steps(&s)), (before, steps), "nothing changes");
     }
+}
+
+/// New art has a pattern of the document in front, which the document of the path lacks.
+#[test]
+fn filled_true_throws_for_a_new_art_pattern_of_another_document() {
+    let (mut s, a) = doc_with_paints();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.edit("Pattern", |d, _| {
+        d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Elsewhere", vec![]));
+        Ok(())
+    })
+    .unwrap();
+    s.paint.fill = vectorcraft_doc::pattern::pattern_paint("Elsewhere");
+    let e = failure(&mut s, "app.documents[1].pathItems[0].filled = true;");
+    assert!(e.contains("not in this document"), "{e}");
+    s.set_active(0);
+    assert!(node(&s, a).appearance.fill_paint().is_none(), "nothing changes");
+}
+
+#[test]
+fn filled_true_gives_the_new_art_fill_from_before_a_missing_pattern() {
+    let (mut s, a) = doc_with_paints();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = s.paint.fill.clone();
+    s.paint.fill = vectorcraft_doc::pattern::pattern_paint("Gone");
+    log(&mut s, "app.activeDocument.pathItems[0].filled = true;");
+    assert_eq!(node(&s, a).appearance.fill_paint(), before);
 }
 
 #[test]
@@ -2635,7 +2718,7 @@ fn a_path_in_a_selected_group_reads_as_a_whole_when_its_own_anchors_are_also_pic
     s.execute("object.group", &json!({})).unwrap();
     let group = s.active().unwrap().doc.parent_of(a).unwrap();
     s.execute("select.set", &json!({"ids": [group.0, a.0]})).unwrap();
-    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 1]]}], "mode": "subtract"})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 1]]}], "mode": "subtract", "openGroups": false})).unwrap();
     assert!(s.active().unwrap().selection.contains(group), "the group stays selected");
     assert!(s.active().unwrap().selection.partial(a).is_some(), "the path has its own anchor selection");
     let out = log(&mut s, "var p = app.activeDocument.pathItems[0]; vc.log([p.selectedPathPoints.length, p.pathPoints[1].selected]);");

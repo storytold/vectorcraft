@@ -72,7 +72,7 @@ fn details(p: &GridDefinition) -> Vec<(&'static str, String)> {
                 .unwrap_or_default()
                 .to_string(),
         ),
-        (tl!("Units:"), u.label().to_string()),
+        (tl!("Units:"), tl!(u.label()).to_string()),
         (tl!("Scale:"), format!("{}:{}", Unit::Points.number(p.scale[0]), Unit::Points.number(p.scale[1]))),
         (tl!("Gridline every:"), len(p.gridline)),
     ];
@@ -354,4 +354,25 @@ pub fn menu(kind: u8, slots: [&'static str; SLOTS]) -> Vec<Node> {
         .collect();
     items.extend(slots.map(|id| c("User Preset", id)));
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_tools::distort::perspective::GridDefinition;
+
+    use crate::i18n::LangExt as _;
+
+    /// A preset's Units row names its unit in the interface language.
+    #[test]
+    fn the_units_row_names_the_unit_in_the_interface_language() {
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let millimeters = crate::i18n::tr(pt, "Millimeters");
+        assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+        let preset = GridDefinition { units: "millimeters".into(), ..GridDefinition::default() };
+        crate::i18n::set_current(pt);
+        let rows = super::details(&preset);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let units = rows.iter().find(|(l, _)| *l == crate::i18n::tr(pt, "Units:")).map(|(_, v)| v.as_str());
+        assert_eq!(units, Some(millimeters), "{rows:?}");
+    }
 }

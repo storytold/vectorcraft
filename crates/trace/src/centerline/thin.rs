@@ -21,6 +21,10 @@ fn guo_hall_removable(p: &[bool; 8], step: usize) -> bool {
 /// removed in the last round's sub-iteration 1 and this round's sub-iteration 0. The result is
 /// the plain algorithm's (tested against it below).
 fn guo_hall_rounds(g: &mut Grid) {
+    guo_hall_watched(g, &mut || false);
+}
+
+fn guo_hall_watched(g: &mut Grid, cancelled: &mut impl FnMut() -> bool) -> bool {
     let n = g.on.len();
     let ring = g.offsets();
     let mut mark = vec![0u32; n];
@@ -45,6 +49,9 @@ fn guo_hall_rounds(g: &mut Grid) {
     };
     let (mut prev0, mut prev1): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
     for round in 0..g.w + g.h {
+        if cancelled() {
+            return false;
+        }
         let cand0: Vec<usize> =
             if round == 0 { (0..n).filter(|&i| g.on.get(i) == Some(&true) && g.is_interior(i)).collect() } else { around(g, &[&prev0, &prev1]) };
         let rem0: Vec<usize> = cand0.into_iter().filter(|&i| guo_hall_removable(&g.ring(i), 0)).collect();
@@ -66,6 +73,18 @@ fn guo_hall_rounds(g: &mut Grid) {
         }
         (prev0, prev1) = (rem0, rem1);
     }
+    true
+}
+
+pub(super) fn thin_watched(g: &mut Grid, cancelled: &mut impl FnMut() -> bool) -> bool {
+    if !guo_hall_watched(g, cancelled) {
+        return false;
+    }
+    if cancelled() {
+        return false;
+    }
+    staircase(g);
+    !cancelled()
 }
 
 /// Thins `g` in place (Guo–Hall, then staircase removal); see the module docs.

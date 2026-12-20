@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_testkit::ai;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
@@ -627,6 +627,271 @@ fn a_graphic_style_library_in_a_ai_file_without_layers_loads_its_styles() {
     assert_eq!(styles, [("Red", 1), ("Green", 2), ("Blue", 3), ("Red outline", 4)], "{r}");
 }
 
+/// Other Library… on a `.ai` whose style list names styles none of which can be read (its art style
+/// section has an unbalanced `(`) is refused with the reader's note, and nothing is listed; the file
+/// still opens, with the default graphic styles and the note.
+#[test]
+fn a_ai_style_library_whose_styles_cant_be_read_is_refused() {
+    let style = "/KnownStyle :\n(Red( /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let styles = format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Red)\n%AI9_EndArtStyleList\n");
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &styles).as_bytes()), "1 0 0 rg 10 50 30 40 re f");
+    let mut s = Session::new();
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "broken.ai"});
+    let e = s.execute("graphicStyle.loadLibrary", &p).unwrap_err().to_string();
+    assert!(e.contains("`broken.ai`") && e.contains(vectorcraft_eps::STYLES_UNREAD), "{e}");
+    let list = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+    assert!(list["libraries"].as_array().unwrap().iter().all(|l| l["category"] != "loaded"), "{list}");
+    let r = open(&mut s, "broken.ai", &file, json!({})).unwrap();
+    let defaults: Vec<String> = vectorcraft_doc::Document::new(1.0, 1.0).graphic_styles.iter().map(|g| g.name.clone()).collect();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), defaults, "{r}");
+    assert!(r.to_string().contains(vectorcraft_eps::STYLES_UNREAD), "{r}");
+}
+
+#[test]
+fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading() {
+    let pattern = |name: &str, paint: &str| {
+        format!("%AI3_BeginPattern: ({name})\n({name}) 0 0 4 4\n%_{paint}\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n")
+    };
+    let paint = |name: &str| format!("({name}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
+    let style =
+        |name: &str, pattern: &str| format!("/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 O\n{}\n0 1 Xd\n/Paint ;\n/Def ;\n", paint(pattern));
+    let source = |color: &str, extra_tiles: &str, extra_styles: &str, listed: &str| {
+        let dots = pattern("Dots", color);
+        let vector = style("Vector Tile", "Dots");
+        let setup = format!(
+            "{dots}{extra_tiles}%AI9_BeginArtStyles\n{vector}{extra_styles}%AI9_EndArtStyles\n\
+             %AI9_BeginArtStyleList\n(Vector Tile)\n{listed}%AI9_EndArtStyleList\n"
+        );
+        let data = ai::editing_data(200.0, 100.0, &setup);
+        ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 10 50 30 40 re f")
+    };
+    let placed = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let placed_tile = format!(
+        "%AI3_BeginPattern: (Placed Artwork)\n(Placed Artwork) 0 0 40 40\n%AI5_BeginPlace\n%%FileType: 0\n\
+         [1 0 0 -1 30 70] 0 0 40 40 4 4 0\n(/files/shape.eps)`\n%%BeginDocument: /files/shape.eps\n{placed}\n%%EndDocument\n\
+         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\nE\n%AI3_EndPattern\n",
+        "\x7f\0\0\0".repeat(4)
+    );
+
+    let mut s = Session::new();
+    let simple = source("0 0 0 1 k", "", "", "(Undefined Style)\n");
+    let simple = json!({"dataBase64": vectorcraft_format::base64_encode(&simple), "name": "Simple.ai"});
+    let loaded = s.execute("graphicStyle.loadLibrary", &simple).unwrap();
+    assert_eq!(loaded["count"], 1);
+    let before = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+
+    let file = source("0 0 0 1 k", &placed_tile, &style("Placed Tile", "Placed Artwork"), "(Placed Tile)\n");
+    let mixed = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "Mixed.ai"});
+    let error = s.execute("graphicStyle.loadLibrary", &mixed).unwrap_err().to_string();
+    assert!(error.contains("graphic style `Placed Tile` uses pattern tile `Placed Artwork`") && error.contains("Open the source file"), "{error}");
+    assert_eq!(s.execute("graphicStyle.libraries", &json!({})).unwrap(), before);
+
+    let missing_file = source("0 0 0 1 k", "", &style("Missing Tile", "Missing Artwork"), "(Missing Tile)\n");
+    let missing = json!({"dataBase64": vectorcraft_format::base64_encode(&missing_file), "name": "Unread.ai"});
+    let unread = s.execute("graphicStyle.loadLibrary", &missing).unwrap_err().to_string();
+    assert!(unread.contains("`Missing Tile`") && unread.contains("`Missing Artwork`"), "{unread}");
+    let opened = load("Unread.ai", &missing_file).unwrap();
+    let warning = opened.warnings.iter().find(|warning| vectorcraft_eps::is_graphic_style_tile_loss(warning)).unwrap();
+    assert!(vectorcraft_eps::is_loss(warning));
+    assert_eq!(s.execute("graphicStyle.libraries", &json!({})).unwrap(), before);
+
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let add = |id: Value| json!({"library": id, "name": "Vector Tile", "apply": true, "ids": [rect]});
+    s.execute("graphicStyle.addFromLibrary", &add(loaded["library"].clone())).unwrap();
+    let alternate = json!({"dataBase64": vectorcraft_format::base64_encode(&source("0 1 0 0 k", "", "", "")), "name": "Alternate.ai"});
+    let alternate = s.execute("graphicStyle.loadLibrary", &alternate).unwrap();
+    let applied = s.execute("graphicStyle.addFromLibrary", &add(alternate["library"].clone())).unwrap();
+    assert_eq!(applied["added"], json!(["Vector Tile 2"]));
+    assert_eq!(applied["applied"], json!("Vector Tile 2"));
+    let d = &s.doc().unwrap().doc;
+    let alternate_art = &d.pattern("Dots 2").expect("different tile artwork gets its own pattern").art;
+    assert_eq!(alternate_art[0].appearance.fill_paint().color(), Some(vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+
+    open(&mut s, "Mixed.ai", &file, json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
+    let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
+    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
+    assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
+
+    let error = s
+        .execute("graphicStyle.saveLibrary", &json!({"names": ["Placed Tile"]}))
+        .expect_err("a plain library cannot keep the newly imported tile artwork")
+        .to_string();
+    assert!(error.contains("Placed Tile") && error.contains("Placed Artwork") && error.contains("Save the drawing"), "{error}");
+}
+
+#[test]
+fn a_library_reports_a_scribbled_pattern_style_that_cannot_recreate_its_look() {
+    let tile = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let paint = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n";
+    let plain = format!("/KnownStyle :\n(Plain Tile) /Name ,\n/SimpleStyle :\n0 O\n{paint}/Paint ;\n/Def ;\n");
+    let scribbled = format!(
+        "/KnownStyle :\n(Scribbled Tile) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n{paint}\
+         /Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+         /BasicFilter :\n(Adobe Scribble Fill) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n\
+         0.8 /Real (SpacingVariation) ,\n0.23 /Real (ScribbleVariation) ,\n4 /Real (EdgeOverlapVariation) ,\n67 /Real (Angle) ,\n\
+         2.3 /Real (StrokeWidth) ,\n-7 /Real (EdgeOverlap) ,\n0.17 /Real (Scribbliness) ,\n13 /Real (Spacing) ,\n; /Dict ;\n /Part ,\n;\n"
+    );
+    let another = scribbled.replace("Scribbled Tile", "Another Scribbled Tile");
+    let setup = format!(
+        "{tile}%AI9_BeginArtStyles\n{plain}{scribbled}{another}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Plain Tile)\n(Scribbled Tile)\n(Another Scribbled Tile)\n%AI9_EndArtStyleList\n"
+    );
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &setup).as_bytes()), "0 g 20 20 30 40 re f");
+    let mut s = Session::new();
+    let args = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "Styled.ai"});
+    let error = s.execute("graphicStyle.loadLibrary", &args).expect_err("the scribbled pattern needs a loss warning").to_string();
+    assert!(error.contains("`Scribbled Tile`") && error.contains("`Another Scribbled Tile`") && error.contains("Scribble on its pattern"), "{error}");
+
+    let opened = open(&mut s, "Styled.ai", &file, json!({})).unwrap();
+    assert!(opened["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("Scribbled Tile"))), "{opened}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.graphic_style("Plain Tile").is_some());
+    assert!(d.graphic_style("Scribbled Tile").is_none() && d.graphic_style("Another Scribbled Tile").is_none());
+    assert!(d.art_bounds().is_some());
+}
+
+#[test]
+fn a_fallback_ai_pattern_keeps_its_position_on_an_offset_bleed_box() {
+    let setup = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n\
+                 %AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                 (Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
+                 %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let board = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+                 %_/Dictionary :\n%_0 80 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n\
+                 %_180 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
+                 %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+    let private = compressed(ai::editing_data(180.0, 80.0, &format!("{board}{setup}")).as_bytes());
+    let boxes = "/TrimBox [10 10 190 90] /BleedBox [4 2 196 98]";
+    let page = "0 g 20 20 30 40 re f";
+    let file = ai::ai_with(&private, page, boxes);
+    let position = |file: &[u8], crop: &str| {
+        let mut s = Session::new();
+        open(&mut s, "Offset.ai", file, json!({"cropTo": crop})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let style = d.graphic_style("Tile Fill").expect("the fallback keeps the style");
+        let vectorcraft_color::Paint::Pattern { xf, .. } = style.appearance.fill_paint() else { panic!("expected the named fill") };
+        (d.artboards[0].rect.size(), xf)
+    };
+    let (trim, trim_tile) = position(&file, "trim");
+    let (bleed, bleed_tile) = position(&file, "bleed");
+    assert_eq!((trim.width, trim.height), (180.0, 80.0));
+    assert_eq!((bleed.width, bleed.height), (192.0, 96.0));
+    assert_eq!(bleed_tile, craft_geom::Affine::translate((6.0, 8.0)) * trim_tile);
+
+    let scaled = ai::ai_with(&private, page, &format!("{boxes} /UserUnit 10"));
+    let (trim, scaled_trim) = position(&scaled, "trim");
+    let (bleed, scaled_bleed) = position(&scaled, "bleed");
+    assert_eq!((trim.width, trim.height), (1800.0, 800.0));
+    assert_eq!((bleed.width, bleed.height), (1920.0, 960.0));
+    assert_eq!(scaled_trim, craft_geom::Affine::scale(10.0) * trim_tile);
+    assert_eq!(scaled_bleed, craft_geom::Affine::translate((60.0, 80.0)) * scaled_trim);
+
+    // A quarter turn must rotate the tile with the PDF art. The rotated bleed box starts
+    // eight points to the left and six points above the rotated trim box.
+    let rotated = ai::ai_with(&private, page, &format!("{boxes} /Rotate 90"));
+    let (trim, turned_trim) = position(&rotated, "trim");
+    let (bleed, turned_bleed) = position(&rotated, "bleed");
+    assert_eq!((trim.width, trim.height), (80.0, 180.0));
+    assert_eq!((bleed.width, bleed.height), (96.0, 192.0));
+    let quarter_turn = craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 80.0, 0.0]);
+    assert_eq!(turned_trim, quarter_turn * trim_tile);
+    assert_eq!(turned_bleed, craft_geom::Affine::translate((8.0, 6.0)) * turned_trim);
+
+    let turned_and_scaled = ai::ai_with(&private, page, &format!("{boxes} /Rotate 90 /UserUnit 10"));
+    let (turned_trim_size, turned_scaled_trim) = position(&turned_and_scaled, "trim");
+    let (turned_bleed_size, turned_scaled_bleed) = position(&turned_and_scaled, "bleed");
+    assert_eq!((turned_trim_size.width, turned_trim_size.height), (800.0, 1800.0));
+    assert_eq!((turned_bleed_size.width, turned_bleed_size.height), (960.0, 1920.0));
+    assert_eq!(turned_scaled_trim, craft_geom::Affine::scale(10.0) * turned_trim);
+    assert_eq!(turned_scaled_bleed, craft_geom::Affine::scale(10.0) * turned_bleed);
+
+    let small_board = board.replace("0 80 /RealPoint", "0 8 /RealPoint").replace("180 0 /RealPoint", "18 0 /RealPoint");
+    let large_canvas = ai::editing_data(18.0, 8.0, &format!("%AI24_LargeCanvasScale: 10\n{small_board}{setup}"));
+    let large_file = ai::ai_with(&compressed(large_canvas.as_bytes()), page, boxes);
+    let (_, large_trim) = position(&large_file, "trim");
+    let (_, large_bleed) = position(&large_file, "bleed");
+    assert_eq!(large_trim.as_coeffs()[0], 10.0);
+    assert_eq!(large_bleed, craft_geom::Affine::translate((6.0, 8.0)) * large_trim);
+
+    let red_tile = setup.replace("%_0 0 0 1 k", "%_0 1 1 0 k");
+    let red_tile = compressed(ai::editing_data(180.0, 80.0, &format!("{board}{red_tile}")).as_bytes());
+    let second = ai::ai_with(&red_tile, page, boxes);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 180, "height": 80})).unwrap();
+    let import = |s: &mut Session, name: &str, data: &[u8]| {
+        let load = s.execute("graphicStyle.loadLibrary", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(data)})).unwrap();
+        load["library"].clone()
+    };
+    let first = import(&mut s, "First.ai", &file);
+    let second = import(&mut s, "Second.ai", &second);
+    assert_eq!(s.execute("graphicStyle.addFromLibrary", &json!({"library": first})).unwrap()["added"], json!(["Tile Fill"]));
+    assert_eq!(s.execute("graphicStyle.addFromLibrary", &json!({"library": second})).unwrap()["added"], json!(["Tile Fill 2"]));
+    let undo = s.doc().unwrap().history.undo.len();
+    let repeated = s.execute("graphicStyle.addFromLibrary", &json!({"library": second})).unwrap();
+    assert_eq!(repeated["existing"], json!(["Tile Fill 2"]));
+    assert_eq!(repeated["added"], json!([]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_fallback_ai_drawing_warns_when_its_pattern_style_has_no_common_page_orientation() {
+    let setup = "%AI3_BeginPattern: (Marks)\n(Marks) 0 0 8 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 2 L\n%_1 2 L\n%_f\nE\n%AI3_EndPattern\n\
+                 %AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                 (Marks) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n\
+                 /KnownStyle :\n(Solid Fill) /Name ,\n/SimpleStyle :\n0 O\n0 1 1 0 k\n0 1 Xd\n/Paint ;\n/Def ;\n\
+                 %AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Tile Fill)\n(Solid Fill)\n%AI9_EndArtStyleList\n";
+    let data = ai::editing_data(180.0, 80.0, setup);
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let first = PdfPage {
+        trim: Some([10.0, 10.0, 190.0, 90.0]),
+        bleed: Some([4.0, 2.0, 196.0, 98.0]),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2)),
+        ..PdfPage::new(200.0, 100.0, "1 0 0 rg 20 20 30 40 re f")
+    };
+    let second = PdfPage {
+        trim: Some([12.0, 8.0, 192.0, 88.0]),
+        bleed: Some([2.0, 4.0, 194.0, 100.0]),
+        ..PdfPage::new(200.0, 100.0, "0 0 1 rg 20 20 30 40 re f")
+    };
+    let same = pdf_with(&[first.clone(), second.clone()], &[&stream], None);
+    let mixed = pdf_with(&[first.clone(), PdfPage { rotate: 90, ..second.clone() }], &[&stream], None);
+    let scaled = pdf_with(&[first, PdfPage { entries: "/UserUnit 2".into(), ..second }], &[&stream], None);
+    let mut s = Session::new();
+    open(&mut s, "Same.ai", &same, json!({"cropTo": "trim"})).unwrap();
+    assert!(s.doc().unwrap().doc.graphic_style("Tile Fill").is_some());
+
+    let opened = open(&mut s, "Mixed.ai", &mixed, json!({"cropTo": "trim"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 2);
+    assert_eq!(doc.artboards[1].rect.size(), craft_geom::Size::new(80.0, 180.0));
+    assert!(doc.layers.iter().all(|layer| layer.children().is_some_and(|art| !art.is_empty())));
+    assert!(doc.graphic_style("Solid Fill").is_some());
+    assert!(doc.graphic_style("Tile Fill").is_none(), "a style cannot use the first page's orientation for both artboards");
+    assert!(
+        opened["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| {
+            vectorcraft_eps::is_graphic_style_tile_loss(w) && w.contains("Tile Fill") && w.contains("different orientations or scales")
+        })),
+        "{opened}"
+    );
+
+    let before = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+    let result = s.execute("graphicStyle.loadLibrary", &json!({"dataBase64": vectorcraft_format::base64_encode(&mixed), "name": "Mixed.ai"}));
+    assert!(matches!(result, Err(e) if e.to_string().contains("Tile Fill")));
+    assert_eq!(s.execute("graphicStyle.libraries", &json!({})).unwrap(), before);
+
+    let opened = open(&mut s, "Scaled.ai", &scaled, json!({"cropTo": "trim"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[1].rect.size(), craft_geom::Size::new(360.0, 160.0));
+    assert!(doc.graphic_style("Tile Fill").is_none());
+    assert!(opened["warnings"].to_string().contains("different orientations or scales"), "{opened}");
+}
+
 /// A `.ai` graphic style library's styles that paint with one of the file's gradients by name (a
 /// fill style's, and the fill or stroke of a style of one paint) load with that gradient at the
 /// style's angle, fitted to the bounds of each object the style is applied to; one naming a gradient
@@ -890,6 +1155,40 @@ fn a_pdf_saved_with_the_editing_data_opens_from_it() {
     assert_ne!(names(layers), ["Art"]);
 }
 
+#[test]
+fn bounding_box_import_keeps_editable_pasteboard_art() {
+    let art = format!("0 g\n{}f\n{}f\n", ai::rect(20.0, 28.0, 60.0, 60.0), ai::rect(220.0, 28.0, 245.0, 60.0));
+    let data = ai::editing_data_in([20.0, 28.0, 245.0, 60.0], [0.0, 0.0, 200.0, 100.0], &ai::layer("Art", &art));
+    let file = ai::ai(&compressed(data.as_bytes()), "0 g 20 28 40 32 re f");
+    let mut s = Session::new();
+    let expected_crop = kurbo::Rect::new(20.0, 40.0, 60.0, 72.0);
+    let expected_art = kurbo::Rect::new(20.0, 40.0, 245.0, 72.0);
+
+    open(&mut s, "pasteboard.ai", &file, json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect, kurbo::Rect::new(0.0, 0.0, 200.0, 100.0));
+    assert_eq!(doc.art_bounds().unwrap(), expected_art);
+
+    let r = open(&mut s, "pasteboard.ai", &file, json!({"cropTo": "bounding"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(names(&doc.layers), ["Art"], "{r}");
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_art);
+
+    open(&mut s, "pasteboard.ai", &file, json!({"cropTo": "bounding", "editingData": false})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_crop);
+
+    let stale = ai::editing_data_in([20.0, 28.0, 245.0, 60.0], [0.0, 0.0, 180.0, 100.0], &ai::layer("Stale", &art));
+    let file = ai::ai(&compressed(stale.as_bytes()), "0 g 20 28 40 32 re f");
+    let r = open(&mut s, "mismatched.ai", &file, json!({"cropTo": "bounding"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_ne!(names(&doc.layers), ["Stale"], "{r}");
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_crop);
+}
+
 /// Art crossing the page's edge opens whole from a PDF's editing data, without the note that the
 /// PDF's art was clipped to the page; without the editing data it is clipped, with the note.
 #[test]
@@ -972,6 +1271,7 @@ fn a_file_whose_pdf_part_cant_be_read_opens_from_its_editing_data() {
         assert_eq!(r["format"], json!(&name[4..]), "{name}: {r}");
         assert_eq!(r["warnings"], json!([unread_pdf_part(&e)]), "{name}: {r}");
         check_sample(&s);
+        assert!(!s.active().unwrap().opened_from_pdf_content, "{name}: read from its editing data");
         assert!(load(name, &file).unwrap().editing_data, "{name}");
         for p in [json!({"pages": "1"}), json!({"layers": false})] {
             assert_eq!(open(&mut s, name, &file, p.clone()).unwrap_err().to_string(), e, "{name}: {p}");
@@ -1039,10 +1339,14 @@ fn a_file_whose_pdf_part_cant_be_read_outlines_its_type_when_asked() {
     let mut s = Session::new();
     let r = open(&mut s, name, &file, json!({})).unwrap();
     assert_eq!(texts_and_paths(&s).0, 1, "by default the editing data's type is type: {r}");
-    let r = open(&mut s, name, &file, json!({"textAs": "outlines"})).unwrap();
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAsDefault": "outlines"})).unwrap();
+    assert_eq!(texts_and_paths(&s).0, 1, "the PDF default does not outline recovered editing data: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Text);
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAs": "outlines", "textAsDefault": "text"})).unwrap();
     let (texts, paths) = texts_and_paths(&s);
     assert_eq!(texts, 0, "no type left: {r}");
     assert!(paths > 0, "the outlines are there: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Outlines);
 }
 
 /// An image whose data is cut short in the editing data of a file whose PDF part can't be read is
@@ -1264,9 +1568,12 @@ const PLACEHOLDER: &str = "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj
 #[test]
 fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
     let mut s = Session::new();
-    let r = open(&mut s, "art.ai", &ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER), json!({})).unwrap();
-    assert_eq!(r["format"], json!("ai"), "{r}");
-    check_sample(&s);
+    let file = ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER);
+    for options in [json!({}), json!({"cropTo": "crop"})] {
+        let r = open(&mut s, "art.ai", &file, options).unwrap();
+        assert_eq!(r["format"], json!("ai"), "{r}");
+        check_sample(&s);
+    }
     // Its editing data damaged: it says so (the placeholder isn't the art).
     let e = open(&mut s, "damaged.ai", &ai::ai(b"%AI12_CompressedData not zlib", PLACEHOLDER), json!({})).unwrap_err().to_string();
     assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
@@ -1520,7 +1827,8 @@ fn an_ai_file_whose_pdf_part_is_cropped_to_its_art_opens_from_its_layers() {
     let data = ai::editing_data_in([100.0, 50.0, 300.0, 150.0], [0.0, 0.0, 400.0, 200.0], &art);
     let page = "1 0 0 rg 0 0 80 100 re f 120 0 80 100 re f";
     let mut s = Session::new();
-    let r = open(&mut s, "cropped.ai", &ai::ai(&compressed(data.as_bytes()), page), json!({})).unwrap();
+    let file = ai::ai(&compressed(data.as_bytes()), page);
+    let r = open(&mut s, "cropped.ai", &file, json!({})).unwrap();
     assert!(!r["warnings"].to_string().contains("weren't read"), "{r}");
     let doc = &s.doc().unwrap().doc;
     assert_eq!(names(&doc.layers), ["Art"]);
@@ -1530,6 +1838,44 @@ fn an_ai_file_whose_pdf_part_is_cropped_to_its_art_opens_from_its_layers() {
     assert_eq!(bars.len(), 2);
     let b = bars[0].geometric_bounds().unwrap();
     assert!((b.x0 - 100.0).abs() < 0.01 && (b.y0 - 50.0).abs() < 0.01, "where the artboard has it: {b:?}");
+
+    open(&mut s, "cropped.ai", &file, json!({"cropTo": "crop"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 1);
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), "the explicit Crop Box uses the PDF page");
+}
+
+#[test]
+fn an_explicit_crop_box_keeps_native_layers_when_the_artboard_matches() {
+    let mut s = Session::new();
+    let file = ai::ai(&compressed(&ai::sample_data()), ai::page_pdf());
+    open(&mut s, "art.ai", &file, json!({"cropTo": "crop", "editingData": "always"})).unwrap();
+    check_sample(&s);
+}
+
+#[test]
+fn an_explicit_crop_box_keeps_editable_artboards_with_a_different_page_layout() {
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.artboards[0].name = "Top".into();
+    doc.artboards.push(vectorcraft_doc::Artboard {
+        id: 7,
+        name: "Bottom".into(),
+        rect: craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0),
+        ..doc.artboards[0].clone()
+    });
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    for y in [20, 170] {
+        s.execute("shape.rectangle", &json!({"x": 20, "y": y, "width": 60, "height": 60})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    let file = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let opts = LoadOptions { explicit_crop_box: true, trust_editing_data: true, ..Default::default() };
+    let loaded = load_with("stacked.ai", &file, &opts).unwrap();
+    assert!(loaded.editing_data, "the matching pages keep their native editing data");
+    let boards = &loaded.doc.artboards;
+    assert_eq!(boards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["Top", "Bottom"]);
+    assert!(boards[1].rect.y0 >= boards[0].rect.y1 && boards[1].rect.x0 == boards[0].rect.x0);
 }
 
 #[test]
@@ -1569,22 +1915,203 @@ fn a_page_whose_content_was_skipped_is_not_taken_for_an_empty_one() {
 /// anchored at the canvas centre (the template box's centre), as the editing data's text document
 /// gives it; compressed.
 fn typed_data() -> Vec<u8> {
+    compressed(typed_document("Helvetica").as_bytes())
+}
+
+/// The editing data of [`typed_data`], not compressed, with the story set in the font of
+/// PostScript name `font`.
+fn typed_document(font: &str) -> String {
+    typed_document_in_frame(font, "<< /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >>")
+}
+
+/// Editing data for the story in [`typed_document`] with the supplied text frame record.
+fn typed_document_in_frame(font: &str, frame: &str) -> String {
     let story = "<< /0 << /0 (Hi\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >> /1 3 >> ] >> \
                  /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 /53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 3 >> ] >> >> \
                  /1 << /0 [ << /0 0 >> ] /2 [ << /99 /PC /6 [ << /99 /F /0 << /0 [ 8191.5 8191.5 ] >> /6 [ << /99 /R /6 [ << /99 /R /6 [ << /99 /L /6 [ \
                  << /99 /S /0 << /0 [ 0.0 0.0 ] >> /15 << /0 3 >> >> ] >> ] >> ] >> ] >> ] >> ] >> >>";
-    let document = format!(
-        "/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> /8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >> ] >> >>\n/1 << /1 [ {story} ] /2 << /1 12.0 >> >>\n"
-    );
+    let document =
+        format!("/0 << /1 << /0 [ << /0 << /0 << /0 ({font}) >> >> >> ] >> /8 << /0 [ {frame} ] >> >>\n/1 << /1 [ {story} ] /2 << /1 12.0 >> >>\n");
     let lines: Vec<String> = ascii85(document.as_bytes()).as_bytes().chunks(60).map(|c| format!("%{}", String::from_utf8_lossy(c))).collect();
     let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n2 /TextAntialiasing ,\n;\n";
-    let data = format!(
+    format!(
         "%!PS-Adobe-3.0 \n%%BoundingBox: 0 0 100 100\n%%HiResBoundingBox: 0 0 100 100\n%AI3_Cropmarks: 0 0 100 100\n%AI3_TemplateBox: 50 50 50 50\n\
          %AI5_NumLayers: 1\n{}%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n%%Trailer\n",
         ai::layer("Art", text),
         lines.join("\n")
+    )
+}
+
+const CARRIED_FONT_TEXT: &str = "BT /F1 14 Tf 50 50 Td (Hi) Tj ET";
+
+/// A `.ai` with PDF page `content` and art box `art`. The page has an embedded font resource
+/// (`Zyxwvu-Serif`, with the bundled Source Serif 4's program) that the editing data sets type in.
+fn carried_font_ai(content: &str, art: Option<[f64; 4]>) -> Vec<u8> {
+    let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/SourceSerif4-Regular.ttf")).unwrap();
+    let face = vectorcraft_text::FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let widths: Vec<String> =
+        (32u8..=126).map(|c| format!("{:.0}", face.advance(face.glyph_for(char::from(c))) * 1000.0 / face.units_per_em())).collect();
+    carried_font_pdf(content, art, &typed_document("Zyxwvu-Serif"), &data, &widths.join(" "))
+}
+
+/// Wrap the editing copy in a PDF with the supplied embedded font as resource `/F1`.
+fn carried_font_pdf(content: &str, art: Option<[f64; 4]>, private: &str, data: &[u8], widths: &str) -> Vec<u8> {
+    let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+    let n = first_extra(1);
+    let page = PdfPage {
+        resources: format!("/Font << /F1 {} 0 R >>", n + 1),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {n} 0 R /NumBlock 1 >> >> >>"),
+        art,
+        ..PdfPage::new(100.0, 100.0, content)
+    };
+    let font = format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Zyxwvu-Serif /FirstChar 32 /LastChar 126 /Widths [{widths}] /Encoding /WinAnsiEncoding /FontDescriptor {} 0 R >>",
+        n + 2
     );
-    compressed(data.as_bytes())
+    let descriptor = format!(
+        "<< /Type /FontDescriptor /FontName /ABCDEF+Zyxwvu-Serif /Flags 34 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 900 /Descent -300 /CapHeight 660 /StemV 80 /FontFile2 {} 0 R >>",
+        n + 3
+    );
+    let file = format!("<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}>\nendstream", hex.len() + 1);
+    pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{private}\nendstream", private.len()), &font, &descriptor, &file], None)
+}
+
+/// Type a `.ai` reads from its editing data in a font that isn't available is drawn in the font
+/// its PDF part carries, as the PDF part's type is: read from the editing data without the PDF part
+/// (by default), checked against the PDF part (`cropTo: media`, the layers used all the same), and
+/// for a PDF part of type alone; with the PDF part's fonts off, each path uses the fallback.
+#[test]
+fn ai_type_from_the_editing_data_is_drawn_in_the_font_the_pdf_part_carries() {
+    let file = carried_font_ai(&format!("0.5 g 10 10 20 20 re f {CARRIED_FONT_TEXT}"), None);
+    let type_alone = carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]));
+    let db = vectorcraft_text::FontDb::global();
+    let carried = |doc: &Document| {
+        let (mut texts, mut glyphs, mut from_file) = (0, 0, 0);
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                texts += 1;
+                for g in vectorcraft_text::layout(db, t).glyphs {
+                    glyphs += 1;
+                    from_file += usize::from(db.is_file_font(g.font_id));
+                }
+            }
+        });
+        (texts, glyphs, from_file)
+    };
+    let mut s = Session::new();
+    for (file, mut params) in
+        [(&file, json!({})), (&file, json!({"cropTo": "media", "editingData": "always"})), (&type_alone, json!({"cropTo": "media"}))]
+    {
+        let r = open(&mut s, "carried.ai", file, params.clone()).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{params}: the editing data's layers: {r}");
+        assert_eq!(carried(&s.doc().unwrap().doc), (1, 2, 2), "{params}: both glyphs from the file's font: {r}");
+        params["embeddedFonts"] = json!(false);
+        let r = open(&mut s, "carried.ai", file, params.clone()).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{params}: the editing data's layers: {r}");
+        assert_eq!(carried(&s.doc().unwrap().doc), (1, 2, 0), "{params}: both glyphs from the fallback: {r}");
+    }
+    // Read the PDF part first and use the editing copy alone for its text-only page.
+    for embedded_fonts in [true, false] {
+        let opts = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, embedded_fonts, ..Default::default() };
+        let loaded = load_with("carried.ai", &type_alone, &opts).unwrap();
+        assert!(loaded.editing_data);
+        assert_eq!(names(&loaded.doc.layers), ["Art"]);
+        assert_eq!(carried(&loaded.doc), (1, 2, if embedded_fonts { 2 } else { 0 }));
+    }
+}
+
+#[test]
+fn an_unused_embedded_font_resource_leaves_the_first_editing_read_as_it_is() {
+    let file = carried_font_ai("0.5 g 10 10 20 20 re f", None);
+    let opts = LoadOptions::default();
+    let first = load_with("unused.ai", &file, &LoadOptions { embedded_fonts: false, ..opts.clone() }).unwrap();
+    assert!(first.editing_data);
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
+    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+
+    let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("the unused font must not trigger a second read"));
+
+    assert!(refitted.is_none());
+}
+
+fn built_carried_font_ai(content: &str, art: Option<[f64; 4]>, private: &str, chars: &[char]) -> Vec<u8> {
+    let info = vectorcraft_text::FileFontInfo {
+        family: "Zyxwvu Serif".into(),
+        style: "Regular".into(),
+        postscript: "Zyxwvu-Serif".into(),
+        ascent: 280.0,
+        descent: -100.0,
+        fs_type: None,
+    };
+    let outline = kurbo::Shape::to_path(&kurbo::Rect::new(20.0, 0.0, 300.0, 250.0), 0.1);
+    let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 400.0 }).collect();
+    let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
+    carried_font_pdf(content, art, private, &bytes, &"400 ".repeat(95))
+}
+
+#[test]
+fn a_kept_subset_missing_a_glyph_leaves_the_first_editing_read_as_it_is() {
+    let file = built_carried_font_ai("BT /F1 14 Tf 50 50 Td (H) Tj ET", Some([0.0, 0.0, 100.0, 100.0]), &typed_document("Zyxwvu-Serif"), &['H']);
+    let opts = LoadOptions::default();
+    let first = load_with("partial.ai", &file, &LoadOptions { embedded_fonts: false, ..opts.clone() }).unwrap();
+    assert!(first.editing_data);
+    let opened = vectorcraft_pdf::open_pdf(&file, None).unwrap();
+    assert!(vectorcraft_eps::PageFonts::wanted_by(&first.doc, opened.page_widths().embedded()));
+    let page = super::pdfimport::import(&file, &opened, &opts, true).unwrap().document;
+    let mut kept = false;
+    page.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            kept |= t.plain_text() == "H" && !t.file_fonts_in_use().is_empty();
+        }
+    });
+    assert!(kept, "the PDF import must keep the subset for H");
+
+    let refitted = load::refit_ai_layers(&first.doc, &page, |_| panic!("a subset missing i must not trigger a second read"));
+
+    assert!(refitted.is_none());
+
+    let default_open = load_with("partial.ai", &file, &opts).unwrap();
+    assert!(default_open.editing_data);
+    assert_eq!(default_open.doc, first.doc);
+}
+
+/// An editing-data area frame keeps its original height when the PDF font fits its text.
+#[test]
+fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
+    // Place the source line at the top of the 40 by 8 pt frame so it cannot set a positive fixed baseline.
+    let corners = [(8191.5, 8191.5), (8191.5, 8199.5), (8231.5, 8199.5), (8231.5, 8191.5), (8191.5, 8191.5)];
+    let segments = corners
+        .windows(2)
+        .map(|w| {
+            let [(x0, y0), (x1, y1)] = w else { panic!("a window of two corners") };
+            format!("{x0} {y0} {x0} {y0} {x1} {y1} {x1} {y1}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let frame = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {segments} ] >> /2 << /0 1 >> >> >>");
+    let private = typed_document_in_frame("Zyxwvu-Serif", &frame);
+    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &private, &['H', 'i']);
+    let height = |options: LoadOptions| {
+        let opened = load_with("short.ai", &file, &options).unwrap();
+        assert!(opened.editing_data);
+        let mut height = None;
+        opened.doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("expected area type") };
+                let db = vectorcraft_text::FontDb::global();
+                let layout = vectorcraft_text::layout(db, t);
+                assert_eq!(layout.glyphs.len(), 2);
+                assert!(layout.glyphs.iter().all(|g| db.is_file_font(g.font_id) == options.embedded_fonts));
+                height = Some(frame.bounds().unwrap().height());
+            }
+        });
+        height.unwrap()
+    };
+    assert!(height(LoadOptions { embedded_fonts: false, ..Default::default() }) > 8.0, "the substitute needs a taller frame");
+    assert!((height(LoadOptions::default()) - 8.0).abs() < 1e-6, "the embedded font fits the original frame");
+    let media = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, ..Default::default() };
+    assert!((height(media) - 8.0).abs() < 1e-6, "the embedded font fits when the editing copy opens after PDF import");
 }
 
 /// How many text objects and how many paths the open document holds.
@@ -1698,6 +2225,75 @@ fn outlined_type_of_the_editing_data_keeps_its_transparency_and_effects() {
     assert_eq!(o.appearance.effects, [shadow]);
     assert!(o.locked && o.visible);
     assert_eq!(o.name.as_deref(), Some("Title"));
+}
+
+/// Type of the editing data on a perspective plane, outlined: clipping type keeps the region it
+/// clips to on the canvas, and other type keeps its place on the plane.
+#[test]
+fn outlined_type_in_perspective_of_the_editing_data_clips_and_draws_as_it_did() {
+    use craft_geom::Shape;
+    use vectorcraft_render::effects;
+
+    let (mut s, rect) = crate::tests_persp_select::persp_session();
+    let mut text = |y: f64| {
+        let id = s.execute("text.create", &json!({"x": 430, "y": y, "text": "HELLO", "size": 48})).unwrap()["id"].as_u64().unwrap();
+        s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+        id
+    };
+    let (clip, drawn) = (text(400.0), text(300.0));
+    let mask = s.execute("object.clippingMask.make", &json!({"ids": [rect.0, clip]})).unwrap()["id"].as_u64().unwrap();
+    let doc = s.doc().unwrap().doc.as_ref().clone();
+    let region = |d: &vectorcraft_doc::Document| effects::clip_outline(d.node(NodeId(mask)).unwrap()).unwrap().0.bounding_box();
+    let want = region(&doc);
+    let place = effects::bake_document(&doc).unwrap().node(NodeId(drawn)).unwrap().geometric_bounds().unwrap();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let (doc, _) = load::outlined_if_asked(doc, vec![], &opts);
+    let mut on_plane = vec![];
+    doc.walk(|n| {
+        assert!(!matches!(n.kind, NodeKind::Text(_)), "outlined");
+        if n.geometric_bounds().is_some_and(|b| (b.x0 - place.x0).abs() < 1e-6 && (b.y1 - place.y1).abs() < 1e-6) {
+            on_plane.push(n.id);
+        }
+    });
+    assert!(!on_plane.is_empty(), "the outlines at {place:?}");
+    let got = region(&doc);
+    let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+    assert!(off.iter().all(|d| d.abs() < 0.01), "{got:?}, clipped to {want:?}");
+}
+
+/// Clipping type of the editing data, outlined: the group or layer it clips looks as it did, its
+/// underline, strikethrough, color glyph art, strokes and frame left out of the region it clips to,
+/// and the layer's ruler guides stay last.
+#[test]
+fn outlined_clipping_type_of_the_editing_data_keeps_its_region_and_paint() {
+    use crate::tests_typeclip::{TypeClip, as_clipping_layer, picture, same_look, type_clips};
+
+    let _fonts = crate::adding_fonts();
+    let opts = LoadOptions { text_as: vectorcraft_pdf::TextAs::Outlines, ..Default::default() };
+    let mut wrong = vec![];
+    for TypeClip { name, session: s, mask } in type_clips() {
+        for layer in [false, true] {
+            let mut doc = Document::clone(&s.doc().unwrap().doc);
+            let guide = layer.then(|| as_clipping_layer(&mut doc, mask));
+            let mut type_id = None;
+            doc.walk(|n| type_id = type_id.or(matches!(n.kind, NodeKind::Text(_)).then_some(n.id)));
+            doc.node_mut(type_id.unwrap()).unwrap().locked = true;
+            let before = picture(&doc);
+            let (doc, _) = load::outlined_if_asked(doc, vec![], &opts);
+            doc.walk(|n| assert!(!matches!(n.kind, NodeKind::Text(_)), "{name}: outlined"));
+            vectorcraft_testkit::invariants::check_document(&doc).unwrap();
+            if name.contains("in None") {
+                let mut locked = false;
+                doc.walk(|n| locked |= n.is_clipping_path() && n.locked);
+                assert!(locked, "{name}: the clipping path stays locked");
+            }
+            if layer {
+                assert_eq!(doc.layers[0].children().unwrap().last().map(|n| n.id), guide, "{name}: the ruler guide stays last");
+            }
+            wrong.extend(same_look(&format!("{name}, layer {layer}"), &before, &picture(&doc)).err());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Threaded type of the editing data, its story all in its first frame as the editing data gives
@@ -2346,4 +2942,672 @@ fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
     assert_eq!(versions(&loaded.doc), ["1.1"], "{:?}", loaded.warnings);
     let private = vectorcraft_pdf::illustrator_data(&bytes, None).unwrap();
     assert_eq!(versions(&vectorcraft_eps::ai_alone(&private).unwrap().0), ["1.1"]);
+}
+
+/// Two threaded frames whose story is set in a wide font the file carries for the first frame.
+fn thread_with_carried_font(story: &str) -> (Document, NodeId, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let (a, b) = (NodeId(a), NodeId(b));
+    // Glyphs twice as wide as most fonts draw them.
+    let mut chars: Vec<char> = story.chars().collect();
+    chars.sort_unstable();
+    chars.dedup();
+    let glyphs: Vec<vectorcraft_text::FileGlyph> = chars
+        .iter()
+        .map(|&ch| vectorcraft_text::FileGlyph {
+            ch,
+            outline: kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, 950.0, 700.0), 0.1),
+            advance: 1000.0,
+        })
+        .collect();
+    let (family, style) = ("Zyxwvu Carried", "Regular");
+    let info = vectorcraft_text::FileFontInfo {
+        family: family.into(),
+        style: style.into(),
+        postscript: "ZyxwvuCarried-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let blob = vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    doc.images.insert("carried".into(), blob);
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    for id in [a, b] {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+        for r in &mut t.runs {
+            (r.style.font_family, r.style.font_style) = (family.into(), style.into());
+        }
+        if id == a {
+            let font = vectorcraft_doc::FileFont { family: family.into(), style: style.into(), key: "carried".into() };
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+            assert!(db.bind_file_fonts(t, |k| images.get(k)));
+        }
+    }
+
+    (doc, a, b)
+}
+
+fn imported_frame(doc: &Document, id: NodeId) -> &vectorcraft_doc::TextObject {
+    match &doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => t,
+        _ => panic!("not text"),
+    }
+}
+
+/// Runs in a frame without a binding fit as they would with the same font bound on every frame.
+#[test]
+fn a_threaded_story_in_a_font_the_file_carries_flows_and_stays_in_it() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    for (id, part) in [(a, &story[..5]), (b, &story[5..])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        let style = t.runs[0].style.clone();
+        t.runs = vec![vectorcraft_doc::TextRun::new(part, style)];
+        if id == a {
+            t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], part)));
+            assert!(db.bind_file_fonts(t, |k| images.get(k)));
+        }
+    }
+    let mut fully_bound = doc.clone();
+    let NodeKind::Text(t) = &mut fully_bound.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+    load::initialize_file_threads(&mut fully_bound, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let (first, second) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert_eq!(first.plain_text(), imported_frame(&fully_bound, a).plain_text(), "the same face fits both versions of the story");
+    assert_eq!(format!("{}{}", first.plain_text(), second.plain_text()), story);
+    for t in [first, second] {
+        assert!(!t.plain_text().is_empty());
+        assert!(!t.file_fonts_in_use().is_empty(), "each frame is drawn in the carried font: {:?}", t.plain_text());
+        assert!(t.runs.iter().all(|r| r.style.file_font_id.is_none()));
+        let laid = vectorcraft_text::layout(db, t);
+        // The caches are measured in the faces the frame is drawn in.
+        assert_eq!(t.cached_baselines, laid.baselines(), "{:?}", t.plain_text());
+        assert_eq!(t.cached_ink.map(|(b, _)| b), Some(laid.bounds), "{:?}", t.plain_text());
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{:?}", t.plain_text());
+    }
+    // The first frame holds what fits it in the carried font, measured in that font.
+    assert!(!vectorcraft_text::layout(db, first).overflow, "{:?}", first.plain_text());
+}
+
+/// A native save of an imported thread keeps its frame breaks and carried font on reopen.
+#[test]
+fn an_imported_thread_reopens_in_its_carried_font_after_a_native_save() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    load::initialize_file_threads(&mut doc, false, true);
+    let parts = [a, b].map(|id| imported_frame(&doc, id).plain_text());
+
+    let mut without_carrying = doc.clone();
+    crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut without_carrying);
+    assert_ne!(imported_frame(&without_carrying, a).plain_text(), parts[0], "reflow alone changes the first frame break");
+
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let saved = s.execute("document.serialize", &json!({"format": "vectorcraft", "preview": false})).unwrap();
+    s.execute("document.open", &json!({"name": "carried.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    let db = vectorcraft_text::FontDb::global();
+    for (id, part) in [a, b].into_iter().zip(parts) {
+        let t = imported_frame(doc, id);
+        assert_eq!(t.plain_text(), part);
+        assert_eq!(t.file_fonts_in_use(), std::slice::from_ref(&font), "{part:?}");
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(!laid.glyphs.is_empty(), "{part:?}");
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{part:?}");
+    }
+}
+
+/// Text Wrap shapes rebuilt after the type is measured reflow an imported thread in its carried font.
+#[test]
+fn an_imported_thread_keeps_its_carried_font_when_wrap_shapes_change_after_measuring() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (doc, a, b) = thread_with_carried_font(&story);
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 70, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    // The wrap edit reflowed the story: bind the carried font to the first frame's new text, as
+    // an import does.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    let font = vectorcraft_doc::FileFont { family: "Zyxwvu Carried".into(), style: "Regular".into(), key: "carried".into() };
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |k| images.get(k)));
+    // The story flows first as if the file saved no wrap shapes for the first frame.
+    assert!(!t.wrap.is_empty(), "the rectangle wraps the first frame");
+    t.wrap.clear();
+    load::initialize_file_threads(&mut doc, false, true);
+    let unwrapped = imported_frame(&doc, a).plain_text();
+    assert!(!imported_frame(&doc, a).file_fonts_in_use().is_empty());
+
+    assert!(crate::cmd::textwrap::refresh_after_measurement(&mut doc).is_none());
+
+    assert!(!imported_frame(&doc, a).wrap.is_empty(), "the wrap shapes were rebuilt");
+    let wrapped = imported_frame(&doc, a).plain_text();
+    assert!(wrapped.len() < unwrapped.len(), "the wrap takes room from the first frame: {wrapped:?} {unwrapped:?}");
+    let db = vectorcraft_text::FontDb::global();
+    for id in [a, b] {
+        let t = imported_frame(&doc, id);
+        if t.plain_text().is_empty() {
+            continue;
+        }
+        assert!(!t.file_fonts_in_use().is_empty(), "{:?}", t.plain_text());
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{:?}", t.plain_text());
+    }
+    assert_eq!(format!("{}{}", imported_frame(&doc, a).plain_text(), imported_frame(&doc, b).plain_text()), story);
+}
+
+/// A thread in a carried font whose frames did not change is left as it is by a reflow.
+#[test]
+fn an_unchanged_thread_in_a_carried_font_is_left_alone_by_reflow() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    load::initialize_file_threads(&mut doc, false, true);
+    let before = doc.clone();
+
+    crate::cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut doc);
+
+    for id in [a, b] {
+        assert!(std::ptr::eq(before.node(id).unwrap(), doc.node(id).unwrap()), "frame {id:?} was rebuilt");
+    }
+    assert_eq!(doc.text_threads, before.text_threads);
+}
+
+/// A frame keeps only the thread's fonts that its final runs use.
+#[test]
+fn threaded_frames_keep_only_the_carried_fonts_they_use() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let font = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs = vec![vectorcraft_doc::TextRun::new(story, t.runs[0].style.clone())];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], &t.plain_text())));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+    let mut other = font.clone();
+    other.family = "Zyxwvu Other Carried".into();
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    let mut style = t.runs[0].style.clone();
+    style.font_family = other.family.clone();
+    t.runs = vec![vectorcraft_doc::TextRun::new("wide", style)];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![other.clone()], "wide")));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+
+    let mut short = doc.clone();
+    let NodeKind::Text(t) = &mut short.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs = vec![vectorcraft_doc::TextRun::new("wide ", t.runs[0].style.clone())];
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font.clone()], &t.plain_text())));
+    assert!(db.bind_file_fonts(t, |k| images.get(k)));
+    load::initialize_file_threads(&mut doc, false, true);
+    load::initialize_file_threads(&mut short, false, true);
+
+    let first = imported_frame(&doc, a);
+    let last = imported_frame(&doc, b);
+    assert!(first.runs.iter().all(|r| r.style.font_family == font.family));
+    assert_eq!(first.file_fonts_in_use(), [font]);
+    assert!(last.plain_text().ends_with("wide"));
+    assert!(last.file_fonts_in_use().contains(&other));
+    let empty = imported_frame(&short, b);
+    assert!(empty.plain_text().is_empty());
+    assert!(empty.file_fonts.is_none());
+}
+
+/// Create a two-frame story with independently embedded subsets of the same font.
+fn thread_with_two_subsets(first_part: &str, second_part: &str, advance: f64) -> (Document, NodeId, NodeId) {
+    let (mut doc, a, b) = thread_with_carried_font(first_part);
+    let first = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let second = vectorcraft_doc::FileFont { key: "second-subset".into(), ..first.clone() };
+    let glyphs: Vec<_> = "H i"
+        .chars()
+        .map(|ch| vectorcraft_text::FileGlyph {
+            ch,
+            outline: kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 0.0, advance - 50.0, 700.0), 0.1),
+            advance,
+        })
+        .collect();
+    let info = vectorcraft_text::FileFontInfo {
+        family: first.family.clone(),
+        style: first.style.clone(),
+        postscript: "ZyxwvuCarried-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let bytes = vectorcraft_text::build_file_font(&info, &glyphs).unwrap();
+    doc.images.insert(second.key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+    let images = doc.images.clone();
+    let db = vectorcraft_text::FontDb::global();
+    for (id, text, font) in [(a, first_part, first), (b, second_part, second)] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = vec![vectorcraft_doc::TextRun::new(text, t.runs[0].style.clone())];
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![font], text)));
+        assert!(db.bind_file_fonts(t, |key| images.get(key)));
+    }
+    (doc, a, b)
+}
+
+#[test]
+fn a_native_thread_reopens_with_each_frames_saved_subset() {
+    assert_native_thread_keeps_saved_subsets("X\n", "iiii", 1000.0);
+}
+
+#[test]
+fn a_native_thread_keeps_different_saved_subsets_that_both_cover_the_story() {
+    assert_native_thread_keeps_saved_subsets("Hi\n", "iiii", 400.0);
+}
+
+fn assert_native_thread_keeps_saved_subsets(first_part: &str, second_part: &str, advance: f64) {
+    let (mut doc, a, b) = thread_with_two_subsets(first_part, second_part, advance);
+    let subsets = [a, b].map(|id| imported_frame(&doc, id).file_fonts_in_use()[0].clone());
+    // Put the first baseline inside the frame and the second line beyond its bottom.
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+        t.area.first_baseline_min = 20.0;
+        t.runs[0].style.leading = Some(100.0);
+    }
+
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    let saved = s.execute("document.serialize", &json!({"format": "vectorcraft", "preview": false})).unwrap();
+    s.execute("document.open", &json!({"name": "subsets.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    let db = vectorcraft_text::FontDb::global();
+    for ((id, part), subset) in [(a, first_part), (b, second_part)].into_iter().zip(subsets) {
+        let t = imported_frame(doc, id);
+        assert_eq!(t.plain_text(), part);
+        assert_eq!(t.file_fonts_in_use(), std::slice::from_ref(&subset), "{part:?} keeps its saved subset");
+        let bytes = &doc.images[&subset.key].bytes;
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(!laid.glyphs.is_empty(), "{part:?}");
+        for g in laid.glyphs {
+            assert!(db.is_file_font(g.font_id), "{part:?}");
+            assert_eq!(db.face_by_id(g.font_id).unwrap().file_data(), bytes.as_slice(), "{part:?}");
+        }
+    }
+}
+
+#[test]
+fn a_native_thread_keeps_a_partial_subset_when_reflow_leaves_a_frames_text_unchanged() {
+    let (mut doc, a, b) = thread_with_two_subsets("HiX", "", 400.0);
+    let complete = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let partial = vectorcraft_doc::FileFont { family: "Zyxwvu Partial Carried".into(), style: "Italic".into(), key: "second-subset".into() };
+    let NodeKind::Text(last) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    last.file_fonts = None;
+
+    let images = doc.images.clone();
+    let NodeKind::Text(first) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    let base = first.runs[0].style.clone();
+    let mut alternate = base.clone();
+    alternate.font_family = partial.family.clone();
+    alternate.font_style = partial.style.clone();
+    // The partial subset has i but lacks X.
+    first.runs = vec![vectorcraft_doc::TextRun::new("H", base), vectorcraft_doc::TextRun::new("iX", alternate)];
+    first.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![complete.clone(), partial.clone()], &first.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(first, |key| images.get(key)));
+    assert!(first.file_fonts_in_use().contains(&partial));
+
+    let before = doc.clone();
+    // The second frame changes, so the story flows again; all of it still fits the first frame.
+    let _ = doc.node_mut(b);
+    assert!(crate::cmd::threads::frames_changed(&before, &doc, &[b]));
+    crate::cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut doc);
+
+    let first = imported_frame(&doc, a);
+    assert_eq!(first.plain_text(), "HiX");
+    assert!(first.file_fonts_in_use().contains(&complete));
+    assert!(first.file_fonts_in_use().contains(&partial));
+}
+
+#[test]
+fn a_native_thread_drops_a_stale_reference_when_rebinding_a_covering_subset() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 400.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut stale = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    stale.family = "Zyxwvu Stale Carried".into();
+
+    // The second line's own leading puts it past the bottom of the first frame.
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+    let mut style = t.runs[0].style.clone();
+    style.font_family = stale.family.clone();
+    t.runs.push(vectorcraft_doc::TextRun::new("X", style.clone()));
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![chosen.clone()], &t.plain_text())));
+
+    // The saved subset covers this frame's i until reflow brings in X in the same family.
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs[0].style = style;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![stale.clone()], &t.plain_text())));
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    assert_eq!(imported_frame(&doc, a).plain_text(), "H\n");
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "HXi");
+    assert!(last.runs.iter().any(|r| r.style.font_family == stale.family && r.text.contains('X')));
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the changed frame keeps only its measuring subset");
+}
+
+#[test]
+fn a_native_thread_drops_a_locally_covering_subset_when_the_frames_text_changes() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 1000.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut partial = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    partial.family = "Zyxwvu Locally Covered".into();
+
+    // Only the first line fits here. The partial subset covers i on the second line but lacks X on the first.
+    let NodeKind::Text(first) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    first.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    first.area.first_baseline_min = 20.0;
+    let mut base = first.runs[0].style.clone();
+    base.leading = Some(100.0);
+    let mut alternate = base.clone();
+    alternate.font_family = partial.family.clone();
+    first.runs = vec![
+        vectorcraft_doc::TextRun::new("H", base.clone()),
+        vectorcraft_doc::TextRun::new("X", alternate.clone()),
+        vectorcraft_doc::TextRun::new("\nH", base),
+        vectorcraft_doc::TextRun::new("i", alternate.clone()),
+    ];
+    first.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![chosen.clone()], &first.plain_text())));
+
+    let NodeKind::Text(last) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    last.runs[0].style = alternate;
+    last.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![partial.clone()], &last.plain_text())));
+    assert_eq!(last.file_fonts_in_use(), std::slice::from_ref(&partial));
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    assert_eq!(imported_frame(&doc, a).plain_text(), "HX\n");
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hii");
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the changed frame drops the subset that only covers its own slice");
+}
+
+#[test]
+fn an_inactive_saved_subset_does_not_veto_a_native_threads_covering_subset() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 400.0);
+    let chosen = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    let inactive = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    assert_ne!(inactive.key, chosen.key);
+    assert_eq!((&inactive.family, &inactive.style), (&chosen.family, &chosen.style));
+
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![inactive], "HH")));
+    assert!(t.file_fonts_in_use().is_empty());
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    let first = imported_frame(&doc, a);
+    assert_eq!(first.plain_text(), "H\n");
+    assert_eq!(first.file_fonts_in_use(), std::slice::from_ref(&chosen));
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hi");
+    assert_eq!(last.file_fonts_in_use(), std::slice::from_ref(&chosen));
+    let db = vectorcraft_text::FontDb::global();
+    let laid = vectorcraft_text::layout(db, first);
+    assert!(!laid.glyphs.is_empty());
+    for glyph in laid.glyphs {
+        assert_eq!(db.face_by_id(glyph.font_id).unwrap().file_data(), doc.images[&chosen.key].bytes.as_slice());
+    }
+}
+
+#[test]
+fn a_native_thread_does_not_reactivate_a_saved_reference_with_a_stale_hash() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\nH", "i", 400.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut inactive = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    inactive.family = "Zyxwvu Inactive Carried".into();
+
+    // Move the second line into the frame with the inactive reference.
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
+    t.area.first_baseline_min = 20.0;
+    t.runs[0].style.leading = Some(100.0);
+
+    // The saved face covers i, but the frame no longer has the saved text.
+    let NodeKind::Text(t) = &mut doc.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.runs[0].style.font_family = inactive.family.clone();
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![inactive], "ii")));
+    assert!(t.file_fonts_in_use().is_empty());
+
+    load::initialize_file_threads(&mut doc, false, false);
+
+    let last = imported_frame(&doc, b);
+    assert_eq!(last.plain_text(), "Hi");
+    assert_eq!(last.file_fonts_in_use(), [chosen], "the saved reference with a stale hash stays inactive");
+}
+
+/// With no subset covering the whole story, the substitute determines its flow and draws every frame.
+#[test]
+fn a_thread_no_subset_covers_stays_in_the_substitute() {
+    let first_part = format!("X {}", "H ".repeat(120));
+    let second_part = "iiii";
+    let (mut doc, a, b) = thread_with_two_subsets(&first_part, second_part, 1000.0);
+    let mut unbound = doc.clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut unbound.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+
+    load::initialize_file_threads(&mut unbound, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let (first, second) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert_eq!(first.plain_text(), imported_frame(&unbound, a).plain_text(), "the substitute determines where the first frame breaks");
+    assert_eq!(format!("{}{}", first.plain_text(), second.plain_text()), format!("{first_part}{second_part}"));
+    let db = vectorcraft_text::FontDb::global();
+    for t in [first, second] {
+        assert!(t.file_fonts_in_use().is_empty());
+        let laid = vectorcraft_text::layout(db, t);
+        assert!(!laid.glyphs.is_empty());
+        assert!(laid.glyphs.iter().all(|g| !db.is_file_font(g.font_id)));
+    }
+}
+
+/// A subset covering the whole story determines its flow and draws frames that use it.
+#[test]
+fn a_thread_measures_and_draws_in_the_subset_covering_the_story() {
+    let first_part = "H ".repeat(120);
+    let (mut doc, a, b) = thread_with_two_subsets(&first_part, "iiii", 1400.0);
+    let second = imported_frame(&doc, b).file_fonts_in_use()[0].clone();
+    let mut unbound = doc.clone();
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut unbound.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.file_fonts = None;
+    }
+    crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut unbound);
+
+    let mut only_complete = doc.clone();
+    let NodeKind::Text(t) = &mut only_complete.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.file_fonts = None;
+    load::initialize_file_threads(&mut only_complete, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let first = imported_frame(&doc, a);
+    let flowed = first.plain_text();
+    assert!(!flowed.is_empty() && flowed.chars().all(|ch| ch == 'H' || ch == ' '), "{flowed:?}");
+    let substitute = imported_frame(&unbound, a).plain_text();
+    assert!(flowed.len() < substitute.len(), "the wider subset fits less text in the first frame: {flowed:?} vs. {substitute:?}");
+    assert_eq!(flowed, imported_frame(&only_complete, a).plain_text(), "the complete subset determines where the first frame breaks");
+    assert_eq!(first.file_fonts_in_use(), [second], "the first frame draws in the same subset used to measure it");
+}
+
+/// Two threaded frames: the first sets a narrow letter in each of `families` fonts the file carries
+/// for it, the second a story in one more, which flows back into the first. Returns the frames and
+/// the second frame's font.
+fn thread_in_many_fonts(families: usize) -> (Document, NodeId, NodeId, vectorcraft_doc::FileFont) {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let last = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let style = imported_frame(&doc, a).runs[0].style.clone();
+    let mut fonts = vec![];
+    let mut runs = vec![];
+    for i in 0..families {
+        let family = format!("Zyxwvu Narrow {i}");
+        let info = vectorcraft_text::FileFontInfo {
+            family: family.clone(),
+            style: last.style.clone(),
+            postscript: format!("ZyxwvuNarrow{i}-Regular"),
+            ascent: 800.0,
+            descent: -200.0,
+            fs_type: None,
+        };
+        let outline = kurbo::Shape::to_path(&kurbo::Rect::new(5.0, 0.0, 45.0, 700.0), 0.1);
+        let bytes = vectorcraft_text::build_file_font(&info, &[vectorcraft_text::FileGlyph { ch: 'n', outline, advance: 50.0 }]).unwrap();
+        let key = format!("narrow-{i}");
+        doc.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes));
+        fonts.push(vectorcraft_doc::FileFont { family: family.clone(), style: last.style.clone(), key });
+        runs.push(vectorcraft_doc::TextRun::new("n", vectorcraft_doc::CharStyle { font_family: family, ..style.clone() }));
+    }
+    let images = doc.images.clone();
+    for (id, runs, fonts) in [(a, runs, fonts), (b, vec![vectorcraft_doc::TextRun::new(format!(" {story}"), style)], vec![last.clone()])] {
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        t.runs = runs;
+        t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+        assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    }
+    (doc, a, b, last)
+}
+
+/// A frame draws in at most [`vectorcraft_doc::text::MAX_FILE_FONTS`] carried fonts, so a story that
+/// puts type in one more there is fitted with that type in the substitute it is drawn in.
+#[test]
+fn a_frame_with_more_fonts_than_it_draws_in_is_fitted_as_it_is_drawn() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    let mut without_last = doc.clone();
+    let NodeKind::Text(t) = &mut without_last.node_mut(b).unwrap().kind else { panic!("not text") };
+    t.file_fonts = None;
+    load::initialize_file_threads(&mut without_last, false, true);
+    load::initialize_file_threads(&mut doc, false, true);
+
+    let first = imported_frame(&doc, a);
+    assert!(first.plain_text().len() > most + 1, "the story flows into the first frame: {:?}", first.plain_text());
+    assert_eq!(first.plain_text(), imported_frame(&without_last, a).plain_text(), "the last font's type is fitted in the substitute");
+    assert_eq!(first.file_fonts_in_use().len(), most);
+    assert!(!imported_frame(&doc, b).file_fonts_in_use().contains(&last));
+
+    // With one font fewer the first frame draws in all it needs, the wide one included.
+    let (mut doc, a, b, last) = thread_in_many_fonts(most - 1);
+    load::initialize_file_threads(&mut doc, false, true);
+    assert!(imported_frame(&doc, a).plain_text().len() < first_len(&without_last, a), "the wide font fits less text");
+    assert!([a, b].iter().all(|id| imported_frame(&doc, *id).file_fonts_in_use().contains(&last)));
+}
+
+fn first_len(doc: &Document, id: NodeId) -> usize {
+    imported_frame(doc, id).plain_text().len()
+}
+
+/// A story in more carried fonts than one frame draws in keeps them all while no frame needs more.
+#[test]
+fn a_story_in_many_fonts_keeps_them_when_each_frame_draws_in_few() {
+    let most = vectorcraft_doc::text::MAX_FILE_FONTS;
+    let (mut doc, a, b, last) = thread_in_many_fonts(most);
+    // Line breaks in the first frame's last font fill it, so the second frame's story stays there.
+    let images = doc.images.clone();
+    let NodeKind::Text(t) = &mut doc.node_mut(a).unwrap().kind else { panic!("not text") };
+    t.runs.last_mut().unwrap().text.push_str(&"\n".repeat(12));
+    let fonts = t.file_fonts.take().unwrap().fonts;
+    t.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(fonts, &t.plain_text())));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(t, |key| images.get(key)));
+    // The same fonts in another thread, whose first frame needs one more than it draws in.
+    let (other, c, d, _) = thread_in_many_fonts(most);
+    let full = [c, d].map(|id| {
+        let text = NodeKind::Text(Box::new(imported_frame(&other, id).clone()));
+        let id = doc.alloc_id();
+        doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, text)).unwrap();
+        id
+    });
+    doc.text_threads.push(full.to_vec());
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(imported_frame(&doc, a).file_fonts_in_use().len(), most);
+    let second = imported_frame(&doc, b);
+    assert!(second.plain_text().contains("wide letters"));
+    assert!(second.file_fonts_in_use().contains(&last), "{:?}", second.file_fonts_in_use());
+    assert!(full.iter().all(|id| !imported_frame(&doc, *id).file_fonts_in_use().contains(&last)), "the other thread has no room for it");
+}
+
+#[test]
+fn point_type_listed_in_a_thread_keeps_its_own_font_and_stays_out_of_the_story() {
+    let (mut doc, a, b) = thread_with_two_subsets("H\n", "HH", 400.0);
+    let chosen = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let (point_doc, source, _) = thread_with_carried_font("X");
+    let mut point = imported_frame(&point_doc, source).clone();
+    point.kind = vectorcraft_doc::TextKind::Point;
+    let mut own_font = point.file_fonts_in_use()[0].clone();
+    own_font.key = "point-type-font".into();
+    doc.images.insert(own_font.key.clone(), point_doc.images["carried"].clone());
+    point.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![own_font.clone()], "X")));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(&mut point, |key| doc.images.get(key)));
+    let id = doc.alloc_id();
+    doc.insert(Some(doc.layers[0].id), usize::MAX, Node::new(id, NodeKind::Text(Box::new(point)))).unwrap();
+    doc.text_threads = vec![vec![a, id, b]];
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(doc.text_threads, [vec![a, b]]);
+    let first = imported_frame(&doc, a);
+    assert_eq!(format!("{}{}", first.plain_text(), imported_frame(&doc, b).plain_text()), "H\nHH");
+    assert_eq!(first.file_fonts_in_use(), [chosen]);
+    let point = imported_frame(&doc, id);
+    assert_eq!(point.plain_text(), "X");
+    assert_eq!(point.file_fonts_in_use(), [own_font]);
+}
+
+#[test]
+fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
+    let story = "wide letters fill the frame long before the stand in font would ".repeat(4);
+    let (mut doc, a, b) = thread_with_carried_font(&story);
+    let first = imported_frame(&doc, a).file_fonts_in_use()[0].clone();
+    let mut later = first.clone();
+    later.key = "later-thread-font".into();
+    let blob = doc.images[&first.key].clone();
+    doc.images.insert(later.key.clone(), blob);
+
+    let mut text = imported_frame(&doc, a).clone();
+    text.runs = vec![vectorcraft_doc::TextRun::new("wide", text.runs[0].style.clone())];
+    text.file_fonts = Some(Box::new(vectorcraft_doc::FileFonts::new(vec![later.clone()], "wide")));
+    assert!(vectorcraft_text::FontDb::global().bind_file_fonts(&mut text, |key| doc.images.get(key)));
+    let c = doc.alloc_id();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, Node::new(c, NodeKind::Text(Box::new(text)))).unwrap();
+    doc.text_threads = vec![vec![a, b, b], vec![c, b]];
+
+    load::initialize_file_threads(&mut doc, false, true);
+
+    assert_eq!(doc.text_threads, [vec![a, b]]);
+    let (first_frame, repeated_frame) = (imported_frame(&doc, a), imported_frame(&doc, b));
+    assert!(!repeated_frame.plain_text().is_empty());
+    assert_eq!(format!("{}{}", first_frame.plain_text(), repeated_frame.plain_text()), story);
+    assert_eq!(repeated_frame.file_fonts_in_use(), [first]);
+    assert_eq!(imported_frame(&doc, c).file_fonts_in_use(), [later]);
 }

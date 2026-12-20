@@ -418,6 +418,48 @@ fn a_batch_without_file_access_writes_no_file_and_journals_it() {
     assert_eq!(s.journal_for_action(0).last().unwrap().1["fileAccess"], json!(false));
 }
 
+/// Step restrictions survive replay and cannot relax a batch restriction. Invalid flags roll back.
+#[test]
+fn batch_step_execution_restrictions_are_preserved() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-step-options");
+    let path = dir.join("saved.vectorcraft");
+    for option in ["fileAccess", "requireSavePath"] {
+        let restricted = option == "requireSavePath";
+        for outer_restricted in [false, true] {
+            for step_restricted in [false, true] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({})).unwrap();
+                let before = s.doc().unwrap().doc.clone();
+                let save_params = if option == "fileAccess" { json!({"path": path}) } else { json!({}) };
+                let mut batch = json!({"commands": [
+                    {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}},
+                    {"command": "document.save", "params": save_params, option: if step_restricted { restricted } else { !restricted }}
+                ], option: if outer_restricted { restricted } else { !restricted }});
+                let refused = outer_restricted || step_restricted;
+                assert_eq!(s.execute("command.batch", &batch).is_err(), refused, "{batch}");
+                if refused {
+                    assert_eq!(s.doc().unwrap().doc, before, "a refused save rolls back the artwork");
+                    assert!(!path.exists(), "a refused save writes no file");
+                } else {
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                    let replay = replayed(&s);
+                    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "step flags replay");
+                    assert_eq!(path.exists(), option == "fileAccess");
+                    if path.exists() {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+                batch["commands"][1][option] = json!("invalid");
+                let before = s.doc().unwrap().doc.clone();
+                assert!(s.execute("command.batch", &batch).unwrap_err().to_string().contains(option));
+                assert_eq!(s.doc().unwrap().doc, before, "invalid flags roll back earlier steps");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_batch_step_records_what_it_took_from_the_preferences() {
     let mut s = Session::new();
@@ -430,7 +472,10 @@ fn a_batch_step_records_what_it_took_from_the_preferences() {
     ]);
     s.execute("command.batch", &json!({ "commands": steps })).unwrap();
     let p = &s.journal.last().unwrap().1;
-    assert_eq!(p["commands"][2]["params"], json!({"sx": 300, "strokes": true, "corners": false, "basis": "box"}));
+    assert_eq!(
+        p["commands"][2]["params"],
+        json!({"sx": 300, "strokes": true, "symbolArtStrokes": false, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
+    );
     // Replayed with other preferences, the scale still scales the stroke.
     let r = replayed(&s);
     assert!(!r.prefs.scale_strokes);
@@ -810,6 +855,185 @@ fn a_failed_batch_gives_back_the_highlighted_rows_and_the_current_layer() {
     s.execute("layer.collectInNew", &json!({})).unwrap();
     let r = replayed(&s);
     assert_eq!(documents(&r), documents(&s));
+}
+
+/// Runs `p` as a `command.batch` whose `view.capsLock` step panics, and checks that the panic is returned as an
+/// internal error.
+fn panic_in_batch(s: &mut Session, p: &serde_json::Value) {
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    let e = s.execute("command.batch", p).unwrap_err();
+    assert!(matches!(&e, EngineError::Internal { msg, .. } if msg == "view.capsLock panicked"), "{e}");
+}
+
+/// A step that panics rolls the batch back as a failed step does: the documents its steps opened are closed, the ones
+/// they closed are back, the clipboard holds what it held, and the batch is over, so the next one is one undo step.
+#[test]
+fn a_panic_in_a_batch_rolls_it_back_and_ends_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap();
+    let (before, active, journal, next) = (documents(&s), s.active_index(), s.journal.len(), s.peek_untitled());
+    let steps = json!([
+        rect_step(10),
+        {"command": "edit.copy", "params": {}},
+        {"command": "file.close", "params": {}},
+        {"command": "file.new", "params": {}},
+        rect_step(50),
+        {"command": "view.capsLock", "params": {"on": true}},
+    ]);
+    panic_in_batch(&mut s, &json!({ "commands": steps }));
+    assert!(s.batch_stash.is_none(), "no batch is running");
+    assert_eq!(documents(&s), before);
+    assert_eq!(s.active_index(), active);
+    assert!(s.clipboard.nodes.is_empty(), "the step's copy is gone");
+    assert_eq!(s.journal.len(), journal, "the batch isn't journaled");
+    assert_eq!(s.peek_untitled(), next, "the next new document keeps its name");
+    assert!(s.documents().iter().all(|d| d.interaction.is_none()));
+
+    s.execute("command.batch", &json!({"label": "After", "commands": [rect_step(10), rect_step(40)]})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.last().map(|h| h.label.as_str()), Some("After"));
+    assert_eq!(st.history.undo.len(), 2, "the ellipse and the batch");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(documents(&s), before);
+}
+
+/// The preview or a step of a batch with `discard: true` panics: the document, the clipboard and the journal go back, and
+/// the session is no longer previewing, so the next batch is an undo step and is journaled.
+#[test]
+fn a_panic_in_a_discarding_batch_ends_its_preview() {
+    let caps = json!({"command": "view.capsLock", "params": {"on": true}});
+    for (preview, steps) in [(caps.clone(), json!([rect_step(10)])), (rect_step(10), json!([{"command": "edit.copy"}, caps]))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        let (before, journal) = (documents(&s), s.journal.len());
+        panic_in_batch(&mut s, &json!({"discard": true, "preview": preview, "commands": steps}));
+        assert_eq!(documents(&s), before);
+        assert!(s.clipboard.nodes.is_empty());
+        assert!(!s.previewing && s.doc().unwrap().interaction.is_none(), "the preview is over");
+        assert_eq!(s.journal.len(), journal);
+
+        s.execute("command.batch", &json!({"commands": [rect_step(30)]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), 1);
+        assert_eq!(s.journal.len(), journal + 1);
+    }
+}
+
+/// A command that runs a batch can catch its panic and go on: the session is back at the depth the batch ran at, the
+/// notes for the command's journal entry are back, and a step's restored selection and its selection commands for a
+/// document switch are over.
+#[test]
+fn a_panic_in_a_nested_batch_leaves_the_session_as_the_caller_had_it() {
+    let left = [("file.new", json!({})), ("select.set", json!({"ids": []}))].map(|(id, params)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        (s.depth, s.note_depth) = (1, 1);
+        s.note_journal("noted", json!(true));
+        crate::cmd::PANIC_IN.set(Some(id));
+        let step = json!({"command": id, "params": params, "restoredSelection": id == "select.set"});
+        let panicked = crate::guard::catch_panic(|| s.execute("command.batch", &json!({"commands": [step]})));
+        assert!(panicked.is_err(), "{id}");
+        assert_eq!((s.journal_note.contains_key("noted"), s.note_depth), (true, 1), "{id}");
+        (s.depth, s.batch_stash.is_some(), s.batch_step_prefix.is_some(), s.restoring_selection)
+    });
+    // The batch command itself ran one level below its caller.
+    assert_eq!(left, [(2, false, false, false); 2]);
+}
+
+/// A batch replayed only for the files it writes puts back the preferences when a step panics.
+#[test]
+fn a_panic_in_an_output_only_replay_puts_back_the_preferences() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let before = s.prefs.keyboard_increment;
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": before + 4.0}},
+        {"command": "view.capsLock", "params": {"on": true}},
+    ]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    let batch = json!({"commands": steps, "discardedPreview": true, "previewOutputOnly": true});
+    assert!(matches!(s.replay("command.batch", &batch), Err(EngineError::Internal { .. })));
+    assert_eq!(s.prefs.keyboard_increment, before);
+}
+
+/// A batch that fails or panics after a step drew advances `rollbacks`, as the object's ID is free again; one whose steps
+/// left the document as it was keeps the count.
+#[test]
+fn a_failed_batch_advances_rollbacks_only_when_its_steps_changed_the_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    for panics in [false, true] {
+        for draws in [false, true] {
+            let mut steps = if draws { vec![rect_step(10)] } else { vec![] };
+            steps.push(json!({"command": if panics { "view.capsLock" } else { "no.such.command" }, "params": {}}));
+            let batch = json!({ "commands": steps });
+            let rollbacks = s.doc().unwrap().rollbacks;
+            if panics {
+                panic_in_batch(&mut s, &batch);
+            } else {
+                assert!(s.execute("command.batch", &batch).is_err());
+            }
+            assert_eq!(s.doc().unwrap().rollbacks > rollbacks, draws, "panics: {panics}");
+        }
+    }
+    // A document a step drew in and the next one closed is back with the count advanced too.
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let steps = json!([rect_step(10), {"command": "file.close", "params": {}}, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "the closed document");
+}
+
+/// A batch whose step cancels an undo group and whose next step fails or panics gives back the group with its journal
+/// entries: the ones the cancel drops, and the batch shared with another document that it rewrites. A recording is held
+/// from the entry it started at. The group can then end either way, and the journal replays to the same documents.
+#[test]
+fn a_failed_batch_gives_back_the_journal_entries_of_the_undo_group_its_step_canceled() {
+    for panics in [false, true] {
+        for cancel in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+            s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+            let shared = json!([rect_step(40), {"command": "document.activate", "params": {"index": 0}}, rect_step(70)]);
+            s.execute("command.batch", &json!({ "commands": shared })).unwrap();
+            s.execute("document.activate", &json!({"index": 1})).unwrap();
+            let held = s.journal.len() - 1;
+            s.journal.hold(Some(held));
+            let (before, journal, rewrites) = (documents(&s), s.journal.clone(), s.journal.rewrites());
+
+            let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+            if panics {
+                panic_in_batch(&mut s, &json!({"commands": [end, {"command": "view.capsLock", "params": {"on": true}}]}));
+            } else {
+                assert!(s.execute("command.batch", &json!({"commands": [end, {"command": "no.such.command"}]})).is_err());
+            }
+            assert_eq!(documents(&s), before, "panics: {panics}");
+            assert_eq!(s.journal, journal, "panics: {panics}");
+            assert_eq!(s.journal.held(), Some(held), "panics: {panics}");
+            assert!(s.journal.rewrites() > rewrites, "a reader of the journal sees that it changed");
+            assert_eq!(documents(&replayed(&s)), before, "panics: {panics}");
+
+            s.execute("edit.undoGroup.end", &json!({ "cancel": cancel })).unwrap();
+            assert_eq!(documents(&s) == before, !cancel);
+            assert_eq!(documents(&replayed(&s)), documents(&s), "panics: {panics}, cancel: {cancel}");
+        }
+    }
+}
+
+/// An undo group that a failed batch began and canceled itself stays gone, and the journal is as it was.
+#[test]
+fn a_failed_batch_leaves_no_undo_group_that_its_own_steps_began_and_canceled() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let (before, journal) = (documents(&s), s.journal.clone());
+    let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+    let steps = json!([{"command": "edit.undoGroup.begin"}, rect_step(10), end, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert_eq!(documents(&s), before);
+    assert_eq!(s.journal, journal);
+    assert!(s.doc().unwrap().undo_group.is_none() && s.explicit_undo_group.is_none());
 }
 
 /// Canceling undo groups open in two documents undoes the edits of both and drops the entries of
@@ -1417,6 +1641,151 @@ fn the_undo_group_params_text_names_the_default_label_next_to_label() {
     assert!(params.contains("each edit stays its own undo step: for automation"), "{params}");
 }
 
+/// Unsupported commands must be refused before rollback or execution, with the original scope
+/// still usable. An accepted replay may be rejected by its caller without losing the original edit.
+#[test]
+fn paint_scope_replay_keeps_its_checkpoint_on_refusal() {
+    for scenario in ["unsupported", "rejected", "elsewhere"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let original = s.doc().unwrap().doc.clone();
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        let command = if scenario == "unsupported" { "object.move" } else { "paint.setFill" };
+        let params = if scenario == "unsupported" { json!({"dx": 7, "dy": 0}) } else { json!({"color": "#ff0000"}) };
+        s.execute(command, &params).unwrap();
+        let entry = s.journal.last().unwrap().clone();
+        let edited = s.doc().unwrap().doc.clone();
+        let journal = s.journal.clone();
+        let history = format!("{:?}", s.doc().unwrap().history);
+        if scenario == "elsewhere" {
+            s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        }
+        let journal = if scenario == "elsewhere" { s.journal.clone() } else { journal };
+        let mut checked = false;
+        assert!(!s.replay_paint_scope(scope.clone(), &[entry], |_, _, _| {
+            checked = true;
+            false
+        }));
+        assert_eq!(checked, scenario == "rejected", "unsupported commands and other documents are refused before execution");
+        if scenario == "elsewhere" {
+            assert_eq!(s.active, Some(1), "the replay does not switch documents");
+            s.set_active(0);
+        }
+        assert_eq!(s.doc().unwrap().doc, edited, "a refused split retains all edits");
+        assert_eq!(s.journal, journal, "no attempted replay stays journaled");
+        assert_eq!(format!("{:?}", s.doc().unwrap().history), history, "both history stacks survive");
+        s.end_undo_scope(scope, true);
+        assert_eq!(s.doc().unwrap().doc, original, "the restored scope can still cancel");
+    }
+}
+
+/// A failed replay after a successful one restores both the document and the complete history.
+#[test]
+fn paint_scope_replay_restores_after_a_partial_error() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": 1})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("stroke.set", &json!({"profile": "lens"})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.setFill", &json!({"id": other, "color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"item": 1, "weight": 8})).unwrap();
+    let entries = s.journal.since(start).to_vec();
+    let doc = s.doc().unwrap().doc.clone();
+    let journal = s.journal.clone();
+    let history = format!("{:?}", s.doc().unwrap().history);
+    let mut accepted = Vec::new();
+    assert!(!s.replay_paint_scope(scope.clone(), &entries, |i, _, _| {
+        accepted.push(i);
+        true
+    }));
+    assert_eq!(accepted, [0], "the fill replay succeeds before the explicit stroke item fails");
+    assert_eq!(s.doc().unwrap().doc, doc, "both edits survive");
+    assert_eq!(s.journal, journal, "the original commands survive without partial replays");
+    assert_eq!(format!("{:?}", s.doc().unwrap().history), history, "the original history survives");
+    s.end_undo_scope(scope, false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc().unwrap().doc, doc, "the original step remains undoable");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc, "Redo recovers both edits");
+}
+
+/// Identical command text in another document is not evidence that the scope's edit survived.
+/// A scope that joined an existing group must refuse the split before truncating that entry.
+#[test]
+fn paint_scope_replay_keeps_other_document_entries() {
+    for (joined, replay) in [(false, true), (true, true), (true, false)] {
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        }
+        s.set_active(0);
+        if joined {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let entry = s.journal.last().unwrap().clone();
+        s.set_active(1);
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        assert_eq!(s.journal.last(), Some(&entry), "both documents have the same command text");
+        s.set_active(0);
+        let docs: Vec<_> = s.documents().iter().map(|st| st.doc.clone()).collect();
+        let journal = s.journal.clone();
+        let entries = if replay { vec![entry] } else { vec![] };
+        assert!(!s.replay_paint_scope(scope.clone(), &entries, |_, _, _| true), "joined: {joined}, replay: {replay}");
+        assert_eq!(s.documents().iter().map(|st| st.doc.clone()).collect::<Vec<_>>(), docs, "both documents retain their own edits");
+        assert_eq!(s.journal, journal, "both original entries survive");
+        s.end_undo_scope(scope, false);
+    }
+}
+
+/// A joined scope can roll back its own edits without dropping the edits before it in the group.
+#[test]
+fn paint_scope_replay_keeps_earlier_edits_in_its_group() {
+    for replay in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let original = s.doc().unwrap().doc.clone();
+        s.begin_undo_group();
+        s.execute("object.move", &json!({"dx": 7, "dy": 0})).unwrap();
+        let prior = s.doc().unwrap().doc.clone();
+        assert_ne!(prior, original, "the enclosing group already has an edit");
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        let entries = if replay {
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            vec![s.journal.last().unwrap().clone()]
+        } else {
+            vec![]
+        };
+        let mut checked = false;
+        assert!(s.replay_paint_scope(scope, &entries, |_, before, after| {
+            checked = true;
+            assert_eq!(before, &*prior, "only the scope's edits roll back");
+            assert_ne!(after, before, "the fill changes the rolled-back document");
+            true
+        }));
+        assert_eq!(checked, replay, "empty replays do not call the validator");
+        if !replay {
+            assert_eq!(s.doc().unwrap().doc, prior, "canceling the scope keeps the earlier move");
+        }
+        let finished = s.doc().unwrap().doc.clone();
+        s.end_undo_group(false);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, original, "the enclosing group keeps its original undo step");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, finished, "Redo restores the earlier move and any replayed fill");
+    }
+}
+
 /// An undo scope ([`Session::begin_undo_scope`]) in a document without an open undo group opens
 /// one, and [`Session::end_undo_scope`] closes that group only, whichever document is active, and
 /// leaves another document's group open; canceled, it undoes only that group's edits and cuts the
@@ -1491,6 +1860,164 @@ fn an_undo_scope_in_an_open_group_takes_back_only_its_own_edits() {
     assert_eq!(objects(&s), 0, "one undo takes back the group's edits");
 }
 
+#[test]
+fn canceling_an_undo_scope_preserves_redo_steps() {
+    for joined in [false, true] {
+        let mut s = Session::new();
+        let rect = json!({"x": 10, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        let previous_future = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+
+        if joined {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.execute("shape.rectangle", &rect).unwrap();
+        s.end_undo_scope(scope, true);
+        if joined {
+            s.end_undo_group(false);
+        }
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before), "the canceled edits were rolled back");
+        s.execute("edit.redo", &json!({})).expect("the first redo survives cancellation");
+        s.execute("edit.redo", &json!({})).expect("the second redo survives cancellation");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &previous_future), "redo restores the original future");
+    }
+}
+
+#[test]
+fn canceling_an_undo_group_after_undoing_its_edit_preserves_redo_steps() {
+    for new_edit in [false, true] {
+        let mut s = Session::new();
+        let rect = |x| json!({"x": x, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        s.execute("shape.rectangle", &rect(10)).unwrap();
+        let first = s.doc().unwrap().doc.clone();
+        s.execute("shape.rectangle", &rect(20)).unwrap();
+        let both = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+
+        s.begin_undo_group();
+        s.execute("shape.rectangle", &rect(30)).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        if new_edit {
+            s.execute("shape.rectangle", &rect(40)).unwrap();
+        }
+        s.end_undo_group(true);
+
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, first);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, both);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+    }
+}
+
+#[test]
+fn canceling_an_undo_group_keeps_older_steps_undone_during_the_group_redoable() {
+    for new_edit in [false, true] {
+        let mut s = Session::new();
+        let rect = |x| json!({"x": x, "y": 10, "width": 100, "height": 50});
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let empty = s.doc().unwrap().doc.clone();
+        s.execute("shape.rectangle", &rect(10)).unwrap();
+        let first = s.doc().unwrap().doc.clone();
+        s.execute("shape.rectangle", &rect(20)).unwrap();
+        let both = s.doc().unwrap().doc.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+
+        s.begin_undo_group();
+        s.execute("shape.rectangle", &rect(30)).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        if new_edit {
+            s.execute("command.batch", &json!({"commands": [{"command": "edit.undo"}]})).unwrap();
+            s.execute("shape.rectangle", &rect(40)).unwrap();
+        } else {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.end_undo_group(true);
+
+        assert_eq!(s.doc().unwrap().doc, empty);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, first);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, both);
+        assert_eq!(documents(&replayed(&s)), documents(&s));
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+    }
+}
+
+#[test]
+fn canceling_an_undo_group_after_unchanged_symbol_editing_restores_each_redo_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("shape.rectangle", &rect_step(20)["params"]).unwrap();
+    let first = s.doc().unwrap().doc.clone();
+    s.execute("shape.rectangle", &rect_step(40)["params"]).unwrap();
+    let both = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.begin_undo_group();
+    for _ in 0..2 {
+        s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+    }
+    s.end_undo_group(true);
+
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, first);
+    assert_eq!(documents(&replayed(&s)), documents(&s));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, both);
+    assert_eq!(documents(&replayed(&s)), documents(&s));
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+}
+
+#[test]
+fn canceling_a_joined_scope_restores_an_undone_group_edit_until_the_group_is_canceled() {
+    let mut s = Session::new();
+    let rect = |x| json!({"x": x, "y": 10, "width": 100, "height": 50});
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    s.execute("shape.rectangle", &rect(10)).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+
+    s.begin_undo_group();
+    s.execute("shape.rectangle", &rect(20)).unwrap();
+    let grouped = s.doc().unwrap().doc.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("shape.rectangle", &rect(30)).unwrap();
+    s.end_undo_scope(scope, true);
+
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, grouped);
+    s.end_undo_group(true);
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
+    assert_eq!(documents(&replayed(&s)), documents(&s));
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+}
+
 /// A canceled undo scope that joined an open group forgets the journal entries it cut: when a command
 /// in another document takes the same entry number, a later cancel of the group keeps that entry, and
 /// the journal replays to the same documents.
@@ -1532,6 +2059,30 @@ fn a_move_drag_is_named_for_whether_it_copied() {
         s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0], "copy": copy})).unwrap();
         s.commit_interaction().unwrap();
         assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, copy: {copy}");
+    }
+}
+
+/// An interaction begun as "Width Point" or "Copy Width Point" names its undo step for the
+/// command its last preview ran.
+#[test]
+fn a_width_point_drag_is_named_for_whether_it_copied() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("path.create", &json!({"anchors": [{"x": 10, "y": 10}, {"x": 210, "y": 10}]})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id, "t": 0.5, "left": 3, "right": 3})).unwrap();
+    let last = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+    let copy = |t: f64| ("stroke.widthPoint.copy", json!({"id": id, "index": 1, "t": t}));
+    let set = |t: f64| ("stroke.widthPoint.set", json!({"id": id, "index": 1, "t": t, "left": 3, "right": 3}));
+    for (begin, (cmd, params), label) in
+        [("Width Point", copy(0.4), "Copy Width Point"), ("Copy Width Point", set(0.3), "Width Point"), ("Width Point", set(0.2), "Width Point")]
+    {
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction(begin).unwrap();
+        s.preview(cmd, &params).unwrap();
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "begun as {begin}, {cmd}: one new undo step");
+        assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, {cmd}");
     }
 }
 
@@ -1684,4 +2235,28 @@ fn show_on_shape_creation_is_a_saved_preference() {
     assert_eq!(saved["showOnShapeCreation"], json!(true));
     let read: Prefs = serde_json::from_value(saved).unwrap();
     assert!(read.show_on_shape_creation);
+}
+
+#[test]
+fn review_batch_options_preflight_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-preflight");
+    for option in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        let path = dir.join("should-not-exist.vectorcraft");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.begin_interaction("Panel").unwrap();
+        s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        assert!(
+            s.execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "document.save", "params": {"path": path}},
+                    {"command": "select.none", option: "invalid"}
+                ]})
+            )
+            .is_err()
+        );
+        assert!(!path.exists(), "invalid later options must prevent earlier saves");
+        assert!(s.in_interaction(), "invalid options do not settle the preview");
+    }
 }

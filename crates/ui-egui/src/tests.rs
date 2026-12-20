@@ -2,14 +2,17 @@ mod adjust;
 mod aisave;
 mod altmenubar;
 mod automation;
+mod autosave;
 pub(super) mod background;
 mod clipboard;
 mod contextmenu;
 mod cut;
+mod dialog_backdrop;
 mod dialog_layout;
 mod distortkeys;
 mod document_drag;
 mod drag_commands;
+mod escape_deselects;
 pub(super) mod folder;
 mod font_menu;
 mod fonts;
@@ -31,7 +34,7 @@ mod pdfoutput;
 pub(super) mod picks;
 mod place;
 mod plugin_overlays;
-mod plugin_runs;
+pub(super) mod plugin_runs;
 mod plugins;
 mod preview_canvas;
 mod printps;
@@ -69,6 +72,7 @@ mod tab_reorder;
 pub(crate) mod taskbar;
 mod toolescape;
 mod trace_runs;
+mod type_keys;
 
 /// Installed plug-ins are process-wide. Tests that install filter plug-ins under a name another
 /// test also installs, or that check how plug-ins sharing a name are told apart, hold this lock

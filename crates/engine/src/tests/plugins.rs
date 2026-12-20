@@ -89,8 +89,8 @@ fn object_filter_recolours_the_selection_as_one_undo_step() {
 }
 
 /// `plugin.run` refuses an `ids` list with an entry that is not an object id, with an error naming
-/// the key, the entry and its value, and changes nothing. With `ids` left out or null the filter
-/// runs on the selection, as it does on the list of the selection.
+/// the key, the entry and its value, and changes nothing; so does a null `ids`. With `ids` left out
+/// the filter runs on the selection, as it does on the list of the selection.
 #[test]
 fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
     // A session with the plug-in, a red and a blue rectangle, and the red one selected. The
@@ -115,12 +115,19 @@ fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
         let st = s.doc().unwrap();
         assert!((st.doc.clone(), st.selection.clone(), st.history.undo.len()) == before, "{bad}: something changed");
     }
+    {
+        let (mut s, ..) = fresh();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("plugin.run", &json!({"id": DESATURATE_ID, "amount": 100, "ids": null}));
+        assert!(matches!(&r, Err(EngineError::BadParams { cmd, .. }) if cmd == "plugin.run"), "{r:?}");
+        assert!(s.doc().unwrap().doc == before, "a null `ids` changes nothing");
+    }
     let gray = |s: &Session, id: NodeId| {
         let [r, g, b] = node(s, id).appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
         (r - g).abs() < 1e-6 && (g - b).abs() < 1e-6
     };
     let mut docs = vec![];
-    for ids in [None, Some(Value::Null), Some(json!([a.0]))] {
+    for ids in [None, Some(json!([a.0]))] {
         let (mut s, ..) = fresh();
         let mut p = json!({"id": DESATURATE_ID, "amount": 100});
         if let Some(ids) = &ids {
@@ -131,7 +138,7 @@ fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
         assert!(gray(&s, a) && !gray(&s, b), "{ids:?}: only the selected rectangle turns gray");
         docs.push(s.doc().unwrap().doc.clone());
     }
-    assert!(docs.windows(2).all(|w| w[0] == w[1]), "left out, null and the selection's list give the same document");
+    assert!(docs.windows(2).all(|w| w[0] == w[1]), "left out and the selection's list give the same document");
 }
 
 #[test]
@@ -718,6 +725,41 @@ fn a_painted_effect_on_a_fill_and_refused_results() {
         assert_eq!(kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [format!("plugin.{effect}")], "the effect record stays");
         run(&mut s, "effect.remove", json!({"ids": [id.0], "index": 0, "item": item}));
     }
+}
+
+/// A failed object effect must not disappear when projected type is outlined.
+#[test]
+fn outlining_projected_type_refuses_failed_object_plugins() {
+    let (mut s, _) = crate::tests_persp_select::persp_session();
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))["id"].as_u64().unwrap());
+    run(&mut s, "perspective.attach", json!({"ids": [t.0], "plane": "right"}));
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    let painted = "test.engine.outlinepaint";
+    let plain = "test.engine.outlineplain";
+    install_wat(&mut s, &tpl::returning(&painting(painted, true), &leaf_square()));
+    install_wat(&mut s, &tpl::returning(&painting(plain, false), "invalid JSON"));
+    for plugin in [painted, plain, "test.engine.outlineabsent"] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(t).unwrap().appearance.effects =
+            vec![vectorcraft_doc::Effect { id: format!("plugin.{plugin}"), params: json!({}), visible: true }];
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let redo = s.doc().unwrap().history.redo.len();
+        let selection = s.doc().unwrap().selection.objects.clone();
+        for command in ["type.createOutlines", "object.expand"] {
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(
+                matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+                "{command}: {plugin}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+            assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+            assert_eq!(s.doc().unwrap().selection.objects, selection);
+        }
+    }
+    run(&mut s, "plugin.remove", json!({"id": painted}));
+    run(&mut s, "plugin.remove", json!({"id": plain}));
 }
 
 /// A fill's Drop Shadow before a painted effect that returns two fills, and a 200% Transform effect
@@ -2239,6 +2281,25 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
     assert_eq!(r["failed"].as_array().map(Vec::len), Some(2), "{r}");
 }
 
+/// A plug-in file a load has opened is checked by its real path in the scope the load began in,
+/// also on another thread: inside the read root it passes, and outside it is refused.
+#[cfg(unix)]
+#[test]
+fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
+    use crate::file_access::{AutomationRoots, ScopeHandle, confine};
+    let base = crate::tests_links::Folder::new("plugin-opened-check");
+    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (inside, outside) = (std::fs::canonicalize(&inside).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    let roots = AutomationRoots::new(&[&inside], &[]).unwrap();
+    let check = confine(roots.as_ref(), || crate::cmd::plugin::opened_check(ScopeHandle::capture_now()));
+    let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
+    let (a, b) = std::thread::spawn(move || (check(&a), check(&b))).join().unwrap();
+    assert_eq!(a, Ok(()));
+    assert!(b.as_ref().is_err_and(|e| e.contains("b.wasm")), "{b:?}");
+}
+
 /// Under automation read roots, a plug-in turned off for the next launch is listed with a file
 /// outside them named by its file name, and `plugin.setEnabled` turns it on by that name.
 #[test]
@@ -3280,20 +3341,20 @@ fn invalid_install_flags_are_refused() {
     let mut s = session();
     let id = "test.engine.heavy.flags";
     let data = vectorcraft_format::base64_encode(&heavy(id, 1));
-    for allow in [json!("true"), json!(1)] {
+    for allow in [json!("true"), json!(1), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": allow})).unwrap_err().to_string();
         assert!(e.contains("`allowHeavy` must be true or false"), "allowHeavy {allow}: {e}");
         assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed with allowHeavy {allow}");
     }
-    // Null, as for every command, is the same as leaving the flag out.
-    let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": null})).unwrap_err().to_string();
+    // Left out, the flag asks for the user's agreement.
+    let e = s.execute("plugin.install", &json!({"dataBase64": data})).unwrap_err().to_string();
     assert!(e.contains("heavy budget"), "{e}");
     run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
-    for replace in [json!("false"), json!(0)] {
+    for replace in [json!("false"), json!(0), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": true, "replace": replace})).unwrap_err().to_string();
         assert!(e.contains("`replace` must be true or false"), "replace {replace}: {e}");
     }
-    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true, "replace": null}));
+    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
     assert!(vectorcraft_plugins::registry::get(id).is_some());
     // A plug-in with the usual budget is refused too.
     let light = "test.engine.light.flags";
@@ -4455,7 +4516,11 @@ fn a_plug_in_installed_while_installing_needs_replace() {
 
     for (replace, why) in [(Value::Null, "is another module than"), (json!(false), "is already installed")] {
         crate::cmd::plugin::BEFORE_INSTALL.set(meanwhile(theirs.clone()));
-        let e = s.execute("plugin.install", &json!({"dataBase64": data, "replace": replace})).unwrap_err().to_string();
+        let mut params = json!({"dataBase64": data});
+        if !replace.is_null() {
+            params["replace"] = replace.clone();
+        }
+        let e = s.execute("plugin.install", &params).unwrap_err().to_string();
         assert!(e.contains(why), "{replace}: {e}");
         assert!(!module.exists(), "{replace}: no module is stored");
         assert_eq!(installed(), Some(sha256_hex(&theirs)), "{replace}: the other plug-in stays installed");
@@ -5409,9 +5474,9 @@ fn the_document_context_is_capped_and_its_rows_cost_instructions() {
 }
 
 /// A filter that writes type, run while typing is in progress: the plug-in is given the typed
-/// text, so an echo keeps it, with Real-time Drawing on and off. An output that is refused leaves
-/// the document and the history as they were; with Real-time Drawing on the typing stays in
-/// progress, and off it is kept as its own step before the plug-in is given its input.
+/// text, so an echo keeps it, also where the typing's edit is not in the document yet. An output
+/// that is refused leaves the document and the history as they were and the typing in progress;
+/// typing not in the document yet is kept as its own step before the plug-in is given its input.
 #[test]
 fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
     use vectorcraft_doc::NodeKind;
@@ -5430,9 +5495,8 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         _ => panic!("type"),
     };
     let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
-    let typing = |real_time: bool| {
+    let typing = |applied: bool| {
         let mut s = session();
-        s.prefs.real_time_drawing = real_time;
         let v = ViewInfo::default();
         let t = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 20}))["id"].as_u64().unwrap());
         s.select_tool("type", v).unwrap();
@@ -5441,14 +5505,17 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
             s.pointer(&PointerEvent::new(k, b.x1 - 1.0, b.center().y), v).unwrap();
         }
         s.tool_text("B", v).unwrap();
-        assert_eq!(plain(&s, t), if real_time { "AB" } else { "A" }, "real time {real_time}");
+        if !applied {
+            super::unapply_typing(&mut s);
+        }
+        assert_eq!(plain(&s, t), if applied { "AB" } else { "A" });
         (s, t)
     };
     let bang = "test.engine.writes.typing.bang";
     let bad = "test.engine.writes.typing.bad";
-    for real_time in [false, true] {
+    for applied in [false, true] {
         // The plug-in adds "!" to the text it is given: "AB" or, given only "A", "A".
-        let (mut s, t) = typing(real_time);
+        let (mut s, t) = typing(applied);
         let style = match &node(&s, t).kind {
             NodeKind::Text(x) => serde_json::to_value(&x.runs[0].style).unwrap(),
             _ => panic!("type"),
@@ -5456,17 +5523,17 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         let retyped = |text: &str| json!({"objects": [{"id": t.0, "text": {"runs": [{"text": text, "style": style}]}}]}).to_string();
         put(&mut s, &tpl::when_given_else(&manifest(bang), tpl::Given::Input, r#""AB""#, &retyped("AB!"), &retyped("A!")));
         run(&mut s, "plugin.run", json!({"id": bang, "ids": [t.0]}));
-        assert_eq!(plain(&s, t), "AB!", "real time {real_time}: the plug-in is given the typed text");
+        assert_eq!(plain(&s, t), "AB!", "applied {applied}: the plug-in is given the typed text");
         let steps = labels(&s);
-        assert_eq!(steps[steps.len() - 2..], ["Typing", "Retype"], "real time {real_time}");
+        assert_eq!(steps[steps.len() - 2..], ["Typing", "Retype"], "applied {applied}");
 
-        let (mut s, t) = typing(real_time);
+        let (mut s, t) = typing(applied);
         put(&mut s, &tpl::returning(&manifest(bad), &json!({"objects": [{"id": t.0, "transform": [0, 0, 0, 0, 0, 0]}]}).to_string()));
         let undo = labels(&s);
         let e = s.execute("plugin.run", &json!({"id": bad, "ids": [t.0]})).unwrap_err().to_string();
         assert!(e.contains("transform: flattens the object to a line or a point"), "{e}");
-        assert_eq!(plain(&s, t), "AB", "real time {real_time}");
-        if real_time {
+        assert_eq!(plain(&s, t), "AB", "applied {applied}");
+        if applied {
             assert_eq!(labels(&s), undo, "the refused output leaves the history as it was");
             assert!(s.in_interaction(), "and the typing in progress");
         } else {
@@ -7414,8 +7481,8 @@ fn a_plugin_command_out_of_budget_changes_nothing_and_names_itself() {
 }
 
 /// An `ids` that is not a list, or that holds an entry that is not an object id, is an error naming
-/// `ids` for a plug-in command and for `plugin.run`, and is never read as the selection; left out
-/// or null, `ids` is the selection.
+/// `ids` for a plug-in command and for `plugin.run`, and is never read as the selection; so is a
+/// null. Left out, `ids` is the selection.
 #[test]
 fn a_malformed_ids_is_refused_not_read_as_the_selection() {
     let mut s = session();
@@ -7431,6 +7498,8 @@ fn a_malformed_ids_is_refused_not_read_as_the_selection() {
         (grow.as_str(), json!([-1])),
         ("plugin.run", json!("all")),
         ("plugin.run", json!([1.5])),
+        (grow.as_str(), json!(null)),
+        ("plugin.run", json!(null)),
     ];
     for (cmd, ids) in cases {
         let mut p = json!({"ids": ids});
@@ -7447,14 +7516,12 @@ fn a_malformed_ids_is_refused_not_read_as_the_selection() {
         assert_eq!(s.doc().unwrap().doc, before, "{cmd} {ids}");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {ids}");
     }
-    // Left out or null, the command runs on the selection.
-    for p in [json!({}), json!({"ids": null})] {
-        let r = run(&mut s, &grow, p.clone());
-        assert_eq!(r["command"], "grow", "{p}");
-        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{p}");
-        run(&mut s, "edit.undo", json!({}));
-        assert_eq!(s.doc().unwrap().doc, before, "{p}");
-    }
+    // Left out, the command runs on the selection.
+    let r = run(&mut s, &grow, json!({}));
+    assert_eq!(r["command"], "grow");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
@@ -8423,8 +8490,8 @@ fn a_held_run_applies_only_with_the_params_it_was_started_with() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
-/// A clipboard import is refused while a run holds the documents: the run's end would put back the
-/// clipboard it started with.
+/// A clipboard import and a copy of Repeater geometry are refused while a run holds the documents:
+/// the run's end would put back the clipboard it started with.
 #[test]
 fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     use cmd::plugin::FilterRun;
@@ -8433,7 +8500,9 @@ fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     install_select_all_then_remove(&mut s, id);
     rect(&mut s, 10.0, "#ff0000");
     FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
-    assert!(matches!(s.execute("clipboard.importText", &json!({"text": "Hello"})), Err(EngineError::PluginBusy)));
+    for (command, params) in [("clipboard.importText", json!({"text": "Hello"})), ("object.repeater.geometry.copy", json!({}))] {
+        assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
+    }
     s.end_plugin_calls();
     run(&mut s, "clipboard.importText", json!({"text": "Hello"}));
     run(&mut s, "plugin.remove", json!({"id": id}));

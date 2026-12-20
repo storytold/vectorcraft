@@ -59,15 +59,23 @@ use vectorcraft_doc::{Document, ImageBlob};
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 pub use atomic::sync_parent;
 #[cfg(not(target_arch = "wasm32"))]
-pub use atomic::{keep_permissions, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_with};
+pub use atomic::{
+    keep_permissions, put_in_place, read_only_location, sync_file, write_atomic, write_atomic_checked, write_atomic_with, write_new_checked,
+    write_new_with,
+};
 use craft_gzip::Gz;
 pub use craft_vectorcraft_format::base64::{decode as base64_decode, decoded_len as base64_decoded_len, encode as base64_encode};
 use craft_vectorcraft_format::stream::{FileHeader, Indent, KeyScan, write_file_json};
 pub use craft_vectorcraft_format::{
-    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, VERSION,
-    is_compressed, json_part, sniff,
+    BLOB_MAGIC, COMPRESSED_SINCE, EXTENSION, ICC_MIME, INLINE_MAX, LEGACY_EXTENSION, LIVE_STAR_SINCE, MIN_VERSION, PREVIEW_MAX, is_compressed,
+    json_part, sniff,
 };
 use stream::Out;
+
+/// The newest version VectorCraft reads and writes: documents with live stars. Version 6 of the
+/// format is for documents on an infinite canvas, and reading one would remove its art beyond
+/// [`vectorcraft_doc::MAX_COORD`], so [`load_file`] refuses it ([`FormatError::TooNew`]).
+pub const VERSION: u32 = LIVE_STAR_SINCE;
 
 /// The first version whose files keep placed documents, Color Halftone's Max Radius in pixels and
 /// Twist angles as they are. A save for an older version writes placed documents as the art they
@@ -240,7 +248,11 @@ impl SaveOptions {
     /// Is `doc` small enough to save pretty-printed with these options: at most
     /// [`PRETTY_MAX_OBJECTS`] objects, and at most [`PRETTY_MAX_BYTES`] of pretty-printed JSON
     /// as [`save_to`] writes the document with them (in their version)?
+    /// Compressed files always use compact JSON.
     pub fn pretty_fits(&self, doc: &Document) -> bool {
+        if self.compress {
+            return false;
+        }
         let objects: usize = doc.layers.iter().map(|l| l.count()).sum();
         objects <= PRETTY_MAX_OBJECTS && body(doc, self).is_ok_and(|b| pretty_size_at_most(&b, PRETTY_MAX_BYTES))
     }
@@ -316,6 +328,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
+    d.prune_svg_source_ids();
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
         legacy::anchors_to_v1(&mut v);
@@ -539,6 +552,8 @@ pub struct FileInfo {
     /// The saved `pdfCompatible` preference, or the presence of a non-null `pdf` member in
     /// files without a boolean preference. The PDF payload is not read or validated.
     pub pdf_compatible: bool,
+    /// The envelope carries a preview image, before or after `document`. Its bytes are not decoded.
+    pub has_preview: bool,
 }
 
 impl FileInfo {
@@ -603,12 +618,14 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         // other error, such as a document past a budget, is returned without a second read.
         Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
             let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
-            let pdf_compatible = pdf_member(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+            let (preference, present) = pdf_members(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+            let pdf_compatible = preference.unwrap_or(present);
             (f, pdf_compatible)
         }
         Err(e) => return Err(read_error(e)),
     };
-    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible };
+    check(&f.format, f.version)?;
+    let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible, has_preview: envelope_has_preview(file.json()) };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
     // version): its Twist angles turned the other way. The app that wrote it is read from the JSON
     // before the data after it is taken; the walk's depth is bounded by the JSON reader's nesting
@@ -678,16 +695,40 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
-    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
-    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
-    doc.keep_type_values_in_range();
+    // Plain layer art with no type, graph labels, named type styles or other stored
+    // artwork has nothing for the three recursive type validators to normalize. Detect that
+    // case during the required flag scan, and conservatively validate any mask or stored art.
+    let mut validate_type = !doc.char_styles.is_empty()
+        || !doc.para_styles.is_empty()
+        || !doc.symbols.is_empty()
+        || !doc.graph_designs.is_empty()
+        || !doc.patterns.is_empty()
+        || doc.pattern_edit.as_ref().is_some_and(|edit| edit.original.is_some());
     // Untrusted, and unset in a file saved after a dimension was pasted into a document that had
     // none: the flag is set when some object is a dimension (after the depth limit too).
     let mut dimensions = false;
-    doc.walk(|n| dimensions |= n.extras().dimension.is_some());
+    let mut connectors = false;
+    doc.walk(|n| {
+        let extras = n.extras();
+        dimensions |= extras.dimension.is_some();
+        connectors |= extras.connector.is_some();
+        validate_type = validate_type || matches!(&n.kind, vectorcraft_doc::NodeKind::Text(_)) || extras.graph.is_some() || extras.mask.is_some();
+    });
+    // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
+    // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_type_values_in_range();
+    }
     doc.dimensions = dimensions;
+    doc.connectors = connectors;
     // Untrusted: ruby ranges over the type's text, clamped to it (after the depth limit too).
-    doc.fix_ruby();
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.fix_ruby();
+    }
     // Untrusted: at most 64 tags an object, each name and value at most 64 KiB, with distinct ids
     // (after the depth limit too).
     doc.tidy_tags();
@@ -696,7 +737,11 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // Untrusted: the superscript, subscript and small caps proportions of the type, the graph
     // labels and the character styles, within the ranges `document.setup` takes (after the depth
     // limit: the walk recurses).
-    doc.keep_scripts_in_range();
+    if validate_type {
+        #[cfg(test)]
+        tests::TYPE_VALIDATION_PASSES.with(|n| n.set(n.get() + 1));
+        doc.keep_scripts_in_range();
+    }
     // The conversions above bring an older document to today's version.
     doc.version = doc.version.max(vectorcraft_doc::FORMAT_VERSION);
     let profiles = f
@@ -765,20 +810,27 @@ fn refused_preference_at(json: &[u8], e: &serde_json::Error) -> bool {
         .is_err_and(|s| s.is_data() && s.line() == e.line() && s.column() == e.column())
 }
 
-/// The saved PDF preference, falling back to the presence of its payload without retaining or
+/// The explicitly saved PDF compatibility preference, without loading the document or its PDF.
+/// Older files that carry no preference return `None`, whether or not they hold a PDF.
+pub fn pdf_compatibility_preference(bytes: &[u8]) -> Option<bool> {
+    let file = unpack::Unpacked::open(bytes, ReadCaps::default()).ok()?;
+    pdf_members(file.json()).ok()?.0
+}
+
+/// The saved PDF preference and whether the file includes a PDF payload, without retaining or
 /// decoding it. The array form has neither member. Repeated members use their last value.
-fn pdf_member(json: &[u8]) -> Result<bool, serde_json::Error> {
+fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
     #[cfg(test)]
     PDF_MEMBER_SCANS.with(|n| n.set(n.get() + 1));
     struct PdfMember;
     impl<'de> Visitor<'de> for PdfMember {
-        type Value = bool;
+        type Value = (Option<bool>, bool);
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a native file envelope")
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut present = false;
             let mut preference = None;
             while let Some(key) = map.next_key::<String>()? {
@@ -790,15 +842,35 @@ fn pdf_member(json: &[u8]) -> Result<bool, serde_json::Error> {
                     }
                 }
             }
-            Ok(preference.unwrap_or(present))
+            Ok((preference, present))
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(false)
+            Ok((None, false))
         }
     }
     serde_json::Deserializer::from_slice(json).deserialize_any(PdfMember)
+}
+
+/// Whether the file envelope carries the preview [`preview_checked`] reads: the last `preview`
+/// member, before or after the document, that is an image. Its members are checked as [`Image`]
+/// reads them, borrowed, so the preview's base64 is neither copied nor decoded.
+fn envelope_has_preview(json: &[u8]) -> bool {
+    use std::borrow::Cow;
+    #[derive(serde::Deserialize)]
+    struct ImageShape<'a> {
+        #[serde(borrow, rename = "mime")]
+        _mime: Cow<'a, str>,
+        #[serde(borrow, default, rename = "data")]
+        _data: Cow<'a, str>,
+        #[serde(default, rename = "blob")]
+        _blob: Option<[u64; 2]>,
+        #[serde(default, rename = "proxy")]
+        _proxy: bool,
+    }
+    let Ok(Some(preview)) = last_preview_member(json) else { return false };
+    serde_json::from_str::<ImageShape>(preview.get()).is_ok()
 }
 
 /// A `pdfCompatible` value: `Some` for a boolean, `None` for null or any other value, which is
@@ -910,6 +982,66 @@ pub fn preview_checked(bytes: &[u8]) -> Result<Option<Vec<u8>>, FormatError> {
     preview_checked_within(bytes, ReadCaps::default())
 }
 
+/// Read the preview from a plain or gzip stream within the given decoded byte limits.
+/// The stream is consumed only through the JSON and, for a blob-backed preview, through that
+/// entry. Callers can also cap the input stream to bound bytes read from disk.
+pub fn preview_from_reader(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufReader, Cursor, Read as _};
+
+    let mut magic = [0; 2];
+    source.read_exact(&mut magic).map_err(preview_read_error)?;
+    let compressed = is_compressed(&magic);
+    let source = Cursor::new(magic).chain(source);
+    if compressed {
+        scan_preview(BufReader::new(flate2::bufread::GzDecoder::new(source)), caps.within_defaults())
+    } else {
+        scan_preview(source, caps.within_defaults())
+    }
+}
+
+fn preview_read_error(e: std::io::Error) -> FormatError {
+    FormatError::NotVectorcraft(format!("incomplete preview data: {e}"))
+}
+
+fn scan_preview(mut source: impl std::io::BufRead, caps: ReadCaps) -> Result<Option<Vec<u8>>, FormatError> {
+    use std::io::{BufRead as _, Read as _};
+
+    // A literal NUL is illegal in JSON. The writer puts the first one in the trailer marker.
+    let mut json = Vec::new();
+    source.by_ref().take(caps.json + 2).read_until(0, &mut json).map_err(preview_read_error)?;
+    let has_tail = json.last() == Some(&0);
+    if has_tail {
+        let n = json.len();
+        if !json.ends_with(&BLOB_MAGIC[..2]) {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+        json.truncate(n - 2);
+        let mut marker = [0; BLOB_MAGIC.len() - 2];
+        source.read_exact(&mut marker).map_err(preview_read_error)?;
+        if marker != BLOB_MAGIC[2..] {
+            return Err(FormatError::NotVectorcraft("invalid blob marker".into()));
+        }
+    }
+    if json.len() as u64 > caps.json {
+        return Err(FormatError::TooBig);
+    }
+    let Some(img) = checked_preview_member(&json)? else { return Ok(None) };
+    let png = if let Some([offset, length]) = img.blob {
+        if offset.saturating_add(length) > caps.blobs || length > MAX_BLOB {
+            return Err(FormatError::TooBig);
+        }
+        if !has_tail || std::io::copy(&mut source.by_ref().take(offset), &mut std::io::sink()).map_err(preview_read_error)? != offset {
+            return Err(FormatError::BadImage("preview".into()));
+        }
+        let mut bytes = Vec::new();
+        source.take(length).read_to_end(&mut bytes).map_err(preview_read_error)?;
+        (bytes.len() as u64 == length).then_some(bytes)
+    } else {
+        base64_decode(&img.data)
+    };
+    png.map(Some).ok_or_else(|| FormatError::BadImage("preview".into()))
+}
+
 /// [`preview_checked`] unpacking no more than `caps` allow ([`FormatError::TooBig`] past them):
 /// the JSON within `caps.json`, and the data after it (read only when the preview is kept there)
 /// within `caps.blobs`.
@@ -932,6 +1064,11 @@ pub fn preview_checked_within(bytes: &[u8], caps: ReadCaps) -> Result<Option<Vec
 /// Scan just the envelope and preview member. Like the document reader, accept either envelope
 /// layout and use the last preview, treating an incompatible preview value as absent.
 fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
+    Ok(last_preview_member(json)?.and_then(|value| serde_json::from_str(value.get()).ok()))
+}
+
+/// The JSON of the last `preview` member of the envelope [`checked_preview_member`] reads, unparsed.
+fn last_preview_member(json: &[u8]) -> Result<Option<&serde_json::value::RawValue>, FormatError> {
     use serde::de::{Error as _, value::SeqAccessDeserializer};
     use serde_json::value::RawValue;
 
@@ -993,8 +1130,17 @@ fn checked_preview_member(json: &[u8]) -> Result<Option<Image>, FormatError> {
     let mut de = serde_json::Deserializer::from_slice(json);
     let (format, version, preview) = de.deserialize_any(Envelope).map_err(invalid)?;
     de.end().map_err(invalid)?;
-    craft_vectorcraft_format::check(&format, version)?;
-    Ok(preview.and_then(|value| serde_json::from_str(value.get()).ok()))
+    check(&format, version)?;
+    Ok(preview)
+}
+
+/// Is `format` a native format name, and `version` one VectorCraft reads (at most [`VERSION`])?
+fn check(format: &str, version: u32) -> Result<(), FormatError> {
+    craft_vectorcraft_format::check(format, version)?;
+    if version > VERSION {
+        return Err(FormatError::TooNew(version));
+    }
+    Ok(())
 }
 
 /// The PDF a native file saved with Create PDF-Compatible File carries (`None`: it has none, or
@@ -1006,6 +1152,125 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static TYPE_VALIDATION_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn native_path_only_load_avoids_text_validation_walks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        for i in 0..256 {
+            let id = doc.alloc_id();
+            let x = f64::from(i % 16) * 8.0;
+            let y = f64::from(i / 16) * 8.0;
+            doc.insert(Some(layer), usize::MAX, Node::path(id, shapes::rectangle(Rect::new(x, y, x + 4.0, y + 4.0)), Appearance::default_art()))
+                .unwrap();
+        }
+        doc.dimensions = true;
+        doc.connectors = true;
+        TYPE_VALIDATION_PASSES.with(|n| n.set(0));
+        let loaded = load(&save_file(&doc)).unwrap();
+        assert_eq!(loaded.node_count(), doc.node_count());
+        assert!(!loaded.dimensions && !loaded.connectors);
+        assert_eq!(loaded.peek_next_id(), doc.peek_next_id());
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 0, "plain path art needs no type normalization traversal");
+    }
+
+    fn load_with_type_checks(doc: &Document) -> Document {
+        TYPE_VALIDATION_PASSES.with(|n| n.set(0));
+        let loaded = load(&save_file(doc)).unwrap();
+        assert_eq!(TYPE_VALIDATION_PASSES.with(std::cell::Cell::get), 3);
+        loaded
+    }
+
+    #[test]
+    fn native_load_still_normalizes_text_in_every_stored_art_location() {
+        use vectorcraft_doc::{CharStyle, GraphDesign, OpacityMask, PatternDef, PatternEdit, RubySpan, Symbol, TextObject};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Location {
+            Layer,
+            Mask,
+            Symbol,
+            GraphDesign,
+            Pattern,
+            PatternOriginal,
+        }
+        for location in [Location::Layer, Location::Mask, Location::Symbol, Location::GraphDesign, Location::Pattern, Location::PatternOriginal] {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            let id = doc.alloc_id();
+            let style = CharStyle { aki_left: 5000.0, small_caps: Some(500.0), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::new(20.0, 20.0), "abc", style);
+            text.ruby.push(RubySpan::new(2, 99, " ruby "));
+            let node = Node::new(id, NodeKind::Text(Box::new(text)));
+            match location {
+                Location::Layer => {
+                    doc.insert(Some(layer), 0, node).unwrap();
+                }
+                Location::Mask => {
+                    let owner = doc.alloc_id();
+                    let rect = Node::path(owner, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+                    doc.insert(Some(layer), 0, rect.with_mask(Some(Box::new(OpacityMask::new(node, true))))).unwrap();
+                }
+                Location::Symbol => doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(node), dynamic: false }),
+                Location::GraphDesign => doc.graph_designs.push(GraphDesign { name: "G".into(), art: Arc::new(node) }),
+                Location::Pattern => doc.patterns.push(PatternDef::new("P", vec![Arc::new(node)])),
+                Location::PatternOriginal => {
+                    doc.pattern_edit = Some(PatternEdit { pattern: "P".into(), layer, original: Some(PatternDef::new("P", vec![Arc::new(node)])) });
+                }
+            }
+            let loaded = load_with_type_checks(&doc);
+            let mut found = 0;
+            for root in loaded.art_roots() {
+                vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+                    if let NodeKind::Text(text) = &node.kind {
+                        found += 1;
+                        assert_eq!(text.runs[0].style.aki_left, vectorcraft_doc::text::MAX_AKI, "{location:?}");
+                        assert_eq!(text.runs[0].style.small_caps, Some(200.0), "{location:?}");
+                        assert_eq!(text.ruby.len(), 1, "{location:?}");
+                        let ruby = &text.ruby[0];
+                        assert_eq!((ruby.start, ruby.end, ruby.text.as_str()), (2, 3, "ruby"), "{location:?}");
+                    }
+                });
+            }
+            assert_eq!(found, 1, "{location:?}");
+        }
+    }
+
+    #[test]
+    fn native_load_still_normalizes_graph_labels_and_style_definitions_without_text_nodes() {
+        use vectorcraft_doc::{CharStyle, GraphSpec, TextStyleDef};
+
+        let mut graph_doc = Document::new(200.0, 200.0);
+        let layer = graph_doc.layers[0].id;
+        let path_id = graph_doc.alloc_id();
+        let path = Node::path(path_id, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+        let graph_id = graph_doc.alloc_id();
+        let mut graph = Node::group(graph_id, vec![Arc::new(path)]);
+        let mut spec = GraphSpec::default();
+        spec.label_styles.values = Some(CharStyle { small_caps: Some(500.0), ..Default::default() });
+        graph.extras_mut().graph = Some(Box::new(spec));
+        graph_doc.insert(Some(layer), 0, graph).unwrap();
+        let loaded = load_with_type_checks(&graph_doc);
+        let styles = &loaded.node(graph_id).unwrap().extras().graph.as_ref().unwrap().label_styles;
+        assert_eq!(styles.values.as_ref().unwrap().small_caps, Some(200.0));
+
+        let mut char_doc = Document::new(200.0, 200.0);
+        char_doc
+            .char_styles
+            .push(TextStyleDef { name: "C".into(), attrs: serde_json::json!({"akiLeft":5000.0,"small_caps":500.0}).as_object().unwrap().clone() });
+        let loaded = load_with_type_checks(&char_doc);
+        assert_eq!(loaded.char_styles[0].attrs["akiLeft"].as_f64(), Some(vectorcraft_doc::text::MAX_AKI));
+        assert_eq!(loaded.char_styles[0].attrs["small_caps"].as_f64(), Some(200.0));
+
+        let mut para_doc = Document::new(200.0, 200.0);
+        para_doc.para_styles.push(TextStyleDef { name: "P".into(), attrs: serde_json::json!({"left_indent":1.0e10}).as_object().unwrap().clone() });
+        let loaded = load_with_type_checks(&para_doc);
+        assert_eq!(loaded.para_styles[0].attrs["left_indent"].as_f64(), Some(vectorcraft_doc::MAX_COORD));
+    }
 
     #[test]
     fn files_from_before_the_rename_still_open() {
@@ -1186,6 +1451,7 @@ mod tests {
                     let options = SaveOptions { version, compress, pdf: present.then(|| vec![7; 128 * 1024]), ..SaveOptions::default() };
                     let bytes = save_with(&d, &options).unwrap();
                     assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, present);
+                    assert_eq!(pdf_compatibility_preference(&bytes), None, "a payload is not an explicit preference");
                 }
             }
         }
@@ -1203,7 +1469,9 @@ mod tests {
             for (pdf, present) in [(serde_json::Value::Null, false), (serde_json::json!({"mime":"application/pdf"}), true)] {
                 value["pdf"] = pdf;
                 value["pdfCompatible"] = odd.clone();
-                assert_eq!(load_info(&serde_json::to_vec(&value).unwrap()).unwrap().1.pdf_compatible, present, "{odd}");
+                let bytes = serde_json::to_vec(&value).unwrap();
+                assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, present, "{odd}");
+                assert_eq!(pdf_compatibility_preference(&bytes), None, "{odd}");
             }
         }
     }
@@ -1271,11 +1539,15 @@ mod tests {
 
     #[test]
     fn file_info_keeps_the_pdf_preference_without_artboards() {
+        for bytes in [b"".as_slice(), b"not a native file", b"{\"pdfCompatible\":false,\"document\":", b"\x1f\x8b"] {
+            assert_eq!(pdf_compatibility_preference(bytes), None, "unreadable data has no preference");
+        }
         let mut d = Document::new(10.0, 10.0);
         d.artboards.clear();
         for compatible in [false, true] {
             let bytes = save_with(&d, &SaveOptions { pdf_compatible: Some(compatible), ..SaveOptions::default() }).unwrap();
             assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, compatible);
+            assert_eq!(pdf_compatibility_preference(&bytes), Some(compatible));
             assert!(pdf_content(&bytes).is_none());
         }
     }
@@ -1284,14 +1556,50 @@ mod tests {
     fn file_info_tells_old_files() {
         let d = Document::new(10.0, 10.0);
         let current = save(&d, false);
-        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: VERSION, legacy: false, pdf_compatible: false });
+        assert_eq!(load_info(&current).unwrap().1, FileInfo { version: VERSION, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(!load_info(&current).unwrap().1.is_old());
         let text = String::from_utf8(current).unwrap();
         let legacy = text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1);
         assert!(load_info(legacy.as_bytes()).unwrap().1.is_old());
         let v1 = text.replacen(&format!("\"version\":{VERSION}"), "\"version\":1", 1);
-        assert_eq!(load_info(v1.as_bytes()).unwrap().1, FileInfo { version: 1, legacy: false, pdf_compatible: false });
+        assert_eq!(load_info(v1.as_bytes()).unwrap().1, FileInfo { version: 1, legacy: false, pdf_compatible: false, has_preview: false });
         assert!(load_info(v1.as_bytes()).unwrap().1.is_old());
+    }
+
+    #[test]
+    fn file_info_reports_a_preview_in_the_envelope() {
+        let d = Document::new(10.0, 10.0);
+        for compress in [false, true] {
+            let options = SaveOptions { compress, preview: Some(vec![7; 100]), ..SaveOptions::default() };
+            let bytes = save_with(&d, &options).unwrap();
+            assert!(load_info(&bytes).unwrap().1.has_preview);
+            let bytes = save_with(&d, &SaveOptions { preview: None, ..options }).unwrap();
+            assert!(!load_info(&bytes).unwrap().1.has_preview);
+        }
+        // A preview after the document, where a JSON round trip can move it, counts as well.
+        let bytes = save_with(&d, &SaveOptions { preview: Some(vec![7; 100]), ..SaveOptions::default() }).unwrap();
+        let mut envelope: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes.split(|&b| b == 0).next().unwrap()).unwrap();
+        let preview = envelope.remove("preview").unwrap();
+        envelope.insert("preview".into(), preview);
+        let moved = serde_json::to_vec(&envelope).unwrap();
+        let at = |key: &[u8]| moved.windows(key.len()).position(|w| w == key);
+        assert!(at(b"\"document\"") < at(b"\"preview\""));
+        assert!(load_info(&moved).unwrap().1.has_preview);
+        // A null preview, or one that isn't an image, is none, as `preview_checked` reads it.
+        let with = |preview: &str| format!(r#"{{"format":"vectorcraft","version":{VERSION},"document":{{}},"preview":{preview}}}"#);
+        for (preview, image) in [
+            ("null", false),
+            ("{}", false),
+            (r#"{"mime":1,"data":"Bw=="}"#, false),
+            (r#"{"mime":"image/png","data":null}"#, false),
+            (r#"{"mime":"image/png","blob":[0]}"#, false),
+            (r#"{"mime":"image/png","data":"Bw=="}"#, true),
+            (r#"{"mime":"image/png","blob":[0,1],"proxy":false,"other":2}"#, true),
+        ] {
+            let json = with(preview);
+            assert_eq!(envelope_has_preview(json.as_bytes()), image, "{preview}");
+            assert_eq!(checked_preview_member(json.as_bytes()).unwrap().is_some(), image, "{preview}");
+        }
     }
 
     /// A file is native when its top-level `format` member names VectorCraft, read as JSON reads
@@ -1571,6 +1879,25 @@ mod tests {
         assert_eq!(load(&bytes).unwrap().node_count(), n, "the real budget opens ordinary documents");
     }
 
+    #[test]
+    fn svg_source_ids_fit_alongside_a_full_node_budget() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let id = doc.alloc_id();
+        let mut path = Node::path(id, shapes::ellipse(Rect::new(0., 0., 10., 10.)), Appearance::default_art());
+        path.visible = false;
+        doc.insert(Some(layer), 0, path).unwrap();
+        doc.retain_svg_source_ids(vec![vectorcraft_doc::SvgSourceId { node: id, base: "shape".into(), id: "shape-2".into() }]);
+
+        let n = doc.node_count();
+        let bytes = save_with(&doc, &SaveOptions { compress: true, ..SaveOptions::default() }).unwrap();
+        let read = |limit| load_file_within(&bytes, limit, vectorcraft_doc::node::MAX_BUFFERED_VALUES);
+        let opened = read(n).unwrap().doc;
+        assert!(!opened.node(id).unwrap().visible);
+        assert_eq!(opened.svg_source_id(id, "shape"), Some("shape-2"));
+        assert!(read(n - 1).is_err(), "the object limit still applies");
+    }
+
     /// The saved ruler guides become objects when read, so each counts against the same budget.
     #[test]
     fn saved_ruler_guides_count_against_the_object_budget() {
@@ -1730,6 +2057,35 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_slice(&save(&d, false)).unwrap();
         v["version"] = 99.into();
         assert!(matches!(load(&serde_json::to_vec(&v).unwrap()), Err(FormatError::TooNew(99))));
+    }
+
+    /// Files are saved as version 5, which VectorCraft 0.25 and 0.26 read, and a version 6 file
+    /// (an infinite canvas) is refused by every reader instead of losing its far art.
+    #[test]
+    fn files_are_version_5_and_version_6_files_are_refused() {
+        let d = Document::new(10.0, 10.0);
+        let pretty = save_file(&d);
+        let compact = save(&d, false);
+        let compressed = save_with(&d, &SaveOptions { compress: true, ..SaveOptions::for_doc(&d) }).unwrap();
+        for bytes in [&pretty, &compact, &compressed] {
+            assert_eq!(load_info(bytes).unwrap().1.version, 5);
+        }
+        assert!(matches!(save_with(&d, &SaveOptions { version: 6, ..SaveOptions::default() }), Err(FormatError::BadVersion(6))));
+
+        let mut v: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+        let array = |version: u32| serde_json::to_vec(&serde_json::json!(["vectorcraft", version, v["document"]])).unwrap();
+        assert!(load(&array(5)).is_ok());
+        let infinite_array = array(6);
+        v["version"] = 6.into();
+        let infinite = serde_json::to_vec(&v).unwrap();
+        // A saved PDF preference that isn't a boolean is read in a second pass.
+        v["pdfCompatible"] = "yes".into();
+        let second_pass = serde_json::to_vec(&v).unwrap();
+        for bytes in [&infinite, &infinite_array, &second_pass] {
+            let e = load(bytes).unwrap_err();
+            assert_eq!(e.to_string(), "file version 6 is newer than this VectorCraft supports (5)");
+            assert!(matches!(preview_checked(bytes), Err(FormatError::TooNew(6))));
+        }
     }
 
     #[test]

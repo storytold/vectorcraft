@@ -370,6 +370,53 @@ fn printer_escapes_and_job_lines_are_skipped() {
 }
 
 #[test]
+fn explicit_plot_size_is_reported_when_the_import_leaves_it_out() {
+    let source = "IN;PS;PS20320,10160;SC0,100,0,100;SP1;PA0,0;PD100,100;PU;PG;PS10160,5080;PD20,20;";
+    let imported = plot(source);
+    assert_eq!(leaves(&imported.document).len(), 2, "the lines after PS still import");
+    assert_eq!(imported.warnings, ["the declared plot size (PS) was ignored; drawing scale may differ"]);
+    let paths = |doc: &Document| leaves(doc).iter().map(bez).collect::<Vec<_>>();
+    let without_sizes = plot("IN;SC0,100,0,100;SP1;PA0,0;PD100,100;PU;PG;PD20,20;");
+    assert_eq!(paths(&imported.document), paths(&without_sizes.document), "declared sizes leave imported geometry unchanged");
+    let reset_only = plot("IN;SP1;PS;PS\"PD9999,9999\";PD100,0;");
+    assert!(reset_only.warnings.is_empty(), "PS without dimensions uses the default plot size");
+    let plain = plot("IN;SP1;PD100,0;");
+    assert_eq!(paths(&reset_only.document), paths(&plain.document), "quoted junk does not become drawing instructions");
+}
+
+#[test]
+fn plot_size_parameters_preserve_the_following_instruction_boundary() {
+    let plain = plot("IN;PD1,1;PD2,0;");
+    let expected: Vec<_> = leaves(&plain.document).iter().map(bez).collect();
+    for (params, warns) in [
+        ("1;2\"", true),
+        (";2\"", false),
+        ("1,2", true),
+        ("1\"PD9,9;\";", true),
+        ("\"PD9,9;\";", false),
+        (";", false),
+        ("\"PD9,9;\"1;", true),
+        (" +-. \t;2\"", false),
+    ] {
+        let source = format!("IN;IN;IN;IN;IN;IN;IN;PS{params}PD1,1;PD2,0;");
+        let imported = plot(&source);
+        let paths: Vec<_> = leaves(&imported.document).iter().map(bez).collect();
+        assert_eq!(paths, expected, "PS{params} must preserve the following drawing instructions");
+        assert_eq!(imported.warnings.is_empty(), !warns, "PS{params}");
+    }
+    // An unterminated quote inside PS still consumes its text instead of drawing it.
+    let malformed = plot("IN;IN;IN;IN;IN;IN;IN;PS1\"PD9,9;PD2,0;");
+    assert!(leaves(&malformed.document).is_empty());
+    assert_eq!(malformed.warnings, ["the declared plot size (PS) was ignored; drawing scale may differ"]);
+    let reset_at_end = plot("IN;PD1,1;PD2,0;PS");
+    assert_eq!(leaves(&reset_at_end.document).iter().map(bez).collect::<Vec<_>>(), expected);
+    assert!(reset_at_end.warnings.is_empty());
+    let quoted_only = plot("IN;IN;IN;IN;IN;IN;IN;PS\"PD9,9;");
+    assert!(leaves(&quoted_only.document).is_empty());
+    assert!(quoted_only.warnings.is_empty());
+}
+
+#[test]
 fn labels_comments_and_unknown_instructions_are_skipped() {
     // A label's text, up to its terminator (ETX, or the one DT sets), isn't read as instructions.
     let i = plot("IN;SP1;LBPD9999,9999\x03DT*,1;LBPU0,0;PD5000,5000*CO\"PD8000,8000\";PD1016,0;PU;ZZ1,2;QQ;");

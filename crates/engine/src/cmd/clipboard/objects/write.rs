@@ -1,0 +1,817 @@
+//! Copy: a [`Clipboard`] as a craft-objects payload.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use craft_geom::{Affine, PathData, Point, Rect};
+use craft_objects::model::{
+    self as co, Align, Arrowhead, ArrowheadShape, Arrowheads, Cap, ClipMode, Colour, ColourSpace, Fallback, Generator, GradientShape, Group,
+    ImageLink, Join, NodeId as CoId, NodeKind as CoKind, Profile, ProfileId, Solid, Source, Stop, Stroke, SubPath, SwatchId,
+};
+use craft_objects::{Payload, model::Paint as CoPaint};
+use serde_json::json;
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
+use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
+
+use super::super::Clipboard;
+use super::text;
+use crate::Session;
+
+/// Most pixels a side of a rendered fallback, and the scale (pixels a point) it is rendered at
+/// when that fits.
+const FALLBACK_SIDE: f64 = 4096.0;
+const FALLBACK_SCALE: f64 = 2.0;
+/// The smallest scale the PNG encoder renders at.
+const MIN_FALLBACK_SCALE: f64 = 0.01;
+
+/// The features of VectorCraft objects the format's core can't carry. A node that has one lists
+/// it in `requires`; no reader knows these names, so every reader draws the node's fallback.
+pub(super) mod needs {
+    pub const EFFECTS: &str = "vectorcraft_effects";
+    pub const OPACITY_MASK: &str = "vectorcraft_opacity_mask";
+    pub const PAINT_BLEND: &str = "vectorcraft_paint_blend";
+    pub const PAINT_ORDER: &str = "vectorcraft_paint_order";
+    pub const CONTAINER_PAINT: &str = "vectorcraft_container_paint";
+    pub const PATTERN: &str = "vectorcraft_pattern";
+    pub const FREEFORM_GRADIENT: &str = "vectorcraft_freeform_gradient";
+    pub const CONTOUR_GRADIENT: &str = "vectorcraft_contour_gradient";
+    pub const CONIC_GRADIENT: &str = "vectorcraft_conic_gradient";
+    pub const DIAMOND_GRADIENT: &str = "vectorcraft_diamond_gradient";
+    pub const GRADIENT_SPREAD: &str = "vectorcraft_gradient_spread";
+    pub const GRADIENT_METHOD: &str = "vectorcraft_gradient_method";
+    pub const STROKE_GRADIENT: &str = "vectorcraft_stroke_gradient";
+    pub const BRUSH: &str = "vectorcraft_brush";
+    pub const WIDTH_PROFILE: &str = "vectorcraft_width_profile";
+    pub const DASH_CORNERS: &str = "vectorcraft_dash_corners";
+    pub const ARROWHEAD_SHAPE: &str = "vectorcraft_arrowhead_shape";
+    pub const ARROWHEAD_TIP: &str = "vectorcraft_arrowhead_tip";
+    pub const ARROWHEAD_SUBPATH: &str = "vectorcraft_arrowhead_subpath";
+    pub const LIVE_OBJECT: &str = "vectorcraft_live_object";
+    pub const TEXT: &str = "vectorcraft_text";
+    pub const VERTICAL_TEXT: &str = "vectorcraft_vertical_text";
+    pub const CHAR_ROTATION: &str = "vectorcraft_char_rotation";
+    pub const EAST_ASIAN_TYPE: &str = "vectorcraft_east_asian_type";
+    pub const MIDDLE_EASTERN_TYPE: &str = "vectorcraft_middle_eastern_type";
+    pub const RUBY: &str = "vectorcraft_ruby";
+    pub const TEXT_LAYOUT: &str = "vectorcraft_text_layout";
+    pub const LISTS: &str = "vectorcraft_lists";
+    pub const INLINE_ART: &str = "vectorcraft_inline_art";
+    pub const GLYPH_ALTERNATE: &str = "vectorcraft_glyph_alternate";
+    pub const FONT_HEIGHT: &str = "vectorcraft_font_height";
+    pub const FILE_FONTS: &str = "vectorcraft_file_fonts";
+    pub const CHAR_STROKE_STYLE: &str = "vectorcraft_char_stroke_style";
+    pub const AREA_TYPE_OPTIONS: &str = "vectorcraft_area_type_options";
+    pub const PATH_TYPE_OPTIONS: &str = "vectorcraft_path_type_options";
+    pub const TEXT_WRAP: &str = "vectorcraft_text_wrap";
+    pub const TYPE_PATH_PAINT: &str = "vectorcraft_type_path_paint";
+    pub const IMAGE_PIXELS: &str = "vectorcraft_image_pixels";
+    pub const IMAGE_COLORIZE: &str = "vectorcraft_image_colorize";
+    pub const IMAGE_COLOR_MASK: &str = "vectorcraft_image_color_mask";
+    pub const IMAGE_DISTORT: &str = "vectorcraft_image_distort";
+    pub const IMAGE_PIXELATED: &str = "vectorcraft_image_pixelated";
+    pub const CLIP_PAINT: &str = "vectorcraft_clip_paint";
+    pub const CLIP_OVERLAP: &str = "vectorcraft_clip_overlap";
+    pub const PERSPECTIVE: &str = "vectorcraft_perspective";
+}
+
+/// How a node is converted: with its own fallback where the core loses something, or for a
+/// fallback, where losing anything fails the conversion.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Full,
+    Core,
+}
+
+pub(super) struct Writer<'a> {
+    pub(super) clip: &'a Clipboard,
+    /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
+    pub(super) doc: Document,
+    pub(super) payload: Payload,
+    next_id: u32,
+    swatches: HashMap<String, Option<SwatchId>>,
+    /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
+    /// outside an open document.
+    profiles: [Option<ProfileId>; 2],
+    /// A session Object › Expand runs in for vector fallbacks, made on first use.
+    session: Option<Session>,
+    /// Is the node being written a clipping path or in one? Type there is written with its flat
+    /// outlines, which the canvas clips to, and a node there with features the core can't carry has
+    /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
+    /// group clips is not in a clipping path, even when that clip group is one.
+    clipping: bool,
+}
+
+impl<'a> Writer<'a> {
+    pub(super) fn new(clip: &'a Clipboard) -> Self {
+        let generator = Generator { app: "VectorCraft".into(), version: env!("CARGO_PKG_VERSION").into() };
+        let mut w = Self {
+            clip,
+            doc: clip.to_document(),
+            payload: Payload::new(generator),
+            next_id: 0,
+            swatches: HashMap::new(),
+            profiles: [None, None],
+            session: None,
+            clipping: false,
+        };
+        if let Some([rgb, cmyk]) = &clip.source_profiles {
+            w.profiles = [w.profile(rgb), w.profile(cmyk)];
+        }
+        w
+    }
+
+    /// The color spaces the payload's colors are in, which the art's colors convert through while
+    /// it is written, whatever document is active then: the profiles the objects were copied with,
+    /// and sRGB for RGB without a profile in the payload.
+    pub(super) fn color_spaces(&self) -> Arc<cms::Cms> {
+        let [rgb, cmyk] = self.clip.source_profiles.as_ref().map_or([None, None], |p| p.each_ref().map(|name| Some(name.as_str())));
+        cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
+    }
+
+    pub(super) fn payload(mut self) -> Payload {
+        let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
+        let to_page = Affine::translate(-origin.to_vec2());
+        // Document ids are only unique within a process.
+        self.payload.source =
+            self.clip.source_doc.map(|uid| Source { document_uid: format!("{:016x}-{uid}", super::super::process_tag()), page_id: String::new() });
+        self.payload.page = self.clip.source_artboard.map(|r| r.size());
+        let mut roots = Vec::new();
+        let mut bounds: Option<Rect> = None;
+        for n in &self.clip.nodes {
+            let mut n = n.clone();
+            if origin != Point::ZERO {
+                n.transform(to_page, false);
+            }
+            if let Some(b) = n.geometric_bounds() {
+                bounds = Some(bounds.map_or(b, |a| a.union(b)));
+            }
+            roots.extend(self.node(&n, false, Mode::Full, &mut Vec::new()));
+        }
+        self.payload.bounds = bounds;
+        self.payload.nodes = roots;
+        self.payload
+    }
+
+    pub(super) fn id(&mut self) -> CoId {
+        self.next_id += 1;
+        CoId(self.next_id)
+    }
+
+    /// `n` as a node; `None` for what draws nothing on the page (ruler and path guides). In
+    /// [`Mode::Full`] a node whose features the core can't carry lists them and gets a fallback;
+    /// in [`Mode::Core`] they go to `lost`.
+    pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
+        // Type in a clipping path is written, fallback included, without its perspective.
+        let flat;
+        let n = if self.clipping && matches!(n.kind, NodeKind::Text(_)) && n.extras().perspective.is_some() {
+            let mut c = n.clone();
+            c.extras_mut().perspective = None;
+            flat = c;
+            &flat
+        } else {
+            n
+        };
+        let mut own = Vec::new();
+        let kind = self.kind(n, knockout, mode, &mut own)?;
+        let mut node = co::Node::new(self.id(), kind);
+        node.name = n.name.clone().unwrap_or_default();
+        node.visible = n.visible;
+        node.locked = n.locked;
+        node.opacity = f64::from(n.opacity);
+        node.blend = blend(n.blend);
+        match (&n.kind, &node.kind) {
+            (NodeKind::Image(img), CoKind::Image(asset)) => node.transform = Some(img.xf * asset_scale(img, asset)),
+            (NodeKind::Text(t), CoKind::Text(text)) => {
+                node.transform = Some(t.xf);
+                if let Some(story) = self.payload.stories.get_mut(text.story.0 as usize) {
+                    story.frames.push(node.id);
+                }
+            }
+            _ => {}
+        }
+        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+            own.push(needs::OPACITY_MASK);
+        }
+        if n.appearance.effects.iter().any(|e| e.visible) {
+            own.push(needs::EFFECTS);
+        }
+        if n.has_end_arrow_before_last() {
+            own.push(needs::ARROWHEAD_SUBPATH);
+        }
+        own.sort_unstable();
+        own.dedup();
+        let text = matches!(node.kind, CoKind::Text(_));
+        match mode {
+            Mode::Core => lost.extend(own),
+            Mode::Full if self.clipping && !own.is_empty() => {
+                node.fallback = self.clip_fallback(n, node.transform);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
+            // Type and symbol instances on a perspective plane show as they are drawn there. Type
+            // with inline graphics, which the outlines there leave out, keeps the text fallback.
+            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) && !own.contains(&needs::INLINE_ART) => {
+                node.fallback = self.on_plane_fallback(n, node.transform, &own);
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
+            // Every text node carries its look for readers without editable text.
+            Mode::Full if text => {
+                node.fallback = own_space(n, node.transform).and_then(|(local, unit)| text::fallback(self, &local, &own, unit));
+                if node.fallback.is_some() {
+                    node.requires = own.into_iter().map(String::from).collect();
+                }
+            }
+            Mode::Full if !own.is_empty() => {
+                // A node without a fallback can't list requirements: it keeps what the core holds.
+                if let Some(fallback) = own_space(n, node.transform).and_then(|(local, unit)| self.fallback(&local, unit)) {
+                    node.requires = own.into_iter().map(String::from).collect();
+                    node.fallback = Some(fallback);
+                }
+            }
+            Mode::Full => {}
+        }
+        Some(node)
+    }
+
+    fn kind(&mut self, n: &Node, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Option<CoKind> {
+        let bounds = n.geometric_bounds();
+        Some(match &n.kind {
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
+                let knockout = n.knockout == Knockout::On || (knockout && n.knockout == Knockout::Neutral);
+                if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+                    own.push(needs::CONTAINER_PAINT);
+                }
+                CoKind::Group(self.group(children, *clip, n.isolate, knockout, mode, own))
+            }
+            NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => return None,
+            NodeKind::Path { path, rule, .. } => {
+                let (fills, strokes) = self.appearance(&n.appearance, bounds, own);
+                CoKind::Path(co::Path { subpaths: SubPath::from_geom(path), fill_rule: (*rule).into(), fills, strokes })
+            }
+            NodeKind::Compound { children, rule } => {
+                // It clips by its paths as their own effects reshape them.
+                if self.clipping && children.iter().any(|c| c.appearance.effects.iter().any(|e| e.visible)) {
+                    own.push(needs::EFFECTS);
+                }
+                let subpaths = children
+                    .iter()
+                    .filter_map(|c| match &c.kind {
+                        NodeKind::Path { path, guide: false, .. } => Some(SubPath::from_geom(path)),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                let (fills, strokes) = self.appearance(&n.appearance, bounds, own);
+                CoKind::Path(co::Path { subpaths, fill_rule: (*rule).into(), fills, strokes })
+            }
+            NodeKind::Image(img) => {
+                if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+                    own.push(needs::CONTAINER_PAINT);
+                }
+                let e = n.extras();
+                for (on, name) in [
+                    (e.colorize.is_some(), needs::IMAGE_COLORIZE),
+                    (e.color_mask.is_some(), needs::IMAGE_COLOR_MASK),
+                    (e.image_quad.is_some(), needs::IMAGE_DISTORT),
+                    (e.pixelated, needs::IMAGE_PIXELATED),
+                ] {
+                    if on {
+                        own.push(name);
+                    }
+                }
+                match self.image(img) {
+                    Some(kind) => kind,
+                    None => {
+                        own.push(needs::IMAGE_PIXELS);
+                        CoKind::Group(Group::default())
+                    }
+                }
+            }
+            NodeKind::Text(t) => return text::to_objects(self, n, t, mode, own),
+            NodeKind::SymbolInstance { .. } => {
+                // Other apps have no symbols: the instance is the art it shows, on its perspective
+                // plane when it has one.
+                let shown = on_plane(&self.doc, n).or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
+                // The outer node carries the instance's name, visibility, transparency, mask and
+                // effects.
+                art.name = None;
+                art.visible = true;
+                art.opacity = 1.0;
+                art.blend = BlendMode::Normal;
+                art.appearance.effects.clear();
+                art.extras_mut().mask = None;
+                let node = self.node(&art, knockout, mode, own)?;
+                return Some(CoKind::Group(Group { children: vec![node], ..Group::default() }));
+            }
+            NodeKind::Blend { .. }
+            | NodeKind::Envelope { .. }
+            | NodeKind::Mesh(_)
+            | NodeKind::Repeat(_)
+            | NodeKind::PlacedDocument(_)
+            | NodeKind::Intertwine { .. } => {
+                own.push(needs::LIVE_OBJECT);
+                CoKind::Group(Group::default())
+            }
+        })
+    }
+
+    fn group(&mut self, children: &[Arc<Node>], clip: bool, isolate: bool, knockout: bool, mode: Mode, own: &mut Vec<&'static str>) -> Group {
+        // A clip group whose clipping path draws nothing on the page clips nothing away.
+        let clip_path = children.first().filter(|c| clip && !matches!(c.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. }));
+        let mut out = Vec::new();
+        for (i, c) in children.iter().enumerate() {
+            let mut lost = Vec::new();
+            let around = self.clipping;
+            if clip_path.is_some() {
+                self.clipping = i == 0;
+            }
+            out.extend(self.node(c, knockout, mode, &mut lost));
+            self.clipping = around;
+            own.extend(lost);
+        }
+        if let Some(c) = clip_path {
+            // The core never draws the clipping path, and clips to the union of a group's members.
+            let paint = c.clip_paint();
+            if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
+                own.push(needs::CLIP_PAINT);
+            }
+            if c.clips_by_overlap() {
+                own.push(needs::CLIP_OVERLAP);
+            }
+        }
+        let clip = clip_path.is_some();
+        Group { children: out, clip: if clip { ClipMode::Outline } else { ClipMode::None }, isolate, knockout }
+    }
+
+    /// The image's pixels as an asset: PNG and JPEG as stored, other encodings as PNG, and a linked
+    /// image whose file can't be read as its preview. The image's size is the asset's.
+    fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
+        let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
+        let (mime, bytes) = match (blob.mime.as_str(), &blob.proxy) {
+            (_, Some(proxy)) if blob.bytes.is_empty() => ("image/png".to_string(), proxy.to_vec()),
+            ("image/png" | "image/jpeg", _) => (blob.mime.clone(), blob.bytes.to_vec()),
+            _ => ("image/png".to_string(), repng(&blob)?),
+        };
+        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+        let asset = self.payload.add_asset(mime, bytes);
+        let mut image = co::Image::new(asset, w, h);
+        image.link = img.link.as_ref().map(|l| ImageLink { uri: file_uri(&l.path) });
+        Some(CoKind::Image(image))
+    }
+
+    /// The fills and strokes of `a`, in its order where the core can keep it (fills below
+    /// strokes). Gradients fitted to the object get the place VectorCraft draws them at.
+    pub(super) fn appearance(&mut self, a: &Appearance, bounds: Option<Rect>, own: &mut Vec<&'static str>) -> (Vec<CoPaint>, Vec<Stroke>) {
+        let pinned;
+        let a = match bounds {
+            Some(b) if a.has_unplaced_gradient() => {
+                let mut p = a.clone();
+                p.pin_gradients(b);
+                pinned = p;
+                &pinned
+            }
+            _ => a,
+        };
+        let (mut fills, mut strokes) = (Vec::new(), Vec::new());
+        for item in a.items.iter().filter(|i| i.visible() && !i.paint().is_none()) {
+            if item.blend() != BlendMode::Normal {
+                own.push(needs::PAINT_BLEND);
+            }
+            if item.effects().iter().any(|e| e.visible) {
+                own.push(needs::EFFECTS);
+            }
+            match item {
+                AppearanceItem::Fill(f) => {
+                    if !strokes.is_empty() {
+                        own.push(needs::PAINT_ORDER);
+                    }
+                    fills.push(self.paint(&f.paint, f.opacity, bounds, own));
+                }
+                AppearanceItem::Stroke(s) => strokes.push(self.stroke(s, bounds, own)),
+            }
+        }
+        (fills, strokes)
+    }
+
+    fn stroke(&mut self, s: &StrokeLayer, bounds: Option<Rect>, own: &mut Vec<&'static str>) -> Stroke {
+        if s.brush.is_some() {
+            own.push(needs::BRUSH);
+        }
+        if s.profile.is_some() {
+            own.push(needs::WIDTH_PROFILE);
+        }
+        if matches!(s.paint, Paint::Gradient(_)) && s.gradient_mode != StrokeGradientMode::Within {
+            own.push(needs::STROKE_GRADIENT);
+        }
+        let mut st = Stroke::new(self.paint(&s.paint, s.opacity, bounds, own), s.width);
+        st.cap = match s.cap {
+            LineCap::Butt => Cap::Butt,
+            LineCap::Round => Cap::Round,
+            LineCap::Square => Cap::Square,
+        };
+        st.join = match s.join {
+            LineJoin::Miter => Join::Miter,
+            LineJoin::Round => Join::Round,
+            LineJoin::Bevel => Join::Bevel,
+        };
+        st.miter = s.miter_limit;
+        st.align = match s.align {
+            StrokeAlign::Center => Align::Centre,
+            StrokeAlign::Inside => Align::Inside,
+            StrokeAlign::Outside => Align::Outside,
+        };
+        if let Some(d) = s.dash.as_ref().filter(|d| d.is_dashed()) {
+            st.dash = d.pattern.clone();
+            st.dash_offset = d.offset;
+            if d.align_corners {
+                own.push(needs::DASH_CORNERS);
+            }
+        }
+        let mut head = |a: &Option<vectorcraft_doc::appearance::Arrowhead>, scale: f64| {
+            let a = a.as_ref()?;
+            let Some(shape) = arrowhead(a) else {
+                own.push(needs::ARROWHEAD_SHAPE);
+                return None;
+            };
+            Some(Arrowhead { shape, scale: scale / 100.0 * ARROWHEAD_WIDTHS })
+        };
+        st.arrowheads = Arrowheads { start: head(&s.start_arrow, s.arrow_scale.0), end: head(&s.end_arrow, s.arrow_scale.1) };
+        if (s.start_arrow.is_some() || s.end_arrow.is_some()) && s.arrow_align == vectorcraft_doc::appearance::ArrowAlign::Tip {
+            own.push(needs::ARROWHEAD_TIP);
+        }
+        st
+    }
+
+    /// `p` painted at `opacity` (a fill's or stroke's, which the paint's own opacity carries).
+    pub(super) fn paint(&mut self, p: &Paint, opacity: f32, bounds: Option<Rect>, own: &mut Vec<&'static str>) -> CoPaint {
+        let opacity = f64::from(opacity);
+        match p {
+            Paint::None => CoPaint::None,
+            Paint::Solid { color, swatch, tint } => {
+                let linked = swatch.as_deref().and_then(|s| self.swatch(s));
+                let spot = swatch.as_deref().filter(|s| self.clip.swatches.iter().any(|w| w.spot && w.name == *s));
+                let mut colour = self.colour(color);
+                colour.spot = spot.map(String::from);
+                CoPaint::Solid(Solid { colour, opacity, swatch: linked, tint: linked.map(|_| f64::from(*tint)) })
+            }
+            Paint::Gradient(g) => self.gradient(g, opacity, bounds, own),
+            Paint::Pattern { .. } => {
+                own.push(needs::PATTERN);
+                CoPaint::None
+            }
+        }
+    }
+
+    fn gradient(&mut self, g: &GradientPaint, opacity: f64, bounds: Option<Rect>, own: &mut Vec<&'static str>) -> CoPaint {
+        let gr = &g.gradient;
+        let shape = match gr.kind {
+            GradientKind::Linear => GradientShape::Linear,
+            GradientKind::Radial => GradientShape::Radial,
+            GradientKind::Freeform => {
+                own.push(needs::FREEFORM_GRADIENT);
+                return CoPaint::None;
+            }
+            // Its colours follow the distance from the outline, which no gradient shape of the
+            // format draws: the fallback carries it.
+            GradientKind::Contour => {
+                own.push(needs::CONTOUR_GRADIENT);
+                return CoPaint::None;
+            }
+            GradientKind::Conic => {
+                own.push(needs::CONIC_GRADIENT);
+                GradientShape::Linear
+            }
+            GradientKind::Diamond => {
+                own.push(needs::DIAMOND_GRADIENT);
+                GradientShape::Radial
+            }
+        };
+        if !gr.spread.is_pad() {
+            own.push(needs::GRADIENT_SPREAD);
+        }
+        if !gr.method.is_classic() {
+            own.push(needs::GRADIENT_METHOD);
+        }
+        // The stops of one gradient share a colour space: the first stop's.
+        let model = gr.stops.first().map(|s| s.color.model());
+        let stops = gr
+            .stops
+            .iter()
+            .map(|s| Stop {
+                offset: f64::from(s.offset),
+                colour: self.colour(&model.map_or(s.color, |m| s.color.in_model(m))),
+                opacity: f64::from(s.opacity) * opacity,
+                midpoint: f64::from(s.midpoint),
+            })
+            .collect();
+        let geom = g.resolve(bounds.unwrap_or_default());
+        let mut out = co::Gradient { shape, stops, start: geom.start, end: geom.end, focal: geom.focal, ..co::Gradient::default() };
+        // A radial's extent is an ellipse: its circle squashed across the vector.
+        if shape == GradientShape::Radial && (geom.aspect - 1.0).abs() > 1e-9 {
+            let squash = geom.radial_squash();
+            out.transform = Some(squash);
+            out.focal = geom.focal.map(|f| squash.inverse() * f);
+        }
+        out.swatch = g.swatch.as_deref().and_then(|s| self.swatch(s));
+        CoPaint::Gradient(out)
+    }
+
+    fn colour(&self, c: &Color) -> Colour {
+        let (space, components, profile) = match *c {
+            Color::Rgb { r, g, b } => (ColourSpace::Rgb, vec![r, g, b], self.profiles[0]),
+            Color::Cmyk { c, m, y, k } => (ColourSpace::Cmyk, vec![c, m, y, k], self.profiles[1]),
+            // VectorCraft's gray is ink (0 white); the format's is lightness (0 black).
+            Color::Gray { k } => (ColourSpace::Gray, vec![1.0 - k], None),
+            Color::Lab { l, a, b } => (ColourSpace::Lab, vec![l, a, b], None),
+        };
+        Colour { space, components: components.into_iter().map(f64::from).collect(), profile, spot: None }
+    }
+
+    /// The swatch table's entry for the clipboard's swatch `name`, added on first use; `None`
+    /// for a swatch the clipboard doesn't carry (the built-in [Registration]).
+    fn swatch(&mut self, name: &str) -> Option<SwatchId> {
+        if let Some(id) = self.swatches.get(name) {
+            return *id;
+        }
+        let Some(sw) = self.clip.swatches.iter().find(|s| s.name == name) else {
+            self.swatches.insert(name.to_string(), None);
+            return None;
+        };
+        let id = SwatchId(u32::try_from(self.payload.swatches.len()).unwrap_or(u32::MAX));
+        // Placed first, so a tint swatch's link back to its base finds it.
+        self.swatches.insert(name.to_string(), Some(id));
+        self.payload.swatches.push(co::Swatch { name: sw.name.clone(), global: sw.global, spot: sw.spot, ..co::Swatch::default() });
+        // A swatch's paint has no place on the page; what it can't carry its users' fallbacks show.
+        let mut paint = self.paint(&sw.paint, 1.0, None, &mut Vec::new());
+        if let CoPaint::Solid(s) = &mut paint {
+            if sw.spot {
+                s.colour.spot = Some(sw.name.clone());
+            }
+            if s.swatch == Some(id) {
+                s.swatch = None;
+                s.tint = None;
+            }
+        }
+        if let Some(entry) = usize::try_from(id.0).ok().and_then(|i| self.payload.swatches.get_mut(i)) {
+            entry.paint = paint;
+        }
+        Some(id)
+    }
+
+    /// The profile table's entry for colour profile `name`; `None` for sRGB, which RGB without
+    /// a profile is, and for a profile the colour settings no longer have.
+    fn profile(&mut self, name: &str) -> Option<ProfileId> {
+        if name == cms::SRGB || name == cms::GRAY {
+            return None;
+        }
+        let bytes = cms::icc_bytes(name).ok()?;
+        let id = ProfileId(u32::try_from(self.payload.profiles.len()).ok()?);
+        let asset = (name != cms::DISPLAY_P3).then(|| self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
+        self.payload.profiles.push(Profile { name: name.to_string(), icc_hash: icc_hash(&bytes), bytes: asset });
+        Some(id)
+    }
+
+    /// The fallback of `n`, drawn without its own opacity, blending and visibility, which the
+    /// node keeps: the objects Object › Expand makes of it when the core carries them, else a PNG.
+    /// `unit`: the points one unit of `n`'s space covers on the page.
+    pub(super) fn fallback(&mut self, n: &Node, unit: f64) -> Option<Fallback> {
+        let plain = unshown(n);
+        if let Some(expanded) = self.expanded(&plain) {
+            let mut lost = Vec::new();
+            let nodes: Vec<co::Node> = expanded.iter().filter_map(|e| self.node(e, false, Mode::Core, &mut lost)).collect();
+            if lost.is_empty() && !nodes.is_empty() {
+                return Some(Fallback::Nodes(nodes));
+            }
+        }
+        self.rendered(plain, unit)
+    }
+
+    /// The fallback of `n`, a clipping path or an object in one, in the space `transform` (the
+    /// node's) places it in: the region the canvas clips to, as a path without paint. Object ›
+    /// Expand and a PNG hold what `n` paints instead, which is usually nothing. The path is empty
+    /// when `n` clips to nothing, so the art it clips stays hidden. `None` when `transform`
+    /// collapses the node.
+    fn clip_fallback(&mut self, n: &Node, transform: Option<Affine>) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let (outline, rule) = vectorcraft_render::effects::clip_outline(n).unwrap_or_default();
+        let subpaths = SubPath::from_geom(&PathData::from_bezpath(&outline).transformed(to_local));
+        let path = co::Path { subpaths, fill_rule: rule.into(), fills: Vec::new(), strokes: Vec::new() };
+        Some(Fallback::Nodes(vec![co::Node::new(self.id(), CoKind::Path(path))]))
+    }
+
+    /// The fallback of type or a symbol instance `n` on a perspective plane, in the space
+    /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
+    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`) and the core
+    /// carries every member as it is; otherwise a PNG of `n` as drawn, which Object › Expand would
+    /// outline off the plane, or the node's flat fallback when the PNG cannot be made.
+    fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
+        let to_local = match transform {
+            Some(xf) if invertible(xf) => xf.inverse(),
+            Some(_) => return None,
+            None => Affine::IDENTITY,
+        };
+        let plain = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK].contains(f));
+        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten()
+            && let Some((local, _)) = own_space(&drawn, transform)
+        {
+            let mut lost = Vec::new();
+            let nodes: Vec<co::Node> = local.children().into_iter().flatten().filter_map(|c| self.node(c, false, Mode::Core, &mut lost)).collect();
+            if lost.is_empty() && !nodes.is_empty() {
+                return Some(Fallback::Nodes(nodes));
+            }
+        }
+        // Drawn on the page, then placed in the node's space.
+        match self.rendered(unshown(n), 1.0) {
+            Some(Fallback::Image { asset, transform }) => Some(Fallback::Image { asset, transform: to_local * transform }),
+            Some(other) => Some(other),
+            None if matches!(n.kind, NodeKind::Text(_)) => own_space(n, transform).and_then(|(local, unit)| text::fallback(self, &local, own, unit)),
+            None => own_space(n, transform).and_then(|(local, unit)| self.fallback(&local, unit)),
+        }
+    }
+
+    /// `n` as Object › Expand leaves it (symbols, blends, repeats, effects, strokes and type
+    /// expanded); `None` when it can't expand.
+    fn expanded(&mut self, n: &Node) -> Option<Vec<Node>> {
+        let mut doc = self.doc.clone();
+        let mut top = 0;
+        n.walk(&mut |c| top = top.max(c.id.0));
+        let mut layer = Node::layer(vectorcraft_doc::NodeId(top.saturating_add(1)), "Fallback", vectorcraft_doc::LayerColor::Preset(0));
+        layer.children_mut()?.push(Arc::new(n.clone()));
+        doc.layers = vec![Arc::new(layer)];
+        doc.fix_next_id();
+        let s = self.session.get_or_insert_with(Session::new);
+        let index = s.add_document(doc, None);
+        let out = (|| {
+            s.execute("select.set", &json!({ "ids": [n.id.0] })).ok()?;
+            s.execute("object.expand", &json!({ "fill": false })).ok()?;
+            let st = s.doc().ok()?;
+            Some(st.doc.layers.first()?.children()?.iter().map(|c| (**c).clone()).collect())
+        })();
+        s.close_document(index);
+        out
+    }
+
+    /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
+    /// (`unit`: the points one unit of `n`'s space covers).
+    fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
+        // The PNG covers all the node draws, its effects' reach included.
+        let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+        let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
+        let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
+        if scale < MIN_FALLBACK_SCALE {
+            return None;
+        }
+        let (png, w, h, _) = one.png_over(b, scale).ok()?;
+        let asset = self.payload.add_asset("image/png", png);
+        Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
+    }
+}
+
+/// `n` in the space of a node `transform` places on the page, its strokes and effects scaled with
+/// it, and the points one unit of that space covers; `None` when `transform` collapses the node.
+pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f64)> {
+    let Some(xf) = transform else { return Some((n.clone(), 1.0)) };
+    if !invertible(xf) {
+        return None;
+    }
+    let mut local = n.clone();
+    local.transform(
+        xf.inverse(),
+        Scaling { strokes: true, effects: Some(vectorcraft_render::effects::scale_effect), patterns: true, ..Scaling::default() },
+    );
+    Some((local, xf.determinant().abs().sqrt()))
+}
+
+/// Type or a symbol instance `n` of `doc` on a perspective plane, without its own effects, as the
+/// exporters draw it there ([`vectorcraft_render::effects::reshape`]): its outlines or art
+/// projected onto the plane. The node keeps its effects (and lists them in its `requires`) as it
+/// does for flat type and instances. A group with `n`'s transparency and opacity mask; `None` when
+/// `n` is not on a plane, when `doc` lacks the symbol of an instance, and for type with inline
+/// graphics, which the outlines leave out.
+pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
+    n.projection()?;
+    let art = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => {
+            Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
+        }
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => return None,
+        _ => None,
+    };
+    let mut plain = n.clone();
+    plain.appearance.effects.clear();
+    vectorcraft_render::effects::reshape(Some(doc), &plain, art.as_ref())
+}
+
+/// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.
+fn unshown(n: &Node) -> Node {
+    let mut plain = n.clone();
+    plain.opacity = 1.0;
+    plain.blend = BlendMode::Normal;
+    plain.visible = true;
+    plain.locked = false;
+    plain
+}
+
+pub(super) fn invertible(xf: Affine) -> bool {
+    let d = xf.determinant();
+    d.is_finite() && d.abs() > 1e-12 && xf.as_coeffs().iter().all(|v| v.is_finite())
+}
+
+/// The map from the pixels of image `asset` to those of VectorCraft image `img`: the asset may be
+/// a linked image's smaller preview.
+fn asset_scale(img: &vectorcraft_doc::ImageObject, asset: &co::Image) -> Affine {
+    let ratio = |of: u32, to: u32| if of == 0 || to == 0 || of == to { 1.0 } else { f64::from(of) / f64::from(to) };
+    Affine::scale_non_uniform(ratio(img.width, asset.width), ratio(img.height, asset.height))
+}
+
+/// The width of VectorCraft's arrowheads at 100 % in stroke widths (four units of the head's
+/// weight); a craft-objects arrowhead at scale 1 is one stroke width wide.
+pub(super) const ARROWHEAD_WIDTHS: f64 = 4.0;
+
+/// The shared shape VectorCraft's arrowhead `a` draws; `None` for one the shared list lacks.
+fn arrowhead(a: &vectorcraft_doc::appearance::Arrowhead) -> Option<ArrowheadShape> {
+    use vectorcraft_doc::appearance::Arrowhead as A;
+    Some(match a {
+        A::Triangle => ArrowheadShape::Triangle,
+        A::LineArrow => ArrowheadShape::OpenArrow,
+        A::Barbed => ArrowheadShape::Barbed,
+        A::Circle => ArrowheadShape::Circle,
+        A::CircleOpen => ArrowheadShape::CircleOpen,
+        A::Square => ArrowheadShape::Square,
+        A::SquareOpen => ArrowheadShape::SquareOpen,
+        A::Bar => ArrowheadShape::Bar,
+        _ => return None,
+    })
+}
+
+pub(super) fn blend(b: BlendMode) -> co::BlendMode {
+    use co::BlendMode as B;
+    match b {
+        BlendMode::Normal => B::Normal,
+        BlendMode::Darken => B::Darken,
+        BlendMode::Multiply => B::Multiply,
+        BlendMode::ColorBurn => B::ColorBurn,
+        BlendMode::Lighten => B::Lighten,
+        BlendMode::Screen => B::Screen,
+        BlendMode::ColorDodge => B::ColorDodge,
+        BlendMode::Overlay => B::Overlay,
+        BlendMode::SoftLight => B::SoftLight,
+        BlendMode::HardLight => B::HardLight,
+        BlendMode::Difference => B::Difference,
+        BlendMode::Exclusion => B::Exclusion,
+        BlendMode::Hue => B::Hue,
+        BlendMode::Saturation => B::Saturation,
+        BlendMode::Color => B::Color,
+        BlendMode::Luminosity => B::Luminosity,
+    }
+}
+
+/// An image VectorCraft keeps in an encoding other than PNG and JPEG, as a PNG.
+fn repng(blob: &vectorcraft_doc::ImageBlob) -> Option<Vec<u8>> {
+    let (w, h, rgba) = blob.rgba()?;
+    let img = image::RgbaImage::from_raw(w, h, rgba)?;
+    let mut png = Vec::new();
+    img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).ok()?;
+    Some(png)
+}
+
+/// A file path as a `file:` URI.
+pub(super) fn file_uri(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut uri = String::from(if path.starts_with('/') { "file://" } else { "file:///" });
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+/// An ICC profile's ID as 32 lowercase hex digits: the header's, or the MD5 the ICC
+/// specification defines when the header leaves it zero (over the profile with its flags,
+/// rendering intent and profile ID fields zeroed).
+fn icc_hash(bytes: &[u8]) -> String {
+    use md5::Digest;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    if let Some(id) = bytes.get(84..100).filter(|id| id.iter().any(|b| *b != 0)) {
+        return hex(id);
+    }
+    let mut zeroed = bytes.to_vec();
+    for range in [44..48, 64..68, 84..100] {
+        if let Some(field) = zeroed.get_mut(range) {
+            field.fill(0);
+        }
+    }
+    hex(&md5::Md5::digest(&zeroed))
+}
