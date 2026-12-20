@@ -454,8 +454,9 @@ file names in `files`.
 
 Open **Type > Create Font** with or without a drawing. Under
 **Import font outlines**, enter 1 to 256 distinct characters with outlines,
-then choose a standalone TTF, OTF, WOFF 1.0, or WOFF2 file. The
-editor creates a new drawing with a separate artboard for each character
+then choose a TTF, OTF, WOFF 1.0, WOFF2, TTC, or OTC file. For a collection,
+choose a supported face before importing. The editor creates a new drawing
+with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
 saves the inherited advance and the positioned outline's left bearing.
@@ -471,6 +472,14 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+For TTC or OTC, call `document.fontCollectionFaces` with the same file
+input. The result has `collection`, and for a collection, `sha256` and
+`faces` with each face's `index`, nullable `family` and `style`,
+boolean `namesPartial`, and `format` (`ttf`, `otf`, or `null`).
+A face with a null format cannot be imported. Pass the chosen
+zero-based `faceIndex` to `document.importFontOutlines` and optionally
+`collectionSha256` from the listing to reject a changed collection.
+Standalone fonts accept only index zero or an omitted index.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
 and the most bytes the rebuilt font can take, which is checked before the
@@ -479,7 +488,7 @@ font collection is rejected, and so is a WOFF2 file that lists a table twice
 or gives a table a transform version the format does not define. A
 transformed `hmtx` table beside a stored `glyf` table is rebuilt from the
 glyph bounds, and a font with short `loca` offsets keeps them.
-In the web build, **Choose TTF, OTF, WOFF, or WOFF2** checks the chosen
+In the web build, **Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC** checks the chosen
 file's size before reading it and refuses a file over 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
@@ -11907,16 +11916,22 @@ by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAn
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
 the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
 Eraser, Slide Anchor and other freehand path tools use the stored coordinates
-and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+and do not keep the key's turn. With anchor points selected, `object.align`, `object.distribute` and
+`object.distributeSpacing` use the places where the canvas draws the points, the key anchor and the key object, and the
+other points of a turned key stay where they are drawn. When the edit changes the direction of the spine at the key, the
+key turns with the spine and its points end up off the line. A pixel-aligned path is snapped to the pixel grid after the
+edit, which can move its other points when a segment becomes horizontal or vertical.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
 nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
-the path or of a top object envelope's outline where it is drawn. A deletion that splits a key into several paths adds
-keys to the blend, which then places its keys along the spine again. `object.mesh.addLine` takes its point in stored
-coordinates, and it and `object.mesh.deletePoint` leave the rest of the mesh or outline where it is drawn. These are
-VectorCraft's own rules.
+the path or of a top object envelope's outline where it is drawn. A path or compound path that is itself a key of a
+blend, with or without Align to Path, stays one key when a command cuts it into pieces: the pieces become subpaths of
+the key, or a group in its place when they look different (the fill and the dashes from Expand Dashes into Paths, or the
+run that takes its own paint with `splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no
+steps between the pieces. `object.mesh.addLine` takes its point in stored coordinates, and it and
+`object.mesh.deletePoint` leave the rest of the mesh or outline where it is drawn. These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
@@ -13734,8 +13749,8 @@ refused before a data set is selected, unless a recorded Save or Save As step (n
 file and makes it the document's own first. When `destinationFolder` is set and Override Save points a recorded Save or
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
-with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template or export step (PDF, EPS, DXF, Save for Web and
-Save for Office Documents included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template or export step (PDF, EPS, DXF, Save for Web,
+Save for Office Documents and the font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -13751,15 +13766,15 @@ linked images and image maps. An image map's name counts when the exported artbo
 URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
 for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
 sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
-`document.exportSelection`, `document.exportFont`, `document.exportFontSpecimen`, `document.exportForScreens` and
-`assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+`document.exportSelection`, `document.exportFont`, `document.exportFontFeatures`, `document.exportFontCollection`,
+`document.exportFontSpecimen`, `document.exportForScreens` and `assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
 one file compares only that file's name, so after an export that
 wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
 directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
 `file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
 whose stem would write such a name moves to the next free suffix. For numbered
-names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
-skips the names of the original input file and both files of every open drawing (its own file and the file it was read
+names, Batch also skips candidates whose files already exist in the destination folder. A font, font feature, font collection or specimen
+export also skips the names of the original input file and both files of every open drawing (its own file and the file it was read
 from) when those files are in the destination folder. Batch estimates output names
 up front when choosing stems for later sources and data sets, and moves a later source file or data set whose stem
 would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
@@ -13798,8 +13813,11 @@ Batch checks explicit options for `document.exportFont` and `document.exportFont
 specimen sizes, the line and length limits of an explicit sample, family names, kerning pair syntax, the preview weight
 (400 to 900), alternate index (0 to 32), width (75 to 100), slant (-12 to 0) and feature tags, the italic angle, the font
 metadata, and a blank `path` that Override Export does not replace, before opening a
-source file or selecting a data set. It reports the command's error with the step number. Each step checks saved font
-settings, glyphs, and the output path when it runs.
+source file or selecting a data set. It checks the `format` (`ttc` or `otc`), `acknowledgeLoss`, `documents` and a
+blank `path` of `document.exportFontCollection` the same way. It reports the command's error with the step number.
+Each step checks saved font settings, glyphs, and the output path when it runs. Override Export writes a font
+collection step's file in the destination folder as `<stem>.ttc` or `<stem>.otc`, numbered like the other redirected
+exports.
 Override Open skips `document.open` steps, and Override Save points `document.save` and `file.saveAs` steps at the
 destination folder. `file.open` and `file.save` are the app's commands, not the engine's, so a step with one is
 refused as an unknown command. An action recorded in the Actions panel leaves the artboard out,
@@ -21043,8 +21061,12 @@ reads or writes files, uses the clipboard, changes preferences or the view, runs
 switches documents or undoes is never called; `plugin.install` refuses a manifest that lists one, and `plugin.inspect` lists such ids as
 `refusedCommands` and ids no command has as `unknownCommands`; `plugin.install` also lists the `unknownCommands`. A plug-in
 at API level 2 whose manifest lists the `events` permission and `events` (in its `plugin.list` entry) is given the events
-of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved` and `layer.changed`,
-through `vc_event` once the change has finished. Headless tool gestures deliver events after their actions finish.
+of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved`, `layer.changed` and `document.changed`,
+through `vc_event` once the change has finished. `document.changed` carries only the type and document UID.
+It coalesces persistent content changes in each open document, including content-changing Undo and Redo,
+according to `DocState::same_content`. Artwork, resources and document settings count; transient selection,
+view, active-layer state and save timestamps do not. Pending content events drop when the document closes.
+Older hosts refuse manifests naming the new event. Headless tool gestures deliver events after their actions finish.
 An open drag, including one temporarily set aside by a command, holds events until it ends. Documents created or
 opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
 when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
@@ -21133,9 +21155,13 @@ opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-
 (`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. A panel plug-in has a panel in
 the desktop app (Window › Plug-ins, `window.pluginPanel {id}`); `plugin.panelEvent {id, event, values?, artboard?}` hands it an
 event as its panel does (`{type: "open"}`, `{type: "click", target}`, `{type: "change", target, value}`, `{type:
-"file", target, name, dataBase64}`, or `{type: "selection"}` to one that asks for it) and runs the commands it answers
+"file", target, name, dataBase64}`, or `{type: "selection"}` or `{type: "document"}` to a panel explicitly subscribed to that event) and runs the commands it answers
 with, each one its `commandAllowlist` names, as one undo step with no file access, returning `{plugin, panel,
-results}`. Before any event but a `selection` one, a pending edit (a Shape Builder merge, an edit in progress) is
+results}`. Automatic selection and document events refuse answers containing commands before applying panel state or commands.
+The desktop sends document events for settled content changes as defined above and active document switches,
+including a transition to no document. Both automatic events share the quarter-second refresh budget and wait
+for interactions and text editing to finish. Older hosts refuse unknown event names in `panelEvents`.
+Before any manual event, a pending edit (a Shape Builder merge, an edit in progress) is
 finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
 panel needs a person's approval of the permissions it lists, `ui.panel` among them. A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
@@ -23400,6 +23426,13 @@ The ranges are VectorCraft's own:
 | `arcMode` | `rectangle`, `ellipse`, `polygon`, `star`, `configure` | `whole`, `pie` (or `slice`), `chord`, `arc` (or `open`) (`whole`) |
 
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
+A shape that is moved, turned, scaled, skewed or mirrored keeps its settings, and `configure` draws it where it is then.
+An edit that changes a shape's anchors, handles or segments in another way makes it a plain path, which `configure`
+leaves as it is; reversing the path is such an edit, and a snap to the pixel grid is not. A shape drawn as a single
+straight line keeps its settings only through a move: when it is turned, scaled, skewed or mirrored it becomes a plain
+path, since the line does not show the shape's size across it. When a rectangle cut to a pie, chord or arc has rounded
+corners that a skew stretched, or that an older version drew elliptical, they are cut round when a setting changes or
+when `radius` or `radii` gives the lengths they have. These rules are VectorCraft's own.
 `isStar: false` without `spokeRatio` makes a star a polygon that keeps the star's ratio, and `isStar: true` without
 `spokeRatio` gives it that ratio back (0.5 for a polygon that was never a star, or whose stored ratio is outside 0 to 1).
 On a polygon or star, `spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with

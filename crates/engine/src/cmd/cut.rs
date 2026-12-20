@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Cut",
             [],
             None,
-            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross; as one undo step → {ids, removed: 0}",
+            "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend stays one object with the pieces as its subpaths; as one undo step → {ids, removed: 0}",
             has_selection,
             line_cut
         ),

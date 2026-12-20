@@ -848,3 +848,5 @@ fn a_plug_in_panel_shows_only_for_a_panel_plug_in_outside_presentation_mode() {
     app.run("window.panel.close", json!({"panel": panel})).unwrap();
     assert!(!open(&app, &panel));
 }
+
+mod events;
