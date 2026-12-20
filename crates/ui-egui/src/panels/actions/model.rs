@@ -1,6 +1,8 @@
 //! Helpers over the framework's [`ActionList`]: addressing by set order, the app's own action
 //! options, the built-in set, and the limits an action set file keeps.
 
+use std::collections::{HashMap, HashSet};
+
 use craft::automation::actions::{Action, ActionList, ActionStep, ActionsFile};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -56,6 +58,32 @@ pub fn free_set_name(list: &ActionList, name: &str) -> String {
         return name.to_string();
     }
     (2..).map(|n| format!("{name} {n}")).find(|n| !taken(n)).unwrap_or_else(|| name.to_string())
+}
+
+/// Whether an action of `list` other than the one at list index `flat` has `name`. The app finds an action by its
+/// name (the one a recording goes into, the one Play Action plays), so action names are unique in the whole list. The
+/// list itself takes a repeated name.
+pub fn action_name_taken(list: &ActionList, flat: usize, name: &str) -> bool {
+    list.actions().iter().enumerate().any(|(i, action)| i != flat && action.name == name)
+}
+
+/// Gives each of `actions`, which go into `list`, a name no other action has: a free name stays, and a repeated one
+/// gets the next free number (`Nudge 2`). Every free name is kept before any number is given.
+pub fn give_free_action_names(list: &ActionList, actions: &mut [Action]) {
+    let mut taken: HashSet<String> = list.actions().iter().map(|action| action.name.clone()).collect();
+    let repeated: Vec<&mut Action> = actions.iter_mut().filter(|action| !taken.insert(action.name.clone())).collect();
+    let mut next: HashMap<String, u32> = HashMap::new();
+    for action in repeated {
+        let number = next.entry(action.name.clone()).or_insert(2);
+        loop {
+            let name = format!("{} {number}", action.name);
+            *number += 1;
+            if taken.insert(name.clone()) {
+                action.name = name;
+                break;
+            }
+        }
+    }
 }
 
 /// The function key a saved value holds; a value that is not a function key is none.

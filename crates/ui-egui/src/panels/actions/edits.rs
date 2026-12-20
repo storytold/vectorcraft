@@ -1,6 +1,6 @@
 //! The Actions panel's edit commands. Each one checks its params and the app's limits, then makes
-//! one [`ActionList`](craft::automation::actions::ActionList) call; the list keeps names unique and
-//! the order of its sets.
+//! one [`ActionList`](craft::automation::actions::ActionList) call. The list keeps set names unique
+//! and the order of its sets; the commands keep action names unique ([`model::action_name_taken`]).
 
 use std::collections::BTreeSet;
 
@@ -113,10 +113,8 @@ fn select(app: &mut VectorcraftApp, flat: usize, step: Option<usize>) {
     let set = app.ui.actions.set_of(flat).map(str::to_string);
     let panel = &mut app.ui.actions_panel;
     panel.selected_sets = set.iter().cloned().collect();
-    if step.is_some()
-        && let Some(action) = app.ui.actions.action(flat)
-    {
-        panel.expanded.insert(action.name.clone());
+    if step.is_some() {
+        panel.set_expanded(&app.ui.actions, flat, true);
     }
     panel.selected = Some(match step {
         Some(step) => ActionSelection::Step(flat, step),
@@ -125,16 +123,21 @@ fn select(app: &mut VectorcraftApp, flat: usize, step: Option<usize>) {
     app.ui.action_set = set;
 }
 
-/// Renames the action at `flat`; a recording into it and the panel's expansion follow the name.
+/// Renames the action at `flat`, unless another action has the name; a recording into it and the
+/// panel's expansion follow the name.
 fn rename(app: &mut VectorcraftApp, flat: usize, name: &str) -> Result<(), String> {
+    let name = name.trim();
     let old = app.ui.actions.action(flat).map(|a| a.name.clone()).ok_or("no such action")?;
-    app.ui.actions.rename(flat, name, |_, _, _| {}).map_err(list_error)?;
-    let new = app.ui.actions.action(flat).map_or_else(|| name.to_string(), |a| a.name.clone());
-    if app.ui.recording_into.as_deref() == Some(old.as_str()) {
-        app.ui.recording_into = Some(new.clone());
+    if model::action_name_taken(&app.ui.actions, flat, name) {
+        return Err(list_error(ActionListError::NameTaken(name.to_string())));
     }
-    if app.ui.actions_panel.expanded.remove(&old) {
-        app.ui.actions_panel.expanded.insert(new);
+    // An empty name is refused before the panel's expansion moves to it.
+    if !name.is_empty() {
+        app.ui.actions_panel.rename_expanded(&app.ui.actions, flat, name);
+    }
+    app.ui.actions.rename(flat, name, |_, _, _| {}).map_err(list_error)?;
+    if app.ui.recording_into.as_deref() == Some(old.as_str()) {
+        app.ui.recording_into = Some(name.to_string());
     }
     Ok(())
 }
@@ -997,6 +1000,7 @@ pub fn reset(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         for action in &mut defaults.actions {
             action.set = action.set.as_deref().map(|set| model::free_set_name(&app.ui.actions, set));
         }
+        model::give_free_action_names(&app.ui.actions, &mut defaults.actions);
         app.ui.actions.reset(defaults, true, |_, _| {});
         return Ok(json!({ "changed": true, "mode": "append", "set": first }));
     }

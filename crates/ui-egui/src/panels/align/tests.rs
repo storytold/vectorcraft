@@ -860,3 +860,53 @@ fn a_dimmed_align_or_distribute_button_says_why() {
     app.session.set_tool_option("selected", &json!([1]));
     all_say(&off_reasons(&app, true), "select at least two artboards");
 }
+
+const OUTSIDE: [&str; 4] =
+    ["Horizontal Align Outside Left", "Horizontal Align Outside Right", "Vertical Align Outside Top", "Vertical Align Outside Bottom"];
+
+/// The outside-edge buttons appear in the Align panel and in the align buttons of the Properties panel only while the
+/// General preference is on, each pair around its axis's buttons.
+#[test]
+fn the_outside_edge_buttons_show_with_the_preference() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), align_buttons] {
+        let (app, _, _) = back_and_front();
+        let mut panel = Panel::new(app, draw);
+        assert!(OUTSIDE.iter().all(|name| !panel.shows(name)), "off by default");
+        panel.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": true})).unwrap();
+        panel.frame();
+        assert!(OUTSIDE.iter().all(|name| panel.shows(name) && panel.enabled(name)), "on with the preference");
+        let x = |name: &str| panel.rect(name).center().x;
+        assert!(x(OUTSIDE[0]) < x("Horizontal Align Left") && x("Horizontal Align Right") < x(OUTSIDE[1]));
+        assert!(x(OUTSIDE[2]) < x("Vertical Align Top") && x("Vertical Align Bottom") < x(OUTSIDE[3]));
+        panel.app().run("prefs.set", json!({"key": "alignOutsideEdges", "value": false})).unwrap();
+        panel.frame();
+        assert!(OUTSIDE.iter().all(|name| !panel.shows(name)), "off again");
+    }
+}
+
+/// A click on an outside-edge button aligns to the key object as the other align buttons do: the other object ends
+/// up against it from outside.
+#[test]
+fn an_outside_edge_button_puts_the_object_against_the_key() {
+    let (mut app, back, front) = back_and_front();
+    app.run("select.key", json!({"id": front})).unwrap();
+    app.run("prefs.set", json!({"key": "alignOutsideEdges", "value": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let bounds = |app: &VectorcraftApp, id: &Value| {
+        app.session.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id.as_u64().unwrap())], false).unwrap()
+    };
+    let steps = panel.app().session.active().unwrap().history.undo.len();
+    panel.click("Horizontal Align Outside Right");
+    let app = panel.app();
+    let (b, f) = (bounds(&app, &back), bounds(&app, &front));
+    assert_eq!(b.x0, f.x1, "the back object's left edge on the key's right edge");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+}
+
+/// An outside-edge command takes the panel's icon in menus and bars, since the Control bar has no glyph of its own
+/// for it.
+#[test]
+fn an_outside_edge_command_has_its_panel_icon() {
+    let icon = crate::panels::command_icon("align.verticalOutsideTop", crate::icons::ToolIcons::Current);
+    assert_eq!(icon, Some("dc-al-outside-top"));
+}
