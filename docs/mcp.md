@@ -1438,6 +1438,18 @@ whole number from 1 to 1000, such as `2.4`, `0` or `1001`, and opens no document
 default or the preset's count; a null `columns` or `rows` is an error. A `file.new` step replayed from a journal or
 played from the Actions panel keeps the earlier rules: `artboards` is rounded and kept within 1 to 1000, a `columns` of
 1 or more is rounded and kept to at most 1000, and a `rows` is rounded, must then be 1 or more, and is kept to at most 1000.
+`file.new` `canvas` is `standard` or `infinite`, and any other value is an error. Left out, it is the canvas of the
+preset, or `standard` without one. An infinite canvas holds
+art up to 1,000,000,000 pt from the origin, where a standard one holds it up to 4,000,000 pt. It zooms from 0.0001% to
+10,000,000%, where a standard one zooms from 3.13% to 64,000%. It keeps its artboards, whose sizes have the same limits
+on both canvases. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
+change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin
+or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
+in the same call count: type they take past the limit refuses the change too. Saving writes an infinite canvas only in files of version 6 and later, and a
+save as an older version is refused. A save in the document's current format that gives no option the format reads writes the version of the document's last save since it was opened or created,
+while that version goes with its canvas (6 for an infinite canvas, 5 or lower for a standard one). An option the format does not read gets a warning and leaves that choice as it is.
+With no such version (a file reopened does not bring back the version it was saved in), in another format (a `.vctemplate` of a `.vectorcraft` document),
+with `useRememberedOptions: false`, or with other options the format reads but no `version`, it writes version 6 for an infinite canvas and version 5 for a standard one. `document.inspect` reports `canvas`.
 A command that leaves out an object selected inside a
 selected group also leaves it out when `ids` list it together with a group that holds it. Every command that takes
 `ids` (or `slices`, for the slice commands) refuses a list with an entry that is not a non-negative integer, or a value
@@ -1656,7 +1668,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
 | `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
-| `save_file` | `{path?, compress?, version?, preview?, precision?, options?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 5) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), a PNG of the first artboard is embedded unless `preview: false` is given or remembered, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
+| `save_file` | `{path?, compress?, version?, preview?, precision?, options?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 6; default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; a document on an infinite canvas can't be written below version 6, and an older version is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), a PNG of the first artboard is embedded unless `preview: false` is given or remembered, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out, live effects are kept, and exporting `vectorcraft` never changes the document's path. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
 | `add_text` | `{text, x?, y?, width?, height?, fit?, fitMinPercent?, path?, mode?, pathEffect?, size?, font?, color?, justify?, vertical?}` | Point type at (x, y) (`justify`: `left`, `center` or `right` starts, centres or ends each line on x); area type with `width`/`height` (`fit`: `none`, `autoHeight`, `shrinkText`, as `text.areaOptions`); or `path` + `mode` (`area`/`onPath`) to flow text in or along a path, with `pathEffect` for type on a path (`rainbow`, `skew`, `3dRibbon`, `stairStep`, `gravity`; SVG export writes type on a path with any effect other than `rainbow` as outlines, with a warning). An invalid effect is rejected before editing. `justify` (also `auto`, `justifyAll`) aligns the paragraphs of every kind, as `text.setStyle` does later. `vertical: true` uses the existing vertical writing mode for every kind (default `false`, horizontal). Returns `{id}`, with `overflow: true` when the text doesn't fit its frame or path. |
 | `apply_effect` | `{effect?, params?, ids?}` | Appends a live effect. Without `effect`, returns the effect catalogue with parameters and defaults. |
@@ -4514,7 +4526,8 @@ through `$`:
   has none. `views` has `length`, `[i]` and `index(i)`. The view (https://ai-scripting.docsforadobe.dev/jsobjref/View/) has `typename`,
   `parent`, `bounds` (`[left, top, right, bottom]` of the part of the document the canvas shows, the box around a
   rotated canvas), `centerPoint`, `zoom` and `screenMode`, in the run's coordinate system. `zoom` is 1 at the window's
-  displayed 100%. With Display Print Size at 100% Zoom off, the range is 0.0313 to 640 (VectorCraft's own range).
+  displayed 100%. With Display Print Size at 100% Zoom off, the range is 0.0313 to 640 (VectorCraft's own range), and
+  0.000001 to 100000 for a document on an infinite canvas.
   With it enabled, the app divides these limits by the window's scale at 100% (the screen points per inch used for
   that window divided by 72). A zoom outside that range, or a `centerPoint` outside the canvas after
   coordinate conversion, throws a `RangeError`. A `centerPoint` that is not two numbers throws a `TypeError`. `screenMode` reads Normal as
@@ -4771,7 +4784,8 @@ through `$`:
   a group takes the compound path's paint and pixel alignment, as Release Compound Path gives them to its paths.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
-  its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin.
+  its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
+  (1,000,000,000 points on an infinite canvas).
   Artboard names are trimmed, an empty name gives the artboard its default name (`Artboard N` for the Nth artboard),
   and two artboards may have the same name. `add` and `insert` name the new artboard `Artboard N`, with N the first number from one past the artboard count that no other artboard's
   name uses. `rulerOrigin` is `[x, y]` from the artboard's top-left corner with Y down.
@@ -5251,8 +5265,8 @@ through `$`:
   Setting `closed` to true on a path with no points gives it an empty closed subpath. When the points are written,
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
   its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
-  from an action, and refuses new geometry whose bounds reach more than 4000000 points from the origin on either
-  axis, whether or not the path is selected. With Global Edit on, the change is passed on to the other
+  from an action, and refuses new geometry whose bounds reach past the document's coordinate limit (4000000 points
+  from the origin on either axis, 1000000000 on an infinite canvas), whether or not the path is selected. With Global Edit on, the change is passed on to the other
   members from what is still selected after the lost points are deselected.
   `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
@@ -5331,7 +5345,8 @@ through `$`:
   hidden or locked or is inside a hidden or locked layer, group, compound path or other object (`cannot delete hidden or locked paths`), and otherwise
   when any path is on a locked artboard (`cannot delete objects on a locked artboard`), each followed by a colon and
   the ids of up to 20 of those paths. A point given to `setEntirePath` or assigned to
-  `anchor`, `leftDirection` or `rightDirection` whose x or y is more than 4,000,000 pt from the origin throws a range
+  `anchor`, `leftDirection` or `rightDirection` whose x or y is past the document's coordinate limit (4,000,000 pt from
+  the origin, 1,000,000,000 pt on an infinite canvas) throws a range
   error when it is given, and the path keeps its points. A path in a compound path or compound shape reads the fill, stroke and overprint of that compound path or
   shape, which the paint commands paint in its place. A change to a path's paint or stroke leaves the paint for new
   art, the active Fill or Stroke proxy and Recent Colors as they were. `transform`, `polarity` and the gradient stops
@@ -11878,11 +11893,12 @@ canvas shows the object. The key keeps the turn it had before the edit, and its 
 unless the edit also changes the direction of the spine at the key. One call moves points of objects turned differently
 by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAnchor`, `path.moveAnchors`,
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
-`path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
+`path.curvatureEdit`, `path.quickPen`, `path.quickPenLength`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`,
+`text.reshapeArea`, `text.reshapePath`,
 `text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
 no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
-the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
-Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Quick Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools use the stored coordinates
 and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
@@ -12373,15 +12389,16 @@ do not count. The result is `{id, cx, cy, radius}`, and one undo removes the cir
 even while the document's [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid) is on, so it stays
 through the points. The command returns an error and draws nothing when two points are the same or the three lie on
 one line (twice the triangle's area at most 10⁻¹⁰ of its longest side squared), when the circle would reach past the
-canvas (4,000,000 pt from the origin), when `points` is not two or three pairs of numbers, and when `points` is left
-out and the selection does not hold two or three anchor points of paths.
+document's coordinate limit (4,000,000 pt on a standard canvas, 1,000,000,000 pt on an infinite canvas), when
+`points` is not two or three pairs of numbers, and when `points` is left out and the selection does not hold two or
+three anchor points of paths.
 
 `shape.circleThroughPoints {center: [x, y], points: [[x, y]]}` draws the circle centered at `center` whose edge passes
 through the one point in `points`: its radius is the distance between them. It returns an error and draws nothing when
-the point is on `center`, when the circle would reach past the canvas, and when `center` is not a pair of numbers or
-`points` does not hold exactly one pair. With `center`, the selected anchor points are not used. With or without
-`center`, a circle whose radius is so small beside its coordinates that its opposite edges round to the same number is
-an error, and nothing is drawn.
+the point is on `center`, when the circle would reach past the document's coordinate limit, and when `center` is not
+a pair of numbers or `points` does not hold exactly one pair. With `center`, the selected anchor points are not used.
+With or without `center`, a circle whose radius is so small beside its coordinates that its opposite edges round to
+the same number is an error, and nothing is drawn.
 
 A size gives the circle by number. `{points: [[x, y]], diameter, angle?}` draws the circle of that diameter from the one
 point, its other end in the direction `angle`, in degrees counterclockwise (0, the default, is to the right and 90 is
@@ -12508,8 +12525,9 @@ The command returns an error and draws nothing on a straight segment or the turn
 at an anchor whose handle is drawn back onto it, at a corner anchor (`t` 0 or 1 where two segments meet at an angle
 of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by
 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not
-marked smooth), when the circle would reach past the canvas (4,000,000 pt from the
-origin), when `t` is not from 0 to 1, when `id` is a guide, and when the path, subpath or segment does not exist.
+marked smooth), when the circle would reach past the document's coordinate limit (4,000,000 pt from the origin on a
+standard canvas or 1,000,000,000 pt on an infinite canvas), when `t` is not from 0 to 1, when `id` is a guide, and
+when the path, subpath or segment does not exist.
 
 `view.curvatureComb` (View › Show Curvature Comb, or Hide Curvature Comb while it is on) turns on the curvature comb
 of the selected paths, and of each path in a selected compound path, while edges show. Each segment gets 16 evenly
@@ -12685,17 +12703,20 @@ removes the selected anchors, or the selected objects (`edit.clear {}`). While a
 adds a piece as before. Which presses select, which move, and the drag snapping only an anchor are VectorCraft's own
 rules.
 
-`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?}` draws such a path and selects it, as one
+`path.quickPen {start?: [x, y], id?, subpath?, keep?, pieces?, closed?, drawn?}` draws such a path and selects it, as one
 undo step, and answers `{id}`. With `start`, it makes a new path with the current paint (a black stroke when the paint
 has neither fill nor stroke). With `id`, it draws on the open subpath `subpath` (0 when left out) of that path: its
 first `keep` points stay (all of them when left out) and the pieces follow. Each piece is
 `{x, y, action?, turn?, flip?}`: it ends at `x`, `y`, `action` is `"line"` when left out, `turn` is 180 when left out,
 and `flip` puts a sharp-corner arc on the right of the direction drawn. A piece that ends where the path does adds
 nothing. With `closed: true`, a last piece that ends on the first point joins it; otherwise a straight segment closes
-the path. The command returns an error and changes nothing when both or neither of `start` and `id` are given
+the path. With `id` and `drawn: true`, `x` and `y` are where the canvas shows the path, which differs from the stored
+place in a blend key that Align to Path turns. On such a key the tool draws from the end the canvas shows, and an edit
+that makes the blend show the path elsewhere ends the path being drawn. These are VectorCraft's own rules.
+The command returns an error and changes nothing when both or neither of `start` and `id` are given
 (`` give either `start` for a new path or `id`, not both ``), when `subpath` or `keep` comes without `id`, when
 `pieces` is not a list of at most 10000 pieces, when a point's x or y is not a number or is 1e9 or more in size, for
-an unknown `action`, a `turn` outside 1 to 359, a `flip` or `closed` that is not true or false, a `keep` outside 1 to
+an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` that is not true or false, a `keep` outside 1 to
 the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
@@ -12713,12 +12734,14 @@ end goes where the pointer is let go. A click on a handle that does not drag is 
 click: it adds a point, closes the path or starts a new one. The handle's place, the 359° limit, the 1° minimum,
 Escape during a drag, the handles on a selected path and the dragged end not snapping are VectorCraft's own rules.
 
-`path.quickPenLength {id, subpath?, end?, length}` does the same for scripts and agents: it makes the line or arc at
+`path.quickPenLength {id, subpath?, end?, length, drawn?}` does the same for scripts and agents: it makes the line or arc at
 `end` (`"end"`, the default, or `"start"`) of the open subpath `subpath` (0 when left out) `length` points long,
 selects the path, as one undo step, and answers `{id, kind, length}`, where `kind` is `"line"` or `"arc"`. The arc at an
 end is the run of segments before it that lie on one circle and turn the same way, as the Quick Pen draws them. A
-`length` the line or arc already has changes nothing and records no undo step. The command returns an error and
-changes nothing when `id` or `length` is missing, when `length` is not a number, is under 0.001, or is over 1000000
+`length` the line or arc already has changes nothing and records no undo step. With `drawn: true`, a blend key that
+Align to Path turns keeps its turn, so the rest of its path stays where the canvas shows it. The command returns an
+error and changes nothing when `drawn` is not true or false, when `id` or `length` is missing, when `length` is not a
+number, is under 0.001, or is over 1000000
 for a line or over 359° of its circle for an arc, for an `end` other than `"start"` or `"end"`, an end that is neither
 a straight line nor a circular arc (`the end is not a straight line or a circular arc`), a result that would reach past
 the canvas, a closed subpath, a locked or hidden path, and an `id` that is not a path. For an arc, the error gives the
@@ -13359,8 +13382,8 @@ line drawn with the Line Segment tool (Line Properties): `lineLength` (pt, above
 `lineAngle` (degrees counterclockwise from 3 o'clock, from the first end to the second; the line turns about its
 midpoint; any finite value is brought into 0 to 360). With both, the length applies first. A line whose ends meet reads
 0° and keeps its place under `lineAngle`; `lineLength` points it to the right. A length that isn't a number above 0,
-and a line that would reach past the coordinate limit (±4,000,000 pt), are errors that change no line. Each call is
-one undo step.
+and a line that would reach past the document's coordinate limit (±4,000,000 pt on a standard canvas, ±1,000,000,000 pt
+on an infinite canvas), are errors that change no line. Each call is one undo step.
 
 A new `rectangleAngle`, `ellipseAngle`, `polygonAngle`, `polygonRadius` or `sideLength`, `makeSidesEqual`, `lineLength`
 or `lineAngle` moves, scales or turns the object as a transform does: a linked opacity mask and placed gradients go
@@ -13380,7 +13403,7 @@ its center or change its size. The Transform and Properties panels show the angl
 blank when the selected shapes of that kind differ. It is the shape's own angle: after Reset Bounding Box
 (`object.resetBoundingBox`) the Rotate field reads 0° while the shape angle keeps the turn. An angle that is not a
 number is an error and changes nothing (`null` counts as an omitted key), a shape that the turn would take past the
-coordinate limit (±4,000,000 pt) is an error that changes nothing, whether or not it is selected, and the angle the
+document's coordinate limit (±4,000,000 pt on a standard canvas, ±1,000,000,000 pt on an infinite canvas) is an error that changes nothing, whether or not it is selected, and the angle the
 shape already has records no undo step; the same holds for `polygonAngle`, and the Polygon Properties angle is blank,
 too, when the selected polygons differ.
 
@@ -21011,8 +21034,12 @@ reads or writes files, uses the clipboard, changes preferences or the view, runs
 switches documents or undoes is never called; `plugin.install` refuses a manifest that lists one, and `plugin.inspect` lists such ids as
 `refusedCommands` and ids no command has as `unknownCommands`; `plugin.install` also lists the `unknownCommands`. A plug-in
 at API level 2 whose manifest lists the `events` permission and `events` (in its `plugin.list` entry) is given the events
-of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved` and `layer.changed`,
-through `vc_event` once the change has finished. Headless tool gestures deliver events after their actions finish.
+of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved`, `layer.changed` and `document.changed`,
+through `vc_event` once the change has finished. `document.changed` carries only the type and document UID.
+It coalesces persistent content changes in each open document, including content-changing Undo and Redo,
+according to `DocState::same_content`. Artwork, resources and document settings count; transient selection,
+view, active-layer state and save timestamps do not. Pending content events drop when the document closes.
+Older hosts refuse manifests naming the new event. Headless tool gestures deliver events after their actions finish.
 An open drag, including one temporarily set aside by a command, holds events until it ends. Documents created or
 opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
 when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
@@ -21068,8 +21095,9 @@ and `_context.mode` `"place"`; its visible layers' objects, or all objects when 
 as one group named after the file. Layers are placed from bottom to top, with objects in each layer's listed order.
 Without layers, objects keep their returned order. Guides are omitted. Placement records one undo step and embeds
 the group whatever `link` says (`linked: false`). `plugin.run` of an importer is
-an error that names `document.open`. Placement rejects transformed art beyond ±4,000,000 pt on either axis,
-including geometry retained outside a crop frame and template placement, before changing the document.
+an error that names `document.open`. Placement rejects transformed geometry beyond the destination document's coordinate limit on either axis
+(±4,000,000 pt on a standard canvas or ±1,000,000,000 pt on an infinite canvas), including
+geometry retained outside a crop frame and geometry placed on a template layer, before changing the document.
 An importer returns new paths with geometry and
 without object IDs. An artboard's positive width and height must produce distinct finite endpoints within the canvas.
 In the app, File › Open With lists the installed importers, and
@@ -21100,9 +21128,13 @@ opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-
 (`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. A panel plug-in has a panel in
 the desktop app (Window › Plug-ins, `window.pluginPanel {id}`); `plugin.panelEvent {id, event, values?, artboard?}` hands it an
 event as its panel does (`{type: "open"}`, `{type: "click", target}`, `{type: "change", target, value}`, `{type:
-"file", target, name, dataBase64}`, or `{type: "selection"}` to one that asks for it) and runs the commands it answers
+"file", target, name, dataBase64}`, or `{type: "selection"}` or `{type: "document"}` to a panel explicitly subscribed to that event) and runs the commands it answers
 with, each one its `commandAllowlist` names, as one undo step with no file access, returning `{plugin, panel,
-results}`. Before any event but a `selection` one, a pending edit (a Shape Builder merge, an edit in progress) is
+results}`. Automatic selection and document events refuse answers containing commands before applying panel state or commands.
+The desktop sends document events for settled content changes as defined above and active document switches,
+including a transition to no document. Both automatic events share the quarter-second refresh budget and wait
+for interactions and text editing to finish. Older hosts refuse unknown event names in `panelEvents`.
+Before any manual event, a pending edit (a Shape Builder merge, an edit in progress) is
 finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
 panel needs a person's approval of the permissions it lists, `ui.panel` among them.
 At API level 6, a `number` or `int` panel item can request `widget: "slider"` beside its number field. The item needs
@@ -21315,7 +21347,16 @@ and style, whose file did not change: type that names no version then draws in t
 the fallback font and is listed as missing, without editing the document. The type in opacity masks and in the art of
 symbols and pattern swatches is laid out again too, and inline graphics take the new size of their symbols' art. The
 desktop app looks at the font folders and the metadata of up to 8,192 of the font files it scanned about every 2 seconds,
-and does so by itself when one changed.
+and does so by itself when one changed. During ordinary font polling and font refresh commands outside discarded
+previews, the Type tool's caret and selected characters follow their position in a threaded story when it reflows.
+Select All keeps the whole story selected. At a shared frame boundary, the caret can follow an editable neighboring
+frame. Undo and Redo place the caret within the text of the restored frame when editing continues. If a caret or partial
+range can no longer be edited in one frame, the selection ends and `text.rescanFonts` and `text.addFontFiles` return a `warning` asking the user
+to select the text again.
+When another command first notices the change, the warning is logged. A drawing edit's object reply can include the
+pending warning; queries and other reply shapes keep their schemas. The warning remains available for the next
+compatible reply or the desktop status bar. A successful batch also shows a font refresh's request to select the text
+again alongside any earlier command warning.
 
 `text.similarFonts {family, limit?}` gives the families `text.fontList` lists in the order a font menu's Show Similar
 Fonts lists them (the ≈ button on a family's row; the ≈ chip under the filters clears it): `{family, families}`, with
@@ -22829,7 +22870,8 @@ Tools:
   touches the two segments at different points. The circle is a new ellipse with the current paint, drawn through
   three of its points with `shape.circleThroughPoints` so that Align New Objects to Pixel Grid leaves it in place, one
   undo step. A circle too small or too large for its three points to give it back in floating point, or one that
-  would reach past the canvas (4,000,000 pt from the origin), counts as no circle. Shift pressed or let go during a click counts at the release. With no circle the note shows, a click draws
+  would reach past the document's coordinate limit (4,000,000 pt from the origin on a standard canvas, 1,000,000,000 pt
+  on an infinite canvas), counts as no circle. Shift pressed or let go during a click counts at the release. With no circle the note shows, a click draws
   nothing and the first segment stays picked; it also stays when drawing the circle fails or the press on the second
   segment is canceled (a canceled touch). Escape, an edit, Undo or Redo outside the tool, another document, or a
   change to the first segment that makes no undo step (a live preview, or one that was canceled) forgets the first
@@ -23144,7 +23186,7 @@ Commands:
   counts as an object, as `object.transform` moves it. `offset` (0 or more, default 0) adds space: a rectangle grows
   by `offset` on each side and a circle's radius grows by `offset`. `each: true` draws one shape around each selected
   object instead of one around the whole selection. The menu items Add Bounding Rectangle… and Add Bounding Circle…
-  open a dialog with Offset (0 to 4,000,000 pt, default 0), One per Object (`each`, default off) and Preview; OK draws
+  open a dialog with Offset (0 to 1,000,000,000 pt, default 0), One per Object (`each`, default off) and Preview; OK draws
   the shapes as one undo step, and Cancel removes the preview without a step of history.
 
   Each shape gets the current paint and goes on top of the current layer, or of the isolated group, as other new art
@@ -23153,9 +23195,10 @@ Commands:
   a shape with no size: the rectangle around a straight horizontal or vertical line, or the circle around a single
   point, unless `offset` is more than 0. With `each`, the result's `skipped` counts those objects. It is an error, with
   the document unchanged, when no shape is left to draw ("the shape would have no size" when a shape with no size was
-  left out, else "nothing to enclose"), when an edge of a shape (of a circle's bounding box) would lie more than
-  4,000,000 pt from the origin along either axis ("the shape would reach past the edge of the canvas", for example
-  with a very large `offset`), and when `offset` is below 0.
+  left out, else "nothing to enclose"), when an edge of a shape (of a circle's bounding box) would exceed the
+  document's coordinate limit (4,000,000 pt on a standard canvas, 1,000,000,000 pt on an infinite canvas) along
+  either axis ("the shape would reach past the edge of the canvas", for example with a very large `offset`), and when
+  `offset` is below 0.
   → `{id: the first shape, ids, skipped?}`
 
   ```json
@@ -23886,7 +23929,9 @@ outside the artboard (a negative `inset`) appear in an export or a print clipped
 bleed reaches. It is one undo step, and none when the marks come out the same (`changed: false`). The selection is
 kept. An unknown position or one named twice, a number out of range, an `ink` that is not [Registration] or a spot
 swatch, a value of the wrong type (`null` included, except for `time`), nothing to draw (no position, no file line, and no spot ink line or no spot ink to
-name), and marks that would reach more than 4,000,000 pt from the origin are errors that leave the document unchanged. The dialog previews on the canvas, and its OK is off while nothing is ticked.
+name), and marks that would reach past the document's coordinate limit (4,000,000 pt on a standard canvas,
+1,000,000,000 pt on an infinite canvas) are errors that leave the document unchanged. The dialog previews on the
+canvas, and its OK is off while nothing is ticked.
 → `{changed, layer, ids: [group id…], inks: [spot ink name…]}`
 
 ```json
@@ -23916,7 +23961,7 @@ records the value used, and a replay of that entry scales corners the same way w
 | `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
-| `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge more than 4,000,000 pt from the origin, are errors. Off without artboards. → `{ids, layer, skipped}` |
+| `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge past the document's coordinate limit (4,000,000 pt from the origin on a standard canvas, 1,000,000,000 pt on an infinite canvas), are errors. Off without artboards. → `{ids, layer, skipped}` |
 | `addon.arrange.markBounds` | `style`: `corners`, `rectangle` (`corners`); `bounds`: `geometric` (strokes not counted), `visual` (strokes, brush art and effects as drawn) (`geometric`); `length` pt 0.001…1000000 (10, for `corners`); `weight` pt 0.01…1000 (1); `color` (`#ff0000`; an RGB color takes the document's color mode) | Draws marks on the bounds of each selected object (at most 20000), not around the whole selection: a group named Corner Marks of four L-shaped marks, one on each corner with its two legs running inward along the edges (each leg at most half the side it runs along), or a rectangle named Bounds. The marks have no fill and the stroke given, and go directly above their object, or above the outermost clip group, clipping sublayer or live object (a blend, compound path, compound shape, Shaper group, Objects on Path group, Live Paint group, dimension, graph, flare, envelope, mesh, repeat, intertwine, Image Trace group, generated art group, graph series, graph design copy or clipping pieces group) that holds it, so a blend key or compound shape operand gets its marks outside the live object. In isolation mode, an object whose marks would go outside the isolated art is an error that makes no step. Selected parts of compound paths, envelopes, meshes, repeats, Shaper groups and blends with a stored spine or Align to Path, and hidden Image Trace sources, are measured as the outermost such live object, with one set of marks per object. Other blend keys and compound shape operands keep their own bounds. A clip group is measured by its clipping path and other groups by their members together. Guides and objects without bounds, such as empty groups, get no marks, and with `corners` neither does an object whose sides are too short for any leg; a selection with nothing to mark is an error that makes no step. The marks are selected. → `{ids, count}` |
 
 `ui.menuDialog {command: "addon.arrange.artboardGuides"}` is available without a selection. The dialog keeps the

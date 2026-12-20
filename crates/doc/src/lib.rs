@@ -16,6 +16,7 @@ pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
+pub mod canvas;
 pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
@@ -192,6 +193,7 @@ mod units;
 #[doc(hidden)]
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
+pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
 #[cfg(test)]
 use document_ext::free_id;
@@ -306,6 +308,10 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// A standard canvas or an infinite one. Not written for a standard canvas, so its files are
+    /// as before.
+    #[serde(default, skip_serializing_if = "skip::is_default")]
+    pub canvas: CanvasKind,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,

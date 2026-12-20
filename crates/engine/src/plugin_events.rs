@@ -247,12 +247,12 @@ impl PluginEvents {
     }
 
     /// Queues `event` for document `uid`, for the plug-ins `to`, with the reasons of a
-    /// `layer.changed`. A `selection.changed` or `layer.changed` already waiting for that document
+    /// `layer.changed`. A `selection.changed`, `document.changed` or `layer.changed` already waiting for that document
     /// takes it in: each plug-in in `to` is added, or adds the new reasons to the ones it was given,
     /// so a plug-in is given only the reasons of the changes it was given. Past [`MAX_PENDING`] the
     /// oldest event is dropped.
     fn queue(&mut self, event: Event, uid: u64, reasons: Vec<&'static str>, to: Vec<Recipient>) {
-        if matches!(event, Event::SelectionChanged | Event::LayerChanged)
+        if matches!(event, Event::SelectionChanged | Event::LayerChanged | Event::DocumentChanged)
             && let Some(p) = self.pending.iter_mut().find(|p| p.event == event && p.document == uid)
         {
             for r in to {
@@ -477,7 +477,7 @@ impl Session {
     }
 
     /// Compares each open document with how the last check saw it and queues the events its changes
-    /// give the installed plug-ins: `selection.changed` and `layer.changed`. A document neither the
+    /// give the installed plug-ins: `selection.changed`, `document.changed` and `layer.changed`. A document neither the
     /// last check nor [`Session::plugin_events_see_new_documents`] saw gives none, and a plug-in
     /// installed since the last check is given none: the
     /// change may have come before it. A waiting event is no longer for a plug-in that is not
@@ -509,12 +509,15 @@ impl Session {
         let to = |e: Event| -> Vec<Recipient> {
             subs.iter().filter(|p| p.manifest().reacts_to(e)).map(|p| recipient(p)).filter(|r| before_by.contains(r)).collect()
         };
-        let (selection, layers) = (to(Event::SelectionChanged), to(Event::LayerChanged));
+        let (selection, layers, content) = (to(Event::SelectionChanged), to(Event::LayerChanged), to(Event::DocumentChanged));
         let mut seen = Vec::with_capacity(self.docs.len());
         for st in &self.docs {
             if let Some(old) = before.iter().find(|s| s.uid == st.uid) {
                 if !selection.is_empty() && old.selection != st.selection {
                     events.queue(Event::SelectionChanged, st.uid, Vec::new(), selection.clone());
+                }
+                if !content.is_empty() && !st.same_content(&old.doc) {
+                    events.queue(Event::DocumentChanged, st.uid, Vec::new(), content.clone());
                 }
                 if !layers.is_empty() {
                     let reasons = layer_reasons(&old.doc, old.layer, &st.doc, st.active_layer);
@@ -664,7 +667,7 @@ impl Session {
                 v["layer"] = json!(st.active_layer.map(|l| l.0));
                 v["reasons"] = json!(reasons);
             }
-            Event::DocumentOpened | Event::DocumentSaved => {}
+            Event::DocumentOpened | Event::DocumentSaved | Event::DocumentChanged => {}
         }
         v
     }
