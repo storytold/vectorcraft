@@ -123,19 +123,26 @@ impl GradientMethod {
         }
     }
     /// `a` and `b` mixed at `t` (0..1): in display RGB (Classic), in OKLab (Perceptual: an
-    /// RGB colour between the two), or around the hue wheel ([`hue_mix`]: an RGB colour).
+    /// RGB colour between the two), or around the hue wheel ([`hue_mix`]: an RGB colour). The
+    /// result is in the working RGB space, so it shows as the mix.
     pub fn mix(self, a: &Color, b: &Color, t: f32) -> Color {
         match self {
             Self::Classic => Color::lerp(a, b, t),
+            _ => Color::from_display_rgb(self.mix_display(a, b, t)),
+        }
+    }
+    /// The display RGB of [`Self::mix`], without the conversion into the working space.
+    fn mix_display(self, a: &Color, b: &Color, t: f32) -> [f32; 3] {
+        match self {
+            Self::Classic => a.lerp_display(b, t),
             Self::Perceptual => {
                 use crate::libraries::{oklab_to_srgb, srgb_to_oklab};
                 let (p, q, t) = (srgb_to_oklab(a.to_rgb()), srgb_to_oklab(b.to_rgb()), f64::from(t));
-                let [r, g, bl] = oklab_to_srgb(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t);
-                let c = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 };
-                Color::rgb(c(r), c(g), c(bl))
+                oklab_to_srgb(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t)
+                    .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 })
             }
-            Self::HueClockwise => hue_mix(a, b, t, false),
-            Self::HueCounterclockwise => hue_mix(a, b, t, true),
+            Self::HueClockwise => hue_mix_display(a, b, t, false),
+            Self::HueCounterclockwise => hue_mix_display(a, b, t, true),
         }
     }
 }
@@ -150,8 +157,9 @@ const NO_HUE: f32 = 0.4 / 255.0;
 /// proportionally more degrees. [`hue_mix`] counts two hues closer than this as one hue.
 const SAME_HUE: f32 = 60.0 * 0.5 / 255.0;
 
-/// `a` and `b` mixed at `t` (0..1) around the hue wheel, as display RGB: hue (degrees),
-/// saturation and brightness each change evenly from `a`'s to `b`'s. The hue angle only rises
+/// `a` and `b` mixed at `t` (0..1) around the hue wheel of their display colors, as the RGB color
+/// that shows as the mix ([`Color::from_display_rgb`]): hue (degrees), saturation and brightness
+/// each change evenly from `a`'s to `b`'s. The hue angle only rises
 /// (`rising`) or only falls, by the fixed-direction rules of
 /// <https://www.w3.org/TR/css-color-4/#hue-interpolation>, and two equal hues stay where they are.
 /// Two hues that differ by less than half a color level ([`SAME_HUE`]) count as equal and take the
@@ -161,6 +169,11 @@ const SAME_HUE: f32 = 60.0 * 0.5 / 255.0;
 /// the other color's too. Two colors without a hue mix as grays. A `t` that is not a number
 /// gives `a`.
 pub fn hue_mix(a: &Color, b: &Color, t: f32, rising: bool) -> Color {
+    Color::from_display_rgb(hue_mix_display(a, b, t, rising))
+}
+
+/// The display RGB of [`hue_mix`], without the conversion into the working space.
+fn hue_mix_display(a: &Color, b: &Color, t: f32, rising: bool) -> [f32; 3] {
     let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
     let ([mut h0, mut s0, v0], [mut h1, mut s1, v1]) = (a.to_hsb(), b.to_hsb());
     let (black0, black1) = (v0 <= NO_HUE, v1 <= NO_HUE);
@@ -191,9 +204,9 @@ pub fn hue_mix(a: &Color, b: &Color, t: f32, rising: bool) -> Color {
     let at = |p: f32, q: f32| p + (q - p) * t;
     let (h, s, v) = (at(h0, h1), at(s0, s1), at(v0, v1));
     if !(h.is_finite() && s.is_finite() && v.is_finite()) {
-        return Color::rgb(0.0, 0.0, 0.0);
+        return [0.0; 3];
     }
-    Color::from_hsb(h.rem_euclid(360.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+    crate::hsb_to_rgb([h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
 }
 
 /// What a linear, radial, conic or diamond gradient paints past the ends of its stops (the
@@ -752,13 +765,13 @@ impl Gradient {
         if self.method != GradientMethod::Perceptual || !self.fits_ink_tints() {
             return None;
         }
-        let lightness = |c: &Color| srgb_to_oklab(c.to_rgb())[0];
+        let lightness = |rgb: [f32; 3]| srgb_to_oklab(rgb)[0];
         let mut out = Vec::new();
         for (i, s) in self.stops.iter().enumerate() {
             out.push((s.offset, i, 0.0, s.opacity));
             let Some(n) = self.stops.get(i + 1) else { continue };
-            let (l0, l1) = (lightness(&s.color), lightness(&n.color));
-            let mixed_lightness = |w: f32| lightness(&GradientMethod::Classic.mix(&s.color, &n.color, w));
+            let (l0, l1) = (lightness(s.color.to_rgb()), lightness(n.color.to_rgb()));
+            let mixed_lightness = |w: f32| lightness(s.color.lerp_display(&n.color, w));
             // The mix position itself when the lightness doesn't tell the mixes apart.
             let by_position = (l1 - l0).abs() < MIN_INK_LIGHTNESS_SPAN
                 || !(0..=INK_MIX_STEPS)
@@ -770,7 +783,7 @@ impl Gradient {
                 let weight = if by_position {
                     v
                 } else {
-                    let want = lightness(&self.method.mix(&s.color, &n.color, v));
+                    let want = lightness(self.method.mix_display(&s.color, &n.color, v));
                     let (mut lo, mut hi) = (0.0f32, 1.0f32);
                     for _ in 0..TINT_STEPS {
                         let mid = (lo + hi) / 2.0;
