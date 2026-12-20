@@ -807,6 +807,97 @@ fn pdf_export_reports_no_rasterize_band_fallback_in_a_pattern_of_a_layer_it_leav
     assert_eq!(found, expected, "(opacity mask, includeNonPrinting, band warnings)");
 }
 
+/// SVG, EMF, EPS, PDF and print report a Rasterize band fallback only for the images they write:
+/// not for a symbol instance or a rasterized group that only another artboard shows.
+#[test]
+fn exports_report_a_rasterize_band_fallback_only_for_the_images_they_write() {
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    let symbol = || {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, NodeId, NodeKind, Symbol};
+
+        let mut s = session(1100.0, 80.0, 2);
+        let second = s.doc().unwrap().doc.artboards[1].rect;
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40000, "height": 400})).unwrap();
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        // The group's Grain draws the 40,000 × 400 pixel image, past the band limits.
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": "texture.grain", "params": {}})).unwrap();
+        // The group becomes a symbol's art, placed at 1/50 of its size on the second artboard only.
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let art = doc.remove(NodeId(group)).unwrap();
+        doc.symbols.push(Symbol { name: "Wide".into(), art, dynamic: false });
+        let xf = craft_geom::Affine::translate((second.x0 + 30.0, second.y0 + 30.0)) * craft_geom::Affine::scale(0.02);
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(instance));
+        s
+    };
+    let group = || {
+        let mut s = session(1100.0, 80.0, 2);
+        let second = s.doc().unwrap().doc.artboards[1].rect;
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let wide = s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+        let dot = s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 40.0, "width": 1, "height": 1})).unwrap();
+        s.execute("select.set", &json!({"ids": [wide["id"], dot["id"]]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        // The group's 2400 ppi image is wider than the band limit.
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        s
+    };
+    let mut found = vec![];
+    for (art, make) in [("symbol", &symbol as &dyn Fn() -> Session), ("group", &group)] {
+        let mut s = make();
+        for board in [0, 1] {
+            let exports = [
+                ("svg", "document.export", json!({"format": "svg", "artboard": board})),
+                ("emf", "document.export", json!({"format": "emf", "artboard": board})),
+                (
+                    "eps",
+                    "document.export",
+                    json!({"format": "eps", "useArtboards": true, "artboard": board, "previewFormat": "none", "thumbnails": false}),
+                ),
+                ("pdf", "document.exportPdf", json!({"artboard": board, "thumbnails": false, "preserveEditing": false})),
+                ("print", "file.print", json!({"format": "pdf", "settings": {"artboards": "range", "range": (board + 1).to_string()}})),
+            ];
+            // EPS export makes no image past the band limits for the scaled instance.
+            for (format, command, p) in exports.into_iter().filter(|(format, ..)| art == "group" || *format != "eps") {
+                let out = s.execute(command, &p).unwrap();
+                found.push((art, format, board, warnings_with(&out, BAND_FALLBACK)));
+            }
+        }
+    }
+    let formats = |art| if art == "group" { vec!["svg", "emf", "eps", "pdf", "print"] } else { vec!["svg", "emf", "pdf", "print"] };
+    let expected: Vec<_> = ["symbol", "group"]
+        .into_iter()
+        .flat_map(|art| [0, 1].into_iter().flat_map(move |board| formats(art).into_iter().map(move |f| (art, f, board, board))))
+        .collect();
+    assert_eq!(found, expected, "(art, format, artboard, band warnings)");
+
+    // A non-printing sublayer of a printable layer that has a Transform effect of its own: the PDF
+    // writes the sublayer's image only when it includes the layers that don't print.
+    let mut s = session(1100.0, 80.0, 1);
+    let parent = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let notes = s.execute("layer.newSublayer", &json!({"parent": parent})).unwrap()["id"].clone();
+    s.execute("layer.setProps", &json!({"id": notes, "printable": false})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = doc.node_mut(vectorcraft_doc::NodeId(parent)).unwrap();
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({}), visible: true });
+    let mut found = vec![];
+    for include in [false, true] {
+        let p = json!({"artboard": 0, "includeNonPrinting": include, "thumbnails": false, "preserveEditing": false});
+        found.push((include, warnings_with(&s.execute("document.exportPdf", &p).unwrap(), BAND_FALLBACK)));
+    }
+    assert_eq!(found, [(false, 0), (true, 1)], "(includeNonPrinting, band warnings) under a layer with a Transform effect");
+}
+
 /// SVG export reports no Rasterize band fallback for a symbol that no art uses: the SVG writes
 /// only the symbols its art places or its type shows as inline graphics.
 #[test]

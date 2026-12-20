@@ -462,6 +462,34 @@ fn raster_image_with_compression(
     use effects::stroke::{record_raster_lobe_fallback, tracks_raster_lobe_fallbacks, with_lobe_fallback, without_lobe_fallback};
 
     let make = |d: &mut Document| make_raster_image(d, n, below, members, compression, cache, report);
+    let make = |d: &mut Document| {
+        if !vectorcraft_render::tracks_band_fallback_images() {
+            return make(d);
+        }
+        // The image holds the fallbacks drawn while it was made, those of the images made inside
+        // it included: the ones given to those images move to it.
+        let (given, before) = (vectorcraft_render::band_fallbacks_given(), vectorcraft_render::rasterize_band_fallbacks());
+        let image = make(d);
+        let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+        // Without an image the fallbacks stay with nothing, and the export counts them as written.
+        if drawn > 0
+            && let Some(image) = &image
+        {
+            let inside = vectorcraft_render::band_fallbacks_given().wrapping_sub(given);
+            let mut bytes = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(image, &mut |n| {
+                if let NodeKind::Image(im) = &n.kind
+                    && let Some(blob) = d.image_blob(im)
+                {
+                    bytes.push(blob.bytes.clone());
+                }
+            });
+            if !bytes.is_empty() {
+                vectorcraft_render::give_band_fallbacks(drawn.wrapping_sub(inside), &bytes);
+            }
+        }
+        image
+    };
     if !tracks_raster_lobe_fallbacks() {
         return make(d);
     }

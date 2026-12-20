@@ -700,7 +700,8 @@ fn encode_carrying_at(
         .collect();
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards, the layers that don't print): the band warning covers the art they write.
-    let printed = if set.include_non_printing || set.create_layers { None } else { emptied_non_printing(&doc.layers) };
+    let leaves_out = !set.include_non_printing && !set.create_layers;
+    let printed = if leaves_out { emptied_non_printing(&doc.layers) } else { None };
     let written = printed.map(|layers| {
         let mut d = doc.clone();
         d.layers = layers;
@@ -714,9 +715,17 @@ fn encode_carrying_at(
         || write_pages(cmd, doc, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
-            if let Ok((flat, ..)) = flatten_for(cmd, art, &opts.settings, p, &regions) {
-                let _ = super::super::rasterfx::flatten_raster_effects(flat.as_ref().unwrap_or(art));
+            let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
+            let mut prepared = super::super::rasterfx::flatten_raster_effects(flat.as_ref().unwrap_or(art)).or(flat)?;
+            // The pages leave out the sublayers that don't print and are still layers once the
+            // raster effects are images, with the images they hold.
+            if leaves_out && let Some(layers) = removed_non_printing(&prepared.layers) {
+                let all = super::export::image_bytes(&prepared);
+                prepared.layers = layers;
+                let kept: std::collections::HashSet<_> = super::export::image_bytes(&prepared).iter().map(Arc::as_ptr).collect();
+                vectorcraft_render::leave_out_band_fallback_images(all.iter().filter(|b| !kept.contains(&Arc::as_ptr(b))));
             }
+            Some(prepared)
         },
     );
     let (r, flattened, gradients, fallback) = written?;
@@ -845,6 +854,28 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// none.
 fn without_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
     super::encode::hidden_nodes(layers, &|l| matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+}
+
+/// `layers` without the layers and sublayers that do not print, at any depth; `None` when it holds
+/// none.
+fn removed_non_printing(layers: &[Arc<Node>]) -> Option<Vec<Arc<Node>>> {
+    let mut changed = false;
+    let layers = layers
+        .iter()
+        .filter_map(|l| {
+            let NodeKind::Layer { children, printable, .. } = &l.kind else { return Some(l.clone()) };
+            changed |= !printable;
+            let children = printable.then(|| removed_non_printing(children))?;
+            let Some(children) = children else { return Some(l.clone()) };
+            changed = true;
+            let mut n = (**l).clone();
+            if let NodeKind::Layer { children: out, .. } = &mut n.kind {
+                *out = children;
+            }
+            Some(Arc::new(n))
+        })
+        .collect();
+    changed.then_some(layers)
 }
 
 /// The layers and sublayers that do not print are hidden and emptied, and lose their appearance
