@@ -11457,3 +11457,5 @@ file-filter	Applications	Приложения
 @msg	{var_key} must be at most {most}	{var_key} должно быть не больше {most}
 @msg	{why} (the {_1} role's swatch; addon.packaging.setRoleSwatch picks another)	{why} (образец типа линии {_1}; addon.packaging.setRoleSwatch выбирает другой)
 @msg	{w} × {h} pixels take {rgba} bytes as RGBA	{w} × {h} пикселей занимают {rgba} байт в формате RGBA
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` должен содержать от 1 до {MAX_LABEL} печатных символов
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` требует следующего поля без пары в той же вкладке и группе

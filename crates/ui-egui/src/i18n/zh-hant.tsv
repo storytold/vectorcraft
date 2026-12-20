@@ -11104,3 +11104,5 @@ file-filter	Applications	應用程式
 	{n} matches	{n} 個匹配項
 	{setting}: {page} page	{setting}：{page} 頁面
 	{text} - see all results	{text} - 查看所有結果
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` 必須包含 1 至 {MAX_LABEL} 個可列印字元
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` 需要同一分頁和群組中的下一個未配對欄位

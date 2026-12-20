@@ -10724,3 +10724,5 @@ breakText	Glyphs	Glifi
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Modifica originale con:
 file-filter	Applications	Applicazioni
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` deve contenere da 1 a {MAX_LABEL} caratteri stampabili
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` richiede un campo successivo non abbinato nella stessa scheda e nello stesso gruppo

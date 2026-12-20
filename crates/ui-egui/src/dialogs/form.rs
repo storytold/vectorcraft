@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::layout_components::Stack;
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, encode};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind, ParamTab, encode};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
@@ -395,7 +395,7 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
     if let Some(url) = &p.ui.help_url {
         row = row.help_link(url.clone());
     }
-    row
+    if p.ui.beside_next { row.beside_next() } else { row }
 }
 
 /// A plug-in's parameter rows from its manifest (the filter, live effect and exporter dialogs): a row each, labelled
@@ -410,6 +410,12 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
 // PLAN: the values are not read here (the rows hide themselves from the dialog's values); the contract's signature
 // keeps the parameter.
 pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -> Vec<Param> {
+    let (shared, tabs) = plugin_layout(manifest);
+    shared.into_iter().chain(tabs.into_iter().flat_map(|tab| tab.params)).collect()
+}
+
+/// Native shared rows and tab contents, with all conditional rows present so pair identities survive hiding.
+pub(super) fn plugin_layout(manifest: &Manifest) -> (Vec<Param>, Vec<ParamTab>) {
     let mut conditions: HashMap<&str, Vec<(String, Vec<FieldValue>)>> = HashMap::new();
     for (name, p) in &manifest.params {
         let mut own: Vec<(String, Vec<FieldValue>)> =
@@ -418,21 +424,41 @@ pub(crate) fn plugin_params(manifest: &Manifest, _fields: &Map<String, Value>) -
                 .map(|(other, allowed)| (other.clone(), allowed.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()))
                 .collect();
         for other in p.ui.visible_when.keys() {
-            own.extend(conditions.get(other.as_str()).cloned().unwrap_or_default());
+            for (key, allowed) in conditions.get(other.as_str()).into_iter().flatten() {
+                if let Some((_, values)) = own.iter_mut().find(|(name, _)| name == key) {
+                    values.retain(|value| allowed.contains(value));
+                } else {
+                    own.push((key.clone(), allowed.clone()));
+                }
+            }
         }
         conditions.insert(name.as_str(), own);
     }
-    let mut rows = Vec::new();
-    for (group, members) in manifest.sections() {
-        if let Some(group) = group {
-            rows.push(Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang())))));
+    let stable_groups = manifest.params.iter().any(|(_, p)| p.ui.tab.is_some() || p.ui.beside_next);
+    let mut shared = Vec::new();
+    let mut tabs = Vec::new();
+    for (tab, sections) in manifest.tab_sections() {
+        let mut rows = Vec::new();
+        for (group, members) in sections {
+            if let Some(group) = group {
+                let mut head = Param::group(Label::from(plugin_text(manifest.group_in(group, plugin_lang()))));
+                if stable_groups {
+                    head.key = format!("section:{group}");
+                }
+                rows.push(head);
+            }
+            for (key, p) in members {
+                let when = conditions.remove(key.as_str()).unwrap_or_default();
+                rows.push(when.into_iter().fold(plugin_row(manifest, key, p), |row, (other, allowed)| row.visible_when_in(other, allowed)));
+            }
         }
-        for (key, p) in members {
-            let when = conditions.remove(key.as_str()).unwrap_or_default();
-            rows.push(when.into_iter().fold(plugin_row(manifest, key, p), |row, (other, allowed)| row.visible_when_in(other, allowed)));
+        if let Some(tab) = tab {
+            tabs.push(ParamTab::new(Label::from(plugin_text(manifest.tab_in(tab, plugin_lang()))), rows).key(tab));
+        } else {
+            shared = rows;
         }
     }
-    rows
+    (shared, tabs)
 }
 
 /// Opens the help page `link` of a plug-in parameter (`ParamRowsOutput::help_link`). The browser is another app: a

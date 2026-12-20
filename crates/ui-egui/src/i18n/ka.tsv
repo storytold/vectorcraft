@@ -11396,3 +11396,5 @@ font-script	Japanese	იაპონური
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	ორიგინალის რედაქტირება პროგრამით:
 file-filter	Applications	აპლიკაციები
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` უნდა შეიცავდეს 1–{MAX_LABEL} ბეჭდვად სიმბოლოს
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` მოითხოვს მომდევნო დაუწყვილებელ ველს იმავე ჩანართსა და ჯგუფში

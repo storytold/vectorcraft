@@ -10687,3 +10687,5 @@ breakText	Glyphs	글리프
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	원본 편집 앱:
 file-filter	Applications	응용 프로그램
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab`은 인쇄 가능한 문자 1~{MAX_LABEL}개로 구성되어야 합니다
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext`에는 같은 탭과 그룹에 짝이 지정되지 않은 다음 필드가 필요합니다

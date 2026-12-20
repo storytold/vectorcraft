@@ -8941,3 +8941,5 @@ breakText	Glyphs	Glyph
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Chỉnh sửa bản gốc bằng:
 file-filter	Applications	Ứng dụng
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` phải chứa từ 1 đến {MAX_LABEL} ký tự in được
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` cần một trường tiếp theo chưa ghép cặp trong cùng thẻ và nhóm

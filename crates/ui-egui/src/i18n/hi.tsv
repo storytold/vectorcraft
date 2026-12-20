@@ -10663,3 +10663,5 @@ theme	Appearance	अपीयरेंस
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	मूल फ़ाइल इसमें एडिट करें:
 file-filter	Applications	ऐप्स
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` में 1 से {MAX_LABEL} मुद्रण योग्य वर्ण होने चाहिए
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` के लिए उसी टैब और समूह में अगला अयुग्मित फ़ील्ड होना चाहिए

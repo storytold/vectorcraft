@@ -13590,3 +13590,5 @@ variable-list-two	{0}, {1}	{0} ו{1}
 	▾ Default Actions	▾ פעולות ברירת מחדל
 	● Recording	● מקליט
 	⚠ {chord} was already used by {names} — it has been removed there.	⚠ {chord} כבר היה בשימוש על ידי {names} — הוא הוסר משם.
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	על `tab` להכיל 1 עד {MAX_LABEL} תווים הניתנים להדפסה
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` דורש שדה עוקב שאינו משויך לזוג באותה לשונית ובאותה קבוצה

@@ -11286,3 +11286,5 @@ file-filter	Applications	应用程序
 	{n} matches	{n} 个匹配项
 	{setting}: {page} page	{setting}：{page} 页面
 	{text} - see all results	{text} - 查看所有结果
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` 必须包含 1 至 {MAX_LABEL} 个可打印字符
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` 需要同一选项卡和组中的下一个未配对字段

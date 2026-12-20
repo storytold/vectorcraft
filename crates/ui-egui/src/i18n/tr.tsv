@@ -11009,3 +11009,5 @@ breakText	Glyphs	Glifler
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Orijinali şununla düzenle:
 file-filter	Applications	Uygulamalar
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` 1–{MAX_LABEL} yazdırılabilir karakter içermelidir
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` aynı sekmede ve grupta kendisinden sonra gelen eşleştirilmemiş bir alan gerektirir

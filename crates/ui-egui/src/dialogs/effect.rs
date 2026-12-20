@@ -412,8 +412,12 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         .then(|| form::fields_of(&rows, &Map::from_iter([("corners".to_string(), json!(super::free_distort::IDENTITY))])));
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, "effect", fields, move |f| {
-        let rows = effect_params(&cx, f);
-        let dialog = ParamDialog::new("effect", title.clone(), rows).values(Bind::bound(f)).previews(true);
+        let (rows, tabs) = if let Some(plugin) = vectorcraft_plugins::effect::installed(&cx.id) {
+            form::plugin_layout(plugin.manifest())
+        } else {
+            (effect_params(&cx, f), Vec::new())
+        };
+        let dialog = ParamDialog::new("effect", title.clone(), rows).tabs(tabs).values(Bind::bound(f)).previews(true);
         let dialog = match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,

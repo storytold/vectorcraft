@@ -9123,3 +9123,5 @@ file-filter	Applications	Приложения
 @msg	turn on at least one side	включете поне една страна
 @msg	with no hem and no grommets there is nothing to mark	без подгъв и без капси няма нищо за маркиране
 @msg	{saving} failed: {e}	{saving} неуспешно: {e}
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab` трябва да съдържа от 1 до {MAX_LABEL} печатаеми знака
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` изисква следващо несдвоено поле в същия раздел и група

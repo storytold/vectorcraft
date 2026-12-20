@@ -9326,3 +9326,5 @@ breakText	Glyphs	Merkit
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Muokkaa alkuperäistä sovelluksella:
 file-filter	Applications	Sovellukset
+@msg	`tab` must be 1-{MAX_LABEL} printable characters	`tab`-kentässä on oltava 1–{MAX_LABEL} tulostettavaa merkkiä
+@msg	`besideNext` needs a following unpaired field in the same tab and group	`besideNext` edellyttää seuraavaa paritonta kenttää samalla välilehdellä ja samassa ryhmässä
