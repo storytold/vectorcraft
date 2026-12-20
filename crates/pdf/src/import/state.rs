@@ -438,6 +438,14 @@ mod stroke_outline_tests {
     /// A dash pattern far finer than the path strokes it solid instead of cutting it into
     /// millions of pieces; one in reason dashes it.
     #[test]
+    fn a_raw_zero_length_dash_declines_lossy_outline_expansion() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((0.0, 100.0));
+        let props = StrokeProps { line_width: 8.0, line_cap: kurbo::Cap::Round, dash_array: [0.0, 8.0, 4.0, 8.0].into(), ..StrokeProps::default() };
+        assert!(stroke_outline(&path, Affine::IDENTITY, &props, false).is_none());
+    }
+    #[test]
     fn a_dash_far_finer_than_the_path_strokes_solid() {
         let mut path = BezPath::new();
         path.move_to((0.0, 0.0));

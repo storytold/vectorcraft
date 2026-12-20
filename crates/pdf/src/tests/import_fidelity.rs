@@ -1584,16 +1584,19 @@ fn a_bounded_dashed_stroke_keeps_its_visible_gaps() {
     assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 78.0)));
     assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 74.0)));
 }
-/// A zero-length round-capped dash paints a dot, which the outline expander can omit.
+/// The PDF interpreter normalizes a literal zero-length dash to a tiny positive one. Its round
+/// cap still paints a dot, which must survive outline expansion alongside the longer dashes.
 #[test]
-fn mixed_zero_length_dashes_remain_editable_on_an_off_page_stroke() {
+fn mixed_dot_and_dash_outlines_keep_the_visible_dots_and_gaps() {
     let d = open(&one_page("0 G 8 w 1 J [0 8 4 8] 0 d q 2 0 0 1 0 0 cm -3 20 m -3 80 l S Q", "", &[]));
     let objs = objects(&d);
     assert_eq!(objs.len(), 1);
     let art = &objs[0];
-    assert!(art.appearance.fill().is_none());
-    let stroke = art.appearance.stroke().expect("editable stroke with dots");
-    assert!(stroke.dash.as_ref().is_some_and(|dash| dash.pattern.first() == Some(&0.0) && dash.is_dashed()));
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 80.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 75.0)));
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 70.0)));
 }
 /// Keep a dense dash editable when expanding it would exceed the existing dash budget.
 #[test]
