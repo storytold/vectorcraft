@@ -167,13 +167,19 @@ impl ScissorsCut {
     }
 }
 
+/// Whether a Scissors click at `p` cuts at `p` itself, rather than at an anchor it picks
+/// instead of `p` (which may refuse the cut).
+fn click_cuts_at(cx: &ToolContext, p: Point) -> bool {
+    AnchorTool::scissors_cut(cx, p, &[]).and_then(|cut| cut.point(cx)).is_some_and(|q| q.distance(p) < 1e-6)
+}
+
 /// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
 /// far the pointer is from it: with Highlight Nearest Scissors Cut Point on, the point the
 /// hover highlights while the pointer is not itself on a cut. A point only counts when a cut
 /// can be made there, so an open path's end, which a click cannot split, is passed over: the
 /// segment's nearest eligible point is just inside that end instead.
 fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
-    use craft_geom::kurbo::{ParamCurveNearest, Rect};
+    use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest, Rect};
     let mut best: Option<(f64, Point)> = None;
     for id in super::candidate_paths(cx) {
         let Some(path) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
@@ -194,7 +200,22 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                 // Where the nearest point is an end a click cannot split, the segment's
                 // nearest point that can be split is just inside that end.
                 let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
-                let Some(p) = eligible(near.t).or_else(|| eligible(near.t.clamp(2e-6, 1.0 - 2e-6))) else { continue };
+                let Some(mut p) = eligible(near.t).or_else(|| eligible(near.t.clamp(2e-6, 1.0 - 2e-6))) else { continue };
+                if !click_cuts_at(cx, p) {
+                    // A click on `p` is taken by an anchor at one end of the segment instead
+                    // (and may be refused there): the nearest point whose click cuts there
+                    // is just past that anchor's hit region.
+                    let total = c.arclen(1e-3);
+                    let want = cx.point_tol() + cx.tol(0.5);
+                    let advanced = (total > want).then(|| {
+                        let t = c.inv_arclen(if near.t <= 0.5 { want } else { total - want }, 1e-3);
+                        eligible(t)
+                    });
+                    match advanced.flatten().filter(|q| click_cuts_at(cx, *q)) {
+                        Some(q) => p = q,
+                        None => continue,
+                    }
+                }
                 let d = p.distance(raw);
                 if best.is_none_or(|(best_sq, _)| d * d < best_sq) {
                     best = Some((d * d, p));
@@ -1021,11 +1042,13 @@ impl Tool for AnchorTool {
             if let Some(p) = cut.and_then(|cut| cut.point(cx)) {
                 // The point the click would cut keeps its hollow mark.
                 out.push(Overlay::Anchor { p, color: FEEDBACK, filled: false, size: 7.0 });
-            } else if cut.is_none() && cx.highlight_nearest_scissors_cut && Self::scissors_cut(cx, h.raw, &[]).is_none() {
-                // No hit within the click's reach: with the preference on, the nearest point
-                // that could be cut is highlighted with a solid mark instead. A hit the click
-                // is refused (an open path's end) marks nothing.
-                if let Some(p) = scissors_nearest_point(cx, h.raw) {
+            } else if cx.highlight_nearest_scissors_cut {
+                // With the preference on, the nearest point that could be cut is highlighted
+                // with a solid mark instead — unless a hit within the click's reach is one
+                // the click is refused (an open path's end), which marks nothing.
+                let refused =
+                    cut.is_some_and(|cut| cut.point(cx).is_none()) || Self::scissors_cut(cx, h.raw, &[]).is_some_and(|cut| cut.point(cx).is_none());
+                if !refused && let Some(p) = scissors_nearest_point(cx, h.raw) {
                     out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 7.0 });
                 }
             }

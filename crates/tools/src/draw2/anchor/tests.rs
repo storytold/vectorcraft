@@ -1441,7 +1441,7 @@ fn scissors_pref_on_highlights_the_nearest_point() {
         assert!(tool.pointer(&on, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty(), "a press at {at:?} cuts nothing");
         tool.pointer(&on, &PointerEvent::new(PointerKind::Up, at.x, at.y));
     }
-    // Just beyond an open line's end, the highlighted point is just inside the end, not on it.
+    // Just beyond an open line's end, the highlighted point is past the end's hit region.
     let (open_doc, _rect, open_selected) = scissors_crossing();
     let open_cx =
         ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&open_doc, &open_selected, &paint) };
@@ -1449,7 +1449,8 @@ fn scissors_pref_on_highlights_the_nearest_point() {
     tool.pointer(&open_cx, &PointerEvent::new(PointerKind::Move, 140.5, 81.0));
     let marks = scissors_nearest_marks(&tool, &open_cx);
     assert_eq!(marks.len(), 1);
-    assert!(marks[0].distance(line_start) < 1.0 && marks[0] != line_start, "the open end itself is not highlighted: {marks:?}");
+    // Not the end itself, and past its hit region, so a click there cuts on the line.
+    assert!(marks[0].distance(line_start) > open_cx.point_tol() && marks[0].distance(line_start) < 6.0, "{marks:?}");
     // At the open end itself the click is refused, so nothing is marked.
     tool.pointer(&open_cx, &PointerEvent::new(PointerKind::Move, line_start.x, line_start.y));
     assert!(review_8655_markers(&tool, &open_cx).is_empty());
@@ -1458,6 +1459,73 @@ fn scissors_pref_on_highlights_the_nearest_point() {
     let alt = PointerEvent::new(PointerKind::Move, 150.0, 92.0).with_mods(Mods { alt: true, ..Mods::default() });
     tool.pointer(&on, &alt);
     assert!(scissors_nearest_marks(&tool, &on).is_empty());
+    assert!(review_8655_markers(&tool, &on).is_empty());
+}
+
+/// Beyond an open line's end, the highlighted point is past the end anchor's hit region, so
+/// a click on the highlighted point itself cuts there instead of being refused at the end.
+#[test]
+fn scissors_pref_on_nearest_point_is_past_an_open_ends_hit_region() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(200.0, 300.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext { highlight_nearest_scissors_cut: true, smart_guides: false, snap_to_point: false, ..cx(&d, &selected, &paint) };
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 80.0, 300.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let mark = marks[0];
+    assert!(mark.distance(Point::new(100.0, 300.0)) > on.point_tol(), "the mark is past the end's hit region: {mark:?}");
+    assert!(mark.y == 300.0 && mark.x > 100.0 && mark.x < 200.0, "the mark is on the line: {mark:?}");
+    // Moving onto the highlighted point and clicking cuts exactly there.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, mark.x, mark.y));
+    let actions = tool.pointer(&on, &PointerEvent::new(PointerKind::Down, mark.x, mark.y));
+    assert!(scissors_cut_at(&d, id, &actions).distance(mark) < 1e-6, "a click on the mark cuts there");
+}
+
+/// With grid snapping, a snapped point with no cut does not suppress the nearest mark when
+/// the raw pointer has a valid (not refused) hit.
+#[test]
+fn scissors_pref_on_grid_snap_keeps_a_valid_raw_hit() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    d.insert(
+        Some(d.layers[0].id),
+        0,
+        vectorcraft_doc::Node::path(
+            id,
+            craft_geom::shapes::line(Point::new(100.0, 106.0), Point::new(200.0, 106.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ),
+    )
+    .unwrap();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let selected = Selection::default();
+    let paint = paint();
+    let on = ToolContext {
+        highlight_nearest_scissors_cut: true,
+        smart_guides: false,
+        snap_to_point: false,
+        snap_to_grid: true,
+        ..cx(&d, &selected, &paint)
+    };
+    let mut tool = AnchorTool::new("scissors");
+    // The grid snaps the pointer to (150, 110), which has no cut; the raw point does.
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 150.0, 108.5));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].distance(Point::new(150.0, 106.0)) < 1e-6, "{marks:?}");
     assert!(review_8655_markers(&tool, &on).is_empty());
 }
 
