@@ -753,11 +753,43 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
         let mut new_sel: Vec<NodeId> = roots.iter().copied().filter(|r| !texts.contains(r)).collect();
         let mut out = vec![];
         let threaded = super::threads::frames(d);
-        for tid in texts {
+        let mut selected_texts: std::collections::HashSet<_> = roots.iter().copied().collect();
+        let mut texts = std::collections::VecDeque::from(texts);
+        while let Some(tid) = texts.pop_front() {
             let Some(n) = d.node(tid).cloned() else { continue };
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             require_complete_ruby_layout(&lay)?;
+            let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
+            let clips = idx == 0 && par.and_then(|id| d.node(id)).is_some_and(Node::clips);
+            if clips
+                && n.clip_paint().background.is_some()
+                && let Some(parent) = par
+                && let Some(mut separated) = d.node(parent).and_then(vectorcraft_render::effects::expand_clipping)
+            {
+                // Keep the frame outside the glyph clip and outline the character paint in place.
+                let mut pieces = vec![tid];
+                vectorcraft_render::effects::fresh_ids_with(d, &mut separated, &mut Default::default(), None, &mut |old, new| {
+                    if old == tid {
+                        pieces.push(new);
+                    }
+                });
+                *d.node_mut(parent).ok_or(EngineError::NoNode(parent))? = separated;
+                for id in pieces {
+                    if d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
+                        texts.push_back(id);
+                        if selected_texts.contains(&tid) {
+                            selected_texts.insert(id);
+                        }
+                    } else {
+                        out.push(id);
+                        if selected_texts.contains(&tid) {
+                            new_sel.push(id);
+                        }
+                    }
+                }
+                continue;
+            }
             let mut children = vec![];
             // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
             // run, before the runs after it, so its outlines go there too.
@@ -842,8 +874,6 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
                 path.id = d.alloc_id();
                 children.insert(0, Arc::new(path));
             }
-            let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
-            let clips = idx == 0 && par.and_then(|id| d.node(id)).is_some_and(Node::clips);
             d.remove(tid)?;
             if children.is_empty() {
                 if clips {
@@ -852,7 +882,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
                     (empty.name, empty.visible) = (n.name.clone(), n.visible);
                     d.insert(par, idx, empty)?;
                     out.push(tid);
-                    if roots.contains(&tid) {
+                    if selected_texts.contains(&tid) {
                         new_sel.push(tid);
                     }
                 }
@@ -867,7 +897,7 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
             g.extras_mut().type_outlines = true;
             d.insert(par, idx, g)?;
             out.push(gid);
-            if roots.contains(&tid) {
+            if selected_texts.contains(&tid) {
                 new_sel.push(gid);
             }
         }

@@ -117,9 +117,12 @@ fn expand_art_expands_the_members_of_a_painted_clipping_group() {
     stroke.set_clipping_path(false);
     stroke.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
     stroke.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+    // A piece has fills or strokes, not both.
+    stroke.appearance.items.retain(|i| !i.is_fill());
     let mut fill = clipping_path(3, vec![]);
     fill.set_clipping_path(false);
     fill.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    fill.appearance.items.retain(|i| i.is_fill());
     let item = fill.appearance.items[0].clone();
     fill.appearance.items.push(item);
     let nested = Node::group(NodeId(4), vec![Arc::new(stroke), Arc::new(fill)]);

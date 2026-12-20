@@ -1326,9 +1326,24 @@ fn clip_expandable(clip: &Node, skipped: &dyn Fn(&NodeId) -> bool) -> bool {
     if !effects::clip_has_effects(clip) && !(expandable(clip) && effects::clip_paints(clip)) {
         return false;
     }
+    !clip_contains_skipped(clip, skipped)
+}
+
+/// Does the clipping path contain protected artwork?
+fn clip_contains_skipped(clip: &Node, skipped: &dyn Fn(&NodeId) -> bool) -> bool {
     let mut holds = false;
     clip.walk(&mut |c| holds |= skipped(&c.id));
-    !holds
+    holds
+}
+
+/// Does a member of a clipping region have effects to bake?
+fn clip_member_expandable(n: &Node, skipped: &dyn Fn(&NodeId) -> bool) -> bool {
+    !matches!(n.kind, NodeKind::Path { guide: true, .. }) && effects::clip_has_effects(n) && !clip_contains_skipped(n, skipped)
+}
+
+/// Does a clip group's clipping path expand?
+pub(super) fn clipping_child_expandable(n: &Node) -> bool {
+    n.children().filter(|_| n.clips()).and_then(|ch| ch.first()).is_some_and(|clip| clip_expandable(clip, &|_| false))
 }
 
 /// Where a clipping path holds an object ([`clip_place`]).
@@ -1369,7 +1384,7 @@ pub(crate) fn expandable_at(d: &Document, id: NodeId, skip: &[NodeId]) -> bool {
             .and_then(Node::children)
             .and_then(|ch| ch.first())
             .is_some_and(|clip| !skip.contains(&group) && clip_expandable(clip, &|id| skip.contains(id))),
-        Some(ClipPlace::Inside) => effects::clip_has_effects(n) && clip_expandable(n, &|id| skip.contains(id)),
+        Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| skip.contains(id)),
         None => expandable_except(n, skip),
     })
 }
@@ -1542,6 +1557,8 @@ struct AppearanceSkip {
     sampled_copies: Vec<NodeId>,
     /// Is this a trial of a clipping path's paint alone, which is undone?
     clip_trial: bool,
+    /// Budget remaining when a trial reaches each skipped member.
+    clip_trial_remaining: HashMap<NodeId, (u32, u64)>,
     /// Raster capacity reserved for clipping paint while its clipped members expand.
     clip_reservations: HashMap<NodeId, (u32, u64)>,
 }
@@ -1798,7 +1815,7 @@ fn expand_node_except(
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
         Some(ClipPlace::Inside) => {
-            let m = if effects::clip_has_effects(&n) && clip_expandable(&n, &|id| skip.contains(id)) {
+            let m = if clip_member_expandable(&n, &|id| skip.contains(id)) {
                 let mut n = n;
                 if d.parent_of(id).and_then(|parent| d.node(parent)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. })) {
                     // Compound members clip by their shape, ignoring their own fill and stroke effects.
@@ -1975,6 +1992,9 @@ fn expanded_node(
         skip.clip_reservations.insert(id, (images, pixels));
         return result;
     }
+    if skip.contains(&id) && skip.clip_trial {
+        skip.clip_trial_remaining.insert(id, (raster.images, raster.pixels));
+    }
     if skip.contains(&id) || !expandable(&n) {
         return None;
     }
@@ -2008,7 +2028,8 @@ fn expanded_node(
                 Arc::make_mut(inner).appearance = Default::default();
             }
             let _ = expanded_node(d, trial, brushes, skip, out, raster);
-            let used = (budget.0 - raster.images, budget.1 - raster.pixels);
+            let remaining = (raster.images, raster.pixels);
+            let trial_remaining = std::mem::take(&mut skip.clip_trial_remaining);
             restore(d, out, raster);
             *skip = saved;
             if raster.left_counts() != left {
@@ -2018,7 +2039,10 @@ fn expanded_node(
                 skip.other.remove(&clip);
                 return result;
             }
+            // Frame and fill paint precede these members; reserve the remaining paint.
             for c in n.children()?.iter().skip(1) {
+                let at = trial_remaining.get(&c.id).copied().unwrap_or(budget);
+                let used = (at.0.saturating_sub(remaining.0), at.1.saturating_sub(remaining.1));
                 let previous = skip.clip_reservations.insert(c.id, used);
                 reserved.push((c.id, previous));
             }
@@ -2396,9 +2420,7 @@ fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<Strin
         Some(ClipPlace::Clips(group)) => d.node(group).and_then(Node::children).and_then(|ch| ch.first()).is_some_and(|clip| {
             !keep.contains(&group) && clip_expandable(clip, &|id| keep.contains(id)) && clip_holds_plugin_effect(d, clip, seen, keep)
         }),
-        Some(ClipPlace::Inside) => {
-            effects::clip_has_effects(n) && clip_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, seen, keep)
-        }
+        Some(ClipPlace::Inside) => clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, seen, keep),
         None => holds_plugin_effect(d, n, false, seen, keep),
     })
 }
