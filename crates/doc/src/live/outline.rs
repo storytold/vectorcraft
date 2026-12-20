@@ -241,7 +241,9 @@ mod tests {
         assert_eq!(Coons::top_object_corners(&path, None), None);
         move_by(&mut path, &mut corners, 0, Vec2::new(0.0, 0.01));
         let moved = Coons::from_top_object(&path, corners).unwrap().corners();
-        assert!(at.iter().zip(moved).all(|(a, b)| a.distance(b) <= 0.01 + 1e-9));
+        for (a, b) in at.iter().zip(moved) {
+            assert!(a.distance(b) <= 0.01 + 1e-9, "{a:?} moved to {b:?}");
+        }
     }
 
     /// An edit that moves nothing leaves corners that were found from the outline that way, and so
