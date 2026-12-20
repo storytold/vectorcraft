@@ -4,7 +4,7 @@ use crate::font_export::{outline_path, outline_sources};
 use crate::font_opentype::{Plan, rules};
 use craft_geom::{Affine, Rect, Shape};
 use std::collections::{BTreeMap, BTreeSet};
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientMethod, GradientPaint, GradientSpread, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Node};
 
 pub(crate) fn sources(layers: &str) -> Result<BTreeSet<char>, String> {
@@ -87,13 +87,17 @@ pub(crate) fn collect(doc: &Document, boards: &[(char, Rect, Affine)], wanted: &
 }
 
 pub(crate) fn colors(paint: &GradientPaint) -> impl Iterator<Item = [u8; 3]> + '_ {
-    paint.gradient.stops.iter().map(|stop| stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8))
+    paint.gradient.stops.iter().map(stop_rgb)
+}
+
+fn stop_rgb(stop: &GradientStop) -> [u8; 3] {
+    stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8)
 }
 
 pub(crate) fn paint_for_palette(plan: &Plan, palette: usize, gradient: &GradientPaint) -> Paint {
     let mut paint = gradient.clone();
     for stop in &mut paint.gradient.stops {
-        let rgb = stop.color.to_rgb_uncalibrated().map(|value| (value.clamp(0., 1.) * 255.).round() as u8);
+        let rgb = stop_rgb(stop);
         let [r, g, b] = plan.palette_color(palette, rgb);
         stop.color = Color::rgb8(r, g, b);
     }
@@ -120,26 +124,37 @@ fn fixed_transform(transform: Affine) -> Result<[i32; 6], String> {
 
 fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) -> Result<craft_font_color::Layer, String> {
     use craft_font_color::{ColorStop, Extend, Fill, Gradient, Layer};
+    use std::borrow::Cow;
     let source = &paint.gradient;
     let geom = paint.geom.ok_or("The gradient has no placement.")?;
-    let extend = match source.spread {
+    let mut extend = match source.spread {
         GradientSpread::Pad => Extend::Pad,
         GradientSpread::Repeat => Extend::Repeat,
         GradientSpread::Reflect => Extend::Reflect,
     };
     let repeats = if extend == Extend::Pad { 1 } else { source.repeat_count() };
-    // Linear COLR geometry can represent the shorter period directly. Compressing its stop
-    // offsets would round the period to F2Dot14 and accumulate that error at every repeat.
-    let stop_repeats = if source.kind == GradientKind::Linear { 1 } else { repeats };
+    // Linear and radial geometry can represent a shorter period directly. A conic makes a
+    // single turn using its original geometry: store every ramp's positions across that turn
+    // so F2Dot14 rounding of one period does not accumulate around the circle.
+    let source = if source.kind == GradientKind::Conic && extend != Extend::Pad {
+        let padded = source.stops.len()
+            .saturating_add(usize::from(source.stops.first().is_some_and(|stop| stop.offset > 0.)))
+            .saturating_add(usize::from(source.stops.last().is_some_and(|stop| stop.offset < 1.)));
+        if padded.saturating_mul(repeats as usize) > vectorcraft_color::gradient::MAX_SPREAD_STOPS {
+            return Err("Use fewer stops or repeats in this conic color gradient.".into());
+        }
+        extend = Extend::Pad;
+        source.unrolled()
+    } else {
+        Cow::Borrowed(source)
+    };
     let mut stops: Vec<_> = source
         .stops
         .iter()
-        .zip(colors(paint))
-        .map(|(stop, rgb)| {
-            let offset = stop.offset / stop_repeats as f32;
+        .map(|stop| {
             ColorStop {
-                offset: (offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
-                palette_index: indices[&rgb],
+                offset: (stop.offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
+                palette_index: indices[&stop_rgb(stop)],
                 alpha: (stop.opacity.clamp(0., 1.) * 16384.).round() as u16,
             }
         })
@@ -151,7 +166,7 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
         if let Some(first) = stops.first().copied().filter(|stop| stop.offset > 0) {
             stops.insert(0, ColorStop { offset: 0, ..first });
         }
-        let end = (16384. / stop_repeats as f32).round() as i16;
+        let end = 16384;
         if let Some(last) = stops.last().copied().filter(|stop| stop.offset < end) {
             stops.push(ColorStop { offset: end, ..last });
         }
@@ -168,10 +183,16 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
             (Fill::Linear { points: [[0, 0], [span, 0], [0, span]], gradient }, frame * Affine::scale(scale))
         }
         GradientKind::Radial => {
-            let frame = geom.unit_frame().ok_or("A radial color gradient must have a nonzero extent.")?;
-            let focal = frame.inverse() * geom.focal_point();
-            let focal = [(focal.x * 1000.).round() as i16, (focal.y * 1000.).round() as i16];
-            (Fill::Radial { centers: [focal, [0, 0]], radii: [0, 1000], gradient }, frame * Affine::scale(0.001))
+            // A radial's successive ellipses grow about its focal point. Use the renderer's
+            // period placement so an off-center focus stays fixed as the ellipse shortens.
+            let period = geom.period(GradientKind::Radial, repeats);
+            let frame = period.unit_frame().ok_or("A radial color gradient must have a nonzero extent.")?;
+            let focal = frame.inverse() * period.focal_point();
+            // Keep the original focal coordinate precision for an off-center radial; a
+            // centered gradient can use shorter integer radii like the linear case.
+            let span = if period.focal.is_some() { 1000 } else { (1000 / repeats).max(1) as u16 };
+            let focal = [(focal.x * f64::from(span)).round() as i16, (focal.y * f64::from(span)).round() as i16];
+            (Fill::Radial { centers: [focal, [0, 0]], radii: [0, span], gradient }, frame * Affine::scale(1. / f64::from(span)))
         }
         GradientKind::Conic => (Fill::Sweep { center: [0, 0], angles: [-16384, 16384], gradient }, geom.conic_frame() * Affine::scale(0.001)),
         _ => return Err("This gradient cannot be represented by COLR.".into()),

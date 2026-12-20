@@ -1874,6 +1874,7 @@ pub fn color_layer_palette_colors(doc: &Document, sequence: &str, baseline: u16,
     let wanted = crate::font_gradients::sources(&features.layers)?;
     let mut colors: BTreeMap<_, _> = features.layer_colors().into_iter().collect();
     if !wanted.is_empty() {
+        let doc = &*doc.without_edit_modes();
         let boards: Vec<_> = glyph_artboards(doc, sequence)?
             .into_iter()
             .filter(|(ch, _)| wanted.contains(ch))

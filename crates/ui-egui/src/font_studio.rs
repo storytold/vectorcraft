@@ -205,7 +205,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             let (key, detail) = error.split_once('\n').unwrap_or((error.as_str(), ""));
             let translated = crate::i18n::tr(lang, key);
             let message = if detail.is_empty() { translated.to_owned() } else { format!("{translated} {detail}") };
-            Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).show(ui);
+            Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
         let mut reorder = None;
         egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
