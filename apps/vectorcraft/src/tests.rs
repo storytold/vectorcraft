@@ -186,7 +186,7 @@ fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
         }
         route.route(&ctx, &mut raw, |_| false, || Some(Arc::new(stamp(10))), |_| panic!("canvas must not read text"));
         if clicked {
-            assert_eq!(raw.events, [click.clone()]);
+            assert_eq!(raw.events, std::slice::from_ref(&click));
             ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
             show(value_box);
             raw = egui::RawInput::default();
