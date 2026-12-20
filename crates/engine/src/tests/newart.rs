@@ -163,6 +163,12 @@ fn a_style_added_to_new_art_keeps_the_paints_under_it_and_its_own() {
     assert_eq!(paints(false), [solid("#ff0000"), solid("#0000ff")]);
     let widths: Vec<f64> = ap.items.iter().filter_map(|it| if let AppearanceItem::Stroke(st) = it { Some(st.width) } else { None }).collect();
     assert_eq!(widths, [7.0, 3.0]);
+
+    // An `add` that is not true or false is refused, not read as false.
+    run(&mut s, "select.none", json!({}));
+    let before = run(&mut s, "appearance.newArt", json!({}));
+    assert!(s.execute("graphicStyle.apply", &json!({"name": "Orange", "add": "true"})).is_err());
+    assert_eq!(run(&mut s, "appearance.newArt", json!({})), before);
 }
 
 /// A rectangle with this fill, stroke and weight, selected.

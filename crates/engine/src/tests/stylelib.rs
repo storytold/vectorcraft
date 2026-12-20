@@ -267,22 +267,41 @@ fn add_with_apply_and_nothing_selected_styles_the_next_object() {
     assert_eq!((names(&r["existing"]), r["newArt"].clone()), (vec!["Halo", "Ember"], json!(true)));
     assert_eq!((undo_len(&s), new_art(&mut s)["graphicStyle"].clone()), (before, json!("Halo")));
 
-    // `add` stacks the style on what new art has, unlinked: both fills show in the next object.
-    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Ember", "apply": true, "add": true}));
-    assert_eq!(r["newArt"], true);
-    let id = rect(&mut s, 10.0, 80.0, 100.0, 50.0);
-    let (n, look) = (doc(&s).node(id).unwrap(), |name| &doc(&s).graphic_style(name).unwrap().appearance);
-    let fills: Vec<Paint> = n.appearance.items.iter().filter(|it| it.is_fill()).map(|it| it.paint().clone()).collect();
-    assert_eq!(fills, [look("Halo").fill_paint(), look("Ember").fill_paint()]);
-    assert_eq!(n.appearance.effects.len(), look("Halo").effects.len() + look("Ember").effects.len());
-    assert_eq!(n.extras().graphic_style, None);
-
     // Without `apply`, new art keeps its look.
-    run(&mut s, "select.none", json!({}));
     let q = new_art(&mut s);
     let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Haze"}));
     assert_eq!((names(&r["added"]), r.get("newArt")), (vec!["Haze"], None));
     assert_eq!(new_art(&mut s), q);
+}
+
+/// `add` stacks the added style on the look new art has, which keeps its opacity: the next object shows both, unlinked.
+#[test]
+fn add_on_top_with_nothing_selected_stacks_the_style_on_new_art() {
+    let mut s = session();
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "blends-transparency", "name": "Ghosted", "apply": true}));
+    let before = undo_len(&s);
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Ember", "apply": true, "add": true}));
+    assert_eq!((names(&r["added"]), r["newArt"].clone(), undo_len(&s)), (vec!["Ember"], json!(true), before + 1));
+    let id = rect(&mut s, 10.0, 80.0, 100.0, 50.0);
+    let (n, look) = (doc(&s).node(id).unwrap(), |name| &doc(&s).graphic_style(name).unwrap().appearance);
+    let fills: Vec<Paint> = n.appearance.items.iter().filter(|it| it.is_fill()).map(|it| it.paint().clone()).collect();
+    assert_eq!(fills, [look("Ghosted").fill_paint(), look("Ember").fill_paint()]);
+    assert_eq!((n.appearance.stroke_paint(), n.opacity), (look("Ghosted").stroke_paint(), 0.4));
+    assert_eq!(n.appearance.effects, look("Ember").effects);
+    assert_eq!(n.extras().graphic_style, None);
+}
+
+/// A targeted layer with nothing selected takes the style; new art does not.
+#[test]
+fn add_with_apply_styles_a_targeted_layer() {
+    let mut s = session();
+    let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "layer.target", json!({"id": layer}));
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": "Halo", "apply": true}));
+    assert_eq!((r["applied"].as_str(), r.get("newArt")), (Some("Halo"), None));
+    let d = doc(&s);
+    assert_eq!(d.node(NodeId(layer)).unwrap().extras().graphic_style, Some(d.graphic_style("Halo").unwrap().id));
 }
 
 /// The style set for new art is the one added, under the number it got, not the document's style of its name.
@@ -306,7 +325,9 @@ fn applying_an_empty_library_is_refused() {
     let loaded = run(&mut s, "graphicStyle.loadLibrary", json!({"data": data, "name": "Bare.vcstyles"}));
     assert_eq!(loaded["count"], 0);
     let params = |apply: bool| json!({"library": loaded["library"], "apply": apply});
+    let (before, new_art) = (undo_len(&s), run(&mut s, "appearance.newArt", json!({})));
     assert!(s.execute("graphicStyle.addFromLibrary", &params(true)).is_err());
+    assert_eq!((undo_len(&s), run(&mut s, "appearance.newArt", json!({}))), (before, new_art));
     assert_eq!(names(&run(&mut s, "graphicStyle.addFromLibrary", params(false))["added"]), Vec::<&str>::new());
 }
 
