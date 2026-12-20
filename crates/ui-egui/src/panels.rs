@@ -1399,7 +1399,8 @@ pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, f
     let hidden = match app.ui.paint_popover.map(|p| p.host) {
         Some(PaintPopoverHost::TaskBar { document, view, viewport, stroke }) => {
             let visible = if stroke { stroke_visible } else { fill_visible };
-            !visible || app.session.active().is_none_or(|st| st.uid != document)
+            !visible
+                || app.session.active().is_none_or(|st| st.uid != document)
                 || crate::doc_windows::current(app).is_none_or(|(_, current)| current != view)
                 || ui.ctx().viewport_id() != viewport
         }
@@ -1454,7 +1455,10 @@ pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool
         .show(ui);
     let chip = out.edit.response.id;
     if task_bar
-        && app.ui.paint_popover.is_some_and(|p| matches!(p.host, PaintPopoverHost::TaskBar { stroke: opened, .. } if opened == stroke) && p.chip != chip)
+        && app
+            .ui
+            .paint_popover
+            .is_some_and(|p| matches!(p.host, PaintPopoverHost::TaskBar { stroke: opened, .. } if opened == stroke) && p.chip != chip)
     {
         app.ui.paint_popover = None;
     }
