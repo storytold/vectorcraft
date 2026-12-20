@@ -465,8 +465,12 @@ mod filter_tests {
                 let last = filtered.get_pixel(1, 1).0;
                 let first_expected = [u, v].map(|wrap| if wrap == MaterialWrap::Repeat { 0.125 } else { 0.0 });
                 let last_expected = [u, v].map(|wrap| if wrap == MaterialWrap::Repeat { 0.375 } else { 3.0 / 7.0 });
-                assert!(first[..2].iter().zip(first_expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{u:?}, {v:?}: {first:?}");
-                assert!(last[..2].iter().zip(last_expected).all(|(p, e)| (*p - e).abs() < 0.00001), "{u:?}, {v:?}: {last:?}");
+                for (actual, expected) in first[..2].iter().zip(first_expected) {
+                    assert!((*actual - expected).abs() < 0.00001, "{u:?}, {v:?}: {first:?}");
+                }
+                for (actual, expected) in last[..2].iter().zip(last_expected) {
+                    assert!((*actual - expected).abs() < 0.00001, "{u:?}, {v:?}: {last:?}");
+                }
             }
         }
 
@@ -515,7 +519,10 @@ mod filter_tests {
             let expected = [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0, 1.0];
             for y in 0..32 {
                 for x in 0..32 {
-                    assert!(filtered.get_pixel(x, y).0.iter().zip(expected).all(|(v, e)| (*v - e).abs() < 0.00001));
+                    let pixel = filtered.get_pixel(x, y).0;
+                    for (actual, expected) in pixel.into_iter().zip(expected) {
+                        assert!((actual - expected).abs() < 0.00001);
+                    }
                 }
             }
         }
