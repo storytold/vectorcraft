@@ -316,13 +316,28 @@ impl Headless {
             self.apply_ui_requests(reqs, &mut out)?;
             return Ok(json!({"handledBy": "tool", "requests": out}));
         }
-        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app. Automation
-        // without the app has no system clipboard, so the key fails instead of pasting objects.
+        // While an on-canvas value box is open, a paste key types the clipboard's text in it in the app, and Select All,
+        // Copy and Cut keys act on the value it shows. Automation without the app has no system clipboard, so a paste
+        // key fails instead of pasting objects, and while the box shows a value a Copy or Cut key fails instead of
+        // acting on objects and Select All selects the typed value. With no value shown they act on the document.
         if self.session.tool_value_box_open()
             && let Some(c) = vectorcraft_engine::command_specs().iter().find(|c| c.shortcut.is_some_and(|sc| shortcut_matches(sc, key, mods)))
-            && matches!(c.id, "edit.paste" | "edit.pasteWithoutFormatting")
         {
-            return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+            let shows = self.session.overlays(self.view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::ValueBox { .. }));
+            match c.id {
+                "edit.paste" | "edit.pasteWithoutFormatting" => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box; type the value instead", c.id));
+                }
+                "edit.copy" | "edit.cut" if shows => {
+                    return Err(format!("`{}` needs the system clipboard for the open value box", c.id));
+                }
+                "select.all" if shows => {
+                    let edit = vectorcraft_tools::value_box::ValueEdit::SelectAll;
+                    self.session.tool_value_box_edit(edit, self.view).map_err(|e| e.to_string())?;
+                    return Ok(json!({"handledBy": "tool", "requests": []}));
+                }
+                _ => {}
+            }
         }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.

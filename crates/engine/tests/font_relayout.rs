@@ -554,6 +554,52 @@ fn refreshing_fonts_resamples_a_repeaters_pattern_backdrop() {
 }
 
 #[test]
+fn refreshing_fonts_resamples_a_repeater_stored_only_in_brush_art() {
+    use vectorcraft_doc::{RepeatKind, repeater::BackdropSample};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Brush Backdrop Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let rectangle = |s: &mut Session| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":70})).unwrap());
+    let tile = rectangle(&mut s);
+    let title = point_type(&mut s, 35.0, FAMILY);
+    s.execute("object.pattern.make", &json!({"ids":[tile,title],"name":"Font Tile","edit":false})).unwrap();
+    let boundary = rectangle(&mut s);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Font Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary],"none":true})).unwrap();
+    let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":12,"height":12})).unwrap());
+    let repeater =
+        id_of(&s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap());
+    s.execute("brush.new", &json!({"type":"scatter","name":"Font Sampler","ids":[repeater]})).unwrap();
+    s.execute("edit.clear", &json!({"ids":[repeater]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(repeater)).is_none());
+
+    let sample = |s: &Session| -> Arc<BackdropSample> {
+        let brushes = vectorcraft_brush::library(&s.doc().unwrap().doc);
+        let brush = brushes.iter().find(|brush| brush.name == "Font Sampler").unwrap();
+        let mut sample = None;
+        for art in brush.art() {
+            art.walk(&mut |node| {
+                if let NodeKind::Repeat(repeat) = &node.kind
+                    && let RepeatKind::Repeater(grid) = &repeat.kind
+                {
+                    sample = grid.backdrop.sample.clone();
+                }
+            });
+        }
+        sample.expect("the stored brush Repeater has a backdrop sample")
+    };
+    let fallback = sample(&s);
+    s.doc_mut().unwrap().mark_saved();
+    let undo = s.doc().unwrap().history.undo.len();
+    install(&mut s, FAMILY);
+    assert!(*sample(&s) != *fallback, "the stored brush samples the newly installed type face");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "font arrival adds no undo step");
+    assert!(!s.doc().unwrap().is_dirty(), "font arrival leaves the saved document unmodified");
+}
+
+#[test]
 fn refreshing_fonts_propagates_a_rebuilt_sample_in_a_text_free_pattern() {
     use vectorcraft_doc::{Node, RepeatKind, repeater::RepeaterGrid};
 
