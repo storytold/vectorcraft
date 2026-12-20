@@ -656,7 +656,9 @@ fn hidden_pattern_rasterize_band_warnings_follow_written_art() {
     let mut expected = vec![];
     for state in ["visible", "hidden object", "hidden layer"] {
         match state {
-            "hidden object" => { s.execute("object.hide", &json!({"ids": [patterned]})).unwrap(); }
+            "hidden object" => {
+                s.execute("object.hide", &json!({"ids": [patterned]})).unwrap();
+            }
             "hidden layer" => {
                 s.execute("object.showAll", &json!({})).unwrap();
                 s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();

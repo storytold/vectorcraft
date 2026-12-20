@@ -257,9 +257,11 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     }
     let children = node.children()?;
     let leading = node.clips() || node.editing_children().len() < children.len();
-    let kept: Vec<_> = children.iter().enumerate().filter_map(|(i, child)| {
-        if leading && i == 0 { Some(child.clone()) } else { resource_reference_art(child, hidden) }
-    }).collect();
+    let kept: Vec<_> = children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, child)| if leading && i == 0 { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
     }
@@ -321,7 +323,13 @@ pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom
 /// patterns that artwork uses. Its fallbacks are not added to the thread's count. An empty region
 /// list gives it the whole document. When that artwork is `drew_fallback`, a document whose
 /// preparation already drew one, the answer is yes without preparing it again.
-fn band_fallback_over(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, drew_fallback: Option<&Document>, prepare: impl FnOnce(&Document)) -> bool {
+fn band_fallback_over(
+    doc: &Document,
+    regions: &[craft_geom::Rect],
+    hidden: HiddenArtwork,
+    drew_fallback: Option<&Document>,
+    prepare: impl FnOnce(&Document),
+) -> bool {
     let artwork = raster_art_over_any(doc, regions);
     let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
