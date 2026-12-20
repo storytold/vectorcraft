@@ -403,7 +403,7 @@ impl Session {
         // Clear's menu needs a selection; an agent supplying explicit targets only needs a
         // document. The command validates those targets before making any edit. Cut and Copy given
         // the artboards the journal recorded need only a document too, whatever is selected and
-        // whichever tool is chosen.
+        // whichever tool is chosen, and so does Change Case given the characters the journal recorded.
         let given = given_ids(spec.params, params);
         // The guide commands take ruler guides by index; an object command given one's id is refused.
         if !TAKES_GUIDE_IDS.contains(&id)
@@ -427,6 +427,7 @@ impl Session {
             .flatten();
         let enabled = if (id == "edit.clear" && params.get("ids").is_some())
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
+            || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
         {
             cmd::has_doc(self)
         } else if select_first.is_some() {
