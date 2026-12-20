@@ -23,6 +23,14 @@ macro_rules! tl {
     };
 }
 
+/// A UI string literal kept in English here, for code that translates it where it is drawn, as
+/// [`i18n::note`] does. The untranslated report lists it with the `tl!` literals.
+macro_rules! tl_later {
+    ($s:literal) => {
+        $s
+    };
+}
+
 pub mod addons;
 /// Agents in the open window, through “Let AI agents use this window” or, with the `AI-MCP` flag,
 /// the ArtCraft Launcher's switch (desktop).
