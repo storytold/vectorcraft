@@ -511,12 +511,18 @@ fn edit_gradient(
 ) -> egui::Response {
     let mut draft = gradient_draft(fields).ok().flatten().unwrap_or_else(|| opening.clone());
     let before = draft.clone();
-    let mut response = gradient_picture(ui, &draft, profiles);
-    if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
-        response = edit_freeform_swatch(ui, &mut draft, state, response);
-    } else {
-        response = edit_ramp_swatch(ui, &mut draft, owner, colors, state, response);
-    }
+    // A custom field is laid out as a single horizontal row by the dialog host. Keep all
+    // editor controls in one column so the ramp cannot push the swatch/tint fields off the dialog.
+    let mut response = ui
+        .vertical(|ui| {
+            let response = gradient_picture(ui, &draft, profiles);
+            if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
+                edit_freeform_swatch(ui, &mut draft, state, response)
+            } else {
+                edit_ramp_swatch(ui, &mut draft, owner, colors, state, response)
+            }
+        })
+        .inner;
     if draft != before {
         let value = if draft == *opening { Value::Null } else { json!(draft) };
         fields.set("gradient", FieldValue::Json(value));
