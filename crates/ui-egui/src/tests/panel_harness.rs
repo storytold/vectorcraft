@@ -664,19 +664,19 @@ impl Panel {
         self.look(name).rect
     }
 
-    /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and the images of
-    /// the textures it made.
-    pub(crate) fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::ImageData)>) {
+    /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture
+    /// uploads, whole or in part.
+    pub(crate) fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {
         self.fixture.pixels_per_point(pixels_per_point).record_paint();
         self.take_input();
         self.fixture.frame(Vec::new());
         let Some(mut paint) = self.fixture.take_paint() else { return (Vec::new(), Vec::new()) };
-        let images = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.clone()))).collect();
-        // The test reads the images; no renderer applies them.
+        let uploads = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.clone()))).collect();
+        // The test reads the uploads; no renderer applies them.
         paint.textures_delta.clear();
         // Last painted first.
         let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
-        (shapes, images)
+        (shapes, uploads)
     }
 
     /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
