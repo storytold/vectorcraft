@@ -20,11 +20,12 @@ fn pointer(s: &mut Session, kind: PointerKind, x: f64, y: f64) {
 }
 
 /// A new 400 × 400 pt document with Real-time Drawing `real_time`, holding one 20 × 20 pt rectangle
-/// (returned), nothing selected, and the Rectangle tool chosen.
+/// (returned), nothing selected, and the Rectangle tool chosen. Its creation date is fixed, so the documents of two
+/// sessions made in different seconds compare equal.
 fn session(real_time: bool) -> (Session, NodeId) {
     let mut s = Session::new();
     s.prefs.real_time_drawing = real_time;
-    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400, "created": 1_577_836_800})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     let other = s.doc().unwrap().selection.objects[0];
     s.execute("select.none", &json!({})).unwrap();
@@ -438,6 +439,150 @@ fn selecting_symbol_instances_during_a_panel_fields_preview_ends_the_type_edit()
     assert_eq!(s.tool_options()["editing"], serde_json::Value::Null);
 }
 
+/// A Knife gesture after a Move with Copy preview rolls back the copy and replays with the same empty selection.
+#[test]
+fn a_cut_after_a_copy_preview_replays_on_the_unselected_paths() {
+    let (mut s, _, _) = two_squares(true);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 200, "width": 40, "height": 40})).unwrap();
+    s.select_tool("knife", view()).unwrap();
+    let before = objects(&s);
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"dx": 50, "dy": 0, "copy": true})).unwrap();
+    assert_eq!(objects(&s), before + 1);
+
+    pointer(&mut s, PointerKind::Down, 120.0, 50.0);
+    assert!(s.doc().unwrap().selection.is_empty());
+    pointer(&mut s, PointerKind::Drag, 121.0, 160.0);
+    pointer(&mut s, PointerKind::Drag, 120.0, 260.0);
+    pointer(&mut s, PointerKind::Up, 120.0, 260.0);
+    s.finish_tool_edit().unwrap();
+    assert_eq!(objects(&s), before + 2, "both paths were cut");
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Undo cancels a dialog preview and the journal replays a later Paste using the copy made while it was on show.
+#[test]
+fn a_copy_from_a_dialog_preview_replays_after_undo() {
+    let (mut s, _, other) = two_squares(true);
+    s.execute("edit.copy", &json!({})).unwrap();
+    let previous = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+    assert_ne!(copied, previous, "the copy holds the previewed fill");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(objects(&s), 1);
+    assert!(s.doc().unwrap().doc.node(other).is_some());
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), copied);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Each way a dialog's live preview ends without being kept journals the copy made inside it once, and a replay pastes
+/// the copied art.
+#[test]
+fn a_copy_from_a_dropped_dialog_preview_is_journaled_once() {
+    type End = fn(&mut Session);
+    let ends: [(&str, End); 8] = [
+        ("Cancel", |s| s.cancel_interaction().unwrap()),
+        ("the next preview", |s| {
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.commit_interaction().unwrap();
+        }),
+        ("a failed preview", |s| {
+            assert!(s.preview("object.move", &json!({"dx": "wide"})).is_err());
+            s.cancel_interaction().unwrap();
+        }),
+        ("a discarded preview", |s| s.discard_dialog_preview().unwrap()),
+        ("a canvas press", |s| {
+            pointer(s, PointerKind::Down, 200.0, 200.0);
+            pointer(s, PointerKind::Up, 200.0, 200.0);
+        }),
+        ("Undo", |s| s.execute("edit.undo", &json!({})).map(drop).unwrap()),
+        ("Clear History", |s| s.execute("edit.clearHistory", &json!({})).map(drop).unwrap()),
+        ("a batch", |s| s.execute("command.batch", &json!({"commands": [{"command": "select.none"}]})).map(drop).unwrap()),
+    ];
+    for (at, end) in ends {
+        for marked in [false, true] {
+            let at = format!("{at}, marked {marked}");
+            let (mut s, _, _) = two_squares(true);
+            let mut replayed = Session::new();
+            replay_from(&s, 0, &mut replayed);
+            let start = s.journal.len();
+            s.begin_interaction("Move").unwrap();
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.dialog_preview) = (marked, true);
+            s.preview("object.move", &json!({"dx": 60, "dy": 0})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            end(&mut s);
+            assert!(!s.in_interaction(), "{at}");
+            s.execute("edit.pasteInPlace", &json!({})).unwrap();
+
+            let entries = s.journal.since(start);
+            let copies =
+                entries.iter().flat_map(|(_, p)| p["commands"].as_array().into_iter().flatten()).filter(|step| step["command"] == "edit.copy");
+            assert_eq!(copies.count(), 1, "{at}: {entries:?}");
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}");
+            assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "{at}");
+            assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len(), "{at}");
+        }
+    }
+}
+
+/// A copy made during a tool's drag that joined an open preview is journaled when the drag's next move drops it, with
+/// Real-time Drawing on or off.
+#[test]
+fn a_copy_dropped_by_a_joined_drags_next_move_replays() {
+    for real_time in [true, false] {
+        let (mut s, _, _) = two_squares(real_time);
+        let mut replayed = Session::new();
+        replayed.prefs.real_time_drawing = real_time;
+        replay_from(&s, 0, &mut replayed);
+        let start = s.journal.len();
+        s.select_tool("rectangle", view()).unwrap();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 60, "dy": 0})).unwrap();
+        drag_with(&mut s, &[(200.0, 200.0), (230.0, 230.0), (260.0, 260.0)], |s| {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+        });
+        assert!(!s.in_interaction(), "real time {real_time}");
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        assert!(s.journal.since(start).iter().any(|(_, p)| p["discard"] == true), "real time {real_time}: the copy is journaled");
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "real time {real_time}");
+    }
+}
+
+/// A new document from the current History row uses the confirmed art, while past and redo rows keep their own art.
+#[test]
+fn history_rows_resolve_without_the_dialog_preview() {
+    for offset in [-1, 0, 1] {
+        let (mut s, _, other) = two_squares(true);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        let st = s.doc().unwrap();
+        let row = st.history.undo.len().checked_add_signed(offset).unwrap();
+        let expected = st.history.state(&st.doc, row).unwrap().clone();
+        s.begin_interaction("Move").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+        s.execute("edit.newDocumentFromState", &json!({"index": row})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.layers, expected.layers, "row offset {offset}");
+    }
+}
+
 /// A copy made inside a dialog's preview, before an edit from outside the dialog changes its document, is journaled
 /// before that edit: a replay copies the art the preview showed, and the document and the selection replay as they
 /// were left, whether the dialog is then committed or canceled.
@@ -716,8 +861,9 @@ fn a_rebased_dialog_preview_replays_without_its_swatch_rename() {
     assert_eq!(replayed.take_swatch_renames(), vec![], "the replayed preview's rename is not recorded");
 }
 
-/// A save made inside a dialog's preview that changes no art dates the document, and a replay of the rebased preview
-/// keeps those dates. A Caps Lock step in the preview leaves the host's override flag alone in the replay too.
+/// A save made during a dialog's preview that changes no art runs as a step of its own on the document without the
+/// preview and dates the document, and a replay keeps those dates. A Caps Lock step in the preview leaves the host's
+/// override flag alone in the replay too.
 #[test]
 fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag() {
     let dir = vectorcraft_testkit::TempDir::new("rebased-preview-save");
@@ -726,7 +872,8 @@ fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag(
     replay_from(&s, 0, &mut replayed);
     let start = s.journal.len();
     s.begin_interaction("Transform").unwrap();
-    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
     let batch = json!({"commands": [
         {"command": "select.set", "params": {"ids": [target.0, other.0]}},
         {"command": "view.capsLock", "params": {"on": true}}
@@ -738,11 +885,820 @@ fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag(
     s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
     s.cancel_interaction().unwrap();
     assert_eq!(s.doc().unwrap().doc.metadata.modified, Some(2_000_000_100), "the dates stay after the cancel");
-    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    assert!(s.journal.since(start).iter().any(|(id, _)| id == "file.saveAs"), "the save is journaled as a step of its own");
     replay_from(&s, start, &mut replayed);
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the replay keeps the save's dates");
     assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
     assert_eq!(replayed.caps_lock_set, s.caps_lock_set, "the preview's Caps Lock step sets no override");
+}
+
+/// Save As writes the drawing on show during a panel field gesture.
+#[test]
+fn save_as_writes_a_panel_field_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("panel-field-save");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, target, _) = two_squares(true);
+    let original = s.doc().unwrap().doc.node(target).cloned();
+
+    s.begin_interaction("Panel Field").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview, it.field_preview) = (true, false, true);
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    let shown = s.doc().unwrap().doc.node(target).cloned();
+    s.execute("file.saveAs", &json!({"path": path, "pdfCompatible": false})).unwrap();
+
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    assert_ne!(shown, original);
+    assert_eq!(written.node(target).cloned(), shown);
+}
+
+/// A save during a dialog's live preview that moves art writes the document without the preview, whether or not the
+/// dialog runs outside commands as steps of their own, and the preview goes on; the journal replays the same file.
+#[test]
+fn a_save_during_a_live_preview_writes_and_replays_without_the_preview() {
+    for marked in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("live-preview-save");
+        let (mut s, target, other) = two_squares(true);
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        let start = s.journal.len();
+        let mut base = Session::new();
+        replay_from(&s, 0, &mut base);
+        let path = dir.join("preview.svg");
+        base.execute("file.saveAs", &json!({"path": path.to_string_lossy(), "modified": 2_000_000_100})).unwrap();
+        let confirmed = std::fs::read(&path).unwrap();
+
+        s.begin_interaction("Transform").unwrap();
+        let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+        (it.dialog, it.dialog_preview) = (marked, true);
+        s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+        let shown = s.doc().unwrap().doc.node(target).cloned();
+        s.execute("file.saveAs", &json!({"path": path.to_string_lossy(), "modified": 2_000_000_100})).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), confirmed, "marked {marked}: the file holds none of the preview");
+        assert!(s.in_interaction(), "marked {marked}: the preview goes on");
+        // A dialog that runs outside commands as steps of their own previews again with its next value.
+        if !marked {
+            assert_eq!(s.doc().unwrap().doc.node(target).cloned(), shown, "the preview stays on show");
+        }
+        s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+        s.cancel_interaction().unwrap();
+        assert!(s.journal.since(start).iter().any(|(id, _)| id == "file.saveAs"), "marked {marked}: the save is journaled");
+
+        std::fs::remove_file(&path).unwrap();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(std::fs::read(&path).unwrap(), confirmed, "marked {marked}: the replay writes the same file");
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "marked {marked}");
+    }
+}
+
+#[test]
+fn a_save_during_a_live_preview_keeps_the_previewed_pattern_in_new_art() {
+    let dir = vectorcraft_testkit::TempDir::new("live-preview-pattern-save");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, _) = session(true);
+    s.begin_interaction("Pattern").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    s.preview("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+    let fill = s.paint.fill.clone();
+    assert!(matches!(&fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+
+    s.execute("file.saveAs", &json!({"path": path, "modified": null, "pdfCompatible": false, "preview": false})).unwrap();
+    assert!(s.in_interaction());
+    assert_eq!(s.paint.fill, fill);
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(written.pattern("Polka Dots").is_none());
+}
+
+/// Saving during an unmarked preview writes the confirmed art and keeps both tentative moves on show.
+/// Cancel restores the saved snapshot, and a replay writes the same bytes and restores the same document.
+#[test]
+fn saving_an_unmarked_preview_keeps_the_edits_made_inside_it_until_cancel() {
+    let dir = vectorcraft_testkit::TempDir::new("live-preview-save-inside-edit");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, target, other) = two_squares(true);
+    let original = s.doc().unwrap().doc.clone();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+    let buffered = s.doc().unwrap().interaction.as_ref().unwrap().preview_commands.clone();
+    assert_ne!(shown.node(target), original.node(target));
+    assert_ne!(shown.node(other), original.node(other));
+    let params = json!({"path": path.to_string_lossy(), "modified": 2_000_000_100, "pdfCompatible": false, "preview": false});
+    s.execute("file.saveAs", &params).unwrap();
+
+    let bytes = std::fs::read(&path).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(written.node(target), original.node(target));
+    assert_eq!(written.node(other), original.node(other));
+    assert_eq!(written.metadata.modified, Some(2_000_000_100));
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.node(target), shown.node(target));
+    assert_eq!(st.doc.node(other), shown.node(other));
+    assert_eq!(st.doc.metadata, written.metadata);
+    assert_eq!(st.interaction.as_ref().unwrap().preview_commands, buffered);
+
+    s.discard_dialog_preview().unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.node(target), original.node(target));
+    assert_eq!(st.doc.node(other), original.node(other));
+    assert_eq!(st.doc.metadata, written.metadata);
+    assert!(!st.is_dirty());
+    std::fs::remove_file(&path).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(replayed.doc().unwrap().doc, st.doc);
+    assert!(!replayed.doc().unwrap().is_dirty());
+}
+
+/// A print to the save's destination replays before the save even when a canvas press cancels the preview.
+#[test]
+fn a_save_replays_after_a_print_to_the_same_path_during_a_canceled_preview() {
+    check_preview_print_before_save(false, "file.saveAs", |s| {
+        pointer(s, PointerKind::Down, 200.0, 200.0);
+        pointer(s, PointerKind::Up, 200.0, 200.0);
+    });
+}
+
+/// Save a Copy replays after a marked preview's print to the same path when Cancel ends the preview.
+#[test]
+fn save_copy_replays_after_a_print_to_the_same_path_during_a_canceled_marked_preview() {
+    check_preview_print_before_save(true, "file.saveCopy", |s| s.discard_dialog_preview().unwrap());
+}
+
+/// Save As replays after a marked preview's print to the same path when Cancel ends the preview.
+#[test]
+fn save_as_replays_after_a_print_to_the_same_path_during_a_canceled_marked_preview() {
+    check_preview_print_before_save(true, "file.saveAs", |s| s.discard_dialog_preview().unwrap());
+}
+
+/// The dialog's Cancel, or its next preview, drops a print already replayed before a save to the same path, so the
+/// replay does not print over the saved file.
+#[test]
+fn a_dropped_preview_does_not_replay_its_print_over_a_later_save() {
+    for marked in [false, true] {
+        check_preview_print_before_save(marked, "file.saveAs", |s| s.cancel_interaction().unwrap());
+        check_preview_print_before_save(marked, "file.saveCopy", |s| {
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.commit_interaction().unwrap();
+        });
+    }
+}
+
+/// Keeping the preview replays its edits without printing again over the later save.
+#[test]
+fn a_save_replays_after_a_print_to_the_same_path_during_a_committed_preview() {
+    check_preview_print_before_save(false, "file.saveAs", |s| s.commit_interaction().unwrap());
+}
+
+/// A package writes the preview's drawing before Save a Copy overwrites it, even when Cancel ends the preview.
+#[test]
+fn a_save_copy_replays_after_a_package_to_the_same_path_during_a_canceled_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-package-before-save");
+    let source = dir.join("drawing.vectorcraft");
+    let path = dir.join("handoff").join("drawing.vectorcraft");
+    let (mut s, target, _) = two_squares(true);
+    s.execute("file.saveAs", &json!({"path": source, "modified": 2_000_000_100, "pdfCompatible": false, "preview": false})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    s.execute("file.package", &json!({"folder": source.parent().unwrap(), "name": "handoff", "copyFonts": false, "report": false})).unwrap();
+    let packaged = std::fs::read(&path).unwrap();
+    s.execute("file.saveCopy", &json!({"path": path, "pdfCompatible": false, "preview": false})).unwrap();
+    s.discard_dialog_preview().unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert_ne!(packaged, saved);
+
+    std::fs::remove_file(&path).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// A metadata template written from a preview replays before the save that overwrote it.
+#[test]
+fn a_save_replays_after_a_metadata_template_to_the_same_path_during_a_canceled_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-metadata-before-save");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, _, _) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("File Info").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("file.info", &json!({"author": "Preview author"})).unwrap();
+    s.execute("file.info.saveTemplate", &json!({"path": path})).unwrap();
+    let template = std::fs::read(&path).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100, "pdfCompatible": false, "preview": false})).unwrap();
+    s.discard_dialog_preview().unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert_ne!(template, saved);
+
+    std::fs::remove_file(&path).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+fn check_preview_print_before_save(marked: bool, save: &str, finish: impl FnOnce(&mut Session)) {
+    check_preview_output_before_save("file.print", json!({"format": "pdf"}), marked, save, finish);
+}
+
+/// A CSS export to the save's path during an unmarked preview replays before the save after Cancel.
+#[test]
+fn a_save_replays_after_a_css_export_to_the_same_path_during_a_canceled_preview() {
+    check_preview_output_before_save("css.export", json!({}), false, "file.saveAs", |s| s.discard_dialog_preview().unwrap());
+}
+
+/// A committed preview records the export destination in its action while journal replay writes the export before the save.
+#[test]
+fn a_committed_preview_keeps_the_export_step_in_its_action() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-action-export");
+    let path = dir.join("drawing.svg");
+    let (mut s, target, _) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    s.execute("document.exportSelection", &json!({"path": path})).unwrap();
+    let exported = std::fs::read(&path).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert_ne!(exported, saved);
+    s.commit_interaction().unwrap();
+
+    let action = s.journal_for_action(start);
+    let (_, batch) = action.iter().find(|(id, _)| id == "command.batch").unwrap();
+    let step = batch["commands"].as_array().unwrap().iter().find(|step| step["command"] == "document.exportSelection").unwrap();
+    assert_eq!(step["params"]["path"], json!(path));
+    assert!(step.get(crate::cmd::fileio::PREVIEW_OUTPUT_RECORDED).is_none());
+
+    std::fs::remove_file(&path).unwrap();
+    let (id, params) = s.journal.get(start).unwrap();
+    replayed.replay(id, params).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), exported);
+    replay_from(&s, start + 1, &mut replayed);
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+/// A swatch library written to the save's path during an unmarked preview replays before the save after OK.
+#[test]
+fn a_save_replays_after_a_swatch_library_to_the_same_path_during_a_committed_preview() {
+    check_preview_output_before_save("swatch.library.save", json!({"format": "gpl"}), false, "file.saveAs", |s| s.commit_interaction().unwrap());
+}
+
+/// Runs `output` with `params` and a `path` on the preview, then `save` to the same path, then `finish`;
+/// the live file and the replayed file match.
+fn check_preview_output_before_save(output: &str, mut params: serde_json::Value, marked: bool, save: &str, finish: impl FnOnce(&mut Session)) {
+    let dir = vectorcraft_testkit::TempDir::new("preview-print-before-save");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, target, _) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("Move").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (marked, true);
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    params["path"] = json!(path);
+    s.execute(output, &params).unwrap();
+    let printed = std::fs::read(&path).unwrap();
+    s.execute(save, &json!({"path": path, "modified": 2_000_000_100, "pdfCompatible": false, "preview": false})).unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    assert_ne!(printed, saved);
+    finish(&mut s);
+    assert!(!s.in_interaction());
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "{save}, marked {marked}: after finishing the live preview");
+
+    std::fs::remove_file(&path).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(std::fs::read(&path).unwrap(), saved, "{save}, marked {marked}");
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Replaying a print before the save leaves the original clipboard and preferences for the committed preview.
+#[test]
+fn replaying_a_preview_print_does_not_change_the_inputs_of_the_committed_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-print-clipboard");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, target, other) = two_squares(true);
+    s.execute("edit.copy", &json!({})).unwrap();
+    let basic = s.prefs.new_art_basic;
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    s.execute("edit.paste", &json!({"dx": 50, "dy": 0})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": !basic})).unwrap();
+    s.execute("file.print", &json!({"path": path, "format": "pdf"})).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100, "pdfCompatible": false, "preview": false})).unwrap();
+
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.prefs.new_art_basic, basic, "the output batch leaves preferences for the retained commands");
+    let after_save = s.journal.len();
+    s.commit_interaction().unwrap();
+    replay_from(&s, after_save, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the committed batch pastes the original clipboard item");
+    assert_eq!(replayed.prefs.new_art_basic, s.prefs.new_art_basic);
+}
+
+/// A committed preview keeps export settings and records the destination for action playback.
+/// Journal replay writes the exported file before the later save.
+#[test]
+fn a_save_replays_after_a_screen_export_and_keeps_its_settings_on_commit() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-screen-export-before-save");
+    let (mut s, target, _) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    let folder = dir.join("export");
+    let exported = s.execute("document.exportForScreens", &json!({"folder": folder, "formats": [{"format": "svg"}]})).unwrap();
+    let path = exported["files"][0].as_str().unwrap();
+    let exported_bytes = std::fs::read(path).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "modified": 2_000_000_100})).unwrap();
+    let saved = std::fs::read(path).unwrap();
+    assert_ne!(exported_bytes, saved);
+    s.commit_interaction().unwrap();
+
+    let action = s.journal_for_action(start);
+    let (_, batch) = action.iter().find(|(id, _)| id == "command.batch").unwrap();
+    let step = batch["commands"].as_array().unwrap().iter().find(|step| step["command"] == "document.exportForScreens").unwrap();
+    assert_eq!(step["params"]["folder"], json!(folder));
+    assert!(step["params"].get(crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY).is_none());
+
+    std::fs::remove_file(path).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(std::fs::read(path).unwrap(), saved);
+    assert_eq!(replayed.doc().unwrap().doc.export_settings, s.doc().unwrap().doc.export_settings);
+}
+
+/// A replacement request during a preview leaves export settings and files alone when a save and commit replay.
+#[test]
+fn a_save_and_preview_commit_do_not_replay_an_unconfirmed_screen_export() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-unconfirmed-screen-export");
+    let folder = dir.join("export");
+    let existing = folder.join("Artboard-1.svg");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&existing, b"existing export").unwrap();
+    let (mut s, target, _) = two_squares(true);
+    let settings = s.doc().unwrap().doc.export_settings.clone();
+    s.replace_check = Some(Arc::new(|path| std::path::Path::new(path).exists()));
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    let reply = s.execute("document.exportForScreens", &json!({"folder": folder, "formats": [{"format": "svg"}]})).unwrap();
+    assert!(reply["replaces"][0].as_str().is_some(), "{reply}");
+    s.execute("file.saveAs", &json!({"path": dir.join("drawing.vectorcraft"), "modified": 2_000_000_100, "preview": false})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings, settings);
+    assert_eq!(std::fs::read(&existing).unwrap().as_slice(), b"existing export");
+
+    std::fs::remove_file(&existing).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc.export_settings, s.doc().unwrap().doc.export_settings);
+    assert!(std::fs::read_dir(&folder).unwrap().next().is_none());
+}
+
+/// With the Quick Pen selected, `file.saveAs` and `document.save` during a dialog's live preview still write the
+/// document without the preview, and the preview stays on show.
+#[test]
+fn saving_with_quick_pen_selected_excludes_an_unmarked_dialog_preview() {
+    let dir = vectorcraft_testkit::TempDir::new("quick-pen-dialog-save");
+    let path = dir.join("drawing.svg");
+    let save = json!({"path": path.to_string_lossy(), "modified": 2_000_000_100});
+    let (mut s, target, _) = two_squares(true);
+    s.select_tool("quickPen", view()).unwrap();
+    s.execute("file.saveAs", &save).unwrap();
+    let confirmed = std::fs::read(&path).unwrap();
+    let original = s.doc().unwrap().doc.node(target).cloned();
+
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"ids": [target.0], "dx": 37, "dy": 0})).unwrap();
+    let shown = s.doc().unwrap().doc.node(target).cloned();
+    assert_ne!(shown, original);
+    for command in ["file.saveAs", "document.save"] {
+        s.execute(command, &save).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), confirmed, "{command}");
+        assert!(s.in_interaction(), "{command}");
+        assert_eq!(s.doc().unwrap().doc.node(target).cloned(), shown, "{command}");
+    }
+}
+
+/// A Selection drag after a failed dialog preview moves the object selected by the press, including on replay.
+#[test]
+fn a_drag_after_a_failed_dialog_preview_moves_the_pressed_object() {
+    let (mut s, target, other) = two_squares(true);
+    s.select_tool("selection", view()).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+
+    pointer(&mut s, PointerKind::Down, 20.0, 20.0);
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [other]);
+    pointer(&mut s, PointerKind::Drag, 55.0, 20.0);
+    let shown = &s.doc().unwrap().doc;
+    assert_eq!(shown.node(target), original.node(target));
+    assert_ne!(shown.bounds_of(&[other], false), original.bounds_of(&[other], false));
+    pointer(&mut s, PointerKind::Up, 55.0, 20.0);
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(target), original.node(target));
+    assert_ne!(doc.bounds_of(&[other], false), original.bounds_of(&[other], false));
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(&replayed.doc().unwrap().doc, doc);
+}
+
+/// A drawing tool press inherits the restored selection's paint, and the journal replays with that same paint.
+#[test]
+fn a_press_after_a_dialog_selection_preview_inherits_the_shown_objects_paint() {
+    let (mut s, target, other) = two_squares(true);
+    s.execute("prefs.set", &json!({"key": "newArtBasic", "value": false})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [target.0], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.select_tool("rectangle", view()).unwrap();
+    let fill = |s: &Session| s.paint.fill.color().map(|c| c.to_hex());
+    assert_eq!(fill(&s).as_deref(), Some("#ff0000"));
+
+    s.begin_interaction("Select").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+    assert_eq!(fill(&s).as_deref(), Some("#0000ff"));
+
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().selection.objects, [other]);
+    assert_eq!(fill(&replayed), fill(&s));
+}
+
+/// A click that took off a preview and started no edit, followed by choosing the Type tool, leaves later typing
+/// available for the next dialog to keep.
+#[test]
+fn a_click_without_an_edit_does_not_suspend_the_next_dialog_during_typing() {
+    let (mut s, _, _) = two_squares(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("selection", view()).unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    assert!(s.dialog_preview_suspended());
+    pointer(&mut s, PointerKind::Up, 200.0, 200.0);
+    assert!(!s.in_interaction());
+
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+    s.tool_text("!", view()).unwrap();
+    assert!(crate::cmd::typing_in_progress(&s));
+    assert!(!s.dialog_preview_suspended(), "the next dialog can keep the typing before it previews");
+}
+
+/// An edit of the text at the Type tool's caret, made while a dialog's preview shows and with no press before it.
+type TextEdit = fn(&mut Session);
+
+/// Every edit the Type tool makes of its text while a dialog previews reads the text without the preview: the text it
+/// leaves is the text the same edit leaves with no dialog open, and one Undo takes back the edit alone.
+#[test]
+fn text_edits_during_a_dialog_preview_take_none_of_its_formatting() {
+    let edits: [(&str, bool, TextEdit); 9] = [
+        ("typed text", true, |s| drop(s.tool_text("ab", view()).unwrap())),
+        ("typed text in two inputs", true, |s| {
+            s.tool_typed_text("a", view()).unwrap();
+            s.tool_typed_text("b", view()).unwrap();
+        }),
+        ("marked text", true, |s| drop(s.tool_preedit("ab", None, view()).unwrap())),
+        ("an IME deletion", true, |s| drop(s.tool_ime_delete_surrounding(1, 1, vectorcraft_tools::SurroundingUnit::Chars, view()).unwrap())),
+        ("Enter", true, |s| drop(s.tool_key(ToolKey::Enter, Mods::default(), view()).unwrap())),
+        ("Backspace", true, |s| drop(s.tool_key(ToolKey::Backspace, Mods::default(), view()).unwrap())),
+        ("Delete", true, |s| drop(s.tool_key(ToolKey::Delete, Mods::default(), view()).unwrap())),
+        ("Tab, a list level down", false, |s| drop(s.tool_key(ToolKey::Tab, Mods::default(), view()).unwrap())),
+        ("Alt+Right, a kerning step", false, |s| drop(s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap())),
+    ];
+    for real_time in [true, false] {
+        for (name, types, edit) in &edits {
+            let case = format!("{name}, real time {real_time}");
+            let run = |previews: bool| {
+                let (mut s, _) = session(real_time);
+                let text = json!({"x": 100, "y": 200, "text": "One\nTwo\nThree", "size": 12});
+                let id = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+                s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet"})).unwrap();
+                s.select_tool("type", view()).unwrap();
+                s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+                let before = s.doc().unwrap().doc.clone();
+                let steps = s.doc().unwrap().history.undo.len();
+                if previews {
+                    s.begin_interaction("Format").unwrap();
+                    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+                    let format = json!({"ids": [id], "leftIndent": 40, "listLevel": 3, "warichuLines": 4, "tracking": 100, "kerning": 50});
+                    s.preview("text.setFormat", &format).unwrap();
+                    assert_ne!(s.doc().unwrap().doc, before, "{case}: the preview shows");
+                }
+                edit(&mut s);
+                if previews {
+                    assert_eq!(s.dialog_preview_suspended(), *types, "{case}: the dialog waits for typing alone");
+                }
+                if s.in_interaction() {
+                    s.keep_typing().unwrap();
+                }
+                assert!(!s.dialog_preview_suspended(), "{case}");
+                let edited = s.doc().unwrap().doc.clone();
+                assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{case}: the edit is one step");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc().unwrap().doc, before, "{case}: Undo takes back the edit alone");
+                edited
+            };
+            assert_eq!(run(true), run(false), "{case}");
+        }
+    }
+}
+
+/// Keys and typed or IME text that leave the text as it is, as the keys that move the caret do, leave a dialog's
+/// preview on show.
+#[test]
+fn input_that_edits_no_text_leaves_a_dialog_preview_on_show() {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "One\nTwo", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet"})).unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "listLevel": 3})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+
+    for key in [ToolKey::Left, ToolKey::Up, ToolKey::End] {
+        s.tool_key(key, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    }
+    for (key, caret) in [(ToolKey::Backspace, 0), (ToolKey::Delete, 7)] {
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": caret, "caret": caret}));
+        s.tool_key(key, Mods::default(), view()).unwrap();
+    }
+    s.tool_preedit("", None, view()).unwrap();
+    s.tool_ime_delete_surrounding(0, 1, vectorcraft_tools::SurroundingUnit::Chars, view()).unwrap();
+    s.tool_text("", view()).unwrap();
+    // Without the preview the paragraph is at the first list level already.
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 4, "caret": 4}));
+    s.tool_key(ToolKey::Tab, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview));
+    assert!(!s.dialog_preview_suspended());
+}
+
+/// Typed, pasted and IME text, Enter and Tab that put back the selected characters edit no text: the caret goes after
+/// them, a dialog's preview stays on show and no undo step is made. The next input that changes the text is a step of
+/// its own, made without the preview.
+#[test]
+fn input_that_retypes_the_selection_leaves_a_dialog_preview_on_show() {
+    let inputs: [(&str, (usize, usize), TextEdit); 6] = [
+        ("typed text", (0, 2), |s| drop(s.tool_typed_text("On", view()).unwrap())),
+        ("plain pasted text", (0, 2), |s| drop(s.tool_text("On", view()).unwrap())),
+        ("type pasted with its formatting", (0, 2), |s| {
+            let id = NodeId(s.tool_options()["editing"].as_u64().unwrap());
+            let d = &s.doc().unwrap().interaction.as_ref().unwrap().doc;
+            let vectorcraft_doc::NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+            let copied = json!({"runs": [{"text": "On", "style": t.runs[0].style}]});
+            s.set_tool_option("copy", &copied);
+            s.tool_text("On", view()).unwrap();
+        }),
+        ("marked and then committed text", (0, 2), |s| {
+            s.tool_preedit("On", None, view()).unwrap();
+            assert!(s.tool_composing(), "the text is marked");
+            s.tool_typed_text("On", view()).unwrap();
+        }),
+        ("Enter", (3, 4), |s| drop(s.tool_key(ToolKey::Enter, Mods::default(), view()).unwrap())),
+        ("Tab", (5, 6), |s| drop(s.tool_key(ToolKey::Tab, Mods::default(), view()).unwrap())),
+    ];
+    for real_time in [true, false] {
+        for (name, (start, end), input) in &inputs {
+            let case = format!("{name}, real time {real_time}");
+            let (mut s, _) = session(real_time);
+            let text = json!({"x": 100, "y": 200, "text": "One\nT\two", "size": 12});
+            let id = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+            s.select_tool("type", view()).unwrap();
+            s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            s.begin_interaction("Format").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+            s.preview("text.setFormat", &json!({"ids": [id], "leftIndent": 40, "tracking": 100})).unwrap();
+            let shown = s.doc().unwrap().doc.clone();
+            assert_ne!(shown, before, "{case}: the preview shows");
+
+            input(&mut s);
+            assert_eq!(s.doc().unwrap().doc, shown, "{case}: the preview stays on show");
+            assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview), "{case}");
+            assert!(!s.dialog_preview_suspended(), "{case}");
+            let options = s.tool_options();
+            assert_eq!((&options["caret"], &options["anchor"]), (&json!(end), &json!(end)), "{case}: the caret follows the characters");
+
+            s.tool_text("x", view()).unwrap();
+            assert!(s.dialog_preview_suspended(), "{case}: the next edit takes the preview off");
+            s.keep_typing().unwrap();
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{case}: the edit is the only step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{case}: Undo takes back the edit alone");
+        }
+    }
+}
+
+/// Type reading "XYOne" in which an IME marks the selected "On" as it is, so that no typing has begun. The "XY" is an
+/// undo step of its own.
+fn unchanged_text_marked() -> (Session, u64) {
+    let (mut s, _) = session(true);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "One", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+    s.tool_text("XY", view()).unwrap();
+    s.keep_typing().unwrap();
+    s.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    s.tool_preedit("On", None, view()).unwrap();
+    assert!(s.tool_composing() && !s.in_interaction(), "the text is marked with no typing begun");
+    (s, id)
+}
+
+/// The plain text of the type `id`.
+fn plain_text(s: &Session, id: u64) -> String {
+    let vectorcraft_doc::NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not text") };
+    t.plain_text()
+}
+
+/// Undo ends the marking of text an IME left unchanged, so the IME's commit goes in at the caret and replaces no
+/// other characters.
+#[test]
+fn undo_ends_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(plain_text(&s, id), "One");
+    assert!(!s.tool_composing());
+    s.tool_typed_text("Q", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "QOne");
+}
+
+/// A batch that fails after its Undo step is rolled back, and the text an IME left unchanged is marked again, so the
+/// IME's commit replaces it.
+#[test]
+fn a_failed_batch_with_undo_keeps_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    let steps = json!({"commands": [{"command": "edit.undo"}, {"command": "no.suchCommand"}]});
+    s.execute("command.batch", &steps).unwrap_err();
+    assert_eq!(plain_text(&s, id), "XYOne");
+    assert!(s.tool_composing());
+    s.tool_typed_text("ON", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "XYONe");
+}
+
+/// A command that changes the text ends the marking of text an IME left unchanged, and one that changes the formatting
+/// alone keeps it.
+#[test]
+fn an_outside_edit_ends_the_marking_of_unchanged_text() {
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndent": 40})).unwrap();
+    assert!(s.tool_composing());
+    s.tool_typed_text("ON", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "XYONe", "the commit replaces the marked text");
+
+    let (mut s, id) = unchanged_text_marked();
+    s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 2, "insert": ""})).unwrap();
+    assert!(!s.tool_composing());
+    s.tool_typed_text("Q", view()).unwrap();
+    assert_eq!(plain_text(&s, id), "OneQ", "the commit replaces no other characters");
+}
+
+/// A headless Place release after a failed dialog preview keeps the placement as its own undo step.
+#[test]
+fn a_place_release_after_a_failed_dialog_preview_has_its_own_undo_step() {
+    let (mut s, _, _) = two_squares(true);
+    let original = s.doc().unwrap().doc.clone();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>"#;
+    let file = json!({"name": "square.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    assert_eq!(s.execute("file.place.queue", &json!({"files": [file]})).unwrap()["count"], 1);
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    assert!(!s.in_interaction());
+    assert!(s.dialog_preview_suspended());
+    pointer(&mut s, PointerKind::Up, 200.0, 200.0);
+    assert!(!s.dialog_preview_suspended());
+    assert_ne!(s.doc().unwrap().doc, original);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
+}
+
+/// A canvas Place sent to the frontend after a failed dialog preview records its own undo step.
+#[test]
+fn a_frontend_place_after_a_failed_dialog_preview_has_its_own_undo_step() {
+    let (mut s, _, _) = two_squares(true);
+    s.place_cursor_requests = true;
+    let original = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>"#;
+    let file = json!({"name": "square.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    assert_eq!(s.execute("file.place.queue", &json!({"files": [file]})).unwrap()["count"], 1);
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), view()).unwrap();
+    let [UiRequest::Place(params), UiRequest::SwitchTool(_)] = requests.as_slice() else { panic!("{requests:?}") };
+    let mut params = params.clone();
+    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
+        params.as_object_mut().unwrap().remove(key);
+    }
+    s.execute("file.place", &params).unwrap();
+    assert_ne!(s.doc().unwrap().doc, original);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
+}
+
+/// A dialog preview that opened after the press is canceled when the release hands the place cursor's file to the
+/// frontend, so the frontend's `file.place` records its own undo step.
+#[test]
+fn a_frontend_place_release_cancels_a_preview_opened_after_the_press() {
+    let (mut s, _, _) = two_squares(true);
+    s.place_cursor_requests = true;
+    let original = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20"/></svg>"#;
+    let file = json!({"name": "square.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    assert_eq!(s.execute("file.place.queue", &json!({"files": [file]})).unwrap()["count"], 1);
+
+    pointer(&mut s, PointerKind::Down, 200.0, 200.0);
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), view()).unwrap();
+    assert!(!s.in_interaction(), "the release canceled the preview");
+    assert_eq!(s.doc().unwrap().doc, original);
+    let Some(UiRequest::Place(params)) = requests.first() else { panic!("{requests:?}") };
+    let mut params = params.clone();
+    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
+        params.as_object_mut().unwrap().remove(key);
+    }
+    s.execute("file.place", &params).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
+}
+
+/// A move run from outside a drag that canceled a failed dialog preview records its own undo step
+/// and stays when the drag is canceled.
+#[test]
+fn an_outside_edit_survives_canceling_a_drag_after_a_failed_dialog_preview() {
+    let (mut s, target, other) = two_squares(true);
+    s.select_tool("selection", view()).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+
+    pointer(&mut s, PointerKind::Down, 120.0, 120.0);
+    pointer(&mut s, PointerKind::Drag, 155.0, 120.0);
+    assert_ne!(s.doc().unwrap().doc.node(target), original.node(target));
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+    s.cancel_interaction().unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.node(target), original.node(target));
+    assert_ne!(st.doc.node(other), original.node(other));
+    assert_eq!(st.history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, original);
 }
 
 /// A dialog's preview whose edits cancel out, with a copy made inside it, replays on a saved document so that undoing the
@@ -776,8 +1732,9 @@ fn a_rebased_dialog_preview_that_cancels_out_replays_with_the_saved_document() {
     assert!(!replayed.doc().unwrap().is_dirty(), "the undo returns the replayed document to the saved one");
 }
 
-/// A Save As inside a dialog's preview that changes only the selection, stamping the dates the document already has,
-/// leaves the document saved after Deselect from outside the dialog and a cancel, in the live session and in a replay.
+/// A Save As during a dialog's preview that changes only the selection, stamping the dates the document already has,
+/// runs as a step of its own and leaves the document saved after Deselect from outside the dialog and a cancel, in the
+/// live session and in a replay.
 #[test]
 fn a_rebased_dialog_previews_save_with_the_same_dates_replays_as_saved() {
     let dir = vectorcraft_testkit::TempDir::new("rebased-preview-same-dates");
@@ -788,13 +1745,14 @@ fn a_rebased_dialog_previews_save_with_the_same_dates_replays_as_saved() {
     replay_from(&s, 0, &mut replayed);
     let start = s.journal.len();
     s.begin_interaction("Transform").unwrap();
-    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
     s.preview("select.set", &json!({"ids": [other.0]})).unwrap();
     let second = dir.join("second.vectorcraft").to_string_lossy().into_owned();
     s.execute("file.saveAs", &json!({"path": second, "modified": 2_000_000_100})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     s.cancel_interaction().unwrap();
-    assert!(s.journal.since(start).iter().any(|(_, p)| p.get("discardedPreview").is_some()), "the save is journaled");
+    assert!(s.journal.since(start).iter().any(|(id, _)| id == "file.saveAs"), "the save is journaled as a step of its own");
     assert!(!s.doc().unwrap().is_dirty(), "the live document stays saved");
     replay_from(&s, start, &mut replayed);
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
@@ -1596,6 +2554,34 @@ fn a_fill_chosen_during_a_bucket_drag_stays() {
         }
         s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 150.0).with_mods(cmd), view()).unwrap();
         assert_eq!(s.paint.fill, green, "{at}");
+    }
+}
+
+#[test]
+fn the_stand_in_fill_chosen_during_a_bucket_drag_stays_after_redo() {
+    for real_time in [true, false] {
+        let (mut s, _, _) = two_squares(real_time);
+        s.execute("select.none", &json!({})).unwrap();
+        s.select_tool("livePaintBucket", view()).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+        let white = s.paint.fill.clone();
+        s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+        assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.paint.fill, white);
+
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        for (kind, x, y) in [(PointerKind::Down, 120.0, 120.0), (PointerKind::Drag, 140.0, 130.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(cmd), view()).unwrap();
+        }
+        assert!(s.in_interaction());
+        assert_eq!(s.paint.fill, white);
+        s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": []})).unwrap();
+        s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 140.0, 130.0).with_mods(cmd), view()).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.pattern("Polka Dots").is_some());
+        assert_eq!(s.paint.fill, white, "real time {real_time}");
     }
 }
 

@@ -525,6 +525,30 @@ impl FontFace {
             .map(|a| a as f64)
             .unwrap_or(self.upem * 0.5)
     }
+    /// Advance width of glyph `gid` in font units with its variation delta unrounded: at a variable
+    /// font's non-default location, the `hmtx` advance plus the `HVAR` delta, or, without `HVAR`, the
+    /// `gvar` delta of the advance phantom point. [`advance`](Self::advance) rounds that delta to a
+    /// whole unit. The same as [`advance`](Self::advance) at the default location and when the font
+    /// has neither table.
+    pub fn unrounded_advance(&self, gid: u32) -> f64 {
+        use skrifa::raw::TableProvider;
+        let coords = self.location.coords();
+        if coords.iter().all(|c| c.to_f32() == 0.0) {
+            return self.advance(gid);
+        }
+        let Some(f) = self.skrifa() else { return self.advance(gid) };
+        let g = GlyphId::new(gid);
+        let Some(base) = f.glyph_metrics(Size::unscaled(), LocationRef::default()).advance_width(g) else { return self.advance(gid) };
+        let delta = if let Ok(hvar) = f.hvar() {
+            hvar.advance_delta(g, coords).map_or(0.0, |d| d.to_f64())
+        } else if let (Ok(gvar), Ok(glyf), Ok(loca)) = (f.gvar(), f.glyf(), f.loca(None)) {
+            // The phantom points are the left side bearing's, the advance's, the top's and the bottom's.
+            gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().flatten().map_or(0.0, |d| (d[1].x - d[0].x).to_f64())
+        } else {
+            return self.advance(gid);
+        };
+        f64::from(base) + delta
+    }
     /// The coordinates of the carets inside ligature glyph `gid`, in font units, in the order the
     /// font lists them: the font's ligature caret list (`GDEF` `LigCaretList`,
     /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gdef>), one between each two
@@ -583,12 +607,18 @@ impl FontFace {
     /// The caret positions inside ligature glyph `gid` set across, in font units from its left
     /// edge, left to right: the x coordinates of the font's ligature caret list. `None` when the
     /// font lists no carets for the glyph, lists a number other than `count`, or gives positions
-    /// that are not increasing inside the glyph's advance.
+    /// that are not increasing inside the glyph's advance with its variation delta unrounded
+    /// ([`unrounded_advance`](Self::unrounded_advance)).
     pub fn ligature_carets(&self, gid: u32, count: usize) -> Option<Vec<f64>> {
+        self.ligature_carets_and_advance(gid, count).map(|(carets, _)| carets)
+    }
+    /// [`ligature_carets`](Self::ligature_carets) with the [`unrounded_advance`](Self::unrounded_advance)
+    /// they were checked against.
+    pub(crate) fn ligature_carets_and_advance(&self, gid: u32, count: usize) -> Option<(Vec<f64>, f64)> {
         let carets = self.ligature_caret_coordinates(gid, count, false)?;
-        let advance = self.advance(gid);
+        let advance = self.unrounded_advance(gid);
         let inside = carets.iter().all(|x| *x > 0.0 && *x < advance) && carets.windows(2).all(|w| w[0] < w[1]);
-        inside.then_some(carets)
+        inside.then_some((carets, advance))
     }
     /// The caret positions inside ligature glyph `gid` standing upright in vertical type, in font
     /// units down from the top of its cell, top to bottom: the y coordinates of the font's ligature
@@ -601,20 +631,57 @@ impl FontFace {
         inside.then(|| carets.iter().rev().map(|y| top - y).collect())
     }
     /// Glyph `gid` set upright in vertical type, from the font's vertical metrics: (its advance down
-    /// the column, the height above the baseline of its vertical origin, the top of its cell), in
-    /// font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// the column, the height above the baseline of its vertical origin, which is the top of its
+    /// cell), in font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// At a variable font's non-default location both take their variation deltas unrounded. The
+    /// advance takes the `VVAR` table's advance height delta. The origin takes `VVAR`'s origin delta
+    /// with `VORG`, else the glyph's top at the location plus its top side bearing and `VVAR`'s
+    /// delta for it. A font without `VVAR` takes the advance delta from the `gvar` deltas of the
+    /// glyph's top and bottom phantom points, and a font whose `VVAR` has no top side bearing deltas
+    /// takes the origin from the top phantom point: the default top plus the top side bearing, moved
+    /// by its delta. A font with neither top side bearing deltas nor phantom points (`CFF2`
+    /// outlines) takes the glyph's top at the location plus its top side bearing
+    /// (<https://learn.microsoft.com/en-us/typography/opentype/spec/vvar>,
+    /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gvar>).
     /// `None` when the font has no vertical metrics (`vhea`/`vmtx`), or they make no sense.
     pub fn vertical_glyph(&self, gid: u32) -> Option<(f64, f64)> {
         use skrifa::raw::TableProvider;
         let f = self.skrifa()?;
         let vmtx = f.vmtx().ok()?;
         let g = GlyphId::new(gid);
-        let advance = f64::from(vmtx.advance(g)?);
+        let coords = self.location.coords();
+        let varied = coords.iter().any(|c| c.to_f32() != 0.0);
+        let vvar = f.vvar().ok().filter(|_| varied);
+        // The deltas of the phantom points: the left side bearing's, the advance's, the top's and the
+        // bottom's, none for a glyph with no variation data (whose phantom points stay where they
+        // are while its components' outlines may move). Read once, and only when `VVAR` leaves a
+        // value out.
+        let phantom_deltas = std::cell::OnceCell::new();
+        let phantom = || {
+            *phantom_deltas.get_or_init(|| match (varied, f.gvar(), f.glyf(), f.loca(None)) {
+                (true, Ok(gvar), Ok(glyf), Ok(loca)) => {
+                    gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().map(|d| d.unwrap_or([Default::default(); 4]))
+                }
+                _ => None,
+            })
+        };
+        let advance_delta = match &vvar {
+            Some(v) => v.advance_delta(g, coords).map_or(0.0, |d| d.to_f64()),
+            None => phantom().map_or(0.0, |p| (p[2].y - p[3].y).to_f64()),
+        };
+        let advance = f64::from(vmtx.advance(g)?) + advance_delta;
+        let top_at = |location| f.glyph_metrics(Size::unscaled(), location).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
         let origin = match f.vorg() {
-            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)),
+            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)) + vvar.as_ref().and_then(|v| v.v_origin_y_delta(g, coords)).map_or(0.0, |d| d.to_f64()),
             Err(_) => {
-                let top = f.glyph_metrics(Size::unscaled(), self.location()).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
-                top + f64::from(vmtx.side_bearing(g)?)
+                let side_bearing = f64::from(vmtx.side_bearing(g)?);
+                match vvar.as_ref().and_then(|v| v.tsb_delta(g, coords)) {
+                    Some(d) => top_at(self.location()) + side_bearing + d.to_f64(),
+                    None => match phantom() {
+                        Some(p) => top_at(LocationRef::default()) + side_bearing + p[2].y.to_f64(),
+                        None => top_at(self.location()) + side_bearing,
+                    },
+                }
             }
         };
         let em = self.upem;
@@ -864,6 +931,15 @@ impl FontFace {
                 format!("{prefix}-{}", squeeze(&self.style))
             }
         }
+    }
+    /// The other PostScript names of a font built from several of a file's fonts
+    /// ([`crate::build_merged_file_font`]); none for a font built from one.
+    pub fn merged_postscript_names(&self) -> Vec<String> {
+        let Some(f) = self.skrifa() else { return vec![] };
+        (crate::file_font::MERGED_NAME_ID..)
+            .take(crate::file_font::MAX_MERGED_NAMES)
+            .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
+            .collect()
     }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {

@@ -282,7 +282,7 @@ fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObje
 /// pieces within bytes `a..b`, or with no range every run's, empty ones included. With no range, a
 /// final empty paragraph (the text ends in a line break) counts too, with the style of the run
 /// before it, as the caret there types.
-fn each_paragraph_run<'a>(
+pub(crate) fn each_paragraph_run<'a>(
     t: &'a vectorcraft_doc::TextObject,
     range: Option<(usize, usize)>,
     mut f: impl FnMut(&'a vectorcraft_doc::ParaStyle, &'a CharStyle, bool),
@@ -400,10 +400,10 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
 /// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
 /// where the new text has the same value.
-fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
+pub(crate) fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
-    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
-    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // The range [`text_editing`] clamps to the stored text, or, while typing isn't in the document
+    // yet, the Type tool's own offsets, which can reach into that typing, clamped to
     // the length the text has with it ([`pending_text_len`]). The same characters key the same
     // whether a drag or Select All, whose end lies past the text, selected them.
     let o = app.session.tool_options();
@@ -428,13 +428,50 @@ fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64,
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
 /// refused confirmation on different text does not commit that text's in-progress edit.
 pub(crate) fn run_format_at_target(app: &mut VectorcraftApp, p: Value, target: &FormatTarget) -> Result<Value, String> {
-    let check = |current: FormatTarget| {
-        if &current != target { Err(tl!("The selected text changed. Restore the selection to continue.").to_owned()) } else { Ok(()) }
-    };
-    check(format_target(app, text_editing(app)))?;
+    check_format_target(app, target)?;
     let editing = text_editing_kept(app)?;
-    check(format_target(app, editing))?;
+    same_format_target(format_target(app, editing), target)?;
     run_format_after_typing(app, p, editing)
+}
+
+/// Refuses when the text the panels act on now is not `target`, the text a settings dialog opened on.
+pub(crate) fn check_format_target(app: &VectorcraftApp, target: &FormatTarget) -> Result<(), String> {
+    same_format_target(format_target(app, text_editing(app)), target)
+}
+
+fn same_format_target(current: FormatTarget, target: &FormatTarget) -> Result<(), String> {
+    if &current != target { Err(tl!("The selected text changed. Restore the selection to continue.").to_owned()) } else { Ok(()) }
+}
+
+/// The command and parameters that set the character attributes `p` on `target`, as
+/// [`run_format_after_typing`] sends them for the same text: `text.setFormat` on the selected
+/// stories, else `text.setRangeStyle` on every frame of the story or on the range the Type tool
+/// selects (all of the text at a caret). A settings dialog previews and keeps them with
+/// [`crate::dialogs::preview::LivePreview`].
+pub(crate) fn format_command(target: &FormatTarget, mut p: Value) -> (&'static str, Value) {
+    match target {
+        FormatTarget::Objects(ids, part) => {
+            if part.is_none() && !ids.is_empty() {
+                p["ids"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+            }
+            ("text.setFormat", p)
+        }
+        FormatTarget::Story(frames) => {
+            if let Some(first) = frames.first() {
+                p["id"] = json!(first.0);
+                p["story"] = json!(true);
+            }
+            ("text.setRangeStyle", p)
+        }
+        FormatTarget::Range(id, a, b) => {
+            p["id"] = json!(id.0);
+            if b > a {
+                p["start"] = json!(a);
+                p["end"] = json!(b);
+            }
+            ("text.setRangeStyle", p)
+        }
+    }
 }
 
 /// The Tate-chu-yoko Settings Up/Down and Left/Right the characters the panels act on share, in
@@ -444,12 +481,15 @@ pub(crate) fn shared_tcy_offsets(app: &VectorcraftApp) -> (Option<f64>, Option<f
 }
 
 /// The Warichu Settings the characters the panels act on share: Lines, Line Gap (document
-/// points), Scale (percent) and Alignment; `None` for each that differs, or with no type.
+/// points), Scale (percent), Alignment and the Line Breaking Options (characters before and after a
+/// break); `None` for each that differs, or with no type.
 pub(crate) struct SharedWarichu {
     pub lines: Option<u8>,
     pub gap: Option<f64>,
     pub scale: Option<f64>,
     pub align: Option<vectorcraft_doc::WarichuAlign>,
+    pub chars_before: Option<u8>,
+    pub chars_after: Option<u8>,
 }
 
 pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
@@ -458,6 +498,8 @@ pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
         gap: shared_effective(app, |s| s.warichu_gap),
         scale: shared(app, |s| s.warichu_scale),
         align: shared(app, |s| s.warichu_align),
+        chars_before: shared(app, |s| s.warichu_chars_before),
+        chars_after: shared(app, |s| s.warichu_chars_after),
     }
 }
 
@@ -498,10 +540,17 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
     run_on_text(app, "text.setRangeStyle", params).ok();
 }
 
+/// [`caret_kerning_with`], with the kerning the layout gives a pair that Metrics or Optical kerns.
+#[cfg(test)]
+fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
+    caret_kerning_with(app, true)
+}
+
 /// The kerning at the caret, in 1/1000 em, using the layout the canvas draws: the pair before it,
 /// or at the start of a line the space before the character after it. While a field's gesture previews, the pair is the
-/// one [`set_kerning`] sets, in the frame the preview moved it to.
-fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
+/// one [`set_kerning`] sets, in the frame the preview moved it to. Without `auto`, a pair that Metrics or Optical kerns
+/// gives 0 in place of the kerning the layout gives it, and the text is not laid out.
+fn caret_kerning_with(app: &mut VectorcraftApp, auto: bool) -> Option<(f64, bool)> {
     let state = app.session.active()?;
     let range_doc = field_range_doc(app, state);
     let (id, a, b) = editing_in(app, range_doc)?;
@@ -518,6 +567,9 @@ fn caret_kerning(app: &mut VectorcraftApp) -> Option<(f64, bool)> {
     }
     if let Some(v) = style.kerning {
         return Some((v, false));
+    }
+    if !auto {
+        return Some((0.0, true));
     }
     let key = (state.uid, state.revision, id, a);
     // PLAN: assumed app.canvas.caret_kerning: Option<((u64, u64, NodeId, usize), f64)> (ty.S18).
@@ -600,7 +652,7 @@ pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value,
     if let Some(st) = app.session.active().filter(|st| gesture_base(st).is_some()) {
         toggled_face(text_style_in(app, st, &st.doc), face)?;
     }
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     let name = toggled_face(text_style(app), face)?;
     style(app, json!({ "style": name }));
@@ -685,7 +737,7 @@ pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value,
 /// `type.underline` (Cmd+Shift+U): what the Underline button does, on the text the panels act on.
 /// Returns whether the text is now underlined: off only when every character was underlined.
 pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let on = shared(app, |s| s.underline) != Some(true);
@@ -697,7 +749,7 @@ pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String
 /// or Subscript button does, on the text the panels act on. Returns the position the text now
 /// has: `"normal"` only when every character had `position`, else `position`.
 pub(crate) fn toggle_position(app: &mut VectorcraftApp, position: &str) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let change = position_toggle(shared_position(app), position);
@@ -939,7 +991,7 @@ pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, 
 /// starts from again (`Session::preview`), else the document. A preview reflows a threaded story, so a
 /// frame can hold fewer characters while it shows. The Type tool's own typing interaction is not one a
 /// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
-/// first, which keeps the typing in the document, Real-time Drawing off included.
+/// first, which keeps the typing in the document.
 pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
     Some(preview_base_with_selection(app.session.active()?).0)
 }
@@ -968,7 +1020,9 @@ pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId
 }
 
 /// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
-/// steps. A font hover is dismissed. A failure appears in the status bar and stops the edit.
+/// steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
+/// the edit's command would before it runs, with the selected characters kept ([`lay_out_in_fonts_now`]).
+/// A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     try_end_typing(app)?;
     if app.text_preview {
@@ -988,7 +1042,32 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
             }
         }
     }
+    if let Err(e) = lay_out_in_fonts_now(app) {
+        app.status(e);
+        return Err(e.into());
+    }
     Ok(text_editing(app))
+}
+
+/// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
+/// threaded story it can flow into other frames, so the characters the Type tool selects are found
+/// again from their place in the story, and the tool edits the frame that holds them now. An error
+/// when it cannot select them all there: they are in more than one frame, or in a frame it cannot
+/// enter. A caret, and the whole story selected by Select All, stay as the tool keeps them.
+fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
+    let range = text_editing(app).filter(|(_, a, b)| a != b && text_story(app).is_none());
+    let Some(((text, start, end), before)) = range.zip(app.session.active().map(|st| st.doc.clone())) else {
+        app.session.poll_fonts();
+        return Ok(());
+    };
+    let o = app.session.tool_options();
+    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
+    app.session.poll_fonts();
+    let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
+    let at_story = crate::menus::story_start(&before, text) + start;
+    crate::menus::select_in_story(app, text, at_story, end - start, backward);
+    let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
+    if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
 }
 
 /// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.
@@ -1124,8 +1203,8 @@ fn story_style(app: &mut VectorcraftApp, first: NodeId, mut p: Value) -> Result<
     app.run("text.setRangeStyle", p)
 }
 
-/// Close the Type tool's typing session (one undo step) before another command edits the text. The
-/// typing Real-time Drawing off left unapplied is applied first; when it can't be kept, the error
+/// Close the Type tool's typing session (one undo step) before another command edits the text.
+/// Typing that isn't in the document yet is applied first; when it can't be kept, the error
 /// shows and the session goes on.
 pub(crate) fn end_typing(app: &mut VectorcraftApp) {
     try_end_typing(app).ok();
@@ -1202,10 +1281,20 @@ pub(crate) fn text_key(app: &mut VectorcraftApp, k: ToolKey, m: Mods) {
     }
 }
 
-pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) {
+/// Pastes `s`, or with `None` the clipboard's text, into the type being edited. While another app holds the clipboard
+/// open, pastes nothing and returns the message the status bar shows.
+pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<(), String> {
     let s = match s {
         Some(text) => text,
-        None if app.clipboard.readable_any_time() => app.written_clipboard_text().unwrap_or_default(),
+        None if app.clipboard.readable_any_time() => {
+            let text = app.field_paste_text();
+            let busy = text.is_err();
+            let text = app.text_or_paste_error(text);
+            if busy {
+                return Err(app.ui.status.clone());
+            }
+            text.unwrap_or_default()
+        }
         // The native menu can't read the system clipboard.
         None => app.session.clipboard.text().unwrap_or_default(),
     };
@@ -1225,6 +1314,7 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
     }
+    Ok(())
 }
 
 /// Edit-menu commands while the Type tool edits text act on the text (Cut/Copy/Paste/Clear;
@@ -1242,8 +1332,11 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
                 text_key(app, ToolKey::Delete, Mods::default());
             }
         }
-        "edit.paste" => text_paste(app, None, false),
-        "edit.pasteWithoutFormatting" => text_paste(app, None, true),
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
+                return Some(Err(e));
+            }
+        }
         "edit.clear" => text_key(app, ToolKey::Delete, Mods::default()),
         _ => return None,
     }
@@ -1416,9 +1509,20 @@ fn axis_values(app: &VectorcraftApp) -> (Option<Vec<AxisSetting>>, Vec<[u8; 4]>)
 
 /// The character attributes the controls show, `None` where the selection differs.
 pub(crate) fn values(app: &mut VectorcraftApp) -> CharacterValues {
+    values_with(app, true)
+}
+
+/// [`values`] without the kerning Metrics or Optical gives the pair at the caret (`auto_kerning`, which no control
+/// shows): reading them does not lay out the text.
+pub(crate) fn shown_values(app: &mut VectorcraftApp) -> CharacterValues {
+    values_with(app, false)
+}
+
+/// [`values`], with `auto_kerning` read from the text's layout when `auto` is set.
+fn values_with(app: &mut VectorcraftApp, auto: bool) -> CharacterValues {
     let single = |v: Option<f64>| v.map(|v| v as f32);
     let mode = shared(app, |s| (s.optical_kerning, s.kerning));
-    let at_caret = caret_kerning(app);
+    let at_caret = caret_kerning_with(app, auto);
     let optical = mode.is_some_and(|(optical, _)| optical);
     let (kerning, auto_kerning) = match at_caret {
         Some((v, true)) => (Some(if optical { Kerning::Optical } else { Kerning::Metrics }), Some(v as f32)),
@@ -1584,8 +1688,13 @@ fn apply_character_event(app: &mut VectorcraftApp, event: EditEvent<CharacterCha
 /// The controls over the selected type, with the row groups `rows`: the Character panel shows
 /// [`rows`], Properties a shorter set. Nothing shows without type.
 pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows) {
-    let Some((current, _)) = text_style(app) else { return };
     let values = values(app);
+    controls_showing(app, ui, rows, values);
+}
+
+/// [`controls`] showing `values`, which the caller read with [`values`] or [`shown_values`] from `app` as it is.
+pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRows, values: CharacterValues) {
+    let Some((current, _)) = text_style(app) else { return };
     let styles = vectorcraft_text::FontDb::global().styles(&current.font_family);
     let face = face_axes(app);
     let languages: Option<Vec<(String, String)>> =
@@ -1600,6 +1709,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
+        .properties(true)
         .sets(&sets)
         .scripts(&FontScript::ALL)
         .filter_layout(FilterLayout::Toolbar);
@@ -1766,8 +1876,8 @@ fn paragraph_index(parts: &[&[u8]], at: usize) -> usize {
         .sum()
 }
 
-/// Whether the Type tool's typing is not applied yet: Real-time Drawing off previews it, so the
-/// tool's offsets can reach past the stored text.
+/// Whether the Type tool's typing is not in the document yet, so the tool's offsets can reach past
+/// the stored text.
 fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
     app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
         && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && Arc::ptr_eq(&it.doc, &st.doc))
@@ -1927,8 +2037,8 @@ fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64,
 /// content (after which a node id can name another object), and the paragraphs the changes go to
 /// ([`format_target`]): the first and last paragraph the Type tool's selection or caret touches,
 /// counted from the start of the story across frame breaks, the story after Select All, else the
-/// selected stories. While Real-time Drawing off leaves typing unapplied, the paragraphs are read
-/// in the frame's text with that typing ([`preview_parts`]).
+/// selected stories. While typing isn't in the document yet, the paragraphs are read in the frame's
+/// text with that typing ([`preview_parts`]).
 /// A hash of the story's text from its start through the last targeted paragraph's terminating
 /// `\n`, read across frame breaks, is a separate part of the target. Reflow that only moves text
 /// between frames leaves it unchanged; an edit to the text before or in the targeted paragraphs
@@ -2392,7 +2502,7 @@ fn fractional_widths_on(app: &VectorcraftApp) -> bool {
 /// and Small Caps off, the normal position (neither superscript nor subscript), Roman Baseline
 /// character alignment, Proportional Metrics, Tate-chu-yoko, Warichu, Standard Vertical Roman Alignment and
 /// No Break off, Tate-chu-yoko Settings Up/Down and Left/Right 0, the default Warichu Settings (2 lines, no
-/// line gap, 50%, Auto alignment), Insert Aki Left and Right 0, Tsume 0, the Default character direction,
+/// line gap, 50%, Auto alignment, 1 character before and after a break), Insert Aki Left and Right 0, Tsume 0, the Default character direction,
 /// Kashidas on, the Default digits, Adjust Horizontal and Vertical Diacritic Position 0 and the Em Box
 /// font height reference, whether or not Show East Asian
 /// Options, Show Indic Options and Show Font Height Options are on. Area type with Dynamic Text
@@ -2415,7 +2525,7 @@ fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
             "proportionalMetrics": d.proportional_metrics, "tateChuYoko": d.tate_chu_yoko,
             "tcyUpDown": d.tcy_up_down, "tcyLeftRight": d.tcy_left_right, "akiLeft": d.aki_left, "akiRight": d.aki_right,
             "tsume": d.tsume, "warichu": d.warichu, "warichuLines": d.warichu_lines, "warichuGap": d.warichu_gap, "warichuScale": d.warichu_scale,
-            "warichuAlign": d.warichu_align,
+            "warichuAlign": d.warichu_align, "warichuCharsBefore": d.warichu_chars_before, "warichuCharsAfter": d.warichu_chars_after,
             "standardVerticalRoman": d.standard_vertical_roman, "noBreak": d.no_break, "charDirection": "default", "kashidas": d.kashidas,
             "digits": d.digits, "diacriticHorizontal": d.diacritic_horizontal, "diacriticVertical": d.diacritic_vertical,
             "fontHeightReference": d.font_height_reference

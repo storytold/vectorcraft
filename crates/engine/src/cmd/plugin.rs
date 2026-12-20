@@ -501,7 +501,7 @@ impl FilterRun {
         if s.script_running() {
             return Err(EngineError::Busy);
         }
-        // Typing whose text Real-time Drawing off left out of the document isn't in what the
+        // Typing whose text isn't in the document yet isn't in what the
         // plug-in was given, and the output would replace it ([`keep_unapplied_typing`] keeps it
         // before the run is prepared).
         if unapplied_typing(s) {
@@ -589,13 +589,13 @@ fn not_granted(name: &str, permission: Permission) -> EngineError {
     err(vectorcraft_plugins::Error::Output(format!("“{name}” wasn't granted `{p}`, which its output needs: nothing was changed")))
 }
 
-/// Is typing in progress whose text Real-time Drawing off left out of the document (not in a
-/// preview's run)? A run prepared now isn't given that text.
+/// Is typing in progress whose text isn't in the document yet (not in a preview's run)? A run
+/// prepared now isn't given that text.
 pub fn unapplied_typing(s: &Session) -> bool {
     !s.previewing && super::typing_in_progress(s) && s.unapplied_interaction_preview().is_some()
 }
 
-/// Keeps typing in progress whose text Real-time Drawing off left out of the document
+/// Keeps typing in progress whose text isn't in the document yet
 /// ([`super::settle_interaction`]) → whether there was any. A run prepared after it is given the
 /// typed text; one prepared before it is prepared again.
 pub fn keep_unapplied_typing(s: &mut Session) -> Result<bool> {
@@ -626,7 +626,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         let r = if super::plugin_call::settle(s)? { FilterRun::prepare(s, p)? } else { r };
         return r.run_with_calls(s);
     }
-    // Typing Real-time Drawing off left out of the document is kept first, so the plug-in is given it.
+    // Typing that isn't in the document yet is kept first, so the plug-in is given it.
     let r = if keep_unapplied_typing(s)? { FilterRun::prepare(s, p)? } else { r };
     // Handed in for this very run (the app ran it in the background), it is what running the
     // plug-in again would return.

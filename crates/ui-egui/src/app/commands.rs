@@ -1,6 +1,5 @@
 use serde_json::Value;
 
-use super::fonts::MAX_RECENT_FONTS;
 use super::{VectorcraftApp, canvas, dialogs, fileio, io, menus, panels};
 use crate::placing;
 use crate::state::ReplaceFontWarning;
@@ -377,9 +376,10 @@ impl VectorcraftApp {
 
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
-    /// may change it. The app's own commands (its dialogs, panels and view) wait too.
+    /// may change it. The app's own commands (its dialogs, panels and view) wait too, except the
+    /// History panel's Add Bookmark, which applies the edit itself after it checks that it can run.
     pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
-        let ui_command = vectorcraft_engine::find_command(id).is_none();
+        let ui_command = vectorcraft_engine::find_command(id).is_none() && id != "ui.history.addBookmark";
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();
             canvas::apply_requests(self, r);
@@ -397,7 +397,9 @@ impl VectorcraftApp {
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
         let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
+        // A batch with `discard: true` runs its steps with the params they were journaled with.
         if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || matches!(id, "command.batch" | "plugin.panelEvent"))
+            && !(id == "command.batch" && params["discard"] == true)
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
@@ -537,7 +539,7 @@ impl VectorcraftApp {
         }
         let draft_note = if id == "document.save" {
             let note =
-                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
                     .map_err(|error| error.to_string())?;
             if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
                 self.set_command_error(id, &e);
@@ -551,6 +553,8 @@ impl VectorcraftApp {
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
         let mut r = self.execute_engine_command(id, &params, for_download);
+        // Also when the command failed: a batch's earlier step may have saved.
+        io::save::engine_saves(self);
         let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);
@@ -602,10 +606,7 @@ impl VectorcraftApp {
                     _ => None,
                 };
                 if let Some(font) = applied.as_deref() {
-                    let r = &mut self.ui.recent_fonts;
-                    r.retain(|f| !f.eq_ignore_ascii_case(font));
-                    r.insert(0, font.to_string());
-                    r.truncate(MAX_RECENT_FONTS);
+                    self.note_recent_font(font);
                 }
                 if id == "text.replaceFont" {
                     self.update_replace_font_status(&params, v);
@@ -904,7 +905,7 @@ impl VectorcraftApp {
     }
 
     /// Keep typing in progress as one undo step and end the Type tool's typing session, with the
-    /// typing that Real-time Drawing off left unapplied applied first; its warning shows in the
+    /// typing that isn't in the document yet applied first; its warning shows in the
     /// status bar.
     pub(crate) fn keep_typing(&mut self) -> Result<(), String> {
         let warnings = self.session.keep_typing().map_err(|e| e.to_string())?;

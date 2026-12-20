@@ -704,6 +704,23 @@ fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The menu listing names the rectangle in both the Undo and Redo labels after a move.
+#[test]
+fn menu_list_names_the_object_in_undo_and_redo_labels() {
+    let (mut app, tx) = controlled();
+    let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    let label = |app: &mut VectorcraftApp, id: &str| {
+        let r = request(app, &tx, "ui.menu.list", json!({}));
+        let row = r["result"].as_array().unwrap().iter().find(|row| row["command"] == id).unwrap();
+        row["label"].as_str().unwrap().to_string()
+    };
+    assert_eq!(label(&mut app, "edit.undo"), "Undo Move Rectangle");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(label(&mut app, "edit.redo"), "Redo Move Rectangle");
+}
+
 /// Every File › Open Recent Files row `ui.menu.list` returns, disabled ones included: (id, label),
 /// the label of a disabled row starting "(disabled) ".
 fn recent_rows(entries: &Value) -> Vec<(String, String)> {
@@ -774,6 +791,212 @@ fn note_recent_records_the_spelling_without_a_key_when_read_is_refused() {
     });
     assert!(!app.ui.recent_keys.contains_key(&outside));
     assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An Open Recent entry saved with no resolved path that a confined client may not read is left
+/// for a later lookup that may read it, and that lookup still drops it as another spelling.
+#[test]
+fn note_recent_looks_up_an_entry_refused_to_a_confined_client_later() {
+    let (mut app, _, base) = confined("recent-legacy");
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    app.ui.recent_files = vec![alias.clone()];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::background::wait_lookups(&mut app);
+    assert_eq!(app.ui.recent_files, [inside.clone(), alias]);
+    assert!(app.ui.recent_keys.contains_key(&inside), "{:?}", app.ui.recent_keys);
+    assert_eq!(app.ui.recent_keys.len(), 1, "{:?}", app.ui.recent_keys);
+
+    crate::io::note_recent(&mut app, &outside);
+    crate::background::wait_lookups(&mut app);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A host that keeps each job for the test to run.
+#[derive(Default)]
+struct HeldJobs(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl craft::host::Jobs for HeldJobs {
+    fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
+        self.0.lock().unwrap().push(job);
+    }
+}
+
+/// An open that may read an Open Recent entry looks it up even while a confined client's lookup of
+/// it, which the client may not read, has not ended.
+#[test]
+fn note_recent_looks_up_an_entry_again_while_a_confined_lookup_of_it_runs() {
+    let (mut app, _, base) = confined("recent-legacy-race");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::io::note_recent(&mut app, &outside);
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "each open looks the entry up");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An open under one read root looks an Open Recent entry up even while a lookup of it under another
+/// read root, which may not read it, has not ended.
+#[test]
+fn note_recent_looks_up_an_entry_again_while_a_lookup_under_another_read_root_runs() {
+    let (mut app, _, base) = confined("recent-legacy-two-roots");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    std::fs::create_dir_all(base.join("outside/x")).unwrap();
+    let (inside, outside) = (s(base.join("in/a.svg")), s(base.join("outside/a.svg")));
+    std::fs::copy(&inside, &outside).unwrap();
+    let alias = s(base.join("outside").join("x").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    let others = AutomationRoots::new(&[&base.join("outside")], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(others.as_ref(), || crate::io::note_recent(&mut app, &outside));
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "each open looks the entry up under its own roots");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside, inside]);
+    assert!(app.ui.recent_pending.is_empty(), "{:?}", app.ui.recent_pending);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A lookup started before Clear Recent Files does not remove an entry noted after it: a lookup of
+/// its own checks that entry.
+#[test]
+fn note_recent_after_a_clear_is_not_undone_by_a_lookup_from_before_it() {
+    let (mut app, _, base) = confined("recent-legacy-clear");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    std::fs::create_dir_all(base.join("outside/x")).unwrap();
+    let outside = s(base.join("outside/b.svg"));
+    let alias = s(base.join("outside").join("x").join("..").join("b.svg"));
+    app.ui.recent_files = vec![alias.clone()];
+    crate::io::note_recent(&mut app, &outside);
+    app.run("file.clearRecent", json!({})).unwrap();
+
+    // Noted where it may not be read, the entry has no resolved path.
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &alias));
+    crate::io::note_recent(&mut app, &outside);
+    let mut jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "the entry noted after the clear has a lookup of its own");
+    jobs.remove(0)();
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside.clone(), alias], "the lookup from before the clear changes nothing");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An entry that had a resolved path and lost it when it was noted again where it may not be read is
+/// looked up by a later open that may read it.
+#[test]
+fn note_recent_looks_up_an_entry_whose_resolved_path_a_refusal_dropped() {
+    let (mut app, _, base) = confined("recent-legacy-refused");
+    std::fs::create_dir_all(base.join("outside/x")).unwrap();
+    let outside = s(base.join("outside/b.svg"));
+    let alias = s(base.join("outside").join("x").join("..").join("b.svg"));
+    crate::io::note_recent(&mut app, &alias);
+    assert!(app.ui.recent_keys.contains_key(&alias), "{:?}", app.ui.recent_keys);
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &alias));
+    assert!(app.ui.recent_keys.is_empty(), "{:?}", app.ui.recent_keys);
+
+    crate::io::note_recent(&mut app, &outside);
+    crate::background::wait_lookups(&mut app);
+    assert_eq!(app.ui.recent_files, [outside]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Two overlapping opens by a confined client: the second one's file is checked by a new lookup
+/// under the same read roots once the first lookup ends, and the other spelling of it is dropped.
+#[test]
+fn note_recent_checks_a_confined_clients_later_open_under_its_roots() {
+    let (mut app, _, base) = confined("recent-legacy-confined");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    for d in ["in/x", "in/other"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let (inside, other) = (s(base.join("in/a.svg")), s(base.join("in/other/a.svg")));
+    std::fs::copy(&inside, &other).unwrap();
+    let alias = s(base.join("in").join("x").join("..").join("a.svg"));
+    // Neither spelling is the resolved path, so only the resolved paths match.
+    let opened = s(base.join("in").join("other").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        assert!(vectorcraft_engine::file_access::check_read(&inside).is_ok());
+        crate::io::note_recent(&mut app, &other);
+        crate::io::note_recent(&mut app, &opened);
+    });
+    let mut ran = 0;
+    loop {
+        let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+        if jobs.is_empty() {
+            break;
+        }
+        ran += jobs.len();
+        jobs.into_iter().for_each(|job| job());
+        crate::background::poll(&mut app);
+    }
+    assert_eq!(ran, 2, "the first lookup, then one for the later open");
+    assert_eq!(app.ui.recent_files, [opened, other]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// An open by the person at the keyboard that ends before a confined client's lookup of the same
+/// entry still has a new lookup check a match noted after it started.
+#[test]
+fn note_recent_checks_again_while_only_a_confined_lookup_runs() {
+    let (mut app, _, base) = confined("recent-legacy-mixed");
+    let held = std::sync::Arc::new(HeldJobs::default());
+    crate::tests::background::with_jobs(&mut app, held.clone());
+    for d in ["outside/x", "outside/other"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let inside = s(base.join("in/a.svg"));
+    let (target, other) = (s(base.join("outside/a.svg")), s(base.join("outside/other/a.svg")));
+    std::fs::copy(&inside, &target).unwrap();
+    std::fs::copy(&inside, &other).unwrap();
+    let alias = s(base.join("in").join("..").join("outside").join("a.svg"));
+    let opened = s(base.join("outside").join("x").join("..").join("a.svg"));
+    app.ui.recent_files = vec![alias];
+
+    let roots = app.automation_roots.clone();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::io::note_recent(&mut app, &inside));
+    crate::io::note_recent(&mut app, &other);
+    crate::io::note_recent(&mut app, &opened);
+    let mut jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 2, "a confined lookup and one without roots");
+    // The lookup without roots ends first.
+    jobs.remove(1)();
+    crate::background::poll(&mut app);
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    let jobs = std::mem::take(&mut *held.0.lock().unwrap());
+    assert_eq!(jobs.len(), 1, "a new lookup checks the later open");
+    jobs.into_iter().for_each(|job| job());
+    crate::background::poll(&mut app);
+    assert_eq!(app.ui.recent_files, [opened, other, inside]);
     let _ = std::fs::remove_dir_all(base);
 }
 

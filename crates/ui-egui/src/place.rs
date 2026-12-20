@@ -899,7 +899,7 @@ fn show_cursor(app: &VectorcraftApp, ui: &mut egui::Ui, at: egui::Pos2) -> Optio
         Some((key, image)) => {
             let side = |n: usize| u16::try_from(n.max(1)).unwrap_or(u16::MAX);
             let [w, h] = image.size;
-            Picture::new(name.to_string(), key as u64, &|| image.clone())
+            Picture::new(name.to_string(), key as u64, || image.clone())
                 .revision(revision)
                 .aspect(ThumbAspect::new(side(w), side(h)))
                 .extent(PictureSize::Thumb(ThumbSize::Medium))
@@ -955,6 +955,7 @@ impl VectorcraftApp {
 pub struct CanvasDrop {
     files: Vec<OsFile>,
     at: Point,
+    doc: Option<u64>,
 }
 
 /// The canvas accepts a file drop when [`VectorcraftApp::drop_target`] would place any member and
@@ -964,12 +965,14 @@ pub struct CanvasFiles<'a> {
     app: &'a VectorcraftApp,
     rect: egui::Rect,
     view: &'a CanvasView,
+    doc: Option<u64>,
 }
 
 impl<'a> CanvasFiles<'a> {
-    /// The target over `rect`, showing the document through `view`.
-    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView) -> Self {
-        CanvasFiles { app, rect, view }
+    /// The target over `rect`, showing the document through `view` (`doc` names a non-active pane
+    /// or floating document window's document; `None` targets the active canvas).
+    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView, doc: Option<u64>) -> Self {
+        CanvasFiles { app, rect, view, doc }
     }
 }
 
@@ -979,11 +982,13 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
     fn accept(&self, payload: &OsFiles, at: egui::Pos2, _op: DropOperation) -> Option<CanvasDrop> {
         let doc = self.view.to_doc(at);
         let at = Point::new(doc.x, doc.y);
-        let accepts = payload
-            .files
-            .iter()
-            .any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, DropSpot::Canvas(at), false), DropTarget::Place(_)));
-        accepts.then(|| CanvasDrop { files: payload.files.clone(), at })
+        let spot = match self.doc {
+            Some(uid) => DropSpot::TiledCanvas { doc: uid, at },
+            None => DropSpot::Canvas(at),
+        };
+        let accepts =
+            payload.files.iter().any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, spot, false), DropTarget::Place(_)));
+        accepts.then(|| CanvasDrop { files: payload.files.clone(), at, doc: self.doc })
     }
 
     fn mark(&self, _: &CanvasDrop) -> DropMark {
@@ -1000,7 +1005,11 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
 // PLAN: `DropOperation` has no Shift, so the held modifiers of the drop's frame are read here.
 pub fn canvas_drop(app: &mut VectorcraftApp, ctx: &egui::Context, dropped: CanvasDrop) {
     let shift = ctx.input(|i| i.modifiers.shift);
-    os_drop(app, dropped.files, DropSpot::Canvas(dropped.at), shift);
+    let spot = match dropped.doc {
+        Some(doc) => DropSpot::TiledCanvas { doc, at: dropped.at },
+        None => DropSpot::Canvas(dropped.at),
+    };
+    os_drop(app, dropped.files, spot, shift);
 }
 
 /// Files the OS dropped at `spot`, each placed or opened as [`VectorcraftApp::drop_target`] says for it, Shift held
@@ -1100,12 +1109,30 @@ impl WindowDropTarget<OsFiles> for UnderAlerts {
     }
 }
 
+/// Records which viewport last saw OS hovered or dropped files and reports whether the running
+/// viewport should register its `OsFiles` target this pass. A viewport with raw OS files always
+/// claims ownership immediately (so real drops on `ROOT` are never skipped), while a viewport
+/// without raw OS files yields when another viewport owns the active OS drop.
+pub(crate) fn os_drop_for_viewport(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    let vp = ctx.viewport_id();
+    let has_raw = ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+    if has_raw {
+        app.canvas.windows.os_drop_viewport = Some(vp);
+        return true;
+    }
+    app.canvas.windows.os_drop_viewport.is_none_or(|owner| owner == vp)
+}
+
 /// Opens the files dropped on the window off every canvas, as a drop on a panel or the tab bar does
 /// ([`DropSpot::Elsewhere`]); a canvas's own target takes the files it places.
 pub(crate) fn window_files(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    if !os_drop_for_viewport(app, ui.ctx()) {
+        return;
+    }
     let out = RefCell::new(None);
     WindowFiles { common: Common::new(), out: &out }.id_salt("window-files").show_at(ui, ui.max_rect());
     if let Some(dropped) = out.take() {
+        app.canvas.windows.os_drop_viewport = None;
         let shift = ui.ctx().input(|i| i.modifiers.shift);
         os_drop(app, dropped.files, DropSpot::Elsewhere, shift);
     }
@@ -1135,9 +1162,8 @@ pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile
             }
             DropTarget::Open => match path.as_deref() {
                 Some(path) if app.services.read.is_some() => io::open_path(app, path).map(|_| ()),
-                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|r| {
-                    // A document that asks a question first goes on the recent files once it opens.
-                    if let Some(path) = path.as_ref().filter(|_| !io::asks_first(&r)) {
+                _ => io::open_bytes(app, &name, &bytes, path.clone()).map(|_| {
+                    if let Some(path) = path.as_ref().filter(|_| io::caller_notes_recent(&name)) {
                         io::note_recent(app, path);
                     }
                 }),

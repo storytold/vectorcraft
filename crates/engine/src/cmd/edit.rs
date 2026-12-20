@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             doc_set_saved
         ),
-        cmd!(query "document.inspect", "Inspect Document", [], None, "{depth?, childLimit?, ids?: [id…] (list just these nodes, of any level, in this order, under `nodes` in place of `layers`; an unknown id is an error; at most 10000), kind?: panel label such as Layer; Group; Path; Type or Image (exact, ignoring case; list every such node under `nodes`, each with `path`, its ancestor ids with the layer first, searching the subtrees of `ids` when given), limit?: at most this many entries of the list, offset?: entries skipped first (default 0; with `ids`, `kind`, `limit` or `offset` the reply adds `total`, the entries before paging)} → path (the document's file; null when automation read roots are in force and the file is outside them), layer tree (each node: id, name, kind, visible, locked, bounds, opacity (0–1) and opacityPct (0–100 %, the scale object.setProps takes) when below 1, blend when not Normal, fill, stroke and strokeWidth of objects and compound paths; a compound path's members have compoundMember: true instead of paint, which is the compound's), artboards, selection, history (a sliced tree reports childCount); without the scope options the reply is the whole layer tree", has_doc, doc_inspect),
+        cmd!(query "document.inspect", "Inspect Document", [], None, "{depth?, childLimit?, ids?: [id…] (list just these nodes, of any level, in this order, under `nodes` in place of `layers`; an unknown id is an error; at most 10000), kind?: panel label such as Layer; Group; Path; Type or Image (exact, ignoring case; list every such node under `nodes`, each with `path`, its ancestor ids with the layer first, searching the subtrees of `ids` when given), limit?: at most this many entries of the list, offset?: entries skipped first (default 0; with `ids`, `kind`, `limit` or `offset` the reply adds `total`, the entries before paging)} → path (the document's file; null when automation read roots are in force and the file is outside them), layer tree (each node: id, name, kind, visible, locked, bounds, opacity (0–1) and opacityPct (0–100 %, the scale object.setProps takes) when below 1, blend when not Normal, fill, stroke and strokeWidth of objects and compound paths; a compound path's members have compoundMember: true instead of paint, which is the compound's; text with Ruby readings omitted by layout reports `rubyOmitted: true`), artboards, selection, history (a sliced tree reports childCount); without the scope options the reply is the whole layer tree", has_doc, doc_inspect),
         cmd!(query "document.node", "Inspect Object", [], None, "{id, summary?: compact summary, depth?: child levels in the summary (default all), childLimit?: children shown per node (default all; a level that shows fewer reports childCount)} → one object", has_doc, doc_node),
         cmd!(query "document.find", "Find Objects", [], None, "{name?: substring of the Layers panel name, kind?: panel label such as Group; Path; Type or Image (exact), text?: substring of type content, within?: [x, y, width, height] (an object's geometric bounds inside this rectangle, edges included; document points as document.inspect's bounds; layers never match this or the size filters), intersects?: [x, y, width, height] (bounds touching or overlapping it), minWidth?, maxWidth?, minHeight?, maxHeight?: pt (the bounds' size), minThickness?, maxThickness?: pt (the smaller of the bounds' width and height), minArea?, maxArea?: pt² (the bounds' width × height), minAnchors?, maxAnchors?: anchor points of a path (a compound path's members together; other objects never match), select?: bool (also select the matches, leaving out hidden and locked ones, those inside another match, and a compound path's members unless the compound path is isolated; Select > Reselect repeats it), limit?: max matches listed (default 100, 0 counts only)} → {matches: [{id, name, kind, path}], total, selected (with select: the count selected)}; at least one filter, all of them matching", has_doc, doc_find),
         cmd!(
@@ -130,8 +130,24 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             drop_selection
         ),
-        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
+        cmd!(
+            "edit.undo",
+            "Undo",
+            ["Edit"],
+            Some("Cmd+Z"),
+            "{transformAgainFollowsHistory?: bring back what Transform Again repeated before the step (default: the preference of that name)}",
+            can_undo,
+            undo
+        ),
+        cmd!(
+            "edit.redo",
+            "Redo",
+            ["Edit"],
+            Some("Cmd+Shift+Z"),
+            "{transformAgainFollowsHistory?: bring back what Transform Again repeated after the step (default: the preference of that name)}",
+            can_redo,
+            redo
+        ),
         cmd!(
             "edit.clearHistory",
             "Clear History",
@@ -146,7 +162,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Document from State",
             [],
             None,
-            "{index?: a row of the History panel (0: the oldest state kept; default: the current state), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches)} make a new document holding the art as it was at that state, and make it the active document (the History panel's New Document from State button). The new document is named with the next Untitled-N, has nothing selected and no steps to undo or redo, is marked unsaved and links to the same files. It is out of symbol, opacity-mask and pattern editing, with the art drawn in a pattern's tile stored in the pattern as object.pattern.done stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step, as edit.undo keeps it; `index` names the row as it was listed before that. An index that names no state is an error and changes nothing → {index: the new document's, title}",
+            "{index?: a row of the History panel (0: the oldest state kept; default: the current state), created?: Unix seconds|null (File Info's created date; default now, recorded in the journal so a replay matches)} make a new document holding the art as it was at that state, and make it the active document (the History panel's New Document from State button). The new document is named with the next Untitled-N, has nothing selected and no steps to undo or redo, is marked unsaved and links to the same files. It is out of symbol, opacity-mask and pattern editing, with the art drawn in a pattern's tile stored in the pattern as object.pattern.done stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step, as edit.undo keeps it; `index` names the row as it was listed before that. A dialog preview is canceled, and the current row uses the confirmed art. An index that names no state is an error and changes nothing → {index: the new document's, title}",
             has_doc,
             new_document_from_state
         ),
@@ -155,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163)",
+            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); a preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -164,7 +180,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),
@@ -490,29 +506,12 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
     let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
-    // As a PNG export: linked images and placed documents drawn from their files, not the
-    // previews saved for them.
-    let (full, linked) = super::place::document::full_documents(doc);
-    let _reads = full.use_prepared_placed_reads();
-    let failed = vectorcraft_render::decode_failures();
-    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
+    // As a PNG export draws it (linked images and placed documents from their files, not the
+    // previews saved for them), with the notes it gives.
+    let (rendered, warnings) =
+        super::rasterfx::with_png_export_warnings(doc, region, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
-    // As a PNG export says, in its order: type on the artboard that doesn't fit its frame, an image
-    // the renderer couldn't decode (missing from the render), type in a missing font or style (drawn
-    // in another one), and linked files drawn from their previews.
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
-    if let Some(w) = super::rasterfx::undecoded_warning(failed) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::fonts::substitution_warning(&full) {
-        warnings.push(w);
-    }
-    warnings.extend(linked);
     let rendered = rendered.to_straight();
     let flat = |px: &[u8; 4]| {
         let a = u32::from(px[3]);
@@ -703,8 +702,16 @@ pub(crate) fn typing_in_progress(s: &Session) -> bool {
     s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.label == "Typing" && it.preview.is_some())
 }
 
+/// The active document's interaction is a dialog's live preview ([`crate::Interaction::dialog_preview`]).
+fn dialog_preview_open(s: &Session) -> bool {
+    s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
+}
+
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
+    if s.previewing {
+        return Err(bad(C, "an undo group does not begin in a preview"));
+    }
     let label = match p.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= 200 => Some(l.trim().to_string()),
@@ -717,6 +724,9 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
     let cancel = switch_or(p, "cancel", false, "edit.undoGroup.end")?;
+    if s.previewing {
+        return Err(bad("edit.undoGroup.end", "an undo group does not end in a preview"));
+    }
     s.end_undo_group(cancel);
     ok()
 }
@@ -729,9 +739,14 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// document. A preview that Real-time Drawing off left unapplied is applied first, as the tool's own
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
-/// reports it ([`Session::note_settled_warning`]).
+/// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
+/// only the dialog's OK keeps its values. Commands that ran on the preview, such as Copy,
+/// stay in the journal for their effects outside the document.
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     s.put_back_interaction();
+    if !s.previewing && dialog_preview_open(s) {
+        return s.discard_dialog_preview();
+    }
     let typing = typing_in_progress(s);
     match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
         Some((cmd, p)) => match s.preview(&cmd, &p) {
@@ -778,34 +793,52 @@ impl Unrecorded {
             plane: g.plane,
         }
     }
+
+    /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
+    /// and a part it changed is as in `back`.
+    pub(crate) fn moved(&self, step: &Self, back: &Self) -> Self {
+        fn pick<T: Clone + PartialEq>(back: &T, step: &T, now: &T) -> T {
+            if back == step { now.clone() } else { back.clone() }
+        }
+        Unrecorded {
+            grid: pick(&back.grid, &step.grid, &self.grid),
+            export_settings: pick(&back.export_settings, &step.export_settings, &self.export_settings),
+            brush: pick(&back.brush, &step.brush, &self.brush),
+            symbol: pick(&back.symbol, &step.symbol, &self.symbol),
+            options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &self.options[i])),
+            plane: pick(&back.plane, &step.plane, &self.plane),
+        }
+    }
+
+    /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
+    /// the state that comes with `d`.
+    pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
+            self.brush = back.brush.clone();
+        }
+        if self.symbol != back.symbol && self.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
+            self.symbol = back.symbol.clone();
+        }
+        self
+    }
 }
 
 /// Undo and redo bring back `d`; `step` is that state as the document on the step's other side had
 /// it. A part the step did not change (`d` has it as `step` does) stays as it is in `now`, the
 /// document before the undo or redo, since it changed after the step without an undo step. A part
-/// the step changed comes back with `d`. A current brush or symbol that `d` does not hold also
-/// comes back with `d`. The point Automatic Plane Positioning holds comes back with `d`, and is let go when the
-/// active plane kept is not the one it holds.
-fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
-    fn pick<T: Clone + PartialEq>(back: &T, step: &T, now: &T) -> T {
-        if back == step { now.clone() } else { back.clone() }
-    }
+/// the step changed comes back with `d`. Returns that state as `d` had it.
+fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) -> Unrecorded {
     let back = Unrecorded::of(d);
-    let cur = Unrecorded::of(now);
-    let mut want = Unrecorded {
-        grid: pick(&back.grid, &step.grid, &cur.grid),
-        export_settings: pick(&back.export_settings, &step.export_settings, &cur.export_settings),
-        brush: pick(&back.brush, &step.brush, &cur.brush),
-        symbol: pick(&back.symbol, &step.symbol, &cur.symbol),
-        options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &cur.options[i])),
-        plane: pick(&back.plane, &step.plane, &cur.plane),
-    };
-    if want.brush != back.brush && want.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
-        want.brush = back.brush.clone();
-    }
-    if want.symbol != back.symbol && want.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
-        want.symbol = back.symbol.clone();
-    }
+    put_unrecorded(Unrecorded::of(now).moved(step, &back), d);
+    back
+}
+
+/// Give `d` the state `want`. A current brush or symbol that `d` does not hold stays as `d` has it.
+/// So does the point Automatic Plane Positioning holds, which is let go when the active plane of
+/// `want` is not the one it holds.
+pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
+    let back = Unrecorded::of(d);
+    let want = want.held_by(d, &back);
     if want == back {
         return;
     }
@@ -830,6 +863,58 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
     m.export_settings = want.export_settings;
 }
 
+/// What Transform Again repeated at the history state Undo or Redo leaves, for the step they make:
+/// `back`, what it repeated at the state they go to, becomes what it repeats when `follow` (General ›
+/// Transform Again Follows Undo History) is on. Off, it stays as it is.
+fn follow_transform_again(
+    st: &mut crate::DocState,
+    back: crate::history::TransformAgain,
+    follow: bool,
+    group_step: bool,
+) -> crate::history::TransformAgain {
+    let now = crate::history::TransformAgain::at(st);
+    back.go_to(st, follow);
+    if !group_step && st.undo_group.is_some() {
+        let live = follow.then(|| st.live_transform_again());
+        if let Some(group) = &mut st.undo_group {
+            group.transform_again.moved(live, st.history_transform_again.clone());
+        }
+    }
+    now
+}
+
+/// Keep what Undo (or Redo, without `undone`) of a step outside the open undo group leaves while a
+/// scope that joined the group is open ([`crate::UndoGroup::moved_states`]). The step goes from `step`
+/// to `back`, as [`keep_unrecorded`] takes and returns them.
+fn note_moved_state(st: &mut crate::DocState, undone: bool, group_step: bool, step: &Unrecorded, back: &Unrecorded) {
+    if !group_step
+        && let Some(group) = &mut st.undo_group
+        && !group.joined_scopes.is_empty()
+    {
+        for scope in &mut group.joined_scopes {
+            scope.kept = scope.kept.moved(step, back).held_by(&st.doc, back);
+        }
+        group.moved_states.push(crate::interaction::MovedState { undone, selection: st.selection.clone() });
+    }
+}
+
+/// The `transformAgainFollowsHistory` param of `edit.undo` and `edit.redo`: General › Transform
+/// Again Follows Undo History when omitted, and off when an entry without it plays back.
+fn follows_history(s: &Session, p: &Value, id: &str) -> Result<bool> {
+    if !p.is_null() && !p.is_object() {
+        return Err(bad(id, "params must be an object or null"));
+    }
+    switch_or(p, "transformAgainFollowsHistory", s.prefs.transform_again_follows_history && !s.replaying(), id)
+}
+
+/// Record [`follows_history`]'s value in the journal entry when it is on. Called after
+/// [`settle_interaction`], whose preview would otherwise take the note.
+fn note_follows_history(s: &mut Session, follow: bool) {
+    if follow {
+        s.note_journal("transformAgainFollowsHistory", json!(true));
+    }
+}
+
 fn prune_reselect_target(st: &mut crate::DocState) {
     let Some(last) = &mut st.last_selection_cmd else { return };
     if last.target.is_some_and(|id| st.doc.node(id).is_none()) {
@@ -840,8 +925,10 @@ fn prune_reselect_target(st: &mut crate::DocState) {
     }
 }
 
-fn undo(s: &mut Session, _: &Value) -> Result<Value> {
+fn undo(s: &mut Session, p: &Value) -> Result<Value> {
+    let follow = follows_history(s, p, "edit.undo")?;
     settle_interaction(s)?;
+    note_follows_history(s, follow);
     let menu = s.menu.clone();
     let marks = s.gradient_marks();
     let paint = s.paint.clone();
@@ -860,12 +947,15 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
         recorded
     });
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
-    keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    let was = Arc::as_ptr(&st.doc);
+    let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
@@ -874,6 +964,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -881,12 +972,14 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| marks.undoing(step));
+    turned.transform_again = follow_transform_again(st, e.transform_again, follow, group_step);
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
     let previous_next_id = turned.doc.peek_next_id();
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
-    st.history.redo.push(turned);
-    st.history.trim();
+    st.history.push_redo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -899,6 +992,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    note_moved_state(st, true, group_step, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -912,11 +1006,13 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
-    Ok(json!({ "undone": label }))
+    Ok(json!({ "undone": label, "name": name }))
 }
 
-fn redo(s: &mut Session, _: &Value) -> Result<Value> {
+fn redo(s: &mut Session, p: &Value) -> Result<Value> {
+    let follow = follows_history(s, p, "edit.redo")?;
     settle_interaction(s)?;
+    note_follows_history(s, follow);
     let menu = s.menu.clone();
     let marks = s.gradient_marks();
     let paint = s.paint.clone();
@@ -928,12 +1024,15 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
-    keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    let was = Arc::as_ptr(&st.doc);
+    let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
@@ -946,6 +1045,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -953,11 +1053,13 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
+    turned.transform_again = follow_transform_again(st, e.transform_again, follow, e.group_redo);
     st.svg_source_targets.extend(e.svg_source_targets);
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
-    st.history.undo.push(turned);
-    st.history.trim();
+    st.history.push_undo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -969,6 +1071,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    note_moved_state(st, false, e.group_redo, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -977,12 +1080,13 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     if let Some((_, after)) = paints {
         s.paint = after;
     }
+    s.settle_new_art_patterns(true);
     if let Some(marks) = restored {
         let after = s.paint.clone();
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
-    Ok(json!({ "redone": label }))
+    Ok(json!({ "redone": label, "name": name }))
 }
 
 /// History panel › Clear History: removes the steps after the current state and the steps before
@@ -992,16 +1096,17 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc_mut()?;
     let cleared = st.history.undo.len() + st.history.redo.len();
-    st.history.undo.clear();
-    st.history.redo.clear();
+    st.history.clear_steps();
     if let Some(last) = &mut st.last_selection_cmd {
         last.undone_target = None;
     }
     if let Some(group) = &mut st.undo_group {
         group.redo.clear();
         group.earlier_redo.clear();
+        group.symbol_edit_return = Default::default();
         group.undone_target = None;
     }
+    st.prune_bookmarks();
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }
@@ -1022,7 +1127,8 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(row) => {
             let v = &p["index"];
-            Some(st.history.state(&st.doc, row).ok_or_else(|| bad(C, format!("no history state {v}")))?.clone())
+            let now = st.interaction.as_ref().filter(|it| it.dialog_preview && !s.previewing).map_or(&st.doc, |it| &it.doc);
+            Some(st.history.state(now, row).ok_or_else(|| bad(C, format!("no history state {v}")))?.clone())
         }
     };
     settle_interaction(s)?;

@@ -261,12 +261,12 @@ pub(super) fn target_marks(targeted: bool, styled: bool) -> (Option<f32>, Option
     (targeted.then_some(TARGET_RING), styled.then_some(mark))
 }
 
-/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group or layer:
-/// it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
+/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group, layer or
+/// blend: it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
 /// isolation, knockout or an opacity mask) is not the default.
 pub(super) fn has_styled_target(n: &Node) -> bool {
     !n.appearance.is_basic()
-        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.appearance.items.is_empty())
+        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.appearance.items.is_empty())
         || !n.has_default_transparency()
 }
 
@@ -314,7 +314,9 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         LayersEvent::HostDrop { payload, target: RowId::Node(target), position, copy, .. } => {
             art_drop(st, &payload, target, position, copy).into_iter().collect()
         }
-        LayersEvent::Rename { layer: RowId::Node(id), text, .. } => vec![("layer.setProps".into(), json!({"ids": [id.0], "name": text}))],
+        LayersEvent::Rename { row: LayerRowKey::Layer(RowId::Node(id)), text, .. } => {
+            vec![("layer.setProps".into(), json!({"ids": [id.0], "name": text}))]
+        }
         LayersEvent::Activate { row: LayerRowKey::Layer(RowId::Node(id)), on: ActivateOn::Row | ActivateOn::Thumbnail(_), .. } => {
             vec![("ui.layerOptions".into(), json!({"ids": [id.0]}))]
         }

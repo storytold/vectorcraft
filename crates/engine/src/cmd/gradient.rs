@@ -16,7 +16,7 @@ use super::edit::{outermost, selected_roots};
 use super::paint::swatch_solid;
 use super::{
     CommandSpec, NodeId, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, color_value, f64_or, has_doc, index,
-    leaf_targets, point_param, str_param,
+    leaf_targets, point_param, str_param, text_param,
 };
 use crate::EngineError;
 
@@ -689,6 +689,22 @@ impl Session {
 
 type Parsed<T> = std::result::Result<T, String>;
 
+/// The string `p` gives for `key`, read as [`super::text_param`] reads it: any other value is
+/// "`{key}` must be a string", except a null in a saved step, which reads as left out.
+pub(super) fn text<'a>(p: &'a Value, key: &str) -> Parsed<Option<&'a str>> {
+    match super::given(p, key) {
+        None => Ok(None),
+        Some(Value::String(v)) => Ok(Some(v)),
+        Some(_) => Err(format!("`{key}` must be a string")),
+    }
+}
+
+/// The swatch that `p` (a gradient or one of its stops) names. A null names none; any other value
+/// that is not a string is an error.
+fn swatch_name(p: &Value) -> Parsed<Option<&str>> {
+    if p.get("swatch").is_some_and(Value::is_null) { Ok(None) } else { text(p, "swatch") }
+}
+
 /// Parse a kind name.
 fn parse_kind(k: &str) -> Parsed<GradientKind> {
     GradientKind::parse(k).ok_or_else(|| format!("unknown gradient kind `{k}` (linear, radial, conic, diamond, freeform, contour)"))
@@ -789,7 +805,7 @@ pub(crate) fn link_stops(d: &Document, v: &Value) -> Parsed<Value> {
     let mut v = v.clone();
     let Some(stops) = v.get_mut("stops").and_then(Value::as_array_mut) else { return Ok(v) };
     for (i, st) in stops.iter_mut().enumerate() {
-        let Some(name) = st.get("swatch").and_then(Value::as_str).map(str::to_string) else { continue };
+        let Some(name) = swatch_name(st).map_err(|e| format!("stop {i}: {e}"))?.map(str::to_string) else { continue };
         if d.swatch(&name).is_none() && st.get("color").is_some() {
             continue;
         }
@@ -877,7 +893,7 @@ pub(crate) fn parse_stops(v: &Value) -> Parsed<Vec<GradientStop>> {
             let offset = num("offset")?.ok_or_else(|| format!("stop {i} needs `offset`"))?;
             let color = st.get("color").and_then(color_value).ok_or_else(|| format!("stop {i} needs a valid `color`"))?;
             let opacity = num("opacity")?.map(|o| if o > 1.0 { o / 100.0 } else { o }).unwrap_or(1.0);
-            let swatch = str_param(st, "swatch").map(str::to_string);
+            let swatch = swatch_name(st).map_err(|e| format!("stop {i}: {e}"))?.map(str::to_string);
             let tint = num("tint")?.filter(|_| swatch.is_some()).map_or(1.0, |t| (t / 100.0).clamp(0.0, 1.0) as f32);
             let plates = match st.get("plates").filter(|_| swatch.is_some()) {
                 None | Some(Value::Null) => None,
@@ -915,7 +931,7 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     if !g.is_object() {
         return Err("`gradient` must be an object".into());
     }
-    let kind = str_param(g, "kind").map(parse_kind).transpose()?.unwrap_or_default();
+    let kind = text(g, "kind")?.map(parse_kind).transpose()?.unwrap_or_default();
     let stops = g.get("stops").map(parse_stops).transpose()?.unwrap_or_else(|| Gradient::default().stops);
     let mut gp = GradientPaint::new(Gradient::new(kind, stops));
     edit_contour(&mut gp, g)?;
@@ -928,7 +944,7 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     gp.gradient.spread = spread_param(g)?.unwrap_or_default();
     gp.gradient.repeats = repeats_param(g)?.unwrap_or(1);
     gp.angle = f64_or(g, "angle", 0.0);
-    gp.swatch = str_param(g, "swatch").map(str::to_string);
+    gp.swatch = swatch_name(g)?.map(str::to_string);
     let geom = GeomEdit::parse(g)?;
     let aspect = geom.aspect.map(|a| aspect_for(kind, a)).transpose()?;
     if matches!(kind, GradientKind::Conic | GradientKind::Diamond) {
@@ -993,7 +1009,7 @@ pub(crate) fn unplaced(paint: &Paint) -> Paint {
 
 /// Is `p` applying a swatch (whose gradient placement belongs to the art it was saved from)?
 fn applies_swatch(p: &Value) -> bool {
-    p.get("swatch").is_some()
+    super::paint::names_swatch(p)
 }
 
 /// `paint` as applied to an object with `bounds`: a gradient given an `aspect` but no vector is
@@ -1058,7 +1074,7 @@ fn apply_gradient_edit_in_model(
     }
     let mut gp = gradient_for_edit(paint, model);
     let mut switched = false;
-    if let Some(k) = str_param(p, "kind") {
+    if let Some(k) = text(p, "kind")? {
         let kind = parse_kind(k)?;
         if kind != gp.gradient.kind {
             gp.gradient.kind = kind;
@@ -1146,7 +1162,7 @@ fn apply_gradient_edit_in_model(
             gp.gradient.stops = f.stops();
         }
     }
-    if let Some(m) = str_param(p, "mode") {
+    if let Some(m) = text(p, "mode")? {
         let mode = super::freeform::parse_mode(m)?;
         if gp.gradient.kind != GradientKind::Freeform {
             return Err("`mode` applies to freeform gradients".into());
@@ -1335,12 +1351,27 @@ pub(super) fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cm
     edits_stroke(s, p, item, !s.fill_active, cmd)
 }
 
+/// `p` without those of `keys` that it gives as null.
+fn without_nulls<'a>(p: &'a Value, keys: &[&str]) -> std::borrow::Cow<'a, Value> {
+    if !keys.iter().any(|k| p.get(*k).is_some_and(Value::is_null)) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    let mut p = p.clone();
+    if let Some(params) = p.as_object_mut() {
+        params.retain(|key, value| !(value.is_null() && keys.contains(&key.as_str())));
+    }
+    std::borrow::Cow::Owned(p)
+}
+
 /// Edit the targeted gradient, restoring an unpainted type path stroke's weight before fitting
 /// new paint to it. A stop-only edit leaves rows without a gradient unchanged.
 fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.editGradient";
-    if let Some(kind) = str_param(p, "kind").and_then(GradientKind::parse) {
+    if let Some(kind) = text_param(p, "kind", C)?.and_then(GradientKind::parse) {
         check_contour_enabled(s, kind, C)?;
+    }
+    for key in ["mode", "strokeMode"] {
+        text_param(p, key, C)?;
     }
     // While the active tool paints with the chosen fill or stroke, the gradient it paints with changes; the
     // selection keeps its own.
@@ -1350,6 +1381,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     let stroke = gradient_edits_stroke(s, p, item, C)?;
     check_switches(p, &["reverse", "dither", "skipFreeform"], C)?;
     check_numbers(p, &["angle"], C)?;
+    // The checks above pass a null only in a saved step, where it reads as left out.
+    let p = &without_nulls(p, &["kind", "mode", "strokeMode", "angle", "reverse", "dither", "skipFreeform"]);
     let item = item.of_kind(s, !stroke);
     let type_paths = if for_tool.is_none() { super::typepath::gradient_targets(s, p)? } else { vec![] };
     let (ids, skipped) = if type_paths.is_empty() { item.targets_and_skipped(s, p, !stroke)? } else { (type_paths.clone(), false) };
@@ -1473,11 +1506,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             }) {
                 s.remember_paint(&shown);
             }
-            if stroke {
-                s.paint.stroke = new_default;
-            } else {
-                s.paint.fill = new_default;
-            }
+            s.paint.choose(!stroke, new_default);
         }
         return Ok(json!({"ids": type_paths.iter().filter(|id| rows.contains_key(*id)).map(|i| i.0).collect::<Vec<_>>()}));
     }
@@ -1574,11 +1603,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(shown) = shown {
         s.remember_paint(&shown);
     }
-    if stroke {
-        s.paint.stroke = new_default;
-    } else {
-        s.paint.fill = new_default;
-    }
+    s.paint.choose(!stroke, new_default);
     Ok(answer)
 }
 
@@ -1892,6 +1917,15 @@ mod tests {
         assert_eq!(swatch(&apply_gradient_edit(&paint, &same, None).unwrap()), Some("Linked"));
         let other = json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]});
         assert_eq!(swatch(&apply_gradient_edit(&paint, &other, None).unwrap()), None, "new stops unlink the swatch");
+    }
+
+    #[test]
+    fn the_stop_and_edit_parsers_refuse_a_name_that_is_not_a_string() {
+        let stops = json!([{"offset": 0, "color": "#ffffff", "swatch": 5}, {"offset": 1, "color": "#000000"}]);
+        assert_eq!(parse_stops(&stops).unwrap_err(), "stop 0: `swatch` must be a string");
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        assert_eq!(apply_gradient_edit(&paint, &json!({"kind": 5}), None).unwrap_err(), "`kind` must be a string");
+        assert_eq!(apply_gradient_edit(&paint, &json!({"mode": 5}), None).unwrap_err(), "`mode` must be a string");
     }
 
     #[test]

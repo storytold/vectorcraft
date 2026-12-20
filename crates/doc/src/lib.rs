@@ -8,6 +8,11 @@
 
 pub mod appearance;
 pub mod arrow;
+mod art_bounds;
+pub use art_bounds::KeptArtBounds;
+#[cfg(any(test, feature = "visual-box-count"))]
+#[doc(hidden)]
+pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
@@ -17,6 +22,7 @@ pub mod color_mask;
 pub mod compound_shape;
 pub mod connector;
 pub mod corners;
+pub mod coverage;
 pub mod decode;
 pub mod dependencies;
 pub mod depth;
@@ -77,7 +83,11 @@ pub mod recolor;
 pub mod repeater;
 pub mod repeater_path;
 pub mod repeater_radial;
+pub mod repeater_recursion;
 pub mod repeater_scatter;
+pub mod repeater_shapes;
+pub mod repeater_sources;
+pub mod repeater_template;
 pub mod resample;
 pub mod selection;
 pub mod separated;
@@ -122,7 +132,10 @@ pub use graph::{
 };
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
-pub use live::{BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh, MeshPoint};
+pub use live::{
+    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
+    GradientMesh, MeshPoint,
+};
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
@@ -165,6 +178,8 @@ mod artboard;
 mod canvas_range;
 mod document;
 mod document_ext;
+mod materials;
+pub use materials::{MaterialAlpha, MaterialMap, MaterialMapPixels, MaterialMapRole, MaterialPreset, MaterialSource, MaterialWrap, SurfaceMaterial};
 mod document_guides;
 mod graphic_style;
 mod guides;
@@ -187,7 +202,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DocError, FORMAT_VERSION, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 /// The emitted identifier for a native object after an SVG Source ID edit.
@@ -303,6 +318,9 @@ pub struct Document {
     pub swatch_groups: Shared<Vec<SwatchGroup>>,
     #[serde(default)]
     pub graphic_styles: Shared<Vec<GraphicStyle>>,
+    /// Materials available in this document. Applied surfaces are copied into the 3D effect.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "materials::read_materials")]
+    pub materials: Shared<Vec<MaterialPreset>>,
     /// Character styles (besides the built-in [Normal Character Style], which may be redefined here).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
     pub char_styles: Shared<Vec<TextStyleDef>>,
@@ -364,6 +382,9 @@ pub struct Document {
     /// Foreign data preserved on round-trip.
     #[serde(default, skip_serializing_if = "skip::is_empty_map")]
     pub unknown: Shared<serde_json::Map<String, serde_json::Value>>,
+    /// Named Repeater geometry saved with this drawing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_styles: Shared<std::collections::BTreeMap<String, repeater::RepeaterGrid>>,
     /// Transparency panel → Page Isolated Blending: the page is an isolated transparency group,
     /// so top-level blend modes don't blend with what lies under the page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -463,6 +484,12 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
+    /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
+    /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo
+    /// history's included. Never saved.
+    #[serde(skip)]
+    pub plugins_evaluated: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.

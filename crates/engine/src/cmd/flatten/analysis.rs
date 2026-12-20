@@ -122,6 +122,8 @@ pub(super) struct Scratch {
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
     preserve_strokes: bool,
+    /// The art being converted is in the clipping path of a clip group or clipping layer.
+    clipping: bool,
     ancestor_opacity: f32,
     parent_knockout: bool,
     /// Private names retain each placed file's definition until actual output regions choose it.
@@ -182,6 +184,7 @@ impl Scratch {
             depth: 0,
             preparing: false,
             preserve_strokes: false,
+            clipping: false,
             ancestor_opacity: 1.0,
             parent_knockout: false,
             placed_swatches: Default::default(),
@@ -271,17 +274,26 @@ impl Scratch {
     }
 
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
-        // Keep the glyph clip separate from the frame and run artwork before outlining them.
-        if let Some(group) = effects::separate_type_clip(n) {
+        // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
+        // group in a clipping path gives only its region.
+        if !self.clipping
+            && let Some(group) = effects::separate_type_clip(n)
+        {
             return self.plain_in(&group, output);
         }
+        if self.clipping
+            && let Some(region) = live_clip_region(n)
+        {
+            return region;
+        }
         let made = match &n.kind {
-            NodeKind::Text(_) => outlined_text(n),
+            NodeKind::Text(_) if self.clipping => outlined_clipping_text(n),
+            NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
             NodeKind::SymbolInstance { .. } => {
                 if self.symbol_nodes_left == 0 {
                     return n.clone();
                 }
-                instance_group(&self.doc, n).filter(|art| {
+                instance_group_as_drawn(&self.doc, n).filter(|art| {
                     let count = art.count_with_masks() as u64;
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
@@ -292,7 +304,16 @@ impl Scratch {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
                 let hook: &dyn Fn(&Node) -> Option<Node> = &effects::outline_text;
                 let hooks = vectorcraft_doc::live::Hooks { outline: Some(hook), symbols: Some(&self.doc), ..Default::default() };
-                Some(carry(n, vectorcraft_doc::live::expanded_group_hooks(n, hooks)))
+                let expanded = vectorcraft_doc::live::expanded_group_hooks(n, hooks);
+                // A distorted Repeater expands to the group carrying its boundary's effects, which
+                // run before the Repeater's own.
+                let distortion = expanded.appearance.effects.clone();
+                let mut carried = carry(n, expanded);
+                if !distortion.is_empty() {
+                    let own = std::mem::replace(&mut carried.appearance.effects, distortion);
+                    carried.appearance.effects.extend(own);
+                }
+                Some(carried)
             }
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 let brushed = n
@@ -332,6 +353,7 @@ impl Scratch {
         let previous = self.preserve_strokes;
         let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
         let clips = m.clips();
+        let clipping = self.clipping;
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children()
         {
@@ -348,6 +370,7 @@ impl Scratch {
                         return c.clone();
                     }
                     self.preserve_strokes = preserve_strokes || (clips && i == 0);
+                    self.clipping = clipping || (clips && i == 0);
                     let parent = OutlineParent { node: &m, child: c.id, outer: output.and_then(|o| o.parent) };
                     Arc::new(self.plain_in(c, output.map(|o| OutlineOutput { parent: Some(&parent), ..o })))
                 })
@@ -358,6 +381,7 @@ impl Scratch {
             }
         }
         self.preserve_strokes = previous;
+        self.clipping = clipping;
         m
     }
 
@@ -529,15 +553,196 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 }
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
-pub(super) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
+pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
     art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(n, g))
 }
 
+/// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
+/// ([`drawn_in_perspective`]).
+pub(super) fn instance_group_as_drawn(d: &Document, n: &Node) -> Option<Node> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    if n.projection().is_none() {
+        return instance_group(d, n);
+    }
+    let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
+    art.and_then(|a| drawn_in_perspective(d, n, Some(&a)))
+}
+
+/// The art drawn for type or a symbol instance `n` of `d` on a perspective plane
+/// ([`effects::reshape`]): its geometry effects applied, then projected onto the plane, keeping
+/// its transparency, opacity mask and raster effects.
+fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
+    effects::reshape(Some(d), n, symbol_art).map(|mut g| {
+        g.set_clipping_path(n.is_clipping_path());
+        g
+    })
+}
+
 /// Type as outlines painted like it ([`effects::outline_text`]), keeping its transparency.
 pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
     effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
+}
+
+/// [`outlined_text`], except that type on a perspective plane becomes the art drawn for it, with
+/// the swatches and symbols of `doc` ([`drawn_in_perspective`]).
+pub(crate) fn outlined_text_as_drawn(doc: &Document, n: &Node) -> Option<Node> {
+    if n.projection().is_some() {
+        return drawn_in_perspective(doc, n, None);
+    }
+    outlined_text(n)
+}
+
+/// Type `n` in a clipping path as a path of the region the canvas clips by
+/// ([`effects::clip_outline`]): its letters, without what else the type paints. Type that gives no
+/// region gives its outlines, which then hold nothing to clip by.
+pub(super) fn outlined_clipping_text(n: &Node) -> Option<Node> {
+    let Some(mut region) = effects::clip_region_path(n) else { return outlined_text(n) };
+    region.set_clipping_path(n.is_clipping_path());
+    Some(region)
+}
+
+/// Live object `n` in a clipping path as a path of the region the canvas clips by, when it holds
+/// type: the box of the type, its underline included, lays out the object's copies, so the type in
+/// it cannot become its letters alone.
+pub(super) fn live_clip_region(n: &Node) -> Option<Node> {
+    let mut text = false;
+    if vectorcraft_doc::live::is_live(n) {
+        n.walk(&mut |c| text |= matches!(c.kind, NodeKind::Text(_)));
+    }
+    let mut region = text.then(|| effects::clip_region_path(n)).flatten()?;
+    region.set_clipping_path(n.is_clipping_path());
+    Some(region)
+}
+
+/// What [`outline_text_in_place`] put in a document for type.
+pub(crate) struct OutlinedInPlace {
+    /// The object that stands for the type, or for the live object that held it in a clipping path.
+    pub id: NodeId,
+    /// The art that paints as the type did.
+    pub painted: Vec<Node>,
+    /// The group or layer that the type clips and the clip group in it that now has its fills and
+    /// strokes, when they moved.
+    pub moved: Option<(NodeId, NodeId)>,
+}
+
+/// Replace type `id` of `d` by its outlines ([`outlined_text_as_drawn`]), shown and locked as the
+/// type is, each piece of them passed to `finish` first. Type in a clipping path becomes the region
+/// it clips to ([`outlined_clipping_text`]), and so does a live object there that holds it
+/// ([`live_clip_region`]). When the type is itself the clipping path of a group or layer that is not
+/// in another clipping path, what it paints becomes art of that group or layer
+/// ([`effects::separate_type_clip`]).
+pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn Fn(&mut Node)) -> Option<OutlinedInPlace> {
+    let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let clips = clips_by(d, id);
+    if let Clips::Holder(holder) = clips
+        && effects::clip_region_path(&text).is_some()
+        && let Some(mut separated) = d.node(holder).and_then(effects::separate_type_clip)
+    {
+        keep_sublayers(&mut separated);
+        let mut out = OutlinedInPlace { id, painted: vec![], moved: None };
+        outline_parts(d, &mut separated, &text, finish, &mut out);
+        *d.node_mut(holder)? = separated;
+        return Some(out);
+    }
+    let live = if let Clips::Part { live: Some(live) } = clips { d.node(live).and_then(|n| Some((live_clip_region(n)?, n.clone()))) } else { None };
+    let region = !matches!(clips, Clips::Nothing);
+    let (outlines, from) = match live {
+        Some(live) => live,
+        None if region => (outlined_clipping_text(&text)?, text),
+        None => (outlined_text_as_drawn(d, &text)?, text),
+    };
+    let mut outlines = Node { visible: from.visible, locked: from.locked, ..d.reid(&outlines) };
+    let painted = if region { vec![] } else { vec![outlines.clone()] };
+    finish(&mut outlines);
+    let out = OutlinedInPlace { id: outlines.id, painted, moved: None };
+    *d.node_mut(from.id)? = outlines;
+    Some(out)
+}
+
+/// Make the clip group in `n` ([`effects::separate_type_clip`]) a sublayer like `n` when it holds
+/// layers, which no group can.
+fn keep_sublayers(n: &mut Node) {
+    let (id, name, mut kind) = (n.id, n.name.clone(), n.kind.clone());
+    let Some(inner) = n.children_mut().into_iter().flatten().find(|c| c.id == id) else { return };
+    let inner = Arc::make_mut(inner);
+    let members = inner.children().cloned().unwrap_or_default();
+    if members.iter().any(|c| c.is_layer())
+        && let NodeKind::Layer { children, clip, .. } = &mut kind
+    {
+        (*children, *clip) = (members, true);
+        (inner.name, inner.kind) = (name, kind);
+    }
+}
+
+/// Give the pieces of type `text` in `n`, the group or layer it clipped
+/// ([`effects::separate_type_clip`]), ids of their own, its type outlined, each locked as the type
+/// is. The other art keeps its ids.
+fn outline_parts(d: &mut Document, n: &mut Node, text: &Node, finish: &dyn Fn(&mut Node), out: &mut OutlinedInPlace) {
+    let (holder, clips) = (n.id, n.clips());
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        if c.id == holder {
+            let inner = Arc::make_mut(c);
+            outline_parts(d, inner, text, finish, out);
+            inner.id = d.alloc_id();
+            out.moved = Some((holder, inner.id));
+        } else if c.id == text.id {
+            let outlines = if matches!(c.kind, NodeKind::Text(_)) { outlined_text_as_drawn(d, c) } else { None };
+            let mut piece = Node { visible: c.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
+            if clips && i == 0 {
+                out.id = piece.id;
+            } else {
+                piece.set_clipping_path(false);
+                out.painted.push(piece.clone());
+            }
+            finish(&mut piece);
+            *c = Arc::new(piece);
+        }
+    }
+}
+
+/// What an object clips ([`clips_by`]).
+enum Clips {
+    Nothing,
+    /// It is the clipping path of this group or layer, which is in no other clipping path.
+    Holder(NodeId),
+    /// It is in a clipping path, in this outermost live object there if any.
+    Part {
+        live: Option<NodeId>,
+    },
+}
+
+/// What object `id` of `d` clips as the clipping path of a clip group or clipping layer, or in it.
+fn clips_by(d: &Document, id: NodeId) -> Clips {
+    let mut nodes = &d.layers;
+    let (mut holder, mut part, mut live) = (None, false, None);
+    for i in d.index_path(id).unwrap_or_default() {
+        let Some(n) = nodes.get(i) else { break };
+        let first = holder.filter(|_| i == 0);
+        // A clip group clips by its clipping path alone: its other art is no part of a region.
+        part &= live.is_some() || holder.is_none() || first.is_some();
+        if n.id == id {
+            return match first {
+                _ if part => Clips::Part { live },
+                Some(holder) => Clips::Holder(holder),
+                None => Clips::Nothing,
+            };
+        }
+        part |= first.is_some();
+        if part && live.is_none() && vectorcraft_doc::live::is_live(n) {
+            live = Some(n.id);
+        }
+        holder = n.clips().then_some(n.id);
+        let Some(children) = n.children() else { break };
+        nodes = children;
+    }
+    Clips::Nothing
+}
+
+/// Whether object `id` of `d` is the clipping path of a clip group or clipping layer, or in it.
+pub(crate) fn in_clipping_path(d: &Document, id: NodeId) -> bool {
+    !matches!(clips_by(d, id), Clips::Nothing)
 }
 
 /// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
@@ -612,7 +817,32 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
     let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
-    Some(b.inflate(fx, fx))
+    let b = b.inflate(fx, fx);
+    // Baking leaves the copies of a distorted Repeater past the export's allowance to be drawn
+    // with the boundary's geometry effects. Its symbol instances are placed as art already.
+    if !effects::has_geometry(&n.appearance.effects) {
+        return Some(b);
+    }
+    let no_symbols = Document::new(0.0, 0.0);
+    craft_geom::union_opt(Some(b), vectorcraft_render::effect_bounds(&no_symbols.symbol_boxes(), n))
+}
+
+/// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
+/// `shown`. `bounds` is where `n` paints without its effects. A shadow is also cast by the effects
+/// before it in the list, and the effects of `n` apply to what its fills and strokes paint with
+/// theirs.
+pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect) -> Rect {
+    let before = |shown: Rect, fx: &[Effect]| {
+        effects::raster_effects(fx).iter().rev().fold(shown, |shown, fx| {
+            shown.union(match fx {
+                effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
+                fx => shown.inflate(fx.outset(bounds), fx.outset(bounds)),
+            })
+        })
+    };
+    let shown = before(shown, &n.appearance.effects);
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    rows.map(|i| before(shown, i.effects())).fold(shown, |a, b| a.union(b))
 }
 
 /// Where `n` can paint: where it paints ([`painted`]) and a margin of 1 pt for antialiasing,
@@ -1328,6 +1558,44 @@ mod tests {
             }
         }
         assert_eq!(sc.prepared_placements.len(), 1);
+    }
+
+    /// Plain art of type and symbol instances on a perspective plane is the art drawn there.
+    #[test]
+    fn plain_art_keeps_type_and_instances_on_their_perspective_plane() {
+        use serde_json::json;
+
+        let (mut s, rect) = crate::tests_persp_select::persp_session();
+        s.execute("perspective.release", &json!({"ids": [rect.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [rect.0]})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        // The selection is the instance that replaced the square.
+        s.execute("edit.clear", &json!({})).unwrap();
+        let mut ids = vec![];
+        for (cmd, p) in
+            [("symbol.place", json!({"name": "Box", "x": 470, "y": 380})), ("text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))]
+        {
+            let id = s.execute(cmd, &p).unwrap()["id"].as_u64().unwrap();
+            s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+            ids.push(NodeId(id));
+        }
+        let doc: Document = (*s.doc().unwrap().doc).clone();
+        let baked = effects::bake_document(&doc).unwrap();
+        let mut sc = Scratch::new(doc.clone(), Default::default());
+        // The square's 1 pt stroke becomes a fill, which reaches past its geometric bounds.
+        for (id, tol) in ids.into_iter().zip([3.0, 1e-6]) {
+            let n = doc.node(id).unwrap();
+            assert!(n.projection().is_some());
+            let drawn = baked.node(id).unwrap().geometric_bounds().unwrap();
+            let plain = sc.plain(n);
+            assert!(!holds_instance(&plain) && !matches!(plain.kind, NodeKind::Text(_)));
+            let got = plain.geometric_bounds().unwrap();
+            let near = (got.x0 - drawn.x0).abs() < tol
+                && (got.y0 - drawn.y0).abs() < tol
+                && (got.x1 - drawn.x1).abs() < tol
+                && (got.y1 - drawn.y1).abs() < tol;
+            assert!(near, "{id:?}: {got:?} drawn {drawn:?}");
+        }
     }
 
     #[test]

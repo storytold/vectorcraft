@@ -59,9 +59,11 @@ impl Serialize for Node {
             e.colorize.is_none(),
             is_default(&e.colorize_overprint),
             is_default(&e.colorize_opaque),
+            is_default(&e.colorize_clear_on_screen),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
+            e.art_stroke_scale.is_none(),
             e.repeater_color.is_none(),
             e.envelope_edit_margin.is_none(),
             is_default(&e.pixel_aligned),
@@ -130,9 +132,11 @@ impl Serialize for Node {
         field!("colorize", &e.colorize);
         field!("colorize_overprint", &e.colorize_overprint);
         field!("colorize_opaque", &e.colorize_opaque);
+        field!("colorize_clear_on_screen", &e.colorize_clear_on_screen);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
+        field!("art_stroke_scale", &e.art_stroke_scale);
         field!("repeater_color", &e.repeater_color);
         field!("envelope_edit_margin", &e.envelope_edit_margin);
         field!("pixel_aligned", &e.pixel_aligned);
@@ -301,11 +305,15 @@ pub(super) struct NodeWire {
     #[serde(default)]
     colorize_opaque: bool,
     #[serde(default)]
+    colorize_clear_on_screen: bool,
+    #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
     shape_mode: crate::ShapeMode,
     #[serde(default, deserialize_with = "counted_list")]
     symbol_overrides: Vec<crate::SymbolOverride>,
+    #[serde(default)]
+    art_stroke_scale: Option<f64>,
     #[serde(default)]
     repeater_color: Option<Box<vectorcraft_color::Paint>>,
     #[serde(default)]
@@ -565,9 +573,12 @@ impl From<NodeWire> for Node {
             colorize: w.colorize,
             colorize_overprint: w.colorize_overprint,
             colorize_opaque: w.colorize_opaque,
+            colorize_clear_on_screen: w.colorize_clear_on_screen,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
+            // A scale that is not finite and positive, or that is 1, scales nothing.
+            art_stroke_scale: w.art_stroke_scale.filter(|k| k.is_finite() && *k > 0.0 && (k - 1.0).abs() > 1e-9),
             repeater_color: w.repeater_color,
             plate_override_strokes: None,
             plate_stain: None,

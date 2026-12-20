@@ -28,6 +28,7 @@ mod distance;
 mod graph;
 #[cfg(test)]
 mod mask_tests;
+mod source;
 mod thin;
 
 use craft_geom::{PathData, Point};
@@ -40,15 +41,159 @@ use crate::logo::Style;
 #[derive(Clone, Debug)]
 pub struct CenterlineBranch {
     pub path: PathData,
-    /// Mean diameter measured at the branch's skeleton samples, in pixels.
+    /// Mean diameter along the recovered branch, in pixels.
     pub width: f64,
     /// Normalized arc positions and diameter factors relative to `width` (empty for closed rings).
     pub widths: Vec<(f64, f64)>,
+    /// Effective projecting-square caps. A disagreement requires two classified free ends.
+    pub square_ends: [bool; 2],
+    /// A source-supported sharp turn was pinned in the fit.
+    pub sharp_corner: bool,
+    /// Ends placed one local radius inside a source face found by probing the mask.
+    faced: [bool; 2],
+    /// Anchor index and fitted arc fraction at a validated straight, constant-width seam.
+    seam: Option<(usize, f64)>,
+}
+
+impl CenterlineBranch {
+    /// Move each end recovered at a source face so that a stroke of the one mean `width` ends at
+    /// that face. A projecting cap reaches half the stroke's width past the path, and the path
+    /// was placed for the diameter recovered at the end. For a stroke that keeps `widths`, leave
+    /// the path as it is.
+    pub fn seat_ends_for_uniform_width(&mut self) {
+        let Some(sub) = self.path.subpaths.first_mut().filter(|sub| !sub.closed) else { return };
+        let factors = [self.widths.first(), self.widths.last()];
+        for (end, factor) in factors.into_iter().enumerate() {
+            if let Some(&(_, factor)) = factor
+                && self.faced[end]
+            {
+                move_end(sub, end == 1, (factor - 1.0) * self.width * 0.5);
+            }
+        }
+    }
+
+    /// Divide a mixed-cap branch at its validated seam. Both pieces keep the base diameter.
+    /// The profile is split through a plateau with equal knots on either side. The zero
+    /// Hermite slopes at those knots and the seam are invariant under either affine remap.
+    pub fn split_mixed(mut self, mut cancelled: impl FnMut() -> bool) -> Result<Option<[Self; 2]>, crate::TraceError> {
+        let Some((index, t)) = self.seam.take() else { return Ok(None) };
+        if cancelled() {
+            return Err(crate::TraceError::Cancelled);
+        }
+        let Some(sub) = self.path.subpaths.first_mut() else { return Ok(None) };
+        let Some(seam_anchor) = sub.anchors.get(index).copied() else { return Ok(None) };
+        let mut tail = sub.anchors.drain(index..).collect::<Vec<_>>();
+        sub.anchors.push(seam_anchor);
+        if let Some(anchor) = sub.anchors.last_mut() {
+            anchor.h_out = anchor.p;
+        }
+        if let Some(anchor) = tail.first_mut() {
+            anchor.h_in = anchor.p;
+        }
+
+        let knot = self.widths.partition_point(|&(u, _)| u < t);
+        let mut right_widths = self.widths.split_off(knot);
+        let Some(&(u, f)) = right_widths.first() else { return Ok(None) };
+        let plateau = self.widths.last().zip(right_widths.get(1)).is_some_and(|(a, b)| a.1 == f && b.1 == f);
+        if !plateau || u != t || t <= 0.0 || t >= 1.0 {
+            return Ok(None);
+        }
+        self.widths.push((t, f));
+        for (i, (u, _)) in self.widths.iter_mut().enumerate() {
+            if i.is_multiple_of(64) && cancelled() {
+                return Err(crate::TraceError::Cancelled);
+            }
+            *u /= t;
+        }
+        for (i, (u, _)) in right_widths.iter_mut().enumerate() {
+            if i.is_multiple_of(64) && cancelled() {
+                return Err(crate::TraceError::Cancelled);
+            }
+            *u = (*u - t) / (1.0 - t);
+        }
+        let [a, b] = self.square_ends;
+        self.square_ends = [a; 2];
+        let [left_faced, right_faced] = self.faced;
+        self.faced = [left_faced, false];
+        let right = Self {
+            path: PathData::single(craft_geom::SubPath::new(tail, false)),
+            width: self.width,
+            widths: right_widths,
+            square_ends: [b; 2],
+            sharp_corner: self.sharp_corner,
+            faced: [false, right_faced],
+            seam: None,
+        };
+        Ok(Some([self, right]))
+    }
+}
+
+/// Lengthen an open subpath past its first (or `last`) anchor along its end segment, or shorten
+/// it when `by` is negative. The end segment of a recovered end is a straight line. Shortening
+/// stops where the path leaves that line, which keeps the end's direction and every corner.
+fn move_end(sub: &mut craft_geom::SubPath, last: bool, by: f64) {
+    use kurbo::{ParamCurve, ParamCurveArclen};
+
+    let n = sub.anchors.len();
+    if n < 2 || !sub.segment_is_line(if last { n - 2 } else { 0 }) {
+        return;
+    }
+    let (tip, from) = if last { (sub.anchors[n - 1].p, sub.anchors[n - 2].p) } else { (sub.anchors[0].p, sub.anchors[1].p) };
+    let length = tip.distance(from);
+    if length <= 1e-6 {
+        return;
+    }
+    let outward = (tip - from) / length;
+    if by >= 0.0 {
+        sub.anchors[if last { n - 1 } else { 0 }] = craft_geom::Anchor::corner(tip + outward * by);
+        return;
+    }
+    // Curve fitting may leave the axis of a straight run by about a pixel.
+    let on_axis = |curve: kurbo::CubicBez| [curve.p1, curve.p2, curve.p3, curve.p0].iter().all(|&p| (p - tip).cross(outward).abs() <= 1.5);
+    let mut excess = -by;
+    while sub.anchors.len() >= 2 {
+        let n = sub.anchors.len();
+        let (end, next, segment) = if last { (n - 1, n - 2, n - 2) } else { (0, 1, 0) };
+        let curve = sub.segment(segment);
+        let line = sub.segment_is_line(segment);
+        let length = if line { curve.p0.distance(curve.p3) } else { curve.arclen(1e-4) };
+        if excess >= length - 1e-6 && (n == 2 || !on_axis(sub.segment(if last { n - 3 } else { 1 }))) {
+            excess = (length - 1.0).max(length * 0.5);
+        }
+        if excess >= length - 1e-6 {
+            sub.anchors.drain(if last { end..n } else { 0..1 });
+            let n = sub.anchors.len();
+            let anchor = &mut sub.anchors[if last { n - 1 } else { 0 }];
+            let p = anchor.p;
+            if last {
+                anchor.h_out = p;
+            } else {
+                anchor.h_in = p;
+            }
+            excess -= length;
+            continue;
+        }
+        if line {
+            let t = excess / length;
+            let p = if last { curve.p3.lerp(curve.p0, t) } else { curve.p0.lerp(curve.p3, t) };
+            sub.anchors[end] = craft_geom::Anchor::corner(p);
+        } else if last {
+            let cut = curve.subsegment(0.0..curve.inv_arclen(length - excess, 1e-4));
+            sub.anchors[next].h_out = cut.p1;
+            sub.anchors[end] = craft_geom::Anchor { h_in: cut.p2, ..craft_geom::Anchor::corner(cut.p3) };
+        } else {
+            let cut = curve.subsegment(curve.inv_arclen(excess, 1e-4)..1.0);
+            sub.anchors[next].h_in = cut.p2;
+            sub.anchors[end] = craft_geom::Anchor { h_out: cut.p1, ..craft_geom::Anchor::corner(cut.p0) };
+        }
+        return;
+    }
 }
 
 /// Fit the medial skeleton of a binary mask. The caller chooses the pixel size in document
 /// units. `tolerance` and `minimum_branch_length` are in pixels. Closed skeleton rings retain
-/// their topology; terminal branches shorter than the requested minimum are removed.
+/// their topology. Short terminal branches are pruned shortest first, rejoining runs as side
+/// branches are removed. Only runs at original line ends are eligible.
 pub fn mask_centerlines(
     mask: &[bool],
     width: usize,
@@ -66,8 +211,15 @@ pub fn mask_centerlines_watched(
     height: usize,
     tolerance: f64,
     minimum_branch_length: f64,
-    mut cancelled: impl FnMut() -> bool,
+    mut cancel_requested: impl FnMut() -> bool,
 ) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    // The watched passes can stop on cancellation or an internal error. Preserve a cancellation
+    // they observed so the next poll can distinguish those outcomes.
+    let mut cancellation_seen = false;
+    let mut cancelled = || {
+        cancellation_seen = cancellation_seen || cancel_requested();
+        cancellation_seen
+    };
     let invalid = || crate::TraceError::Decode("invalid centerline mask or fitting parameters".into());
     let n = width.checked_mul(height).filter(|&n| n > 0 && n <= 4_000_000 && n == mask.len()).ok_or_else(invalid)?;
     if !tolerance.is_finite() || tolerance <= 0.0 || !minimum_branch_length.is_finite() || minimum_branch_length < 0.0 {
@@ -111,79 +263,48 @@ pub fn mask_centerlines_watched(
         return Err(crate::TraceError::Cancelled);
     }
     simplified.ok_or_else(complex)?;
-    let degrees = graph.degrees().ok_or_else(complex)?;
+    let components = branch_component_count(&graph).ok_or_else(complex)?;
+    // An endpoint exposed by cleanup of raster corner spurs can be a real terminal.
+    // A former attachment exposed by the caller's length filter is not terminal evidence.
+    let terminal_degrees = graph.degrees().ok_or_else(complex)?;
+    let pruned = graph.drop_short_terminals(minimum_branch_length, &mut cancelled);
+    if cancelled() {
+        return Err(crate::TraceError::Cancelled);
+    }
+    pruned.ok_or_else(complex)?;
+    // Removing a terminal branch cannot split a component, and joining runs preserves connectivity.
+    if branch_component_count(&graph).ok_or_else(complex)? < components {
+        return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
+    }
     let style = Style { tol: tolerance, max_dev: tolerance.max(0.5), snap: false, restore: None, ..Style::default() };
-    let components = branch_components(&graph).ok_or_else(complex)?;
-    let mut kept = vec![false; components.len()];
     let mut result = vec![];
     let mut anchors = 0usize;
-    for (index, branch) in graph.branches.into_iter().enumerate() {
-        if cancelled() {
-            return Err(crate::TraceError::Cancelled);
-        }
-        let terminal = branch.ends.iter().flatten().any(|&i| degrees.get(i).copied() == Some(1));
-        if terminal && branch.length() < minimum_branch_length {
-            continue;
-        }
-        if let Some(seen) = components.get(index).and_then(|&c| kept.get_mut(c)) {
-            *seen = true;
-        }
-        let mut points = branch.pts.clone();
-        if branch.closed
-            && let Some(&first) = points.first()
-        {
-            points.push(first);
-        }
-        let mut segments = vec![];
-        let mut at = 0;
-        while at + 1 < points.len() {
-            if cancelled() {
-                return Err(crate::TraceError::Cancelled);
+    let mut ink = source::Ink::new(mask, width, &mut cancelled);
+    for branch in graph.branches {
+        ink.checkpoint()?;
+        let free = branch.ends.map(|end| end.is_some_and(|i| terminal_degrees[i] == 1));
+        let mut width = 0.0;
+        for (i, &d) in branch.d.iter().enumerate() {
+            if i.is_multiple_of(256) {
+                ink.checkpoint()?;
             }
-            let end = (at + 255).min(points.len() - 1);
-            let part = fit::fit_piece(&points[at..=end], &style, true);
-            if segments.len().checked_add(part.len()).is_none_or(|n| n > 200_000) {
-                return Err(complex());
-            }
-            segments.extend(part);
-            at = end;
+            width += (2.0 * d - 1.0).max(1.0);
         }
-        let Some(sub) = fit::subpath(&segments, branch.closed) else {
-            return Err(complex());
-        };
-        let path = PathData::single(sub);
-        anchors = anchors.checked_add(path.anchor_count()).filter(|&n| n <= 200_000).ok_or_else(complex)?;
-        let width = branch.d.iter().map(|d| (2.0 * d - 1.0).max(1.0)).sum::<f64>() / branch.d.len().max(1) as f64;
-        let length = branch.length();
-        let mut along = 0.0;
-        let stride = (branch.pts.len() / 512).max(1);
-        let mut widths = vec![];
-        for (i, point) in branch.pts.iter().enumerate() {
-            if i > 0 {
-                along += point.distance(branch.pts[i - 1]);
-            }
-            if i % stride == 0 || i + 1 == branch.pts.len() {
-                let diameter = branch.d.get(i).copied().map_or(width, |d| (2.0 * d - 1.0).max(1.0));
-                widths.push(((along / length.max(1e-9)).clamp(0.0, 1.0), diameter / width.max(1e-9)));
-            }
-        }
-        if branch.closed {
-            widths.clear();
-        }
-        result.push(CenterlineBranch { path, width, widths });
+        width /= branch.d.len().max(1) as f64;
+        let geometry = source::recover(&mut ink, &branch, free, width)?;
+        let line = source::fit(&mut ink, geometry, branch.closed, width, &style)?;
+        // A mixed branch that can split will duplicate just its seam anchor.
+        anchors = anchors.checked_add(line.path.anchor_count() + usize::from(line.seam.is_some())).filter(|&n| n <= 200_000).ok_or_else(complex)?;
+        result.push(line);
     }
     if cancelled() {
         return Err(crate::TraceError::Cancelled);
     }
-    if components.iter().any(|&c| kept.get(c) != Some(&true)) {
-        return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
-    }
     Ok(result)
 }
 
-/// The skeleton component of each branch, as an index per branch: branches that share a node
-/// are in one component, and a branch with no nodes is a component of its own.
-fn branch_components(graph: &graph::Graph) -> Option<Vec<usize>> {
+/// Branches that share a node are in one component. A branch with no nodes is a component of its own.
+fn branch_component_count(graph: &graph::Graph) -> Option<usize> {
     fn root(parent: &mut [usize], mut i: usize) -> Option<usize> {
         while *parent.get(i)? != i {
             let up = *parent.get(*parent.get(i)?)?;
@@ -199,28 +320,19 @@ fn branch_components(graph: &graph::Graph) -> Option<Vec<usize>> {
             *parent.get_mut(a)? = b;
         }
     }
-    let mut ids = vec![usize::MAX; graph.nodes.len()];
-    let mut next = 0usize;
-    let mut components = Vec::with_capacity(graph.branches.len());
+    let mut seen = vec![false; graph.nodes.len()];
+    let mut count = 0;
     for branch in &graph.branches {
-        let component = match branch.ends.iter().flatten().next() {
-            Some(&node) => {
-                let r = root(&mut parent, node)?;
-                let id = ids.get_mut(r)?;
-                if *id == usize::MAX {
-                    *id = next;
-                    next += 1;
-                }
-                *id
+        if let Some(&node) = branch.ends.iter().flatten().next() {
+            let seen = seen.get_mut(root(&mut parent, node)?)?;
+            if *seen {
+                continue;
             }
-            None => {
-                next += 1;
-                next - 1
-            }
-        };
-        components.push(component);
+            *seen = true;
+        }
+        count += 1;
     }
-    Some(components)
+    Some(count)
 }
 
 /// One line of a colour layer: its centre lines and the width to stroke them with.

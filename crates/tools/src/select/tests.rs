@@ -66,6 +66,7 @@ fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
 
 #[test]
 fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
+    let _held = hold_outside_inputs();
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
     let first = d.alloc_id();
@@ -88,6 +89,123 @@ fn nearby_anchor_labels_follow_isolation_at_the_same_document_revision() {
         assert_eq!(SelectionTool::nearby_guide_anchor(&isolated, p), expected, "isolation scope {id:?}");
     }
     assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), label);
+}
+
+thread_local! {
+    /// How many covering-art hit tests [`SelectionTool::nearby_guide_anchor`] made on this thread.
+    pub(super) static COVERING_ART_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Adds an open path with an anchor at each of `anchors` to `d`'s first layer, under its other art.
+fn add_anchors_below(d: &mut Document, anchors: &[Point]) -> NodeId {
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(anchors, false));
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    id
+}
+
+/// Hovering back and forth over anchors, most of them covered by a filled rectangle, tests each
+/// anchor for covering art once, and labels the same anchors as testing them on every move.
+#[test]
+fn hovering_over_the_same_anchors_tests_each_for_covering_art_once() {
+    let (mut d, _) = doc_with_rect();
+    let anchors: Vec<Point> = (0..26).map(|i| Point::new(84.0 + 4.0 * f64::from(i), 130.0)).collect();
+    add_anchors_below(&mut d, &anchors);
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let every_move = ToolContext { revision: (1, 1), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let kept = ToolContext { preview_memo: Some(&memo), ..every_move };
+    let hover = |c: &ToolContext| {
+        let before = COVERING_ART_TESTS.with(std::cell::Cell::get);
+        let mut tool = SelectionTool::default();
+        let labels: Vec<HoverPoint> = (0..120)
+            .map(|i| {
+                let step = i % 40;
+                tool.pointer(c, &ev(PointerKind::Move, 84.0 + 5.0 * f64::from(step.min(40 - step)), 127.0));
+                tool.hover
+            })
+            .collect();
+        (labels, COVERING_ART_TESTS.with(std::cell::Cell::get) - before)
+    };
+    let (expected, tested_every_move) = hover(&every_move);
+    // A test running beside this one can read a placed file, and each read drops the kept answers once.
+    let reads = vectorcraft_doc::placed_document::reads_revision();
+    let (labels, tested) = hover(&kept);
+    let passes = 1 + (vectorcraft_doc::placed_document::reads_revision() - reads) as usize;
+    assert!(expected.contains(&None) && expected.iter().any(Option::is_some), "some anchors are covered and some are not: {expected:?}");
+    assert_eq!(labels, expected);
+    assert!(tested_every_move >= 120, "without a memo each move tests the anchors near it again: {tested_every_move}");
+    assert!(tested <= passes * anchors.len(), "{tested} covering-art tests for {} anchors ({tested_every_move} without a memo)", anchors.len());
+
+    // Reading a placed file can change what covers an anchor without a new revision.
+    read_a_placed_preview();
+    let before = COVERING_ART_TESTS.with(std::cell::Cell::get);
+    SelectionTool::default().pointer(&kept, &ev(PointerKind::Move, 150.0, 127.0));
+    assert!(COVERING_ART_TESTS.with(std::cell::Cell::get) > before, "the anchors are tested again once a placed file is read");
+}
+
+/// Reads the saved preview of a placed document, which `placed_document::reads_revision` counts.
+fn read_a_placed_preview() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
+    let image = Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, vec![0, 0, 0, 255]).unwrap();
+    let png = craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/pdf", Vec::new());
+    blob.proxy = Some(std::sync::Arc::new(png));
+    let mut d = Document::new(200.0, 200.0);
+    let id = add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "page.pdf");
+    let NodeKind::PlacedDocument(placed) = &d.node(id).unwrap().kind else { panic!("not a placed document") };
+    assert!(vectorcraft_doc::placed_document::read_saved_preview(placed, &blob).is_some(), "the preview is read");
+}
+
+/// An edit that uncovers or covers an anchor changes its label on the next move, and so does a
+/// hit-test option that changes what covers it, at the same revision.
+#[test]
+fn an_anchor_label_follows_the_art_covering_it() {
+    let (mut d, cover) = doc_with_rect();
+    let anchor = Point::new(120.0, 130.0);
+    add_anchors_below(&mut d, &[anchor]);
+    let mut clear = d.clone();
+    clear.node_mut(cover).unwrap().transform(Affine::translate((200.0, 0.0)), false);
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let covered = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    let label = Some((anchor, "anchor"));
+    assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
+    let uncovered = ToolContext { revision: (1, 2), doc: &clear, ..covered };
+    assert_eq!(SelectionTool::nearby_guide_anchor(&uncovered, p), label, "the rectangle moved away");
+    let covered = ToolContext { revision: (1, 3), ..covered };
+    assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None, "the rectangle moved back");
+    let outline = ToolContext { outline: true, ..covered };
+    assert_eq!(SelectionTool::nearby_guide_anchor(&outline, p), label, "nothing covers an anchor in Outline view");
+    assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
+}
+
+/// Two paths with an anchor at the same place, one over some art and one under it, each keep their
+/// own answer.
+#[test]
+fn anchors_at_the_same_place_are_tested_for_covering_art_by_path() {
+    let mut coverage = AnchorCoverage::new(vectorcraft_doc::hit::HitOptions::default());
+    let at = Point::new(1.0, 2.0);
+    assert!(coverage.uncovered(NodeId(1), at, || true));
+    assert!(!coverage.uncovered(NodeId(2), at, || false), "another path's anchor at the same place");
+    assert!(coverage.uncovered(NodeId(1), at, || false), "kept");
+}
+
+/// The checked anchors of a large drawing do not pile up while the pointer crosses it, and the
+/// anchors of two full hovers are kept together.
+#[test]
+fn the_kept_anchor_checks_have_a_limit_above_two_full_hovers() {
+    let mut coverage = AnchorCoverage::new(vectorcraft_doc::hit::HitOptions::default());
+    let two_hovers = 2 * ANCHOR_BUDGET as u64;
+    for id in 0..two_hovers {
+        assert!(coverage.uncovered(NodeId(id), Point::ZERO, || true));
+    }
+    assert!((0..two_hovers).all(|id| coverage.uncovered(NodeId(id), Point::ZERO, || false)), "every answer is kept");
+    let last = 2 * AnchorCoverage::KEPT as u64;
+    for id in two_hovers..=last {
+        assert!(coverage.uncovered(NodeId(id), Point::ZERO, || true));
+        assert!(coverage.uncovered.len() <= AnchorCoverage::KEPT);
+    }
+    assert!(coverage.uncovered(NodeId(last), Point::ZERO, || false), "the last one is kept");
 }
 
 /// A Selection tool press on a clip group's mask edge, where the art it clips lies over it,
@@ -238,6 +356,7 @@ thread_local! {
 
 #[test]
 fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
+    let _held = hold_outside_inputs();
     let (d, id) = doc_with_rect();
     let selection = Selection::default();
     let paint = paint();
@@ -264,6 +383,167 @@ fn selection_reuses_a_hover_anchor_for_the_cursor_and_measures_after_changes() {
     let after_miss = count();
     assert_eq!(SelectionTool::hover_point(&after_edit, at), None);
     assert_eq!(count(), after_miss, "the cursor also reuses a miss");
+}
+
+/// What `run` gives with the outside inputs held as they are ([`hold_outside_inputs`]): a count of hit tests must not
+/// include one that a change another test made caused.
+fn undisturbed<T>(run: impl FnOnce() -> T) -> T {
+    let _held = hold_outside_inputs();
+    run()
+}
+
+/// The kept hit tells art hit only inside an unfilled closed path from other hits: asked with Select Inside Unfilled
+/// Shapes off, it answers as a hit test without it does, and one asked for first without it then looks inside the path.
+#[test]
+fn a_kept_hit_inside_an_unfilled_path_answers_with_and_without_its_preference() {
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+    d.insert(Some(layer), 0, Node::path(id, path, vectorcraft_doc::Appearance::default())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    // With Smart Guides off nothing looks inside the path after a miss, so the miss does not note the path.
+    for (smart_guides, both) in [(true, 2), (false, 3)] {
+        let (with_first, after_first, without_first, after_both) = undisturbed(|| {
+            let memo = PreviewMemo::default();
+            let off = ToolContext { revision: (1, 1), preview_memo: Some(&memo), unfilled_interiors: false, smart_guides, ..cx(&d, &s, &p) };
+            let on = ToolContext { unfilled_interiors: true, ..off };
+            let leaf = |c: &ToolContext, x: f64| hit_under(c, Point::new(x, 120.0)).map(|h| h.leaf);
+            let with_first = (leaf(&on, 120.0), leaf(&off, 120.0));
+            let after_first = memo.hit_tests();
+            (with_first, after_first, (leaf(&off, 130.0), leaf(&on, 130.0), leaf(&on, 130.0)), memo.hit_tests())
+        });
+        assert_eq!(with_first, (Some(id), None), "Smart Guides {smart_guides}");
+        assert_eq!(after_first, 1, "one test answers both, Smart Guides {smart_guides}");
+        assert_eq!(without_first, (None, Some(id), Some(id)), "Smart Guides {smart_guides}");
+        assert_eq!(after_both, both, "tests after a miss is asked for again with the preference, Smart Guides {smart_guides}");
+    }
+}
+
+/// With Select Inside Unfilled Shapes off, Distance Guides and a held Shaper original shape ask for the art under the
+/// pointer before Smart Guides look for a center inside an unfilled closed path. Both share one hit test over empty
+/// space, inside an unfilled path and over filled art, and the hover is the one found without a kept hit.
+#[test]
+fn a_hover_hit_tests_once_when_smart_guides_look_inside_unfilled_paths_last() {
+    let (mut d, a, filled) = two_rects(Rect::new(300.0, 120.0, 400.0, 180.0));
+    let (layer, unfilled) = (d.layers[0].id, d.alloc_id());
+    let path = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0));
+    d.insert(Some(layer), 0, Node::path(unfilled, path, vectorcraft_doc::Appearance::default())).unwrap();
+    let mut masked = d.clone();
+    masked.mask_edit = Some(vectorcraft_doc::MaskEdit { object: a, layer });
+    let (s, p) = (Selection { objects: vec![a], ..Default::default() }, paint());
+    let inside = Point::new(350.0, 350.0);
+    let points = [Point::new(250.0, 250.0), inside, Point::new(350.0, 150.0)];
+    // What a move to `at` and the cursor there give.
+    let hover = |c: &ToolContext, e: PointerEvent| {
+        let mut tool = SelectionTool::default();
+        tool.pointer(c, &e);
+        let cursor = tool.cursor(c, e.pos, e.mods);
+        (tool.distance, tool.hover, cursor, hit_under(c, e.pos).map(|h| h.leaf))
+    };
+    for (name, doc, held) in [("Distance Guides", &d, true), ("a mask being edited", &masked, false)] {
+        let plain = ToolContext { unfilled_interiors: false, ..cx(doc, &s, &p) };
+        let event = |at: Point| if held { alt(PointerKind::Move, at.x, at.y) } else { ev(PointerKind::Move, at.x, at.y) };
+        let (found, tests) = undisturbed(|| {
+            let memo = PreviewMemo::default();
+            let kept = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..plain };
+            let mut counts = Vec::new();
+            let found = points.map(|at| {
+                let before = memo.hit_tests();
+                let found = hover(&kept, event(at));
+                counts.push(memo.hit_tests() - before);
+                found
+            });
+            (found, counts)
+        });
+        assert_eq!(tests, [1, 1, 1], "{name}: hit tests over empty space, inside an unfilled path and over filled art");
+        assert_eq!(found, points.map(|at| hover(&plain, event(at))), "{name}: the hover without a kept hit");
+        if held {
+            let board = Some(DistanceTo::Artboard(0));
+            assert_eq!(found.map(|f| f.0), [board, board, Some(DistanceTo::Object(filled))]);
+            assert_eq!(found[1].1, Some((inside, "center")));
+            assert_eq!(found.map(|f| f.3), [None, None, Some(filled)]);
+            // With the preference on, the unfilled path is what the distance is measured to.
+            let on = ToolContext { unfilled_interiors: true, ..plain };
+            assert_eq!(hover(&on, event(inside)).0, Some(DistanceTo::Object(unfilled)));
+        }
+    }
+}
+
+/// Art read from a placed file can change what is hit with the document as it was, so a read makes the next hit be
+/// found again.
+#[test]
+fn a_kept_hit_is_found_again_after_a_placed_file_is_read() {
+    let (d, id) = doc_with_rect();
+    let (s, p, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let tests = || {
+        let before = memo.hit_tests();
+        assert_eq!(hit_under(&c, Point::new(150.0, 150.0)).map(|h| h.leaf), Some(id));
+        memo.hit_tests() - before
+    };
+    let again = undisturbed(|| {
+        tests();
+        tests()
+    });
+    assert_eq!(again, 0, "the kept hit answers while nothing changes");
+    let page = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/kept-hit-page.pdf"),
+        key: "kept-hit-page".into(),
+        width: 20.0,
+        height: 20.0,
+        xf: Affine::IDENTITY,
+        bounding: false,
+        page_box: Default::default(),
+        placement: Default::default(),
+    };
+    let read = (Document::new(20.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 20.0, 20.0));
+    vectorcraft_doc::placed_document::prime(&page, std::sync::Arc::new(b"page".to_vec()), read);
+    assert_eq!(tests(), 1, "the document is hit-tested again after the read");
+}
+
+/// The kept hover point and the kept bounds are measured again once a placed file is read, as the kept hit is: a press
+/// under a resting pointer grabs the point the read art gives.
+#[test]
+fn a_kept_hover_point_is_measured_again_after_a_placed_file_is_read() {
+    let (d, id) = doc_with_rect();
+    let (s, p, memo) = (Selection { objects: vec![id], ..Default::default() }, paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let corner = Point::new(100.0, 100.0);
+    // How many times the hover point and the bounds are measured to answer once more.
+    let measured = || {
+        let before = (HOVER_POINTS_MEASURED.with(std::cell::Cell::get), memo.measurements());
+        assert_eq!(SelectionTool::hover_point(&c, corner), Some((corner, "anchor")));
+        assert!(selection_bounds(&c).is_some());
+        (HOVER_POINTS_MEASURED.with(std::cell::Cell::get) - before.0, memo.measurements() - before.1)
+    };
+    let again = undisturbed(|| {
+        measured();
+        measured()
+    });
+    assert_eq!(again, (0, 0), "the kept answers hold while nothing changes");
+    read_a_placed_preview();
+    let (points, bounds) = measured();
+    assert_eq!(points, 1, "the hover point is measured again after the read");
+    assert!(bounds > 0, "the bounds are measured again after the read");
+}
+
+/// A press near a blend key's anchor grabs the blend by that anchor where the blend draws the key,
+/// a quarter turn from where it is stored.
+#[test]
+fn a_turned_blend_key_is_grabbed_by_its_drawn_anchor() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let bar = craft_geom::shapes::rectangle(Rect::new(70.0, 90.0, 130.0, 110.0));
+    let m = add_turned_blend_key(&mut d, Node::path(id, bar, vectorcraft_doc::Appearance::default_art()));
+    let (none, p) = (Selection::default(), paint());
+    let corner = m * Point::new(130.0, 110.0);
+    // With the blend isolated, the key itself is grabbed.
+    for isolation in [None, d.parent_of(id)] {
+        let c = ToolContext { smart_guides: true, isolation, ..cx(&d, &none, &p) };
+        let (at, label) = SelectionTool::hover_point(&c, corner + Vec2::new(0.5, -0.5)).unwrap();
+        assert!(label == "anchor" && at.distance(corner) < 1e-6, "{label} at {at:?}, not {corner:?}, isolating {isolation:?}");
+    }
 }
 
 /// #955: grabbed by an anchor and dropped near another object's anchor, the anchor lands
@@ -888,6 +1168,48 @@ fn hovering_labels_the_centre_and_anchors_and_a_press_grabs_by_them() {
     let mut t = SelectionTool::default();
     t.pointer(&off, &ev(PointerKind::Move, 152.0, 151.0));
     assert!(!t.overlays(&off).iter().any(|o| matches!(o, Overlay::Label { .. })));
+}
+
+/// A nearby guide anchor takes precedence over the display-only unfilled-center label.
+#[test]
+fn nearby_guide_anchor_label_precedes_unfilled_center_label() {
+    let (mut d, _) = doc_with_live_rect();
+    let layer = d.layers[0].id;
+    let anchor = Point::new(150.0, 150.0);
+    let id = d.alloc_id();
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[anchor], false));
+    d.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+
+    let selection = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &selection, &p);
+    let mut tool = SelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Move, anchor.x, anchor.y));
+
+    assert!(tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { p, text, .. } if *p == anchor && text == "anchor")));
+    assert!(!tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { text, .. } if text == "center")));
+}
+
+/// An unselected unfilled path shows its center guide without making its interior a press target.
+#[test]
+fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
+    let (d, _) = doc_with_live_rect();
+    let selection = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &selection, &p);
+    let center = Point::new(150.0, 150.0);
+    let mut tool = SelectionTool::default();
+
+    tool.pointer(&cx, &ev(PointerKind::Move, center.x, center.y));
+    assert!(
+        tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { p, text, .. } if *p == center && text == "center")),
+        "the unfilled path's center should be identified"
+    );
+    assert!(!tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::SelectionMarquee { .. })), "hovering only identifies the center");
+
+    let press = tool.pointer(&cx, &ev(PointerKind::Down, center.x, center.y));
+    assert!(press.is_empty(), "the guide label must not turn the interior into a selection hit: {press:?}");
+    assert!(matches!(tool.overlays(&cx).first(), Some(Overlay::SelectionMarquee { .. })), "the ordinary marquee still starts");
 }
 
 /// [`doc_with_rect`] (100, 100)–(200, 200), selected, and a second rectangle `other`.
@@ -2474,6 +2796,61 @@ fn backquote_box_scale_and_rotate_use_pattern_matrix_at_release() {
     }
 }
 
+#[test]
+fn ctrl_shift_reserves_pattern_art_and_its_box_without_stealing_other_cmd_presses() {
+    let (mut d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let tool = SelectionTool::default();
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    assert!(!tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(150.0, 150.0), chord));
+    d.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tiles"));
+    let c = cx(&d, &s, &p);
+    for at in [Point::new(150.0, 150.0), Point::new(200.0, 200.0), Point::new(210.0, 210.0)] {
+        assert!(tool.keeps_cmd_press(&c, at, chord), "the patterned art or its transform box at {at:?}");
+        assert!(!tool.keeps_cmd_press(&c, at, Mods { shift: false, ..chord }));
+        assert!(!tool.keeps_cmd_press(&c, at, Mods { alt: true, ..chord }));
+    }
+    assert!(!tool.keeps_cmd_press(&c, Point::new(350.0, 350.0), chord));
+    let mut mask = d.node(id).unwrap().clone();
+    mask.id = d.alloc_id();
+    let n = d.node_mut(id).unwrap();
+    n.appearance = vectorcraft_doc::Appearance::default_art().into();
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::node::OpacityMask::new(mask, true)));
+    assert!(tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
+    d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().linked = false;
+    assert!(!tool.keeps_cmd_press(&cx(&d, &s, &p), Point::new(200.0, 200.0), chord));
+}
+
+#[test]
+fn ctrl_shift_links_patterns_during_move_scale_and_rotation_and_replays_release() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    for (from, to) in [((150.0, 150.0), (170.0, 150.0)), ((200.0, 200.0), (300.0, 300.0)), ((210.0, 210.0), (150.0, 230.0))] {
+        for release_chord in [true, false] {
+            let mut tool = SelectionTool::default();
+            tool.pointer(&c, &ev(PointerKind::Down, from.0, from.1));
+            let drag = tool.pointer(&c, &ev(PointerKind::Drag, to.0, to.1).with_mods(chord));
+            assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["patterns"] == true && v.get("objects").is_none())), "{drag:?}");
+            let mods = if release_chord { chord } else { Mods::default() };
+            let up = tool.pointer(&c, &ev(PointerKind::Up, to.0, to.1).with_mods(mods));
+            let [Action::Preview(_, params), Action::Commit] = up.as_slice() else { panic!("one final preview and commit: {up:?}") };
+            assert!(params.get("objects").is_none());
+            assert_eq!(params.get("patterns").and_then(Value::as_bool), release_chord.then_some(true));
+        }
+    }
+    // Backquote still moves just pattern tiles, even with the link chord held.
+    let mut tool = SelectionTool::default();
+    tool.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    let drag = tool.pointer(&c, &PointerEvent { backquote: true, ..ev(PointerKind::Drag, 170.0, 150.0).with_mods(chord) });
+    assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["patterns"] == true && v["objects"] == false)));
+}
+
 /// Escape during a bounding-box scale or rotation cancels it, and the release after it commits
 /// nothing.
 #[test]
@@ -2697,6 +3074,54 @@ fn move_follows_the_while_moving_option() {
     assert!(Targets::for_move(&back, &back.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), back.snap_tol()).is_some());
     let pixels = ToolContext { pixel_snap: PixelSnap::default(), ..back };
     assert!(Targets::for_move(&pixels, &pixels.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), pixels.snap_tol()).is_none());
+}
+
+/// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
+/// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
+/// to Point, moved or copied, freely or along Shift's line.
+#[test]
+fn a_move_leaves_hidden_guide_objects_alone() {
+    let (mut d, id) = doc_with_rect();
+    let corner = Point::new(310.0, 320.0);
+    let triangle = [corner, Point::new(410.0, 380.0), Point::new(330.0, 440.0)];
+    add_guide_object(&mut d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&triangle, true)));
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 550.0));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let smart = cx(&d, &s, &p);
+    let points = ToolContext { smart_guides: false, ..smart };
+    let held = Point::new(100.0, 100.0);
+    // The held corner 1.4 pt from the guide object's anchor, the left side 2 pt from its left edge,
+    // and the held corner beside its first edge.
+    let onto_anchor = corner + Vec2::new(1.0, 1.0) - held;
+    let beside = Vec2::new(212.0, 60.0);
+    let on_edge = corner.lerp(triangle[1], 0.3) + Vec2::new(-1.0, 1.7) - held;
+    for (shown, by_anchor, by) in [(&smart, false, onto_anchor), (&smart, false, beside), (&smart, true, on_edge), (&points, false, onto_anchor)] {
+        let gather = |c: &ToolContext| if by_anchor { MoveSnap::by_anchor(c) } else { MoveSnap::new(c) };
+        let hidden = guides_hidden(shown);
+        for copy in [false, true] {
+            let mut snap = gather(shown);
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown: {by:?}, copy {copy}");
+            assert_eq!(snap.snap(&hidden, held, by, copy), (by, vec![]), "hidden during the move: {by:?}, copy {copy}");
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown again: {by:?}, copy {copy}");
+            let mut snap = gather(&hidden);
+            assert_eq!(snap.snap(&hidden, held, by, copy), (by, vec![]), "hidden before it: {by:?}, copy {copy}");
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown during the move: {by:?}, copy {copy}");
+        }
+    }
+    let level = Vec2::new(212.0, 0.0);
+    let mut snap = MoveSnap::new(&smart);
+    assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    assert_eq!(snap.snap_along(&guides_hidden(&smart), held, level, false), (level, vec![]));
+    assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    let towards_ruler = Vec2::new(449.0, 0.0);
+    for shown in [&smart, &points] {
+        let mut snap = MoveSnap::new(shown);
+        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+        assert_eq!(snap.snap(&guides_hidden(shown), held, towards_ruler, false).0.x, towards_ruler.x);
+        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+    }
 }
 
 /// #2054: with Smart Guides off, View › Snap to Point lands a dragged handle on another
@@ -3316,6 +3741,7 @@ fn a_double_click_on_a_threaded_port_breaks_the_thread() {
 /// for, and measures again when any of them changes.
 #[test]
 fn the_preview_memo_measures_once_per_revision_selection_and_preview_bounds() {
+    let _held = hold_outside_inputs();
     let (d, id) = doc_with_rect();
     let mut moved = d.clone();
     if let Some(n) = moved.node_mut(id) {
@@ -3329,6 +3755,8 @@ fn the_preview_memo_measures_once_per_revision_selection_and_preview_bounds() {
     };
     assert_eq!(at(&d, &s, (1, 1), false), (Some(200.0), Some(200.0)));
     assert_eq!(memo.measurements(), 2);
+    // The inputs held above stay as they are while another test reads a placed file.
+    read_a_placed_preview();
     // The same revision with the moved square: the memo answers with what it measured.
     assert_eq!(at(&moved, &s, (1, 1), false), (Some(200.0), Some(200.0)));
     assert_eq!(memo.measurements(), 2);
@@ -3349,6 +3777,7 @@ fn the_preview_memo_measures_once_per_revision_selection_and_preview_bounds() {
 #[test]
 fn the_bounding_box_of_point_type_follows_measure_type_by_glyph_bounds() {
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
+    let _held = hold_outside_inputs();
     let mut d = Document::new(500.0, 500.0);
     let (l, id) = (d.layers[0].id, d.alloc_id());
     let text = TextObject::point(Point::new(100.0, 300.0), "Hg", CharStyle { size: 60.0, ..Default::default() });
@@ -3400,6 +3829,22 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     });
     assert_eq!(double(&d, Some(l), 300.0, 300.0), vec![]);
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
+}
+
+#[test]
+fn a_double_click_on_repeated_art_opens_its_style() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind, RepeatSpec};
+    let mut doc = Document::new(200.0, 200.0);
+    let layer = doc.layers[0].id;
+    let source = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 14.0, 14.0)), Appearance::default_art());
+    let boundary = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 120.0)), Appearance::default_art());
+    let id = doc.alloc_id();
+    let repeat = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Repeat(repeat))).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let actions = SelectionTool::default().pointer(&cx(&doc, &selection, &paint), &ev(PointerKind::DoubleClick, 70.0, 70.0));
+    assert_eq!(actions, [Action::Dialog("repeaterStyle".into(), json!({ "id": id.0 }))]);
 }
 
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show
@@ -3577,6 +4022,26 @@ fn a_turned_objects_centre_point_stays_put() {
     d.node_mut(id).unwrap().transform(turn, false);
     let after = shown_centers(&cx(&d, &s, &p))[0].1;
     assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
+}
+
+/// The center point of an object inside a turned blend key takes a press where the key is drawn.
+#[test]
+fn the_center_point_of_an_object_in_a_turned_blend_key_is_where_it_is_drawn() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let mut rect = |r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+    let (wide, mut small) = (rect(Rect::new(70.0, 90.0, 130.0, 110.0)), rect(Rect::new(110.0, 95.0, 120.0, 105.0)));
+    small.edit_attrs(|a| a.show_center = Some(true));
+    let id = small.id;
+    let group = Node::group(d.alloc_id(), vec![wide.into(), small.into()]);
+    let m = add_turned_blend_key(&mut d, group);
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let (stored, drawn) = (Point::new(115.0, 100.0), m * Point::new(115.0, 100.0));
+    assert!(stored.distance(drawn) > 10.0, "{drawn:?}");
+    assert_eq!(hit_center(&c, drawn, c.point_tol()).map(|(got, _)| got), Some(id));
+    assert_eq!(hit_center(&c, stored, c.point_tol()), None);
 }
 
 /// #11385: the Selection tool's rotate zone turns a single live triangle about the point it was
@@ -3837,6 +4302,7 @@ fn a_shear_begins_only_at_the_threshold_and_cancels_only_after_beginning() {
 #[test]
 fn selection_edge_raster_margin_measures_only_effect_bearing_nodes() {
     use vectorcraft_doc::{Appearance, Effect, Node};
+    let _held = hold_outside_inputs();
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
     let art = d.alloc_id();
@@ -3943,6 +4409,7 @@ fn selection_edge_raster_margin_prunes_unpainted_subtrees_and_keeps_visible_sibl
 #[test]
 fn selection_edge_raster_free_transformed_group_skips_evaluation() {
     use vectorcraft_doc::{Appearance, Effect, Node};
+    let _held = hold_outside_inputs();
 
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
@@ -4462,4 +4929,23 @@ fn empty_selection_cursor_checks_art_only_with_alt() {
     assert_eq!(t.cursor(&c, art, alt), Cursor::SelectionMove);
     assert!(locked_artboard_measures() > before, "Alt measures art against the locked artboard");
     assert_eq!(t.cursor(&c, empty, alt), Cursor::Arrow);
+}
+
+/// Our two overlapping paths are isolated inside a blend key that turns them a quarter turn.
+#[test]
+fn select_behind_reaches_the_drawn_bounds_of_an_isolated_turned_blend_key() {
+    use std::sync::Arc;
+    let mut d = Document::new(500.0, 500.0);
+    let (key, back, front) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let path = craft_geom::shapes::rectangle(Rect::new(70.0, 90.0, 130.0, 110.0));
+    let art = vectorcraft_doc::Appearance::default_art();
+    let group = Node::group(key, vec![Arc::new(Node::path(back, path.clone(), art.clone())), Arc::new(Node::path(front, path, art))]);
+    let transform = add_turned_blend_key(&mut d, group);
+    let at = transform * Point::new(122.0, 100.0);
+    assert!(!d.node(front).unwrap().geometric_bounds().unwrap().contains(at));
+    let (mut selected, paint) = (Selection::default(), paint());
+    selected.set([front]);
+    let c = ToolContext { isolation: Some(key), select_behind: true, behind_armed: true, ..cx(&d, &selected, &paint) };
+    assert_eq!(object_behind(&c, at), Some(back), "the drawn stack contains the back path");
+    assert!(selects_behind_at(&c, at), "the bounds admission must reach the drawn key, outside its stored bounds");
 }

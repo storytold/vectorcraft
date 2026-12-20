@@ -1931,9 +1931,11 @@ pub(crate) fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, ble
 /// The error reported when a stroke's outline cannot be completed.
 pub(crate) const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
 
-/// Is `e` the error for a stroke too complex to outline ([`OUTLINE_TOO_COMPLEX`])?
-pub(super) fn is_outline_too_complex(e: &EngineError) -> bool {
-    matches!(e, EngineError::Other(message) if message == OUTLINE_TOO_COMPLEX)
+const NO_STROKED_PATHS: &str = "Outline Stroke: no stroked paths selected";
+
+/// Expand can have no remaining strokes after its earlier stages. Other outline errors must propagate.
+pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
+    matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS)
 }
 
 /// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
@@ -2035,9 +2037,9 @@ fn is_live_outline(e: &Effect) -> bool {
 /// its outline (or brush art), grouped when there are several.
 /// As on the canvas, the path's geometry effects ([`reshaped`]) shape the path first, and each
 /// stroke's own geometry effects then shape the path that stroke outlines; [`outlined_stroke`]
-/// gets the stroke without them. A fill with a random Transform effect paints the outline its
-/// geometry effects make of the path, on a copy of its own. A path whose Transform effect copies
-/// it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
+/// gets the stroke without them. A fill with a random Transform or live Outline Stroke effect
+/// paints the outline its geometry effects make of the path, on a copy of its own. A path whose
+/// Transform effect copies it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
 /// canvas draws for it, each copy with its own gradient, stroke width and pattern, and its strokes
 /// outlined before the art gets new ids. Random in a Transform effect takes its seed
 /// from the object's id, so these effects give the outline the values the canvas drew. When the
@@ -2070,9 +2072,15 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
     for item in &l.appearance.items {
         match item {
             AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => {
-                let shaped = f.effects.iter().any(seeded).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
+                // Outline Stroke on a fill reads the object's stroke settings. Evaluate it before
+                // moving the fill to a copy without those strokes, together with its other geometry effects.
+                let live_outline = f.effects.iter().any(is_live_outline);
+                let shaped =
+                    (live_outline || f.effects.iter().any(seeded)).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
                 let Some((shape, _, _, moved)) = shaped else {
-                    fills.push(item.clone());
+                    if !live_outline {
+                        fills.push(item.clone());
+                    }
                     continue;
                 };
                 if !fills.is_empty() {
@@ -2239,7 +2247,7 @@ fn outline_selection(s: &mut Session) -> Result<Value> {
         // A dimension whose source was outlined stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);
         if changed == 0 || (kept && d.layers == before.layers) {
-            return Err(EngineError::Other("Outline Stroke: no stroked paths selected".into()));
+            return Err(EngineError::Other(NO_STROKED_PATHS.into()));
         }
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());
@@ -2462,13 +2470,21 @@ fn add_anchor_points(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// One direction of the grid: the (gutter, total size) of `n` rows or columns. A `size` for each
 /// makes the total; otherwise it is `total`, or `extent` (the selection's) when neither is given.
-fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> (f64, f64) {
+fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> Option<(f64, f64)> {
     let gutter = len_param(p, gutter).or_else(|| len_param(p, "gutter")).unwrap_or(12.0).max(0.0);
-    let total = match len_param(p, size) {
-        Some(size) => n * size + (n - 1.0) * gutter,
-        None => len_param(p, total).unwrap_or(extent),
+    let gutters = (n - 1.0) * gutter;
+    // Check the requested space before adding the document origin: rounding a fractional
+    // origin into a rectangle can otherwise make zero-sized cells look positive.
+    let (total, has_room) = match len_param(p, size) {
+        Some(size) => (n * size + gutters, size > 0.0),
+        None => {
+            let total = len_param(p, total).unwrap_or(extent);
+            // The total, the gutter and their product are rounded too (3 * 0.3 is below 0.9), each
+            // by at most about half of `EPSILON * total`, so room within that error is none.
+            (total, total - gutters > 2.0 * f64::EPSILON * total)
+        }
     };
-    (gutter, total)
+    (total.is_finite() && has_room).then_some((gutter, total))
 }
 
 fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2495,11 +2511,14 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_small());
     };
     let Some(b) = paths.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)) else { return Err(too_small()) };
-    let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
-    let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
+    let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height()).ok_or_else(too_small)?;
+    let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width()).ok_or_else(too_small)?;
     let (rows, cols) = (rows as usize, cols as usize);
     let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
-    if cells.is_empty() {
+    // A cell smaller than the rounding of the coordinates it lies at has edges that meet, so each
+    // column is checked in the first row and each row in its first cell, where the cells lie.
+    let has_size = |c: &PathData| c.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0);
+    if cells.is_empty() || !cells.iter().take(cols).chain(cells.iter().step_by(cols)).all(has_size) {
         return Err(too_small());
     }
     let mut edges: Vec<(bool, f64)> = Vec::new();

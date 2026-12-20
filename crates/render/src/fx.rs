@@ -70,7 +70,7 @@ mod predicates;
 mod raster;
 mod renderer;
 
-pub use overlays::{plugin_effect_objects, plugin_overlays};
+pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
@@ -93,7 +93,7 @@ pub(crate) use raster::{
 };
 #[cfg(test)]
 pub(crate) use raster::{RASTERIZE_BUDGET, RASTERIZED};
-pub use raster::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use raster::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;

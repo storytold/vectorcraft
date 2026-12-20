@@ -32,6 +32,12 @@ fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
 }
 
+/// An off-by-default option that only a saved `true` turns on; malformed values leave other preferences intact.
+fn saved_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let saved = <Value as serde::Deserialize>::deserialize(d)?;
+    Ok(saved.as_bool().unwrap_or(false))
+}
+
 /// A saved Default Language as its tag: older preferences hold the language's name, and one the list
 /// no longer has reads as the default.
 fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -76,6 +82,13 @@ pub struct Prefs {
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
+    /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
+    /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
+    /// a standalone make only while it is still the document's last edit.
+    pub repeat_options_on_make: bool,
+    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
+    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
+    pub repeat_preview_radial_mirror: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -95,6 +108,12 @@ pub struct Prefs {
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
+    /// The Align panel, the Control bar and the Properties panel show the outside-edge align
+    /// buttons (`object.align` with `outsideLeft`, `outsideRight`, `outsideTop` and `outsideBottom`).
+    pub align_outside_edges: bool,
+    /// The Align panel shows the Push Together buttons (`object.pushTogether`), which send the
+    /// Distribute Spacing value.
+    pub align_push_together: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -122,16 +141,30 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
+    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
+    /// clipping paths, whole and selected;
+    /// Object › Clipping Mask › Release still removes the mask.
+    pub ungroup_keeps_clipping_masks: bool,
     pub transform_pattern_tiles: bool,
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Scale Strokes in Symbol Instances (off by default): with Scale Strokes & Effects
+    /// on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance
+    /// only ([`vectorcraft_doc::Node::art_stroke_scale`]). Off, they keep their weight.
+    pub scale_symbol_art_strokes: bool,
     /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
     /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
     /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
     /// in Outline Stroke and in exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
     /// With trimming off, plain, solid, centered strokes paint up to half their width along the curve's normals.
     pub trim_inner_stroke_lobes: bool,
+    /// General › Transform Again Follows Undo History: on, Undo and Redo also put back the
+    /// transformation Object › Transform › Transform Again repeats as it was on the side of the
+    /// step they go to, so Transform Again repeats the transformation the history now ends on.
+    /// Off (the default), Undo and Redo leave it as the last transformation made.
+    pub transform_again_follows_history: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -169,6 +202,11 @@ pub struct Prefs {
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
     /// move with Real-time Drawing off still moves the box.
     pub bounding_box_while_moving_and_drawing: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats (VectorCraft's own, off by
+    /// default). A selected radial repeat whose radius is above 0 shows a handle at the center of
+    /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
+    /// `center`), and the instance count and radius stay the same.
+    pub radial_repeat_center_handle: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -182,6 +220,15 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
+    /// dialog modifies its variable-width stroke (off by default); off, the selection from before
+    /// stays.
+    pub select_width_edited_paths: bool,
+    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a selected or
+    /// hovered stroke with a width profile that drags where the profile starts. Off (the default),
+    /// the tool does not draw it and it takes no clicks or drags; a start already set keeps drawing
+    /// as it was set.
+    pub width_tool_start_arrow: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -211,6 +258,10 @@ pub struct Prefs {
     pub baseline_shift_increment: f64,
     pub show_east_asian_options: bool,
     pub show_indic_options: bool,
+    /// Type › Preview Warichu Settings as Values Change (VectorCraft's own, off by default): Warichu
+    /// Settings opens with its Preview box on. The dialog's Preview box writes it back when the
+    /// dialog closes.
+    pub warichu_preview: bool,
     pub type_selection_by_path_only: bool,
     pub font_names_in_english: bool,
     pub auto_size_area_type: bool,
@@ -273,6 +324,7 @@ pub struct Prefs {
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
     pub spacing_guides: bool,
+    pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
     pub snap_to_last_location: bool,
@@ -309,13 +361,20 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
+    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
+    /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
+    pub task_bar_paint_popover: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
+    /// default, a strip opens as one column. A strip that is already open keeps its layout.
+    pub tool_strips_in_row: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -379,10 +438,22 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
+    /// File Handling › Export Selection: one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when File › Export
+    /// Selection is invoked without that parameter. Off by default.
+    #[serde(deserialize_with = "saved_true")]
+    pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
     pub recovery_off_for_complex: bool,
+    /// File Handling › Save Changes to File Automatically: the desktop app saves the document in
+    /// front to its own `.vectorcraft` file every [`Prefs::save_to_file_interval`] minutes while it
+    /// has unsaved changes (off by default). Documents without a file, in another format, converted
+    /// or recovered are left for File › Save.
+    pub save_to_file_automatically: bool,
+    /// Minutes between the saves [`Prefs::save_to_file_automatically`] makes.
+    pub save_to_file_interval: u32,
     pub recent_files_count: u32,
     pub low_res_proxy_eps: bool,
     /// File Handling › Use fonts embedded in imported PDFs: type in a font a PDF embeds and this
@@ -503,6 +574,12 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Show App Icon Instead of Artwork in File Explorer (Windows desktop app, off
+    /// by default): File Explorer and the file dialogs show the app icon for native documents and
+    /// templates instead of a picture of the first artboard. The desktop app carries it to the
+    /// Explorer thumbnail handler (`apps/vectorcraft/src/windows_explorer_icons.rs`).
+    #[serde(deserialize_with = "saved_true")]
+    pub explorer_app_icon: bool,
     /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
     /// format when that format saves back; off, the document opens untitled and its first Save asks.
@@ -524,6 +601,9 @@ pub struct Prefs {
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
+    /// Repeater Geometry presets available to every drawing.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
     /// Print or Done or a script: a document with no print settings of its own opens Print on it.
     /// Not a Preferences dialog field.
@@ -705,6 +785,8 @@ impl Default for Prefs {
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
             paintbrush_click_draws_dot: false,
+            repeat_options_on_make: false,
+            repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -716,6 +798,8 @@ impl Default for Prefs {
             show_home_screen: true,
             use_preview_bounds: false,
             align_optical_centers: false,
+            align_outside_edges: false,
+            align_push_together: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,
@@ -727,10 +811,13 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
+            transform_again_follows_history: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -743,12 +830,15 @@ impl Default for Prefs {
             key_hold_delay: KEY_HOLD_DELAY,
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
+            radial_repeat_center_handle: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            select_width_edited_paths: false,
+            width_tool_start_arrow: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -768,6 +858,7 @@ impl Default for Prefs {
             baseline_shift_increment: 2.0,
             show_east_asian_options: false,
             show_indic_options: false,
+            warichu_preview: false,
             type_selection_by_path_only: false,
             font_names_in_english: true,
             auto_size_area_type: false,
@@ -808,6 +899,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             spacing_guides: true,
+            drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,
@@ -828,10 +920,13 @@ impl Default for Prefs {
             ui_brightness: s("mediumDark"),
             ui_accent: s("coral"),
             ui_color_scheme: s("classic"),
+            ui_contrast: s("standard"),
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
+            task_bar_paint_popover: false,
             tool_group_labels: false,
+            tool_strips_in_row: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
@@ -854,10 +949,13 @@ impl Default for Prefs {
             background_save: true,
             background_export: true,
             export_for_screens_extended: false,
+            export_selection_per_object: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),
             recovery_off_for_complex: false,
+            save_to_file_automatically: false,
+            save_to_file_interval: 5,
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
@@ -900,11 +998,13 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            explorer_app_icon: false,
             host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
             print_presets: vec![],
+            repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,

@@ -195,6 +195,26 @@ fn one_group_offers_ungroup_and_isolate_group() {
     assert!(!panel.shows("Unite") && !panel.shows("Make Clipping Mask"), "one group");
 }
 
+/// A clip group offers Ungroup while Ungroup Keeps Clipping Masks is off, and not while it is on; a plain group
+/// selected with it still offers Ungroup.
+#[test]
+fn ungroup_keeps_clipping_masks_hides_ungroup_for_a_clip_group() {
+    let mut app = new_app();
+    let (art, mask) = (rect(&mut app, 20.0, 20.0, 80.0, 80.0), rect(&mut app, 30.0, 30.0, 40.0, 40.0));
+    let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+
+    let mut panel = Panel::new(app, quick_action_buttons);
+    assert!(panel.shows("Ungroup"), "off: a clip group offers Ungroup");
+    panel.app().run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Ungroup"), "on: a clip group does not offer Ungroup");
+    let plain = group_at(&mut panel.app(), 200.0);
+    panel.app().run("select.set", json!({"ids": [clip, plain]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Ungroup"), "on: a plain group selected with it still offers Ungroup");
+}
+
 /// Several paths, or a compound path with another path, offer Group, Make Clipping Mask and Unite.
 /// Unite joins them in one undo step. A path selected with type does not offer Unite.
 #[test]
@@ -2546,6 +2566,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     assert!(!panel.shows("Guides") && panel.shows("Width"));
 }
 
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
+}
+
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),
 /// with the group selected → the group.
 fn objects_on_path(app: &mut VectorcraftApp, y: f64, rotate: f64) -> Value {
@@ -3394,6 +3442,49 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
     assert!(crate::panel_docking::visible(&panel.app(), retype), "Retype shows the Retype panel");
     panel.click("Retype");
     assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
+}
+
+/// Retype can identify outlined paths and placed raster images; opening its panel is no artwork edit.
+/// Two complete app fixtures include image placement and the panel-opening command frames.
+#[test]
+fn retype_quick_action_follows_supported_outline_and_image_selections() {
+    for raster in [false, true] {
+        let mut app = new_app();
+        if raster {
+            let pixels = craft_image_codecs::Image::from_raw(
+                8,
+                8,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![0; 8 * 8 * 4],
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        } else {
+            app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        }
+        let mut panel = Panel::new(app, show);
+        assert!(crate::menus::enabled(&panel.app(), "type.retype"), "the registered Retype command accepts this selection");
+        assert!(panel.shows("Retype"), "Properties offers Retype for raster={raster}");
+        let (before, selected, undo) = {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), undo_depth(&app))
+        };
+        panel.click("Retype");
+        assert!(crate::panel_docking::visible(&panel.app(), crate::panels::retype::ID), "the real Quick Action opens Retype");
+        {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before, "opening Retype preserves the artwork");
+            assert_eq!(st.selection, selected, "opening Retype preserves the selection");
+            assert_eq!(undo_depth(&app), undo, "opening Retype adds no undo step");
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Retype"), "clearing the selection removes the contextual action");
+    }
 }
 
 #[test]

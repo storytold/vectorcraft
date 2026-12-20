@@ -2813,6 +2813,29 @@ impl Resolved {
     }
 }
 
+/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
+pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+    let view = with_brush_art(d);
+    let mut shows_placeholder = false;
+    let mut shows_preview = false;
+    view.visit_stored(|n, _| {
+        if !(shows_placeholder && shows_preview)
+            && let Some((_, key, placed)) = linked(n)
+            && let Some(blob) = view.images.get(key)
+            && blob.is_proxy()
+        {
+            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows_placeholder = true;
+            } else {
+                shows_preview = true;
+            }
+        }
+    });
+    (shows_placeholder, shows_preview)
+}
+
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
 /// read again (their images had the preview), modified ones are read again when `update`, links
 /// found away from their path take the new path. A link nothing is known of whose image, or placed

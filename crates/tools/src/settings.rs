@@ -81,7 +81,11 @@ const ROWS: &[Row] = &[
     (&["ellipse"], None, &["anchors"]),
     // Circle Tool Options (`circle::CircleTool`) and the Control bar's From Center, the size typed
     // from a center and Round Sizes.
-    (&[crate::circle::ID], None, &["center", "radii", "diameter", "color", "standardAnchors", "dragThird", "fromCenter", "centerSize", "roundSizes"]),
+    (
+        &[crate::circle::ID],
+        None,
+        &["center", "radii", "diameter", "color", "standardAnchors", "dragThird", "fromCenter", "centerSize", "roundSizes", "tangentToStartPath"],
+    ),
     // Curvature Circle Tool Options (`curvature_circle::CurvatureCircleTool`).
     (&[crate::curvature_circle::ID], None, &["snapTolerance", "snapWithoutGuides", "annotateRadius", "standardAnchors", "constantRadius"]),
     (&["freeTransform"], None, &["constrain"]),

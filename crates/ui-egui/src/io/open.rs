@@ -2,6 +2,7 @@ use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::permissions;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use craft::host::{PickKind, PickRequest, Picked};
 use craft::platform::open::same_file;
@@ -19,14 +20,15 @@ const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"
 /// flattener, PDF, print, perspective grid and export presets files are imported, a shortcut set another
 /// app saved (`.kys`) opens Import Shortcut Set, and a script written for the reference app
 /// (`.js`, `.mjs`, `.jsx`, `.jsxinc`, `.jsxbin`) shows its check (Check Script…). → `document.open`'s result for
-/// a document opened now (its `warnings` say what didn't come in as it was), else null.
+/// a document opened now (its `warnings` say what didn't come in as it was), `{dialog}` for a
+/// document waiting for its profile question ([`open_document`]), else null.
 pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>) -> Result<Value, String> {
     open_bytes_with(app, name, bytes, path, &Value::Null)
 }
 
 /// [`open_bytes`], a document opening with `document.open`'s params `p`.
 fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
-    let opens = opens_as(name);
+    let opens = opens_as_content(name, bytes);
     // A plug-in is installed: a JavaScript plug-in's manifest by its path, which the script it
     // names is read beside. Without a path the manifest's bytes alone are refused, since they hold
     // no script (`vectorcraft_plugins::js::SOURCE_RULE`).
@@ -54,6 +56,20 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
     if let Some(OpensAs::Presets { import, what }) = opens {
         import_presets(app, import, what, serde_json::json!({"dataBase64": vectorcraft_format::base64_encode(bytes)}))?;
         return Ok(Value::Null);
+    }
+    if opens == Some(OpensAs::Material) {
+        let params = match path.as_deref() {
+            Some(path) if fileio::extension(name) != "zip" && (app.services.read.is_some() || app.services.open_reader.is_some()) => {
+                json!({"path": path})
+            }
+            _ => {
+                if bytes.len() > vectorcraft_engine::cmd::materials::MAX_IMPORT_BYTES {
+                    return Err(tl!("Material data exceeds the size limit").into());
+                }
+                json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})
+            }
+        };
+        return open_material(app, params, path.as_deref());
     }
     if opens == Some(OpensAs::Library) {
         return crate::panels::libraries::import(app, json!({"dataBase64": vectorcraft_format::base64_encode(bytes)})).map(|_| Value::Null);
@@ -101,6 +117,8 @@ pub enum OpensAs {
     SwatchLibrary,
     /// A graphic style library: opened in the library panel.
     StyleLibrary,
+    /// A 3D material imported into the active document.
+    Material,
 }
 
 /// What the status bar calls the presets of an export presets file.
@@ -142,11 +160,39 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
         Some(OpensAs::Library)
     } else if vectorcraft_engine::cmd::swatchlib::LIBRARY_EXTS.contains(&ext.as_str()) {
         Some(OpensAs::SwatchLibrary)
+    } else if matches!(ext.as_str(), "mtlx" | "gltf" | "glb" | "zip") {
+        Some(OpensAs::Material)
     } else if ext == vectorcraft_doc::style_libs::STYLES_EXT {
         Some(OpensAs::StyleLibrary)
     } else {
         None
     }
+}
+
+/// Content wins for ZIP-based documents, including a PhotoCraft drawing with a generic ZIP name.
+fn opens_as_content(name: &str, bytes: &[u8]) -> Option<OpensAs> {
+    let opens = opens_as(name);
+    if opens == Some(OpensAs::Material) && fileio::extension(name) == "zip" && fileio::detect(name, bytes).is_some() { None } else { opens }
+}
+
+fn open_material(app: &mut VectorcraftApp, params: Value, path: Option<&str>) -> Result<Value, String> {
+    if app.session.active().is_none() {
+        return Err(tl!("Open a drawing before importing a material.").into());
+    }
+    let result = app.run("material.import", params)?;
+    let reveal_error = result["name"].as_str().and_then(|name| crate::panels::three_d::opened_material(app, name).err());
+    let reveal_message = reveal_error.map(|error| format!("{}. {}", tl!("Material imported"), error));
+    if let Some(path) = path {
+        note_recent(app, path);
+    }
+    let mut warnings: Vec<&str> = result["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if let Some(error) = &reveal_message {
+        warnings.push(error);
+    }
+    if !warnings.is_empty() {
+        app.status(warnings.join("; "));
+    }
+    Ok(result)
 }
 
 /// Open a document through the engine loader with the `document.open` options in `p` →
@@ -175,9 +221,13 @@ pub(crate) fn open_document_then(
     dialogs::profile_mismatch::open_or_ask_then(app, file, path, dialogs::profile_mismatch::OpenRead::Immediate, then)
 }
 
-/// Did an open answer that it asks a question first (`{dialog}`), so the file isn't open yet?
-pub(crate) fn asks_first(r: &Value) -> bool {
-    r.get("dialog").is_some()
+/// Does a caller of [`open_bytes`] that opens a path named `name` put it on the recent files
+/// itself? Only for a file that opens as no document ([`opens_as`]), except materials which record
+/// their own successful imports. A document opened from a path
+/// is put there as it opens ([`open_document`]): at once, once its profile question is answered,
+/// or once its import options are confirmed, and not when they are canceled.
+pub(crate) fn caller_notes_recent(name: &str) -> bool {
+    opens_as(name).is_some_and(|opens| opens != OpensAs::Material)
 }
 
 /// A document just opened (`r`: `document.open`'s result): the views follow, the status bar says
@@ -502,7 +552,14 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.
     app.session.finish_plugin_loads();
-    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("document", open_dialog_folder(app), fileio::open_filters()) };
+    let request = PickRequest {
+        kind: PickKind::OpenMany,
+        ..open_request(
+            "document",
+            open_dialog_folder(app),
+            fileio::open_filters().chain(std::iter::once(("3D materials", &["zip", "mtlx", "gltf", "glb"][..]))),
+        )
+    };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
@@ -680,7 +737,7 @@ pub fn open_page_file_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u
         .filter(|file| {
             app.session.prefs.host_save_in_place
                 && file.chars().count() <= HOST_FILE_NAME_LIMIT
-                && opens_as(file).is_none()
+                && opens_as_content(file, bytes).is_none()
                 && !host_name_taken(app, file, None)
         })
         .cloned();
@@ -746,7 +803,8 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 }
 
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
-/// and all (#3455), without the questions asked after an open (missing links and fonts).
+/// and all (#3455), without the questions asked after an open (missing links and fonts), and
+/// `path` goes to the top of the recent files as an open puts it there.
 /// → `{activated: true, …}` as `document.open`'s result, or None.
 fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
     let Some(index) = document_index_for_path(app, path, canonical) else {
@@ -765,6 +823,7 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
     app.sync_views();
     // Home, shown over the document that was already active, gives way to it too.
     app.ui.home = None;
+    note_recent(app, path);
     Ok(Some(r))
 }
 
@@ -776,6 +835,39 @@ fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&
 
 fn read(app: &VectorcraftApp, path: &str) -> Result<Vec<u8>, String> {
     app.services.read.as_ref().ok_or("no file reader")?(path)
+}
+
+/// Use the engine's content-first decision before reading past the FreeHand limit.
+/// The desktop keeps the same file open so a replacement cannot bypass the probe.
+fn read_for_open(app: &VectorcraftApp, path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    read_document(app, path, limit, Some(vectorcraft_plugins::import::Mode::Import))
+}
+
+fn read_document(app: &VectorcraftApp, path: &str, limit: usize, mode: Option<vectorcraft_plugins::import::Mode>) -> Result<Vec<u8>, String> {
+    if let Some(open) = &app.services.open_reader {
+        return fileio::read_document_stream_for(path, open(path)?, limit, mode).map_err(|e| e.to_string());
+    }
+    let Some(head) = &app.services.read_head else {
+        return read(app, path);
+    };
+    let bytes = head(path, limit + 1)?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+    let cap = fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
+    drop(bytes);
+    if let Some(max) = cap {
+        let bytes = head(path, max + 1)?;
+        if bytes.len() > max {
+            return Err(vectorcraft_plugins::import::too_large().to_string());
+        }
+        // A head-only service may have reopened a replaced file.
+        if bytes.len() > limit {
+            fileio::document_prefix_limit(path, &bytes, mode).map_err(|e| e.to_string())?;
+        }
+        return Ok(bytes);
+    }
+    read(app, path)
 }
 
 /// Open the file at `path` (see [`open_bytes`]) → `document.open`'s result, or null.
@@ -806,19 +898,30 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     // File › Open, Open Recent, the Home screen, a drop and the Finder all focus a document that
     // is already open, or still being read, instead of opening a second copy. While a dialog or
     // a drag acts on the active document, its tab comes to the front once that ends
-    // ([`crate::opening::poll`]), as a file that finishes opening then does.
-    let canonical = std::fs::canonicalize(path).ok();
-    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
-    if document_index_for_path(app, path, canonical.as_deref()).is_some() && !crate::opening::may_switch(app) {
-        if !app.opening.activate.iter().any(|(p, _)| same(p)) {
+    // ([`crate::opening::poll`]), as a file that finishes opening then does. A file asked for
+    // again replaces its older requests, under the spelling and roots it was asked for last.
+    // When switching is allowed, the earlier requests come forward first, then this one. A
+    // replay, and a request while a script runs and nothing blocks switching, go straight to
+    // activation.
+    let mut canonical = std::fs::canonicalize(path).ok();
+    if !app.opening.replaying_activation
+        && ((!app.opening.activate.is_empty() && !app.session.script_running()) || !crate::opening::may_switch(app))
+        && document_index_for_path(app, path, canonical.as_deref()).is_some()
+    {
+        app.opening.activate.retain(|(p, _)| !same_file(Path::new(p), Path::new(path), canonical.as_deref()));
+        if !crate::opening::drain_activations(app) {
             let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
             app.opening.activate.push((path.to_string(), scope));
+            return Ok(Value::Null);
         }
-        return Ok(Value::Null);
+        // A link can change targets while replay waits on file I/O.
+        vectorcraft_engine::file_access::check_read(path)?;
+        canonical = std::fs::canonicalize(path).ok();
     }
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
+    let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical.as_deref());
     // A file that waits for its profile question, asked or queued, is being read too.
     if app.opening.pending.iter().any(|p| same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same))
@@ -850,33 +953,153 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         note_recent(app, path);
         return Ok(Value::Null);
     }
+    // Material files may name textures beside them. The material importer reads them within its own limits.
+    if opens_as(path) == Some(OpensAs::Material) && fileio::extension(path) != "zip" {
+        return open_material(app, json!({"path": path}), Some(path));
+    }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
-    let bytes = read(app, path)?;
-    if background && opens_as(path).is_none() {
+    let bytes = read_for_open(app, path, fileio::freehand_input_limit())?;
+    if background && opens_as_content(path, &bytes).is_none() {
         // A DWG drawing is converted off the UI thread too, before its import options open.
         if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
             return Ok(Value::Null);
         }
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
-        // several layers or with slices asks first, as at once.
+        // several layers or with slices asks first, as at once. It goes on the recent files once
+        // its options are confirmed and it opens.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
-            note_recent(app, path);
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
         return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, &bytes, Some(path.to_string()), p)?;
-    // A document that asks a question first goes on the recent files once it opens.
-    if !asks_first(&r) {
+    if caller_notes_recent(path) {
         note_recent(app, path);
     }
     Ok(r)
+}
+
+#[test]
+fn desktop_open_uses_content_to_decide_whether_to_continue_reading() {
+    use std::io::{Cursor, Read};
+    struct UnreadableTail;
+    impl Read for UnreadableTail {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read past the probe"))
+        }
+    }
+    let pdf = b"%PDF-1.7\nmore than the test limit";
+    let services = crate::Services {
+        read: Some(Box::new(|_| panic!("the file must not be reopened"))),
+        open_reader: Some(Box::new(move |path| {
+            if path == "renamed.fh11" {
+                return Ok(Box::new(Cursor::new(pdf)));
+            }
+            // The first byte past the limit proves overflow. Any further read fails.
+            let prefix = Cursor::new(b"AGD6.....");
+            if path == "exact.bin" {
+                return Ok(Box::new(prefix));
+            }
+            Ok(Box::new(prefix.chain(UnreadableTail)))
+        })),
+        ..Default::default()
+    };
+    let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    assert_eq!(read_for_open(&app, "renamed.fh11", 8).unwrap(), pdf);
+    assert_eq!(read_for_open(&app, "drawing.bin", 8).unwrap_err(), "the FreeHand file is larger than can be read");
+    assert_eq!(read_for_open(&app, "exact.bin", 9).unwrap(), b"AGD6.....");
+}
+
+#[test]
+fn oversized_freehand_keeps_the_unsaved_drawing() {
+    let limit = fileio::freehand_input_limit();
+    let services = crate::Services {
+        read: Some(Box::new(|_| panic!("unexpected whole-file read"))),
+        read_head: Some(Box::new(move |path, max| {
+            assert_eq!(max, limit + 1);
+            let mut bytes = vec![0; max];
+            if path == "renamed.bin" {
+                bytes[..4].copy_from_slice(b"AGD6");
+            }
+            Ok(bytes)
+        })),
+        ..Default::default()
+    };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 10, "height": 10})).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    for (name, background) in [("large.FH11", true), ("large.ft11", false), ("renamed.bin", true)] {
+        assert_eq!(open_file(&mut app, name, background).unwrap_err(), "the FreeHand file is larger than can be read");
+        assert!(app.opening.pending.is_empty());
+        let current = app.session.doc().unwrap();
+        assert!(current.is_dirty());
+        assert_eq!(current.doc, before);
+    }
+    assert_eq!(new_from_path(&mut app, "renamed.bin".into()).unwrap_err(), "the FreeHand file is larger than can be read");
+    assert_eq!(app.session.doc().unwrap().doc, before);
+}
+
+#[test]
+fn zipped_photocraft_content_opens_as_a_document() {
+    let manifest = r#"{"format_version":1,"generator":"test 0.1.0","document":{"id":1,"name":"Test","size":{"width":2,"height":2},"resolution_dpi":72.0,"mode":"Rgb","depth":"U8","icc_profile":null,"layers":[],"channels":[],"guides":{},"selection":null,"metadata":{},"global_light":{}},"thumbnail":null,"composite":"composite/preview.png","full_composite":"composite/full.png"}"#;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let bytes = fileio::zip::store(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("composite/preview.png", png.get_ref().as_slice()),
+        ("composite/full.png", png.get_ref().as_slice()),
+    ])
+    .unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    assert_eq!(fileio::detect("art.zip", &bytes).unwrap().id, "pcraft");
+    let opened = open_bytes(&mut app, "art.zip", &bytes, None).unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(opened["format"], "pcraft");
+    let services = crate::Services { read: Some(Box::new(move |_| Ok(bytes.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+    let opened = open_path(&mut app, "art.zip").unwrap();
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(opened["format"], "pcraft");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_file_open_records_only_successful_recent_paths() {
+    let directory = vectorcraft_testkit::TempDir::new("material-open-recent");
+    let path = directory.join("surface.mtlx").to_string_lossy().into_owned();
+    let mtlx = br#"<materialx version="1.39"><standard_surface name="paint" type="surfaceshader"><input name="base_color" type="color3" value="0.1,0.2,0.3"/></standard_surface><surfacematerial name="Paint" type="material"><input name="surfaceshader" type="surfaceshader" nodename="paint"/></surfacematerial></materialx>"#;
+    std::fs::write(&path, mtlx).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({"width":100,"height":100})).unwrap();
+    let imported = open_path(&mut app, &path).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.materials[0].name, imported["name"].as_str().unwrap());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+    let failed = directory.join("missing.mtlx").to_string_lossy().into_owned();
+    assert!(open_path(&mut app, &failed).is_err());
+    assert_eq!(app.ui.recent_files.first(), Some(&path));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn material_file_open_in_presentation_reports_the_committed_import_as_success() {
+    let directory = vectorcraft_testkit::TempDir::new("material-open-presentation");
+    let path = directory.join("surface.mtlx").to_string_lossy().into_owned();
+    let mtlx = br#"<materialx version="1.39"><standard_surface name="paint" type="surfaceshader"><input name="base_color" type="color3" value="0.1,0.2,0.3"/></standard_surface><surfacematerial name="Paint" type="material"><input name="surfaceshader" type="surfaceshader" nodename="paint"/></surfacematerial></materialx>"#;
+    std::fs::write(&path, mtlx).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({"width":100,"height":100})).unwrap();
+    app.ui.screen_mode = 3;
+    let imported = open_path(&mut app, &path).unwrap();
+    assert_eq!(app.session.doc().unwrap().doc.materials[0].name, imported["name"].as_str().unwrap());
+    assert_eq!(app.ui.screen_mode, 3);
+    assert!(app.ui.status.contains("Material imported"));
 }
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
@@ -905,7 +1128,7 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 
 /// [`new_from_template`] for the file at `path`.
 fn new_from_path(app: &mut VectorcraftApp, path: String) -> Result<Value, String> {
-    let bytes = read(app, &path)?;
+    let bytes = read_document(app, &path, fileio::freehand_input_limit(), None)?;
     open_template(app, &path, &bytes, Some(&path))
 }
 
@@ -922,14 +1145,28 @@ pub const MAX_RECENT_FILES: usize = 30;
 /// Put `path` at the top of File → Open Recent Files, removing every entry that spells the same path
 /// another way: an equal path, the path `path` resolves to on disk, or an entry that resolved to that
 /// path when it was noted ([`UiState::recent_keys`](crate::state::UiState::recent_keys)) and still
-/// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved,
-/// each only when it may be read, and a resolved path that is not UTF-8 is not kept.
+/// does. Hard links are separate paths and stay listed. Only `path` and those entries are resolved
+/// here. Entries with no resolved path (saved before resolved paths were kept, or missing when
+/// noted) whose file name matches the file name of `path` or of its resolved path, ignoring letter
+/// case (on Windows by its file-name rules), are looked up on a background job; each one found or
+/// found missing is not looked up again that session while its spelling stays readable, and one is
+/// not looked up again while a lookup of it that may read the same files runs. When the lookup ends,
+/// such an entry that resolves to the same path as an entry above it is removed, unless the entry was
+/// noted again meanwhile; while it runs, the entries it may remove keep entries past
+/// [`MAX_RECENT_FILES`] listed. Each is resolved only when it may be read, and a resolved path that
+/// is not UTF-8 is not kept.
 pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
-    let canonical = vectorcraft_engine::file_access::check_read(path).ok().and_then(|()| std::fs::canonicalize(path).ok());
+    #[cfg(test)]
+    RECENT_NOTES.set(RECENT_NOTES.get() + 1);
+    let readable = |p: &str| vectorcraft_engine::file_access::check_read(p).is_ok();
+    let resolve = |p: &str| readable(p).then(|| std::fs::canonicalize(p).ok()).flatten();
+    let path_readable = readable(path);
+    let canonical = path_readable.then(|| std::fs::canonicalize(path).ok()).flatten();
     let resolved = canonical.as_deref().and_then(Path::to_str);
+    let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
     let ui = &mut app.ui;
-    let (files, keys) = (&mut ui.recent_files, &mut ui.recent_keys);
-    let still = |p: &str, c: &Path| vectorcraft_engine::file_access::check_read(p).is_ok() && std::fs::canonicalize(p).is_ok_and(|now| now == c);
+    let (files, keys, looked_up, pending) = (&mut ui.recent_files, &mut ui.recent_keys, &mut ui.recent_looked_up, &mut ui.recent_pending);
+    let still = |p: &str, c: &Path| resolve(p).is_some_and(|now| now == c);
     let resolves_here = |p: &String| {
         canonical
             .as_deref()
@@ -937,12 +1174,154 @@ pub fn note_recent(app: &mut VectorcraftApp, path: &str) {
     };
     files.retain(|p| Path::new(p) != Path::new(path) && !resolves_here(p));
     files.insert(0, path.to_string());
-    files.truncate(MAX_RECENT_FILES);
     match resolved {
         Some(resolved) => keys.insert(path.to_string(), resolved.to_string()),
         None => keys.remove(path),
     };
-    keys.retain(|p, _| files.contains(p));
+    // A lookup still running was for the entry this one replaces, perhaps before Clear Recent Files.
+    pending.remove(path);
+    if path_readable {
+        looked_up.insert(path.to_string());
+    } else {
+        // Its resolved path is gone as well, so a later open that may read it looks it up.
+        looked_up.remove(path);
+    }
+    let unresolved: Vec<String> = match canonical.as_deref() {
+        Some(c) => {
+            let names: Vec<&std::ffi::OsStr> = [Path::new(path).file_name(), c.file_name()].into_iter().flatten().collect();
+            let same_name = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+                vectorcraft_engine::cmd::findfiles::same_path(Path::new(a), Path::new(b))
+                    || (!cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+            };
+            let named = |p: &String| Path::new(p).file_name().is_some_and(|f| names.iter().any(|n| same_name(n, f)));
+            let covered = |p: &String| pending.get(p).is_some_and(|running| running.iter().any(|s| s.same_reads(&scope)));
+            files.iter().skip(1).filter(|p| !keys.contains_key(*p) && !looked_up.contains(*p) && !covered(p) && named(p)).cloned().collect()
+        }
+        None => vec![],
+    };
+    look_up_recent(app, unresolved);
+    trim_recent(&mut app.ui);
+}
+
+/// Looks up the Open Recent entries `unresolved` on a background job under the automation roots in
+/// force now ([`note_recent`]).
+fn look_up_recent(app: &mut VectorcraftApp, unresolved: Vec<String>) {
+    if unresolved.is_empty() {
+        return;
+    }
+    let scope = Arc::new(vectorcraft_engine::file_access::ScopeHandle::capture());
+    for p in &unresolved {
+        app.ui.recent_pending.entry(p.clone()).or_default().push(scope.clone());
+    }
+    let keyed = app.ui.recent_keys.clone();
+    let lost = (unresolved.clone(), scope.clone());
+    let lost: crate::background::Lost = Box::new(move |app| {
+        for p in &lost.0 {
+            release_recent(&mut app.ui, p, &lost.1);
+        }
+        trim_recent(&mut app.ui);
+    });
+    crate::background::look_up(app, "vectorcraft-recent", lost, move || {
+        let resolve = |p: &str| {
+            // In the form `note_recent` keeps in `recent_keys`, which these are compared with.
+            vectorcraft_engine::file_access::check_read(p)
+                .is_ok()
+                .then(|| std::fs::canonicalize(p).ok().as_deref().and_then(Path::to_str).map(str::to_string))
+        };
+        let found: Vec<(String, Option<Option<String>>)> = unresolved
+            .into_iter()
+            .map(|p| {
+                let r = resolve(&p);
+                (p, r)
+            })
+            .collect();
+        let shared = |k: &String| found.iter().any(|(_, r)| r.as_ref().and_then(Option::as_ref) == Some(k));
+        let confirmed = keyed.iter().filter(|(q, k)| shared(k) && resolve(q).flatten().as_ref() == Some(*k)).map(|(q, _)| q.clone()).collect();
+        let lookups = RecentLookups { found, keyed, confirmed, scope };
+        Box::new(move |app: &mut VectorcraftApp| apply_recent_lookups(app, lookups))
+    });
+}
+
+/// Drops the oldest Open Recent entries past [`MAX_RECENT_FILES`], keeping one more for each listed
+/// entry a lookup may still remove, and the resolved paths and lookups of the entries dropped.
+fn trim_recent(ui: &mut crate::state::UiState) {
+    let waiting = ui.recent_files.iter().filter(|p| ui.recent_pending.contains_key(*p)).count();
+    ui.recent_files.truncate(MAX_RECENT_FILES + waiting);
+    let files = &ui.recent_files;
+    ui.recent_keys.retain(|p, _| files.contains(p));
+    ui.recent_looked_up.retain(|p| files.contains(p));
+}
+
+/// Ends the background lookup of the Open Recent entry `p` that was started with this very `scope` →
+/// whether it was still for the entry: `false` once the entry was noted again after it started.
+fn release_recent(ui: &mut crate::state::UiState, p: &str, scope: &Arc<vectorcraft_engine::file_access::ScopeHandle>) -> bool {
+    let Some(running) = ui.recent_pending.get_mut(p) else { return false };
+    let before = running.len();
+    running.retain(|s| !Arc::ptr_eq(s, scope));
+    let held = running.len() < before;
+    if running.is_empty() {
+        ui.recent_pending.remove(p);
+    }
+    held
+}
+
+/// What a background lookup of Open Recent entries found ([`note_recent`]).
+struct RecentLookups {
+    /// Each entry looked up, with `None` when it may not be read, else the path it resolves to
+    /// (`None` when it is missing or not UTF-8).
+    found: Vec<(String, Option<Option<String>>)>,
+    /// The resolved paths of the listed entries when the lookup started.
+    keyed: std::collections::HashMap<String, String>,
+    /// The entries of `keyed` that share a path with a found entry and still resolve to it.
+    confirmed: std::collections::HashSet<String>,
+    /// The automation roots in force when the lookup started, as [`UiState::recent_pending`](crate::state::UiState::recent_pending)
+    /// holds them.
+    scope: Arc<vectorcraft_engine::file_access::ScopeHandle>,
+}
+
+/// Applies the lookups [`note_recent`] started, to the list as it is now: an entry still listed with
+/// no resolved path is removed when an entry above it is that path, or resolved to it and the lookup
+/// found that it still does; otherwise its resolved path is kept. An entry above it that resolved to
+/// that path after the lookup started has a new lookup, under the same automation roots, check it
+/// when no other lookup of it that may read the same files runs; an entry that may not be read is
+/// left for a later [`note_recent`] that may read it. An entry noted again after the lookup started
+/// is left as it is.
+fn apply_recent_lookups(app: &mut VectorcraftApp, lookups: RecentLookups) {
+    let RecentLookups { found, keyed, confirmed, scope } = lookups;
+    let ui = &mut app.ui;
+    let mut again = vec![];
+    for (p, r) in found {
+        if !release_recent(ui, &p, &scope) {
+            continue;
+        }
+        let Some(at) = ui.recent_files.iter().position(|f| *f == p) else { continue };
+        if ui.recent_keys.contains_key(&p) {
+            continue;
+        }
+        let Some(r) = r else { continue };
+        let Some(r) = r else {
+            ui.recent_looked_up.insert(p);
+            continue;
+        };
+        let above = &ui.recent_files[..at];
+        let cached = |q: &&String| ui.recent_keys.get(*q) == Some(&r);
+        if above.iter().any(|q| Path::new(q) == Path::new(&r)) || above.iter().filter(cached).any(|q| confirmed.contains(q)) {
+            ui.recent_files.remove(at);
+        } else if !above.iter().filter(cached).any(|q| keyed.get(q) != Some(&r)) {
+            ui.recent_looked_up.insert(p.clone());
+            ui.recent_keys.insert(p, r);
+        } else if !ui.recent_pending.get(&p).is_some_and(|running| running.iter().any(|s| s.same_reads(&scope))) {
+            again.push(p);
+        }
+    }
+    (*scope).clone().run(|| look_up_recent(app, again));
+    trim_recent(&mut app.ui);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`note_recent`] ran on this thread.
+    pub(crate) static RECENT_NOTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The recent files File → Open Recent Files lists.

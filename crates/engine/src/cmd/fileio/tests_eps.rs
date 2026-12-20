@@ -574,6 +574,32 @@ fn images_that_cant_be_decoded_give_the_raster_note_once() {
     assert!(!postscript(&b64(&r)).contains("filter >> image"), "no image is written");
 }
 
+/// The flattener draws an image under a see-through object into its raster; when the image
+/// can't be decoded, the EPS's warnings say so once, also when another such image stays an image
+/// on the page.
+#[test]
+fn a_flattened_image_that_cant_be_decoded_gives_the_raster_note_once() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 80.0, 1);
+    crate::tests_menucmds::place_undecodable_png(&mut s);
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    let rect = r["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"ids": [rect], "opacity": 50})).unwrap();
+    let flattened = |w: &[String]| w.iter().any(|w| w.starts_with("transparency is flattened"));
+    for p in [json!({"previewFormat": "none"}), json!({"previewFormat": "none", "editableEps": true})] {
+        let r = s.execute("document.exportEps", &p).unwrap();
+        let w = warnings(&r);
+        assert!(flattened(&w), "{p}: {w:?}");
+        assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{p}: {w:?}");
+    }
+    let apart = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    s.execute("object.move", &json!({"ids": [apart.0], "dx": 30, "dy": 30})).unwrap();
+    let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
+    let w = warnings(&r);
+    assert!(flattened(&w), "{w:?}");
+    assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{w:?}");
+}
+
 #[test]
 fn bad_eps_options_are_refused_and_formats_list_eps() {
     let mut s = session(100.0, 100.0, 1);

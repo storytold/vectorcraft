@@ -27,12 +27,14 @@ use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput};
 use craft::ui::style::{DataColor, UiTokens};
+use craft::ui::tile_grid::TileZoom;
 use egui::{Color32, Painter, Rect, Response, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, GradientKind, Paint, Swatch};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{ColorMode, Document};
 
+use super::color::printable_paint;
 use super::library_panel::{self, LibraryKind};
 use super::{active_paint, apply_click, color_json, proxy_cmd};
 use crate::VectorcraftApp;
@@ -83,6 +85,12 @@ impl View {
             View::SmallList => (PresetView::List, 0.5),
             View::LargeList => (PresetView::List, 1.0),
         }
+    }
+
+    /// The Swatches panel's zoom range: from the Small Thumbnail View's zoom up to five times the large thumbnail, with
+    /// the Medium Thumbnail View's zoom as its default, so every view's zoom is inside it.
+    pub(crate) fn thumb_range() -> TileZoom {
+        TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, View::MediumThumb.preset().1)
     }
 }
 
@@ -597,6 +605,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
             let start = start.clone();
             let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
             let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
+                .thumb_range(View::thumb_range())
                 .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&start, &drag.grabbed, dragged_rows(drag))))
                 .thumb(thumbs, thumb)
                 .row_icons(|key| match key {
@@ -856,7 +865,10 @@ struct Thumbs {
     revision: (u64, u64),
     /// The selected swatches, those of selected colour groups, or the active paint's swatch.
     lit: BTreeSet<String>,
-    #[memo_props(covered_by = "revision", reason = "a document's uid and revision change with every edit of it")]
+    #[memo_props(
+        covered_by = "revision",
+        reason = "a document's uid and revision change with every edit of it and every change of the color settings"
+    )]
     doc: Arc<Document>,
     /// The names of `doc`.
     #[memo_props(covered_by = "revision", reason = "the index is built from the document at this uid and revision")]
@@ -867,20 +879,33 @@ struct Thumbs {
 fn thumb(t: &Thumbs, cx: &ContentPainterCx<'_>, rect: Rect, info: ThumbInfo<'_, SwatchKey>) {
     let SwatchKey::Swatch(name) = info.key else { return };
     let selected = info.selected || t.lit.contains(name);
+    let cmyk = t.doc.color_mode == ColorMode::Cmyk;
     if name == REGISTRATION {
-        paint_swatch(cx, rect, &Paint::registration(), selected, (false, false), None);
+        paint_swatch(cx, rect, &Paint::registration(), cmyk, selected, (false, false), None);
         return;
     }
     let Some(s) = t.index.swatch(&t.doc, name) else { return };
     let (paint, global, spot) = shown(&t.doc, &t.index, s);
-    paint_swatch(cx, rect, &paint, selected, (global, spot), Some(&t.doc));
+    paint_swatch(cx, rect, &paint, cmyk, selected, (global, spot), Some(&t.doc));
 }
 
 /// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient,
 /// a pattern (its rendered tile from `pattern`'s document), None's slash or Registration's mark inside, and the corner
-/// of a global colour (with the dot of a spot one). `kind` is (global, spot).
-pub(super) fn paint_swatch(cx: &ContentPainterCx<'_>, rect: Rect, paint: &Paint, selected: bool, kind: (bool, bool), pattern: Option<&Document>) {
-    let face = paint.color().filter(|_| !paint.is_registration()).map_or(Srgba::rgb(1.0, 1.0, 1.0), |c| super::srgba(&c));
+/// of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
+/// mode: the tile then shows out-of-gamut colors, those of Lab spot inks too, as [`printable_paint`] gives them, since
+/// the canvas draws the art painted with them in CMYK.
+/// `kind` is (global, spot).
+pub(super) fn paint_swatch(
+    cx: &ContentPainterCx<'_>,
+    rect: Rect,
+    paint: &Paint,
+    cmyk: bool,
+    selected: bool,
+    kind: (bool, bool),
+    pattern: Option<&Document>,
+) {
+    let printable = printable_paint(cmyk, paint);
+    let face = printable.color().filter(|_| !paint.is_registration()).map_or(Srgba::rgb(1.0, 1.0, 1.0), |c| super::srgba(&c));
     SwatchFace::new(face).selected(selected).paint(cx, rect);
     let inner = rect.shrink(cx.stroke_width(StrokeWidth::Medium));
     match paint {
@@ -888,7 +913,7 @@ pub(super) fn paint_swatch(cx: &ContentPainterCx<'_>, rect: Rect, paint: &Paint,
         Paint::Solid { .. } => {}
         Paint::None => none_slash(cx, inner),
         Paint::Pattern { .. } if pattern.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
-        _ => crate::paint_preview::paint_rect(cx, inner, paint),
+        _ => crate::paint_preview::paint_rect(cx, inner, &printable),
     }
     if kind.0 || kind.1 {
         global_mark(cx, rect, kind.1);

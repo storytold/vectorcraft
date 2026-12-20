@@ -657,6 +657,42 @@ fn a_preview_bounds_dimension_of_a_compound_member_measures_only_its_own_arrowhe
     assert!(span(&s) > bare + 1.0, "{}", span(&s));
 }
 
+/// With Use Preview Bounds, a dimension of a compound path's member measures the end arrowhead on
+/// the member that holds the subpath the stroke names for it, not on the last member.
+#[test]
+fn a_preview_bounds_dimension_measures_an_end_arrowhead_on_the_subpath_its_stroke_names() {
+    use craft_geom::{FillRule, PathData, Point, SubPath};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Arrowhead, Node, StrokeLayer};
+    let subpaths = |ys: &[f64]| {
+        let lines = ys.iter().map(|&y| SubPath::polyline(&[Point::new(100.0, y), Point::new(200.0, y)], false));
+        PathData::new(lines.collect())
+    };
+    let mut d = Document::new(600.0, 600.0);
+    let ids: Vec<NodeId> = (0..3).map(|_| d.alloc_id()).collect();
+    let member = |id: NodeId, ys: &[f64]| std::sync::Arc::new(Node::path(id, subpaths(ys), Appearance::default()));
+    let children = vec![member(ids[0], &[100.0]), member(ids[1], &[200.0, 240.0]), member(ids[2], &[400.0])];
+    let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero });
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    *ap.stroke_mut().unwrap() = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), end_arrow_subpath: Some(1), ..ap.stroke().unwrap().clone() };
+    compound.appearance = ap.into();
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, compound).unwrap();
+    let mut s = session();
+    s.add_document(d, None);
+    let mut across = |node: NodeId| {
+        let source = json!({"kind":"extent","node":node.0,"preview":true});
+        let id = run(&mut s, "dimension.create", json!({"source":source,"orientation":"vertical","offset":-30}))["id"].as_u64().unwrap();
+        let r = recipe(&s, id);
+        (r.a.y, r.b.y)
+    };
+    assert_eq!(across(ids[0]), (98.0, 102.0));
+    assert_eq!(across(ids[2]), (398.0, 402.0));
+    // The head is on the second member's first line, the plain stroke on its second.
+    let (top, bottom) = across(ids[1]);
+    assert!(top < 197.0 && bottom == 242.0, "{top} to {bottom}");
+}
+
 /// A dimension of a whole path measures the segments the path draws: an anchor that starts no
 /// segment does not widen it. Its line stays clear of the whole path when only parts other than
 /// its measured points move, also when it is aligned or is scaled together with the path, when the

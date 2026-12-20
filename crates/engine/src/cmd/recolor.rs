@@ -16,6 +16,7 @@ use vectorcraft_doc::swatches::{node_colors, node_paints, override_paints};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::colorcmds::{NotChanged, Recolor, Scope, edit_if_changed, keeping_series_paint, left_out};
+use super::colormgmt::ImageSampleSpace;
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, color_value, has_doc, index, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -254,7 +255,8 @@ impl<'a> Theme<'a> {
         }
         let count: usize = by_image.iter().map(|(_, g)| g.len()).sum();
         let budget = (THEME_TOTAL_PIXELS / count.max(1)).clamp(1, THEME_PIXELS);
-        let mut pixels: HashMap<[u8; 3], ([f64; 3], f64)> = HashMap::new();
+        // Identical byte bins can represent different colors in display and raw working RGB.
+        let mut pixels: HashMap<([u8; 3], ImageSampleSpace), ([f64; 3], f64)> = HashMap::new();
         // The clipping-path elements the pixels read have been tested against.
         let tested = std::cell::Cell::new(0usize);
         let elements =
@@ -322,7 +324,8 @@ impl<'a> Theme<'a> {
                     (box_uv, if r.clip.is_some() { clipped } else { budget }, keep.as_ref())
                 })
                 .collect();
-            let Some(each) = group[0].blob.sample_pixels(&picks) else { continue };
+            let Some((each, profile, model)) = group[0].blob.sample_pixels_with_profile(&picks) else { continue };
+            let space = ImageSampleSpace::resolve(profile.as_deref(), model == vectorcraft_color::cms::ProfileKind::Rgb);
             for (px, read) in each.into_iter().zip(&group) {
                 if let Some(colors) = &read.colorize {
                     // Ink: an opaque pixel darker than white takes the colorize paint.
@@ -346,7 +349,7 @@ impl<'a> Theme<'a> {
                     continue;
                 }
                 for (key, (sum, n)) in cells {
-                    let cell = pixels.entry(key).or_default();
+                    let cell = pixels.entry((key, space)).or_default();
                     for (acc, s) in cell.0.iter_mut().zip(sum) {
                         *acc += s as f64 / total as f64;
                     }
@@ -358,9 +361,9 @@ impl<'a> Theme<'a> {
         let mut cells: Vec<_> = pixels.into_iter().collect();
         // The same order on every run.
         cells.sort_unstable_by_key(|c| c.0);
-        for (_, (sum, w)) in cells {
+        for ((_, space), (sum, w)) in cells {
             let [r, g, b] = sum.map(|s| (s / w).round().clamp(0.0, 255.0) as u8);
-            self.samples.push((Color::rgb8(r, g, b), w as f32));
+            self.samples.push((space.color([r, g, b].map(|v| f32::from(v) / 255.0)), w as f32));
         }
         tested.get()
     }
@@ -2420,6 +2423,99 @@ mod tests {
             clip: Some(vec![(bp, FillRule::NonZero)]),
             colorize: None,
         }
+    }
+
+    #[test]
+    fn image_theme_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+        let opaque = blob([200, 60, 40, 255], 16);
+        let transparent = blob([0, 255, 0, 127], 16);
+        assert!(opaque.grid_samples_with_profile(1, 1).unwrap().1.is_none(), "the fixture is untagged");
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+                s.execute("edit.assignProfile", &json!({"rgb": profile})).unwrap();
+                for (name, image) in [("opaque.png", &opaque), ("transparent.png", &transparent)] {
+                    s.execute("file.place", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&image.bytes), "link": false}))
+                        .unwrap();
+                }
+                assert_eq!(cms::active_settings().rgb, profile);
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb8(200, 60, 40).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+                }
+                let result = s.execute("recolor.pickTheme", &json!({"picks": [{"rect": [-1000, -1000, 1000, 1000]}], "colors": 5})).unwrap();
+                assert_eq!(result["objects"], json!(1), "the translucent image contributes no samples");
+                let palette = result["colors"].as_array().unwrap();
+                assert_eq!(palette.len(), 1);
+                let color = ColorKey::parse(palette[0].as_str().unwrap()).unwrap().color();
+                assert!(matches!(color, Color::Rgb { .. }));
+                let shown = color.to_rgb();
+                assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn image_theme_preserves_tagged_working_rgb() {
+        use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            s.execute("edit.assignProfile", &json!({"rgb": cms::PROPHOTO_RGB})).unwrap();
+            let png = prophoto_png(16, 16, |x, _| if x < 8 { [r, g, b, 255] } else { [0, 255, 0, 127] });
+            s.execute("file.place", &json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+            let st = s.doc().unwrap();
+            let NodeKind::Image(image) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("expected a placed image") };
+            let expected = tagged_working_display(&st.doc.images[&image.key]);
+            let undo = st.history.undo.len();
+            let result = s.execute("recolor.pickTheme", &json!({"picks": [{"rect": [-1000, -1000, 1000, 1000]}], "colors": 5})).unwrap();
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+            assert_eq!(result["objects"], json!(1));
+            let palette = result["colors"].as_array().unwrap();
+            assert_eq!(palette.len(), 1);
+            let color = ColorKey::parse(palette[0].as_str().unwrap()).unwrap().color();
+            assert_tagged_ink(color, expected);
+        });
+    }
+
+    #[test]
+    fn image_theme_keeps_display_and_working_sample_bins_distinct() {
+        use crate::tests::{TAGGED_INK, prophoto_png};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let profile = cms::icc_bytes(cms::SRGB).unwrap();
+        let pixels = craft_image_codecs::Image::from_u8(16, 16, craft_image_codecs::ChannelLayout::Rgba, [r, g, b, 255].repeat(256))
+            .unwrap()
+            .with_icc(Some(profile.to_vec()));
+        let display = ImageBlob::png(craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap());
+        let working = ImageBlob::png(prophoto_png(16, 16, |_, _| [r, g, b, 255]));
+        let (_, embedded, model) = display.grid_samples_with_profile(1, 1).unwrap();
+        assert_eq!(embedded.as_deref(), Some(profile.as_ref()));
+        assert_eq!(model, cms::ProfileKind::Rgb);
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let d = Document::new(100.0, 100.0);
+            let mut theme = Theme::new(&d);
+            theme.images = vec![clipped(&display, 16.0, 1), clipped(&working, 16.0, 1)];
+            theme.read_images();
+            let raw = Color::rgb8(r, g, b);
+            let expected = Color::from_display_rgb(TAGGED_INK.map(|v| f32::from(v) / 255.0));
+            assert_ne!(ColorKey::of(&raw), ColorKey::of(&expected));
+            assert_eq!(theme.objects, 2);
+            assert_eq!(theme.samples.len(), 2);
+            assert!(has(&theme, raw));
+            assert!(has(&theme, expected));
+            assert!(theme.samples.iter().all(|(_, weight)| (*weight - 1.0).abs() < 1e-6));
+        });
     }
 
     /// The reads of one image inside clip groups share the work limit: three reads of a 64 px

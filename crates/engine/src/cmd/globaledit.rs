@@ -982,12 +982,12 @@ fn give_appearance(a: &Appearance, b: &Appearance, m: &Appearance, n: &mut Share
 
 /// Give the member's fill or stroke `n` the settings of the model's that changed from `a` to `b`,
 /// with the values of `m` (`b` placed on the member). A stroke's pen pressure, tilt, bearing,
-/// rotation and wheel stay its own.
+/// rotation and wheel, and the subpath its end arrowhead is on, stay its own.
 fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut AppearanceItem) {
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _ } = m;
+            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _ } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
@@ -1009,6 +1009,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         dash,
         start_arrow,
         end_arrow,
+        end_arrow_subpath: _,
         arrow_scale,
         profile,
         profile_start,
@@ -1043,9 +1044,11 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
     for (i, c) in children.iter_mut().enumerate() {
         let c = std::sync::Arc::make_mut(c);
         c.id = own.get(i).copied().unwrap_or_else(|| d.alloc_id());
-        if let Some(ch) = c.children_mut() {
-            renumber(ch, &[], d);
-        }
+        c.remap_blend_child_ids(|c| {
+            if let Some(ch) = c.children_mut() {
+                renumber(ch, &[], d);
+            }
+        });
     }
 }
 
@@ -1174,9 +1177,11 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
         changed.outline = false;
     } else if changed.outline {
         let own: Vec<NodeId> = n.children().map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default();
-        if let Some(ch) = m.children_mut() {
-            renumber(ch, &own, ctx.doc);
-        }
+        m.remap_blend_child_ids(|m| {
+            if let Some(ch) = m.children_mut() {
+                renumber(ch, &own, ctx.doc);
+            }
+        });
     }
     if give_node {
         changed.apply(m, n, ctx.check_outline)?;
@@ -1823,6 +1828,18 @@ mod tests {
     use craft_geom::{Anchor, SubPath};
     use std::sync::Arc;
     use vectorcraft_doc::OpacityMask;
+
+    #[test]
+    fn renumbering_global_edit_copies_keeps_blend_matches() {
+        use crate::tests::blendfidelity::{blend_middle, stretched_blend};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let blend = stretched_blend(&mut doc);
+        let expected = blend_middle(&blend);
+        let mut children = [Arc::new(blend)];
+        renumber(&mut children, &[], &mut doc);
+        assert_eq!(blend_middle(&children[0]), expected);
+    }
 
     /// Global Edit's support as it was decided by building the form.
     fn by_form(n: &Node) -> bool {
