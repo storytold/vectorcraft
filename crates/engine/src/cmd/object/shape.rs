@@ -83,8 +83,14 @@ pub(super) fn expand_shape(s: &mut Session, _: &Value) -> Result<Value> {
     }
     s.edit("Expand Shape", |d, _| {
         for id in &ids {
-            if let Some(NodeKind::Path { live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) {
+            let Some(n) = d.node_mut(*id) else { continue };
+            if let NodeKind::Path { live: live @ Some(_), .. } = &mut n.kind {
                 *live = None;
+                // The shape settings stored beside a live shape describe it, not the plain path.
+                let key = vectorcraft_tools::addons::box3d::KEY;
+                if n.extras().attrs.as_deref().is_some_and(|a| a.data.iter().any(|(k, _)| k == key)) {
+                    n.edit_attrs(|a| a.data.retain(|(k, _)| k != key));
+                }
             }
         }
         Ok(())
