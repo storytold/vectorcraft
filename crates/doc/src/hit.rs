@@ -2452,7 +2452,7 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
                 })
             })
         }
-        NodeKind::SymbolInstance { symbol, xf } if opt.outline && symbols.art(symbol).is_some() => {
+        NodeKind::SymbolInstance { symbol, xf } if opt.outline && symbols.places_art(symbol) => {
             let source = symbols.symbol_art(symbol)?;
             let base = plain_reach(c, symbols);
             // An interrupted measurement must not cull art using its clipped box.
@@ -2475,13 +2475,15 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
                 return unknown();
             }
             let placed = symbols.outline_placement(c, opt.ignore_layer_preview, || {
-                let size = walk_size(source);
-                if size > crate::MAX_SYMBOL_NODES || !ArtWalk::take(size) {
-                    return None;
-                }
-                let art = InstanceArt::of(symbols.document(), c)?;
-                let reach = click_reach(&art.place(&art.art, None)?, symbols, opt);
-                (!ArtWalk::used_up()).then_some(reach)
+                ArtWalk::measuring(|| {
+                    let size = walk_size(source);
+                    if size > crate::MAX_SYMBOL_NODES || !ArtWalk::take(size) {
+                        return None;
+                    }
+                    let art = InstanceArt::of(symbols.document(), c)?;
+                    let reach = click_reach(&art.place(&art.art, None)?, symbols, opt);
+                    (!ArtWalk::used_up()).then_some(reach)
+                })
             });
             let Some(placed) = placed else { return unknown() };
             craft_geom::union_opt(base, placed)
@@ -3643,7 +3645,7 @@ impl FindPart<'_> {
 fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let in_reach = || with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p));
-    if symbols.art(symbol).is_none() || !opt.outline && !in_reach() {
+    if !symbols.places_art(symbol) || !opt.outline && (symbols.art(symbol).is_none() || !in_reach()) {
         return None;
     }
     let _walk = ArtWalk::open();
@@ -3767,6 +3769,9 @@ thread_local! {
     /// How many more objects the click or marquee may visit under the art walk limit
     /// ([`ArtWalk`]), or `None` outside one.
     static ART_WALK_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How many more objects it may place to measure reaches ([`ArtWalk::measuring`]), or `None`
+    /// outside a walk and while measuring.
+    static ART_REACH_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Whether [`hit_any`] is testing symbol art that [`FindPart`] placed ([`ArtWalk::charge`]).
     static ART_WALK_CHARGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3804,7 +3809,20 @@ impl ArtWalk {
             #[cfg(not(test))]
             let limit = crate::MAX_SYMBOL_NODES;
             ART_WALK_LEFT.set(Some(limit));
+            ART_REACH_LEFT.set(Some(crate::MAX_SYMBOL_NODES));
         }
+    }
+
+    /// Runs `measure`, which places symbol art only to find how far it reaches, with an allowance
+    /// of its own: [`crate::MAX_SYMBOL_NODES`] objects in all for the click or marquee. Measuring
+    /// instances far from it then leaves the limit to the art under it.
+    fn measuring<R>(measure: impl FnOnce() -> R) -> R {
+        // Already measuring, or no walk under way.
+        let Some(left) = ART_REACH_LEFT.take() else { return measure() };
+        let walk = ART_WALK_LEFT.replace(Some(left));
+        let measured = measure();
+        ART_REACH_LEFT.set(ART_WALK_LEFT.replace(walk));
+        measured
     }
 
     /// Is nothing left?
@@ -3838,6 +3856,7 @@ impl Drop for ArtWalk {
     fn drop(&mut self) {
         if self.outermost {
             ART_WALK_LEFT.set(None);
+            ART_REACH_LEFT.set(None);
         }
     }
 }
@@ -5210,9 +5229,11 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 Probe::Rect(_) | Probe::ClippedRect { .. } => box_touches(n, s, probe),
             },
             // A blend or an envelope is touched by its box, and in outline also where its evaluated
-            // art draws past the clipping paths in its sources.
+            // art draws past the clipping paths in its sources. In Preview only the layers of
+            // symbols in that art whose Preview is off draw so.
             NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. } => {
                 box_touches(n, s, probe)
+                    || !mask_outline(outline) && outlined_touches(n, s, probe, rules)
                     || mask_outline(outline) && holds_mask(n, s) && {
                         let art = live_art(s.document(), n, true);
                         let _ids = OutlineTypeIds::enter(n, s);
@@ -5250,9 +5271,12 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     /// as [`ArtWalk`] allows.
     fn instance_art_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules, outline: bool) -> bool {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
-        let Some(art_box) = s.art(symbol) else { return false };
-        let whole = outline || art_box.reshaped.is_some() || ArtOnly::on();
-        if !whole && !art_box.outlined {
+        if !s.places_art(symbol) {
+            return false;
+        }
+        let art_box = s.art(symbol);
+        let whole = outline || art_box.is_some_and(|a| a.reshaped.is_some() || ArtOnly::on());
+        if !whole && !art_box.is_some_and(|a| a.outlined) {
             return false;
         }
         let opt = HitOptions { outline, ..HitOptions::default() };
@@ -5304,8 +5328,8 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     .any(|(i, c)| c.visible && !shaper_hides(n, i, None) && outlined_touches(c, s, &inner, rules))
             }
             NodeKind::SymbolInstance { .. } => instance_art_touches(n, s, probe, rules, false),
-            NodeKind::Repeat(spec) => {
-                draws_outlined(n, s) && spec.expand(Some(s.document())).iter().any(|copy| copy.visible && outlined_touches(copy, s, probe, rules))
+            NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. } => {
+                draws_outlined(n, s) && live_art(s.document(), n, false).iter().any(|a| a.visible && outlined_touches(a, s, probe, rules))
             }
             _ => false,
         }

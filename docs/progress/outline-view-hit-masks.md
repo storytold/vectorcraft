@@ -12,7 +12,8 @@ evaluation, and nested symbol type ID collisions follow the renderer's fallback.
 Repeat reach uses the existing layout and placement selection. Ordinary symbol
 admission reuses a bounded classification of unchanged symbol art. The reach of a
 symbol made of plain objects is found without placing it, and the reach of other
-symbols is measured once for copies that are only moved.
+symbols is measured once for copies that are only moved, under a work allowance of its
+own. Outline view also reaches symbol art whose clipping path leaves no region.
 
 Focused regressions cover exposed contours, retained glyph masks, selection
 boundaries, symbol classification invalidation and the work allowance for distant

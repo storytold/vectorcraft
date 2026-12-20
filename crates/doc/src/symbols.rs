@@ -974,6 +974,13 @@ impl<'a> SymbolBoxes<'a> {
         self.brush_width(name).map_or(0.0, |w| 16.0 * (w * k).max(1.0) + 8.0)
     }
 
+    /// Can the art of the symbol named `name` be placed and walked ([`Self::depth`])? It may still
+    /// have no box ([`Self::art`]): a clipping path that leaves no region empties the box, and
+    /// Outline view draws the art it clips.
+    pub(crate) fn places_art(&self, name: &str) -> bool {
+        self.depth(name).is_some()
+    }
+
     /// How deep symbols nest in the art of the symbol named `name`: 0 when the art holds no
     /// instance of a symbol in the document, 1 when the symbols its instances show hold none, and
     /// so on. Returns `None` when the document has no such symbol, when the symbol or a symbol

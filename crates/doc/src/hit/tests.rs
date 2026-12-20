@@ -6426,12 +6426,12 @@ fn half_clipped_group(d: &mut Document, y: f64) -> Arc<Node> {
 
 /// In Preview, a layer of a symbol whose Preview is off shows its art past the clipping paths in it.
 /// Clicks and marquees reach that art past the instance's box, also in a group, in another symbol
-/// or a repeat in one, and on a moved and scaled instance. The clipped art beside the layer stays hidden there.
+/// or a repeat or blend in one, and on a moved and scaled instance. The clipped art beside the layer stays hidden there.
 #[test]
 fn a_preview_off_layer_in_symbol_art_is_reached_past_its_mask_in_preview() {
     use craft_geom::Affine;
     let scaled = Affine::translate((30.0, 10.0)) * Affine::scale(1.5);
-    for (nest, xf) in ["", "symbol", "repeat"].into_iter().flat_map(|nest| [(nest, Affine::IDENTITY), (nest, scaled)]) {
+    for (nest, xf) in ["", "symbol", "repeat", "blend"].into_iter().flat_map(|nest| [(nest, Affine::IDENTITY), (nest, scaled)]) {
         let mut d = Document::new(600.0, 600.0);
         let l = d.layers[0].id;
         let mut layer = Node::layer(d.alloc_id(), "Off", crate::LayerColor::Preset(2));
@@ -6446,6 +6446,10 @@ fn a_preview_off_layer_in_symbol_art_is_reached_past_its_mask_in_preview() {
             let mut inner = instance_of(&mut d, "Mixed");
             if nest == "repeat" {
                 inner = Arc::new(outline_one_cell_grid(vec![inner]));
+            } else if nest == "blend" {
+                let children = vec![inner, Arc::new(square(&mut d, 0.0, 400.0))];
+                let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(0), ..Default::default() };
+                inner = Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) }));
             }
             group_symbol(&mut d, "Outer", vec![inner]);
             symbol = "Outer";
@@ -6478,7 +6482,7 @@ fn a_preview_off_layer_in_symbol_art_is_reached_past_its_mask_in_preview() {
 #[test]
 fn distant_clipped_instances_leave_the_art_allowance_for_a_near_one() {
     use craft_geom::Affine;
-    for (repeat, changed) in [(false, false), (false, true), (true, false)] {
+    for (repeat, changed, scales) in [(false, false, true), (false, true, true), (true, false, false), (true, false, true)] {
         let mut d = Document::new(9000.0, 9000.0);
         let l = d.layers[0].id;
         let mut members = vec![half_clipped_group(&mut d, 0.0)];
@@ -6501,11 +6505,11 @@ fn distant_clipped_instances_leave_the_art_allowance_for_a_near_one() {
         };
         let near = place(Affine::IDENTITY, 0);
         for i in 1..=100 {
-            let scale = if repeat { 1.0 } else { 1.0 + f64::from(i) / 100.0 };
+            let scale = if scales { 1.0 + f64::from(i) / 100.0 } else { 1.0 };
             place(Affine::translate((4000.0 + f64::from(i), 4000.0)) * Affine::scale(scale), usize::try_from(i).unwrap());
         }
         let outline = HitOptions { outline: true, ..HitOptions::default() };
-        let case = format!("repeat {repeat}, changed {changed}");
+        let case = format!("repeat {repeat}, changed {changed}, scales {scales}");
         let edge = Point::new(200.0, 50.0);
         // 100 placements of the definition would take more than 6,000 objects.
         let (hit, ..) = with_art_limit(2000, || hit_test(&d, edge, outline).map(|h| h.leaf));
@@ -6513,9 +6517,51 @@ fn distant_clipped_instances_leave_the_art_allowance_for_a_near_one() {
         let (touched, ..) = with_art_limit(2000, || marquee_in_view(&d, Rect::from_center_size(edge, (20.0, 20.0)), None, false, true, false));
         assert_eq!(touched, [near], "marquee, {case}");
         // A far instance is still reached past its own mask.
-        let far = Affine::translate((4100.0, 4000.0)) * Affine::scale(if repeat { 1.0 } else { 2.0 });
+        let far = Affine::translate((4100.0, 4000.0)) * Affine::scale(if scales { 2.0 } else { 1.0 });
         assert!(hit_test(&d, far * Point::new(200.0, 50.0), outline).is_some(), "far, {case}");
+        // A moved copy takes the box measured for the first one.
+        if repeat && !scales {
+            let symbols = d.symbol_boxes();
+            let mut measured = 0;
+            let mut boxes = [near, d.layers[0].children().unwrap()[1].id].into_iter().map(|id| {
+                let measure = || {
+                    measured += 1;
+                    Some(Some(Rect::new(0.0, 0.0, 1.0, 1.0)))
+                };
+                symbols.outline_placement(d.node(id).unwrap(), false, measure).unwrap().unwrap()
+            });
+            assert_eq!((boxes.next(), boxes.next()), (Some(Rect::new(0.0, 0.0, 1.0, 1.0)), Some(Rect::new(4001.0, 4000.0, 4002.0, 4001.0))));
+            drop(boxes);
+            assert_eq!(measured, 1);
+        }
     }
+}
+
+/// A symbol whose only art is clipped by members that share no area has no box, and Outline view
+/// still draws that art: clicks and marquees there reach it. In Preview nothing of it shows.
+#[test]
+fn outline_reaches_symbol_art_whose_mask_leaves_no_region() {
+    let mut d = Document::new(600.0, 400.0);
+    let mut leaf = |r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art()));
+    let members = vec![leaf(Rect::new(0.0, 0.0, 40.0, 40.0)), leaf(Rect::new(60.0, 0.0, 100.0, 40.0))];
+    let art = leaf(Rect::new(0.0, 0.0, 200.0, 100.0));
+    let mut mask = Node::group(d.alloc_id(), members);
+    mask.extras_mut().clip_intersect = true;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), art]);
+    clip.set_clips(true);
+    group_symbol(&mut d, "Hidden", vec![Arc::new(clip)]);
+    assert!(d.symbol_boxes().art("Hidden").is_none(), "the art has no box");
+    let inst = instance_of(&mut d, "Hidden");
+    let id = inst.id;
+    d.insert(Some(d.layers[0].id), 0, Arc::unwrap_or_clone(inst)).unwrap();
+    let edge = Point::new(200.0, 50.0);
+    let r = Rect::from_center_size(edge, (20.0, 20.0));
+    let outline = HitOptions { outline: true, ..HitOptions::default() };
+    assert_eq!(hit_test(&d, edge, outline).map(|h| h.leaf), Some(id));
+    assert_eq!(hit_test(&d, Point::new(150.0, 50.0), outline), None, "inside the outline");
+    assert_eq!(marquee_in_view(&d, r, None, false, true, false), [id]);
+    assert_eq!(hit_test(&d, edge, HitOptions::default()), None, "Preview");
+    assert!(marquee(&d, r, None, false).is_empty(), "Preview");
 }
 
 /// Outline view draws a template layer in Preview, so its clipping paths clip by the region their
