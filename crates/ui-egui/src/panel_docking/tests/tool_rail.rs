@@ -327,8 +327,8 @@ fn rails_with(h: &Harness, tool: &str) -> Vec<String> {
 }
 
 /// The Tools panel, a toolbar made with New Toolbar and a strip torn off either of them each have a name of their own
-/// for screen readers: the toolbar the one the user gave it, a strip its group's first tool's. The dock names their
-/// panels the same.
+/// for screen readers: the toolbar the one the user gave it, a strip its group's, after the group's first tool. The dock
+/// names their panels the same.
 #[test]
 fn each_rail_has_its_own_name() {
     use crate::toolbar::strip_id;
@@ -341,17 +341,17 @@ fn each_rail_has_its_own_name() {
     run(&mut h, "window.floatTools", json!({"tool": "artboard", "floating": true, "toolbar": "Mine"}));
     h.frames(15);
     assert_eq!(rails_with(&h, "Selection Tool"), ["Tools"]);
-    assert_eq!(rails_with(&h, "Add Anchor Point Tool"), ["Pen Tool"], "only the Pen strip shows the group's other tools");
-    assert_eq!(rails_with(&h, "Slice Tool"), ["Artboard Tool"], "only the Artboard strip shows the group's other tool");
-    assert_eq!(rails_with(&h, "Artboard Tool"), ["Artboard Tool", "Mine"], "the toolbar and its strip");
+    assert_eq!(rails_with(&h, "Add Anchor Point Tool"), ["Pen Tool Group"], "only the Pen strip shows the group's other tools");
+    assert_eq!(rails_with(&h, "Slice Tool"), ["Artboard Tool Group"], "only the Artboard strip shows the group's other tool");
+    assert_eq!(rails_with(&h, "Artboard Tool"), ["Artboard Tool Group", "Mine"], "the toolbar and its strip");
 
     let mine = Owner::Toolbar(h.app.ui.custom_toolbars.first().expect("the toolbar is made").id);
     let specs = Specs::of(&h.app, false);
     let panels = [Owner::Tools.panel(), mine.panel(), strip_id(&Owner::Tools, "pen"), strip_id(&mine, "artboard")];
-    assert_eq!(panels.map(|panel| specs.label(&panel)), ["Tools", "Mine", "Pen Tool", "Artboard Tool"]);
+    assert_eq!(panels.map(|panel| specs.label(&panel)), ["Tools", "Mine", "Pen Tool Group", "Artboard Tool Group"]);
 }
 
-/// A strip's name is in the UI language, as its tools' names are.
+/// A strip's name holds its first tool's name in the UI language, as the tool's button does.
 #[test]
 fn a_strip_is_named_in_the_ui_language() {
     use crate::i18n::{Lang, LangExt as _, set_current};
@@ -361,11 +361,10 @@ fn a_strip_is_named_in_the_ui_language() {
         strip.name(&|_| None).expect("the Pen tool has a name")
     };
     let german = name(Lang::from_code("de").expect("German is offered"));
-    let shown = tl!("Pen Tool").to_string();
-    let english = name(Lang::EN);
-    assert_eq!(german, shown);
-    assert_eq!(english, "Pen Tool");
-    assert_ne!(german, english);
+    let button = tl!("Pen Tool").to_string();
+    assert_ne!(button, "Pen Tool");
+    assert!(german.contains(&button), "{german} names {button}");
+    assert_eq!(name(Lang::EN), "Pen Tool Group");
 }
 
 /// A docked toolbar, which replays while nothing it shows changed, takes its new name when it is renamed.

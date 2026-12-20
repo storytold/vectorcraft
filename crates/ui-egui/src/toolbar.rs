@@ -71,13 +71,17 @@ impl Owner {
     }
 
     /// The name of the owner's rail and of its panel in the dock: a toolbar made with New Toolbar has its own, which
-    /// `toolbar` gives for its id, and a strip has its group's, the name of the group's first tool. `None` for a
-    /// toolbar that is gone. A strip whose key names no tool has the name of the toolbar it was torn off.
+    /// `toolbar` gives for its id, and a strip has its group's, such as Pen Tool Group after the group's first tool. The
+    /// bar that drags a strip is a button with this name, so it differs from the names of the strip's tool buttons.
+    /// `None` for a toolbar that is gone. A strip whose key names no tool has the name of the toolbar it was torn off.
     pub(crate) fn name(&self, toolbar: &impl Fn(u32) -> Option<String>) -> Option<String> {
         match self {
             Owner::Tools => Some(tl!("Tools").to_string()),
             Owner::Toolbar(id) => toolbar(*id),
-            Owner::Strip(parent, first) => tool_info(first).map(|tool| tl!(tool.label).to_string()).or_else(|| parent.name(toolbar)),
+            Owner::Strip(parent, first) => match tool_info(first) {
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                None => parent.name(toolbar),
+            },
         }
     }
 }

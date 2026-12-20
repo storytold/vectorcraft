@@ -7265,8 +7265,8 @@ the window's edge.
 Tools panel. Set `floating` to `false` or omit it to put back a strip that Edit Toolbar leaves open with one tool.
 A new strip lays its tools out in one column, or in one row while the preference `toolStripsInRow` (User Interface ›
 Torn-Off Tool Groups in a Row, off by default) is on; a strip that is already open keeps its layout.
-A strip's panel and its toolbar, as a screen reader reads it, have the name of the first tool of its group (Pen Tool);
-a toolbar made with New Toolbar has its own name in both places.
+A strip's panel and its toolbar, as a screen reader reads it, are named after the first tool of its group (Pen Tool
+Group); a toolbar made with New Toolbar has its own name in both places.
 When `toolbar.addTool`, `toolbar.removeTool` or `toolbar.reset` changes the Tools panel's toolbar, it closes each open
 strip whose first tool no longer starts a group. A command that leaves the toolbar as it was keeps every strip open.
 The status bar reports when the command closes a tool strip.
