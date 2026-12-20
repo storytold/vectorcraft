@@ -71,13 +71,15 @@ pub use adjust::{
     ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment, is_adjustment,
     is_channel,
 };
+#[doc(hidden)]
+pub use bake::with_repeater_allowance;
 pub use bake::{
-    StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
-    fresh_ids, fresh_ids_with, needs_bake, try_bake_appearance,
+    REPEATER_UNDISTORTED, StrokeArt, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols,
+    bake_type_appearance, expand_art, expand_leaf, fresh_ids, fresh_ids_with, holds_distorted_repeater, needs_bake, try_bake_appearance,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs,
-    reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
+    geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
 };
 pub use distort::transform_move;
 pub use group::{
@@ -103,7 +105,8 @@ pub use reshape::{
     expand_outlined, follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies,
     has_instance_row_raster, has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint,
     instance_as_art, needs_outline, outer_effects, outline_art, outline_text, outline_text_with_inlines, paint_type_piece, project_leaves,
-    project_leaves_reserving, reshape, reshape_type_checked, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving,
+    project_leaves_reserving, reshape, reshape_type_checked, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
+    try_separate_type_clip_reserving,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
 
-use crate::{bake_document, clip_outline};
+use crate::{bake_document, clip_has_effects, clip_outline, expanded_clip};
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -56,6 +56,91 @@ fn transform_moves_the_clip() {
     let b = bounds(&clip);
     assert!((b.x0 - 110.0).abs() < 1e-6 && (b.x1 - 210.0).abs() < 1e-6, "the clip moves with the clipping path: {b:?}");
     assert!((b.y0 - 50.0).abs() < 1e-6 && (b.y1 - 150.0).abs() < 1e-6, "{b:?}");
+}
+
+/// An expanded clipping path clips as before without effects; a hidden member of a group is not
+/// part of the region and keeps its effects.
+#[test]
+fn an_expanded_clipping_path_keeps_its_region() {
+    let offset = || fx("path.offsetPath", json!({"offset": 5}));
+    let shadow = || fx("stylize.dropShadow", json!({}));
+    let mut hidden = clipping_path(3, vec![offset()]);
+    hidden.visible = false;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(clipping_path(2, vec![offset(), shadow()])), Arc::new(hidden.clone())]);
+    group.appearance.effects = vec![shadow()];
+    let expanded = expanded_clip(&group).unwrap();
+    assert_eq!(bounds(&expanded), bounds(&group));
+    assert!(!clip_has_effects(&expanded));
+    assert_eq!(*expanded.children().unwrap()[1], hidden);
+
+    // The geometry effect of a fill is in the region too.
+    let mut filled = clipping_path(4, vec![]);
+    filled.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    filled.appearance.items[0].effects_mut().push(offset());
+    let expanded = expanded_clip(&filled).unwrap();
+    assert_eq!(bounds(&expanded), bounds(&filled));
+    assert!(matches!(expanded.kind, NodeKind::Path { .. }) && expanded.is_clipping_path() && !clip_has_effects(&expanded));
+
+    assert!(expanded_clip(&clipping_path(5, vec![])).is_none());
+    assert!(expanded_clip(&Node::group(NodeId(6), vec![Arc::new(hidden)])).is_none());
+}
+
+/// A brushed stroke of a clipping path becomes its brush art beside the region.
+#[test]
+fn expand_art_expands_a_clipping_paths_brushed_stroke() {
+    for compound in [false, true] {
+        let mut clip = clipping_path(2, vec![]);
+        clip.set_clipping_path(false);
+        if compound {
+            clip = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(clip)], rule: craft_geom::FillRule::EvenOdd });
+        }
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+        clip.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        assert!(clip.appearance.is_basic());
+        let mut group = clip_group(1, clip);
+        let mut d = Document::new(400.0, 400.0);
+        let mut calls = 0;
+        crate::expand_art(&mut d, &mut group, &mut |d, path, _, _| {
+            calls += 1;
+            Some(Node::path(d.alloc_id(), path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        });
+        assert_eq!(calls, 1);
+        group.walk(&mut |n| assert!(n.appearance.stroke().is_none_or(|s| s.brush.is_none())));
+        assert!(group.children().unwrap().iter().any(|n| n.clips()));
+    }
+}
+
+/// The pieces of a clipping path that paints as a group expand, in a group in it as well.
+#[test]
+fn expand_art_expands_the_members_of_a_painted_clipping_group() {
+    let mut stroke = clipping_path(2, vec![]);
+    stroke.set_clipping_path(false);
+    stroke.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+    stroke.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+    // A piece has fills or strokes, not both.
+    stroke.appearance.items.retain(|i| !i.is_fill());
+    let mut fill = clipping_path(3, vec![]);
+    fill.set_clipping_path(false);
+    fill.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    fill.appearance.items.retain(|i| i.is_fill());
+    let item = fill.appearance.items[0].clone();
+    fill.appearance.items.push(item);
+    let nested = Node::group(NodeId(4), vec![Arc::new(stroke), Arc::new(fill)]);
+    let mut pieces = Node::group(NodeId(5), vec![Arc::new(nested)]);
+    pieces.extras_mut().clip_pieces = true;
+    let mut group = clip_group(1, pieces);
+    let mut d = Document::new(400.0, 400.0);
+    let mut calls = 0;
+    crate::expand_art(&mut d, &mut group, &mut |d, path, _, _| {
+        calls += 1;
+        Some(Node::path(d.alloc_id(), path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    });
+    assert_eq!(calls, 1);
+    group.walk(&mut |n| {
+        assert!(n.appearance.stroke().is_none_or(|s| s.brush.is_none()));
+        assert!(n.appearance.is_basic());
+    });
+    assert!(group.children().unwrap().iter().any(|n| n.clips()));
 }
 
 #[test]

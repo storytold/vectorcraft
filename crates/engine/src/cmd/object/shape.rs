@@ -148,6 +148,32 @@ fn corner_layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
     LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
 }
 
+/// Whether setting the radii of the live rectangle `live`, drawn as `path`, changes it even at the
+/// radii it has: a legacy scale folds into its size, and legacy sheared arcs are cut again where
+/// the stored outline differs from today's circular corners.
+pub(in crate::cmd) fn needs_recut(path: &PathData, live: &LiveShape) -> bool {
+    if live.folded() != *live {
+        return true;
+    }
+    if live.sheared_rectangle_outline().is_none() || !LiveCorners::new(path, Some(live)).is_some_and(|c| c.is_cut()) {
+        return false;
+    }
+    drawn_differently(path, &live.to_path())
+}
+
+/// Whether two outlines differ by more than the rounding differences a move can introduce.
+pub(in crate::cmd) fn drawn_differently(path: &PathData, other: &PathData) -> bool {
+    path.subpaths.len() != other.subpaths.len()
+        || path.subpaths.iter().zip(&other.subpaths).any(|(a, b)| {
+            a.closed != b.closed
+                || a.anchors.len() != b.anchors.len()
+                || a.anchors
+                    .iter()
+                    .zip(&b.anchors)
+                    .any(|(a, b)| a.p.distance(b.p) > 1e-9 || a.h_in.distance(b.h_in) > 1e-9 || a.h_out.distance(b.h_out) > 1e-9)
+        })
+}
+
 /// Equivalent effective ellipse starts and sweeps, allowing rounding from wrapping a turn.
 /// Starts are circular; sweeps retain their direction and size.
 pub(in crate::cmd) fn same_pie_angles(old: Option<(f64, f64)>, new: Option<(f64, f64)>) -> bool {
@@ -430,25 +456,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let Some(c) = LiveCorners::new(path, live) else { return true };
         let picked = corners_of(*id).unwrap_or_else(|| c.picked(st.selection.anchors.get(id)));
-        // Setting a radius folds a legacy scale into the rectangle's size. It also recuts
-        // legacy sheared arcs if the stored outline differs from today's circular corners.
-        let needs_recut = |l: &LiveShape| {
-            if l.sheared_rectangle_outline().is_none() || !c.is_cut() {
-                return false;
-            }
-            let regenerated = l.to_path();
-            // A move can introduce rounding differences in the stored outline.
-            path.subpaths.len() != regenerated.subpaths.len()
-                || path.subpaths.iter().zip(&regenerated.subpaths).any(|(a, b)| {
-                    a.closed != b.closed
-                        || a.anchors.len() != b.anchors.len()
-                        || a.anchors
-                            .iter()
-                            .zip(&b.anchors)
-                            .any(|(a, b)| a.p.distance(b.p) > 1e-9 || a.h_in.distance(b.h_in) > 1e-9 || a.h_out.distance(b.h_out) > 1e-9)
-                })
-        };
-        (radius.is_none() || live.is_none_or(|l| l.folded() == *l && !needs_recut(l)))
+        (radius.is_none() || live.is_none_or(|l| !needs_recut(path, l)))
             && picked.iter().all(|k| {
                 *k < c.base.anchor_count()
                     // A radius stored in document units can be larger than it draws; a relative

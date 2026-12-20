@@ -26,6 +26,7 @@ use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, N
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
+use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::selected_roots;
 use super::{
@@ -955,11 +956,19 @@ enum BlendOrder {
     Vertical,
 }
 
-/// Leaf objects with a solid fill, and gradient meshes, among the selection (paint order).
+/// Leaf objects with a solid fill, and gradient meshes, among the selection (paint order), those in
+/// groups and layers and the key objects of blends included. A Live Paint group gives its faces and
+/// edges only, also in a compound shape, so its hidden source paths are left out.
 fn filled_leaves(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     fn visit(n: &Node, out: &mut Vec<NodeId>) {
         match &n.kind {
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            NodeKind::Group { children, .. } if is_live_paint(n) => {
+                let parts: HashSet<NodeId> = faces(n).into_iter().chain(edges(n)).map(|part| part.id).collect();
+                for c in children.iter().filter(|c| parts.contains(&c.id)) {
+                    visit(c, out);
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Blend { children, .. } => {
                 for c in children {
                     visit(c, out);
                 }

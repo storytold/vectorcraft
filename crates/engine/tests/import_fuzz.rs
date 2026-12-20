@@ -9028,6 +9028,9 @@ fn a_graph_design_of_deep_art_and_of_a_symbol_holding_itself_is_drawn() {
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: craft_geom::Affine::IDENTITY });
         let art = (0..MAX_DEPTH + 4).fold(instance, |inner, _| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]));
         doc.graph_designs.push(GraphDesign { name: "deep".into(), art: std::sync::Arc::new(art) });
+        // Nothing else in the file is nested past the cap, so the note is for the design.
+        let (_, warnings) = open_deep("design.vectorcraft", &vectorcraft_format::save_file(&doc)).expect("opens");
+        assert!(merged(&warnings), "{warnings:?}");
         art_by_name_survives("a graph design of deep art", doc);
     });
 }

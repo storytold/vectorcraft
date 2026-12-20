@@ -211,6 +211,9 @@ pub(crate) fn gif_first_frame_pixels(bytes: &[u8]) -> Option<u64> {
     }
 }
 
+/// RGBA8 pixels, opaque embedded ICC bytes and the layout before RGBA expansion.
+pub type ProfiledRaster = (Raster, Option<Vec<u8>>, craft_image_codecs::ChannelLayout);
+
 impl Raster {
     /// A raster from RGBA bytes, which must be exactly `width * height * 4` of them: any other
     /// length (bytes from a file, a plug-in or a message) is a [`TraceError::Decode`] error, not
@@ -234,6 +237,11 @@ impl Raster {
     }
     /// Decode PNG / JPEG / WebP / GIF bytes (at most [`MAX_PIXELS`], checked before decoding).
     pub fn decode(bytes: &[u8]) -> Result<Self, TraceError> {
+        Self::decode_with_profile(bytes).map(|(raster, _, _)| raster)
+    }
+
+    /// Decode the same pixels, retaining the embedded ICC and original sample layout.
+    pub fn decode_with_profile(bytes: &[u8]) -> Result<ProfiledRaster, TraceError> {
         if let Some(info) = trace_header(bytes, MAX_PIXELS, craft_image_codecs::Limits::default().max_alloc)? {
             if info.width == 0 || info.height == 0 {
                 return Err(TraceError::Empty);
@@ -249,25 +257,32 @@ impl Raster {
             keep_orientation: true,
             limits: craft_image_codecs::Limits { max_pixels: MAX_PIXELS, ..craft_image_codecs::Limits::default() },
         };
-        let img = craft_image_codecs::decode_with(bytes, &opts).map_err(|e| TraceError::Decode(e.to_string()))?;
+        let mut img = craft_image_codecs::decode_with(bytes, &opts).map_err(|e| TraceError::Decode(e.to_string()))?;
         let (w, h) = (img.width(), img.height());
         if w == 0 || h == 0 {
             return Err(TraceError::Empty);
         }
-        Ok(Self { width: w, height: h, rgba: into_rgba8(img) })
+        let layout = img.layout();
+        let profile = img.icc.take();
+        Ok((Self { width: w, height: h, rgba: into_rgba8(img) }, profile, layout))
     }
     /// Decode as [`Raster::decode`], but an image of more than [`MAX_PIXELS`] (up to
     /// [`MAX_SOURCE_PIXELS`]) is scaled down, aspect kept, to the largest size within
     /// [`MAX_PIXELS`] instead of being refused: a 300 ppi scan of a poster traces at slightly
     /// less than its own resolution. The caller maps the result back with `width` / `height`.
     pub fn decode_to_fit(bytes: &[u8]) -> Result<Self, TraceError> {
+        Self::decode_to_fit_with_profile(bytes).map(|(raster, _, _)| raster)
+    }
+
+    /// Decode and fit the same pixels, retaining the source ICC and sample layout.
+    pub fn decode_to_fit_with_profile(bytes: &[u8]) -> Result<ProfiledRaster, TraceError> {
         if let Some(info) = trace_header(bytes, MAX_SOURCE_PIXELS, if cfg!(target_arch = "wasm32") { 512 << 20 } else { MAX_SOURCE_PIXELS * 4 })? {
             if info.width == 0 || info.height == 0 {
                 return Err(TraceError::Empty);
             }
             let pixels = u64::from(info.width) * u64::from(info.height);
             if pixels <= MAX_PIXELS && !gif_first_frame_pixels(bytes).is_some_and(|p| p > MAX_PIXELS) {
-                return Self::decode(bytes);
+                return Self::decode_with_profile(bytes);
             }
             if pixels > MAX_SOURCE_PIXELS {
                 return Err(TraceError::TooLarge { width: info.width, height: info.height, max: MAX_SOURCE_PIXELS >> 20 });
@@ -289,16 +304,18 @@ impl Raster {
                 ..craft_image_codecs::Limits::default()
             },
         };
-        let img = craft_image_codecs::decode_with(bytes, &opts).map_err(|e| TraceError::Decode(e.to_string()))?;
+        let mut img = craft_image_codecs::decode_with(bytes, &opts).map_err(|e| TraceError::Decode(e.to_string()))?;
         let (w, h) = (img.width(), img.height());
         if w == 0 || h == 0 {
             return Err(TraceError::Empty);
         }
+        let layout = img.layout();
+        let profile = img.icc.take();
         let rgba = into_rgba8(img);
         if u64::from(w) * u64::from(h) <= MAX_PIXELS {
-            return Ok(Self { width: w, height: h, rgba });
+            return Ok((Self { width: w, height: h, rgba }, profile, layout));
         }
-        Ok(Self::fitted(&Self { width: w, height: h, rgba }, MAX_PIXELS))
+        Ok((Self::fitted(&Self { width: w, height: h, rgba }, MAX_PIXELS), profile, layout))
     }
     /// `img` scaled down, aspect kept, to the largest size of at most `max` pixels.
     pub fn fitted(img: &Self, max: u64) -> Self {

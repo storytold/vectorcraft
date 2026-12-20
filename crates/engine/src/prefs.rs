@@ -224,6 +224,11 @@ pub struct Prefs {
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
     pub select_width_edited_paths: bool,
+    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a selected or
+    /// hovered stroke with a width profile that drags where the profile starts. Off (the default),
+    /// the tool does not draw it and it takes no clicks or drags; a start already set keeps drawing
+    /// as it was set.
+    pub width_tool_start_arrow: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -362,6 +367,8 @@ pub struct Prefs {
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
+    /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
+    pub task_bar_paint_popover: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
@@ -831,6 +838,7 @@ impl Default for Prefs {
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
             select_width_edited_paths: false,
+            width_tool_start_arrow: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -916,6 +924,7 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
+            task_bar_paint_popover: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
             ui_tool_icons: s("classic"),
