@@ -3356,7 +3356,7 @@ mod tests {
         let doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
         for name in ["uni0041", "space", "uni0020"] {
             let mut doc = doc.clone();
-            doc.artboards[1].name = format!("glyph:{name}").into();
+            doc.artboards[1].name = format!("glyph:{name}");
             let features = Features {
                 variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some(name.into()) }],
                 ..Default::default()
