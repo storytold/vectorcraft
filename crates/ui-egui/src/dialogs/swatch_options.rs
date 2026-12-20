@@ -12,7 +12,7 @@
 //! Hex Color field takes it, that replaces `color` in the next pass); a gradient swatch has a local `gradient` draft. The Preview
 //! box is the dialog's.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::gradient::stops::AltDrop;
@@ -22,7 +22,7 @@ use craft::color_ui::{CmykModel, GrayModel, not_web_safe, web_safe};
 use craft::theme::{Channel, ColorModel, DefaultOn, HsbModel, LabModel, MAX_CHANNELS, ModelValues, Rgba, Srgba, kept_or_converted};
 use craft::ui::choice::Swatch;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _};
+use craft::ui::contract::{Bind, Entry, Politeness, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::DialogId;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::Field;
@@ -31,6 +31,7 @@ use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::{HexField, NumberField};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
@@ -149,6 +150,40 @@ impl ColorModel for WorkingHsb {
     }
     fn default_on(&self) -> DefaultOn {
         HsbModel.default_on()
+    }
+}
+
+/// The gradient draft's CMYK channels in the opening drawing's active color settings. Channel
+/// metadata comes from the shared CMYK model; the app's existing CMS handles profile conversion.
+struct WorkingCmyk;
+
+impl WorkingCmyk {
+    fn metadata() -> &'static CmykModel {
+        static MODEL: OnceLock<CmykModel> = OnceLock::new();
+        MODEL.get_or_init(|| CmykModel::new(CmykConverter::coated().clone()))
+    }
+}
+
+impl ColorModel for WorkingCmyk {
+    fn id(&self) -> &'static str {
+        Self::metadata().id()
+    }
+    fn name(&self) -> &'static str {
+        Self::metadata().name()
+    }
+    fn channels(&self) -> &[Channel] {
+        Self::metadata().channels()
+    }
+    fn from_srgb(&self, color: Srgba) -> ModelValues {
+        let profiles = cms::active();
+        let inks = profiles.srgb_to_cmyk([color.r, color.g, color.b], profiles.settings().intent);
+        ModelValues::new(self.id(), &inks.map(|value| value * 100.0))
+    }
+    fn to_srgb(&self, values: &[f32; MAX_CHANNELS]) -> Srgba {
+        srgba(&color_of_values(&ModelValues::new(self.id(), values)))
+    }
+    fn default_on(&self) -> DefaultOn {
+        Self::metadata().default_on()
     }
 }
 
@@ -335,9 +370,9 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             fields.set("gradient", FieldValue::Json(Value::Null));
             let colors: Vec<_> = d.into_iter().flat_map(|doc| doc.swatches_iter()).filter_map(GradientSwatchColor::new).collect();
             let state = Mutex::new(GradientDraftUi::default());
-            let inks = CmykModel::new(super::color_picker::working_cmyk(&profiles).unwrap_or_else(|| CmykConverter::coated().clone()));
             let editor = Param::custom("gradient", tl!("Gradient").to_owned(), move |ui, fields, _| {
-                cms::with_active(profiles.clone(), || edit_gradient(ui, fields, &gradient, &profiles, &inks, &colors, &mut state.lock().unwrap()))
+                let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                cms::with_active(profiles.clone(), || edit_gradient(ui, fields, &gradient, &profiles, &colors, &mut state))
             })
             .full_width();
             launch(app, name, fields, vec![name_row(), editor])
@@ -403,7 +438,6 @@ fn edit_gradient(
     fields: &mut DialogFields,
     opening: &GradientPaint,
     profiles: &Arc<cms::Cms>,
-    inks: &CmykModel,
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
 ) -> egui::Response {
@@ -411,9 +445,9 @@ fn edit_gradient(
     let before = draft.clone();
     let mut response = gradient_picture(ui, &draft, profiles);
     if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
-        response = edit_freeform_swatch(ui, &mut draft, inks, state, response);
+        response = edit_freeform_swatch(ui, &mut draft, state, response);
     } else {
-        response = edit_ramp_swatch(ui, &mut draft, inks, colors, state, response);
+        response = edit_ramp_swatch(ui, &mut draft, colors, state, response);
     }
     if draft != before {
         let value = if draft == *opening { Value::Null } else { json!(draft) };
@@ -423,7 +457,7 @@ fn edit_gradient(
     response
 }
 
-fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, inks: &CmykModel, state: &mut GradientDraftUi, mut response: egui::Response) -> egui::Response {
+fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, state: &mut GradientDraftUi, mut response: egui::Response) -> egui::Response {
     if let Some(mut freeform) = draft.freeform.clone() {
         let mut selected = state.point.min(freeform.points.len() - 1);
         let entries: Vec<_> = (0..freeform.points.len()).map(|index| Entry::new(index, format!("{} {}", tl!("Color point"), index + 1))).collect();
@@ -436,7 +470,7 @@ fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, inks: &Cmy
             let color = srgba(&point.color);
             let picked = PickedColor::in_model(color, model_values(&point.color));
             let well = ColorPopover::new(tl!("Color"), Bind::given(picked))
-                .picker(|picker| picker.models([&WorkingRgb as &dyn ColorModel, &WorkingHsb, &GrayModel, inks, &LabModel]))
+                .picker(|picker| picker.models([&WorkingRgb as &dyn ColorModel, &WorkingHsb, &GrayModel, &WorkingCmyk, &LabModel]))
                 .show(ui);
             if let Some(value) = well.events.committed() {
                 point.color = picked_color(value);
@@ -454,14 +488,19 @@ fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, inks: &Cmy
                 point.at.y = value;
             }
         });
+        let point_selector = picker.response.id;
         response = response.union(picker.response).union(row.response);
         let actions = ui.horizontal(|ui| {
             if Button::new(tl!("Duplicate color point")).show(ui).clicked() {
                 selected = freeform.add_point(freeform.points[selected]);
+                let number = (selected + 1).to_string();
+                announce(ui.ctx(), crate::i18n::fmt(tl!("Color point {number} added"), &[("number", &number)]), Politeness::Polite);
             }
             if Button::new(tl!("Remove color point")).enabled(freeform.points.len() > 1).show(ui).clicked() {
                 freeform.remove_point(selected);
                 selected = selected.min(freeform.points.len() - 1);
+                focus::request(ui.ctx(), FocusTarget::Id(point_selector));
+                announce(ui.ctx(), tl!("Color point removed"), Politeness::Polite);
             }
         });
         state.point = selected;
@@ -476,7 +515,6 @@ fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, inks: &Cmy
 fn edit_ramp_swatch(
     ui: &mut egui::Ui,
     draft: &mut GradientPaint,
-    inks: &CmykModel,
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
     mut response: egui::Response,
@@ -517,7 +555,7 @@ fn edit_ramp_swatch(
             let color = PickedColor::in_model(srgba(&stop.color), model_values(&stop.color));
             let picker = ColorPopover::new(tl!("Color"), Bind::given(color))
                 .anchor(&anchor, Bind::bound(&mut open))
-                .picker(|picker| picker.models([&WorkingRgb as &dyn ColorModel, &WorkingHsb, &GrayModel, inks, &LabModel]))
+                .picker(|picker| picker.models([&WorkingRgb as &dyn ColorModel, &WorkingHsb, &GrayModel, &WorkingCmyk, &LabModel]))
                 .show(ui);
             if let Some(value) = picker.events.committed() {
                 let color = picked_color(value);
@@ -931,6 +969,26 @@ mod tests {
         Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap())
     }
 
+    /// The gradient picker converts screen colors through the opening CMYK space and shows typed ink values in that space.
+    #[test]
+    fn the_gradient_picker_uses_the_working_cmyk_profile() {
+        let shown = Srgba::rgb(0.25, 0.5, 0.75);
+        let mut results = Vec::new();
+        for cmyk in [cms::GENERIC_CMYK, cms::DEVICE_CMYK] {
+            let profiles = Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+            cms::with_active(profiles.clone(), || {
+                let values = WorkingCmyk.from_srgb(shown);
+                let expected = profiles.srgb_to_cmyk([shown.r, shown.g, shown.b], profiles.settings().intent).map(|v| v * 100.0);
+                assert_eq!(&values.values[..4], &expected);
+                let stored = Color::cmyk(0.5, 0.2, 0.1, 0.3);
+                let native = model_values(&stored);
+                assert_eq!(WorkingCmyk.to_srgb(&native.values), srgba(&stored));
+                results.push(values.values);
+            });
+        }
+        assert_ne!(results[0], results[1], "the two document profiles produce different ink values");
+    }
+
     /// A web colour in Display P3 (#99cc33 there shows as about #89cc00 in sRGB), and one near it.
     fn lime_and_near() -> (Color, Color) {
         (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
@@ -1052,6 +1110,10 @@ mod tests {
         assert_eq!(freeform.lines, [vec![0, 1]], "existing freeform lines keep their identity");
         assert_eq!(freeform.points[0], freeform.points[2]);
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+        let remove = fixture.by_label("Remove color point").expect("the new point can be removed");
+        fixture.click(&remove).idle(2);
+        let selector = fixture.by_label("Color point").expect("the point selector survives removal");
+        assert_eq!(fixture.tree().focused_key(), selector.node, "removing a point returns focus to its selector");
         app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id));
         crate::dialogs::host::pump(&mut app, &ctx);
         assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
