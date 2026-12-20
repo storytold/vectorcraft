@@ -96,11 +96,23 @@ pub(crate) fn effected_path(doc: &Document, n: &Node, bp: &BezPath) -> BezPath {
     apply(&n.appearance.effects, bp, &GeomContext { doc: Some(doc), ..GeomContext::of(n) })
 }
 
+#[cfg(test)]
+thread_local! {
+    static GEOMETRY_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn geometry_evaluations() -> usize {
+    GEOMETRY_EVALUATIONS.get()
+}
+
 /// [`apply`], and how gradients follow the effects ([`effects::Carry`]).
 pub(super) fn apply_carrying(effects: &[Effect], bp: &BezPath, ctx: &GeomContext) -> (BezPath, effects::Carry) {
     if !effects::has_geometry(effects) || bp.elements().is_empty() {
         return (bp.clone(), effects::Carry::default());
     }
+    #[cfg(test)]
+    GEOMETRY_EVALUATIONS.set(GEOMETRY_EVALUATIONS.get() + 1);
     effects::apply_geometry_bez_carrying(effects, bp, reference_box(bp), ctx)
 }
 

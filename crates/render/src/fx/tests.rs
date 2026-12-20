@@ -846,6 +846,37 @@ fn cached_effect_geometry_draws_the_same_pixels() {
     assert!(edited.pixels == Renderer::new().render(&e, 400, 400, view, &opts).pixels, "and matches a fresh render");
 }
 
+/// A moved path's exact per-fill geometry is measured once for the changed bounds,
+/// then used to draw that same immutable node. No translated result is reused.
+#[test]
+fn measured_fill_geometry_is_reused_when_drawing_the_same_moved_path() {
+    let mut doc = doc_with(Rect::new(15.0, 20.0, 65.0, 50.0), Color::rgb(0.2, 0.4, 0.9), vec![]);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects = vec![
+        Effect { id: "path.offsetPath".into(), params: json!({"offset": 3, "joins": "miter", "miterLimit": 4}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"copies": 30, "scaleH": 99.5, "scaleV": 99.5, "moveV": 1}), visible: true },
+    ];
+    let opts = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let cold = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    let before = super::bounds::geometry_evaluations();
+    let warm = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), before, "unchanged geometry is already kept");
+    assert_eq!(warm.pixels, cold.pixels);
+    let mut moved = doc.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((12.25, 8.5)), false);
+    let before = super::bounds::geometry_evaluations();
+    let area = renderer.changed(&doc, &moved, &opts);
+    assert_ne!(area, crate::Changed::Nothing);
+    assert_eq!(super::bounds::geometry_evaluations() - before, 1, "the new fill geometry is measured");
+    let measured = super::bounds::geometry_evaluations();
+    let rendered = renderer.render(&moved, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), measured, "drawing the measured node must not evaluate it again");
+    assert_ne!(rendered.pixels, cold.pixels);
+    assert_eq!(rendered.pixels, Renderer::new().render(&moved, 160, 160, Affine::IDENTITY, &opts).pixels);
+}
+
 /// A shadow over live geometry keeps the same painted bounds on an unchanged frame.
 #[test]
 fn mixed_live_effects_keep_their_painted_bounds_on_warm_frames() {
