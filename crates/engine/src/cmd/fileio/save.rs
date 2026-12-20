@@ -1460,17 +1460,21 @@ impl SaveJob {
     }
 
     /// Stamp a dialog's baseline separately when it differs from the document on show.
-    /// Return whether the baseline holds the saved snapshot.
+    /// Return whether the baseline holds the saved snapshot. A History bookmark on the baseline
+    /// stays on the baseline that replaces it.
     fn stamp_preview_base(st: &mut DocState, source: &Arc<Document>, snapshot: &Arc<Document>, stamped: Option<i64>) -> bool {
         let Some(it) = st.interaction.as_mut().filter(|it| it.dialog_preview) else { return false };
+        let before = Arc::as_ptr(&it.doc);
         if Arc::ptr_eq(&it.doc, source) {
             it.doc = snapshot.clone();
+            st.history.rebind_bookmarks(before, &it.doc);
             return true;
         }
         if let Some(at) = stamped
             && !Arc::ptr_eq(&it.doc, &st.doc)
         {
             stamp_doc_dates(Arc::make_mut(&mut it.doc), at);
+            st.history.rebind_bookmarks(before, &it.doc);
         }
         false
     }

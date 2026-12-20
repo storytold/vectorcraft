@@ -538,7 +538,7 @@ impl Session {
                 {
                     after.clone_from(&self.paint);
                     e.recost_paints();
-                    st.history.trim();
+                    st.trim_history();
                 }
             }
         }

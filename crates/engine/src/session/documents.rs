@@ -493,6 +493,9 @@ impl Session {
                 log::warn!("{warning}");
             }
         });
+        if st.interaction.is_none() {
+            st.history.follow_current(&st.doc);
+        }
     }
 
     /// Lays out again the type of each open document measured before the fonts last changed
@@ -557,6 +560,7 @@ impl Session {
         }
         let before = remap_selection.then(|| cmd::font_reflow_selection(self)).flatten();
         let (active_changed, waits) = self.measure_type_in_fonts_now(true);
+        self.follow_bookmarks();
         let selection_lost = if active_changed && notify {
             self.notify_text_tool("text.relayout");
             let lost = cmd::restore_font_reflow_selection(self, before);
