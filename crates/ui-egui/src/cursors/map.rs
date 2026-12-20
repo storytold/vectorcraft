@@ -59,7 +59,7 @@ fn badge(name: &str) -> Option<CursorBadge> {
 /// dropped row keeps the look its code draws.
 fn rows() -> &'static [(&'static str, Art)] {
     static ROWS: std::sync::OnceLock<Vec<(&'static str, Art)>> = std::sync::OnceLock::new();
-    ROWS.get_or_init(|| parse(include_str!("../../../../assets/cursors/map.toml")))
+    ROWS.get_or_init(|| parse(include_str!(concat!(env!("OUT_DIR"), "/cursor_map.toml"))))
 }
 
 /// The `Cursor` design id `id` names, or `None`.
