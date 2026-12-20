@@ -462,6 +462,33 @@ fn named(scale: &str) -> (String, Option<[String; 2]>) {
     (scale.into(), None)
 }
 
+/// Custom scale fields accept the small positive parts that a script can set.
+#[test]
+fn define_grid_preserves_and_edits_small_scale_parts() {
+    for (opening, typed, expected, shown) in [
+        (json!([0.0005, 1.0]), "0.0003", json!([0.0003, 1.0]), ["0.0005", "1"]),
+        (json!([5e-15, 5e-15]), "0.000000000000003", json!([3e-15, 5e-15]), ["0.000000000000005", "0.000000000000005"]),
+    ] {
+        let mut panel = scale_panel();
+        set(&mut panel.app(), "scale", opening.clone()).unwrap();
+        panel.frame();
+        assert_eq!(shown_scale(&panel), custom(shown));
+        assert_eq!(scale(&panel), opening);
+
+        type_scale(&mut panel, "Artboard:", typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(scale(&panel), expected);
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(kind(&panel.app()), None);
+        assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], expected);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+}
+
 /// Choosing Custom shows the Artboard and Real World fields on the scale there was, and typing a ratio the menu names
 /// keeps them. OK defines the grid with the ratio in one undo step, and Cancel changes nothing.
 #[test]
