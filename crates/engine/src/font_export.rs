@@ -1992,7 +1992,10 @@ fn map_artboards(
             let rect = doc.artboards[index].rect;
             let scale = 1000. / rect.height();
             let advance = rounded_advance(rect.width(), rect.height());
-            if !rect.is_finite() || rect.height() <= 0. || rect.width() <= 0. || !scale.is_finite()
+            if !rect.is_finite()
+                || rect.height() <= 0.
+                || rect.width() <= 0.
+                || !scale.is_finite()
                 || (!auto_space && !GLYPH_ADVANCE_RANGE.contains(&advance))
             {
                 return Err(format!("The glyph artboard has an invalid size.\n{name}"));
@@ -3272,10 +3275,7 @@ mod tests {
     }
     #[test]
     fn saved_unicode_variation_sequences_drive_native_font_export() -> crate::Result<()> {
-        let mut doc = metric_artboards([
-            ('A', Rect::new(0., 0., 100., 200.).to_path(0.1)),
-            ('B', Rect::new(10., 20., 210., 320.).to_path(0.1)),
-        ])?;
+        let mut doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
         doc.artboards[1].name = "glyph:A.alt".into();
         let mut session = crate::Session::new();
         session.add_document(doc, None);

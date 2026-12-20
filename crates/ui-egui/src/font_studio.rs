@@ -186,15 +186,19 @@ fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcr
         TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
         TextField::new(tr("Alternate glyph name"), Bind::bound(&mut studio.variation_target)).show(ui);
         if Button::new(tr("Set variation sequence")).show(ui).clicked() {
-            let result = vectorcraft_engine::font_export::parse_variation_sequence(&studio.variation_base, &studio.variation_selector, &studio.variation_target)
-                .and_then(|sequence| {
-                    if let Some(name) = &sequence.glyph
-                        && !vectorcraft_engine::font_export::named_glyph_artboards(doc)?.contains_key(name.as_str())
-                    {
-                        return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
-                    }
-                    Ok(sequence)
-                });
+            let result = vectorcraft_engine::font_export::parse_variation_sequence(
+                &studio.variation_base,
+                &studio.variation_selector,
+                &studio.variation_target,
+            )
+            .and_then(|sequence| {
+                if let Some(name) = &sequence.glyph
+                    && !vectorcraft_engine::font_export::named_glyph_artboards(doc)?.contains_key(name.as_str())
+                {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
+                Ok(sequence)
+            });
             match result {
                 Ok(sequence) => {
                     let rules = &mut studio.features.variation_sequences;

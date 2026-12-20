@@ -1240,7 +1240,11 @@ impl Features {
         let mut variation_pairs = BTreeSet::new();
         for sequence in &self.variation_sequences {
             if !craft_font_cmap::is_variation_selector(sequence.selector) || craft_font_cmap::is_variation_selector(sequence.base) {
-                return Err(format!("Use a base character and a Unicode variation selector.\n{} U+{:04X}", sequence.base, u32::from(sequence.selector)));
+                return Err(format!(
+                    "Use a base character and a Unicode variation selector.\n{} U+{:04X}",
+                    sequence.base,
+                    u32::from(sequence.selector)
+                ));
             }
             if !variation_pairs.insert((sequence.base, sequence.selector)) {
                 return Err(format!("Duplicate Unicode variation sequence.\n{} U+{:04X}", sequence.base, u32::from(sequence.selector)));
@@ -1273,7 +1277,9 @@ impl Features {
         plan.metadata.clone_from(&self.metadata);
         for sequence in &self.variation_sequences {
             match &sequence.glyph {
-                Some(name) if !letters.named_glyphs.contains_key(name) => return Err(format!("Map the variation sequence to an existing named glyph.\n{name}")),
+                Some(name) if !letters.named_glyphs.contains_key(name) => {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
                 None if !letters.contains_key(&sequence.base) && !matches!(sequence.base, ' ' | '\u{a0}') => {
                     return Err(format!("Map a nominal glyph before declaring a default variation sequence.\n{}", sequence.base));
                 }

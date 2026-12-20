@@ -26,7 +26,10 @@ use craft_geom::{CubicBez, PathEl, Shape};
 use write_fonts::{
     FontBuilder,
     tables::{
-        cmap::{Cmap, Cmap14, CmapSubtable, DefaultUvs, EncodingRecord, NonDefaultUvs, PlatformId, SequentialMapGroup, UnicodeRange, UvsMapping, VariationSelector},
+        cmap::{
+            Cmap, Cmap14, CmapSubtable, DefaultUvs, EncodingRecord, NonDefaultUvs, PlatformId, SequentialMapGroup, UnicodeRange, UvsMapping,
+            VariationSelector,
+        },
         gdef::Gdef,
         glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
         head::{Flags, Head, MacStyle},
@@ -399,20 +402,30 @@ fn add_variation_cmap(
     if sequences.is_empty() {
         return Ok(());
     }
-    let mappings = sequences.iter().map(|sequence| {
-        let glyph = sequence.glyph.as_ref().map(|name| named.get(name).copied().ok_or_else(|| format!("Missing named glyph.\n{name}"))).transpose()?;
-        Ok::<_, String>(craft_font_cmap::Mapping { base: sequence.base, selector: sequence.selector, glyph })
-    }).collect::<Result<Vec<_>, _>>()?;
+    let mappings = sequences
+        .iter()
+        .map(|sequence| {
+            let glyph =
+                sequence.glyph.as_ref().map(|name| named.get(name).copied().ok_or_else(|| format!("Missing named glyph.\n{name}"))).transpose()?;
+            Ok::<_, String>(craft_font_cmap::Mapping { base: sequence.base, selector: sequence.selector, glyph })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let records = craft_font_cmap::compile(mappings, glyph_count, |character| nominal.get(&character).copied()).map_err(|error| error.to_string())?;
-    let selectors: Vec<_> = records.into_iter().map(|record| {
-        let ranges: Vec<_> = record.defaults.into_iter().map(|range| UnicodeRange::new(Uint24::new(u32::from(range.start)), range.additional_count)).collect();
-        let mappings: Vec<_> = record.non_defaults.into_iter().map(|mapping| UvsMapping::new(Uint24::new(u32::from(mapping.base)), mapping.glyph)).collect();
-        let defaults = (!ranges.is_empty()).then(|| DefaultUvs::new(ranges.len() as u32, ranges));
-        let alternatives = (!mappings.is_empty()).then(|| NonDefaultUvs::new(mappings.len() as u32, mappings));
-        VariationSelector::new(Uint24::new(u32::from(record.selector)), defaults, alternatives)
-    }).collect();
+    let selectors: Vec<_> = records
+        .into_iter()
+        .map(|record| {
+            let ranges: Vec<_> =
+                record.defaults.into_iter().map(|range| UnicodeRange::new(Uint24::new(u32::from(range.start)), range.additional_count)).collect();
+            let mappings: Vec<_> =
+                record.non_defaults.into_iter().map(|mapping| UvsMapping::new(Uint24::new(u32::from(mapping.base)), mapping.glyph)).collect();
+            let defaults = (!ranges.is_empty()).then(|| DefaultUvs::new(ranges.len() as u32, ranges));
+            let alternatives = (!mappings.is_empty()).then(|| NonDefaultUvs::new(mappings.len() as u32, mappings));
+            VariationSelector::new(Uint24::new(u32::from(record.selector)), defaults, alternatives)
+        })
+        .collect();
     let mut table = Cmap14::new(0, selectors.len() as u32, selectors);
-    table.length = u32::try_from(write_fonts::dump_table(&table).map_err(|error| error.to_string())?.len()).map_err(|_| "Variation sequences exceed the cmap table size limit.")?;
+    table.length = u32::try_from(write_fonts::dump_table(&table).map_err(|error| error.to_string())?.len())
+        .map_err(|_| "Variation sequences exceed the cmap table size limit.")?;
     let index = cmap.encoding_records.partition_point(|record| record.platform_id == PlatformId::Unicode);
     cmap.encoding_records.insert(index, EncodingRecord::new(PlatformId::Unicode, 5, CmapSubtable::Format14(table)));
     Ok(())
@@ -1019,7 +1032,10 @@ mod tests {
         let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing variable alternate")?;
         assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
         assert_eq!(face.glyph_hor_advance(alt), Some(525));
-        let invalid = Features { variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }], ..Default::default() };
+        let invalid = Features {
+            variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],
+            ..Default::default()
+        };
         assert!(invalid.apply(&mut letters).is_err());
         Ok(())
     }
