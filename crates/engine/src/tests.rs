@@ -16,7 +16,7 @@ mod assets_3d;
 mod attributes;
 mod bboxrotate;
 mod bevels;
-mod blendfidelity;
+pub(crate) mod blendfidelity;
 mod blendopts;
 mod blendspine;
 mod brushlib;
