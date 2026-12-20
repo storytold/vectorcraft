@@ -147,6 +147,38 @@ fn a_drag_held_near_the_left_edge_scrolls_to_art_left_of_the_artboard() {
     frame(&mut app, &ctx, vec![button(edge, false)]);
 }
 
+/// At the highest zoom a slow drag on a 240 Hz display scrolls by under a thousandth of a document point a frame. The
+/// view still moves on in every frame.
+#[test]
+fn a_slow_drag_at_the_highest_zoom_scrolls_in_every_frame() {
+    let (mut app, ctx, _) = zoomed_in("rectangle");
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.view_mut().unwrap().zoom = vectorcraft_engine::WindowView::ZOOM_RANGE.1;
+    frame(&mut app, &ctx, vec![]);
+    let rect = app.canvas_view().unwrap().rect;
+    let start = rect.center();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(start + vec2(20.0, 0.0))]);
+    // A point inside the 32-point band along the canvas's edge, where the scroll is slowest.
+    let edge = pos2(rect.right() - 31.0, start.y);
+    let held = |app: &mut VectorcraftApp, events| {
+        let time = Some(ctx.input(|i| i.time) + 1.0 / 240.0);
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect, time, events, ..Default::default() }, |ui| show(app, ui));
+        out.textures_delta.clear();
+        center(app)
+    };
+    let mut last = held(&mut app, vec![egui::Event::PointerMoved(edge)]);
+    for _ in 0..4 {
+        let now = held(&mut app, vec![]);
+        let step = now.x - last.x;
+        assert!(step > 0.0 && step < 1e-3, "a slow step to the right: {last:?} then {now:?}");
+        assert_eq!(now.y, last.y, "and only right");
+        last = now;
+    }
+    held(&mut app, vec![button(edge, false)]);
+}
+
 /// The Hand tool's own drag is not a tool drag: held near the edge it pans with the pointer only.
 #[test]
 fn a_hand_drag_held_near_the_edge_does_not_scroll_on() {
