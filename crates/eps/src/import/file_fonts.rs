@@ -12,15 +12,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject, TextRun};
-use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, FontMatch, MAX_FILE_GLYPHS, build_file_font, cased_chars};
+use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, Node, NodeKind, TextObject};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, FontFace, FontMatch, MAX_FILE_GLYPHS, build_file_font, cased_chars, shaped_texts};
 
-/// The characters a subset needs to cover, the capitals of All Caps and Small Caps type among them.
-/// Layout can take missing whitespace from a fallback face, and an inline graphic is drawn without a
-/// glyph.
-fn subset_chars(run: &TextRun) -> impl Iterator<Item = char> + '_ {
-    let text = if run.inline.is_some() { "" } else { run.text.as_str() };
-    cased_chars(text, &run.style).filter(|ch| !ch.is_whitespace())
+/// The characters a subset needs to cover: for All Caps and Small Caps type, the capitals it is drawn in.
+/// Layout can take missing whitespace from a fallback face.
+fn subset_chars<'a>(text: &'a str, st: &'a CharStyle) -> impl Iterator<Item = char> + 'a {
+    cased_chars(text, st).filter(|ch| !ch.is_whitespace())
 }
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes).
@@ -351,9 +349,12 @@ impl PageFonts {
             }) else {
                 continue;
             };
-            let (_, _, chars, has_text) = &mut groups[index];
-            chars.extend(subset_chars(r));
-            *has_text |= r.inline.is_none() && !r.text.is_empty();
+            groups[index].3 |= r.inline.is_none() && !r.text.is_empty();
+        }
+        for (st, text) in shaped_texts(&t.runs) {
+            if let Some(Some(index)) = indices.get(&(st.font_family.as_str(), st.font_style.as_str())) {
+                groups[*index].2.extend(subset_chars(&text, st));
+            }
         }
         let mut out = vec![];
         for (name, candidates, chars, has_text) in groups {

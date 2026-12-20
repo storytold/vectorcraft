@@ -32,9 +32,8 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
-/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
-pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
@@ -90,6 +89,8 @@ pub(crate) struct GeomEntry {
     pub(crate) node: Arc<Node>,
     pub(crate) bounds: Option<Rect>,
     pub(crate) path: Option<Arc<BezPath>>,
+    /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
+    pub(crate) raster_ppi: u64,
     pub(crate) stamp: u64,
 }
 

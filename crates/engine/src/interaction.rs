@@ -14,6 +14,8 @@ pub struct Interaction {
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
     pub(crate) effect: Option<&'static str>,
+    /// Whether the current preview should keep its plain step label.
+    pub(crate) suppress_subject: bool,
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
@@ -260,6 +262,8 @@ pub(crate) struct PreviewCopies {
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
+    /// What tells the group from a later one in the same document.
+    pub(crate) id: Arc<()>,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
@@ -281,16 +285,54 @@ pub struct UndoGroup {
     /// group (by number), each with the index of the document it left active when it changed the
     /// active document: a canceled group drops those steps and keeps the batch's other ones.
     pub(crate) steps: Vec<BatchSteps>,
+    /// The journal entries and batch steps in which Undo or Redo moved through steps outside the group,
+    /// by entry number. A canceled group keeps them. A canceled scope that puts back the document of
+    /// the group's own step drops its own, as they ended where they began.
+    pub(crate) history_moves: Vec<HistoryMove>,
+    /// The open scopes that joined the group, outermost first ([`UndoScope::joined`]).
+    pub(crate) joined_scopes: Vec<JoinedScope>,
+    /// What each Undo or Redo of a step outside the group left while one of `joined_scopes` was open,
+    /// in order. The last of those scopes to end empties it.
+    pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
     /// The isolated object when the group began: a canceled group isolates it again when the
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
-    /// The live and history values of Transform Again when the group began, updated by Undo or Redo
-    /// of a step outside the group. Only a step that follows history updates the live value.
-    /// Cancellation restores both when it drops the group's journal entries, matching journal playback.
-    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
+    /// What Transform Again repeated when the group began, updated by Undo or Redo of a step outside
+    /// the group. Cancellation restores it when it drops the group's journal entries, matching journal
+    /// playback.
+    pub(crate) transform_again: crate::history::RepeatBaseline,
+}
+
+/// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryMove {
+    /// The number of its journal entry.
+    pub(crate) entry: usize,
+    /// The index of the document the entry left active, when it changed the active document.
+    pub(crate) switched: Option<usize>,
+    /// Its step in a `command.batch` entry.
+    pub(crate) step: Option<usize>,
+}
+
+/// What an Undo or Redo of a step outside the open undo group left ([`UndoGroup::moved_states`]).
+#[derive(Clone, Debug)]
+pub(crate) struct MovedState {
+    /// Whether it was an Undo.
+    pub(crate) undone: bool,
+    pub(crate) selection: Selection,
+}
+
+/// An open scope that joined an undo group ([`UndoGroup::joined_scopes`]).
+#[derive(Clone, Debug)]
+pub(crate) struct JoinedScope {
+    /// [`UndoScope::id`].
+    pub(crate) id: Arc<()>,
+    /// The state that also changes without an undo step, from when the scope began, moved on by each
+    /// Undo and Redo of a step outside the group: what playback reaches without the scope's own changes.
+    pub(crate) kept: crate::cmd::Unrecorded,
 }
 
 /// A `command.batch` journal entry's number and the steps of it that belong to an undo group
@@ -308,6 +350,11 @@ pub(crate) enum BatchUndoStep {
 pub struct UndoScope {
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
+    /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
+    /// group the scope opened from a later one ([`UndoGroup::id`]).
+    pub(crate) id: Arc<()>,
+    /// The group's [`UndoGroup::joined_scopes`] when the scope began.
+    pub(crate) outer_scopes: Vec<JoinedScope>,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
@@ -329,8 +376,17 @@ pub struct UndoScope {
     /// Only used when cancelling a joined scope that converted those colors.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
-    /// What Transform Again repeated when the scope began, and the history state's own value then
-    /// ([`crate::DocState::history_transform_again`]): a canceled scope whose journal entries go puts
-    /// both back as they were ([`crate::history::TransformAgain::restore`]).
-    pub(crate) transform_again: (crate::history::TransformAgain, Option<crate::history::TransformAgain>),
+    /// The objects the group's step named at the scope's start ([`crate::HistoryEntry::subject`]),
+    /// restored when a joined scope is canceled.
+    pub(crate) subject: Option<(&'static str, crate::history::StepSubject, crate::history::Acted)>,
+    /// What Transform Again repeated when the scope began: a canceled scope whose journal entries go
+    /// puts it back, moved on by the Undos and Redos the journal keeps.
+    pub(crate) transform_again: crate::history::RepeatBaseline,
+    /// The joined group's own baseline ([`UndoGroup::transform_again`]) when the scope began.
+    pub(crate) group_transform_again: Option<crate::history::RepeatBaseline>,
+    /// The length of the joined group's [`UndoGroup::moved_states`] when the scope began.
+    pub(crate) moved_states: usize,
+    /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
+    /// else none: an Undo and Redo in the scope changes it.
+    pub(crate) step_selections: Vec<Arc<Selection>>,
 }

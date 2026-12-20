@@ -1300,6 +1300,58 @@ fn selection_backquote_drag_changes_pattern_fill_and_stroke_without_moving_mixed
 }
 
 #[test]
+fn selection_ctrl_shift_drag_links_pattern_and_art_without_changing_preferences() {
+    let mut s = session();
+    make_dots(&mut s);
+    let id = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        s.execute(cmd, &json!({"ids": [id.0], "swatch": "Dots"})).unwrap();
+    }
+    s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": false})).unwrap();
+    sel(&mut s, &[id]);
+    let original = node(&s, id);
+    let history = crate::tests::history(&s).0;
+    let v = ViewInfo { show_bbox: false, ..Default::default() };
+    s.select_tool("selection", v).unwrap();
+    let chord = Mods { ctrl: true, cmd: true, shift: true, ..Default::default() };
+    assert!(
+        !s.press_lends_tool(&PointerEvent::new(PointerKind::Down, 125.0, 125.0).with_mods(chord), v),
+        "the patterned object keeps the Selection tool"
+    );
+    let gesture = |s: &mut Session, start, drag_mods, up_mods| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, start, 125.0).with_mods(drag_mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, start + 20.0, 125.0).with_mods(drag_mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, start + 20.0, 125.0).with_mods(up_mods), v).unwrap();
+    };
+    let tile_x = |s: &Session| {
+        let n = node(s, id);
+        [n.appearance.fill_paint(), n.appearance.stroke_paint()].map(|paint| {
+            let Paint::Pattern { xf, .. } = paint else { panic!("pattern paint expected") };
+            xf.as_coeffs()[4]
+        })
+    };
+    let original_x = original.geometric_bounds().unwrap().x0;
+    let start_tiles = tile_x(&s);
+    gesture(&mut s, 125.0, chord, chord);
+    assert_eq!(node(&s, id).geometric_bounds().unwrap().x0, original_x + 20.0);
+    assert_eq!(tile_x(&s), start_tiles.map(|x| x + 20.0));
+    assert!(!s.prefs.transform_pattern_tiles);
+    assert_eq!(crate::tests::history(&s).0, history + 1);
+    // A subsequent ordinary drag moves the path while its linked placement stays put.
+    gesture(&mut s, 145.0, Mods::default(), Mods::default());
+    assert_eq!(node(&s, id).geometric_bounds().unwrap().x0, original_x + 40.0);
+    assert_eq!(tile_x(&s), start_tiles.map(|x| x + 20.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, id), original);
+    // Releasing the chord before mouse-up restores the preference for that same move.
+    gesture(&mut s, 125.0, chord, Mods::default());
+    assert_eq!(node(&s, id).geometric_bounds().unwrap().x0, original_x + 20.0);
+    assert_eq!(tile_x(&s), start_tiles);
+    assert!(!s.prefs.transform_pattern_tiles);
+}
+
+#[test]
 fn selection_backquote_drag_changes_stroke_only_pattern() {
     let mut s = session();
     make_dots(&mut s);
@@ -1704,6 +1756,41 @@ fn grid_repeat_and_options() {
     assert_eq!((rows, cols, flip_cols), (2, 4, true));
     assert_eq!(grid_type, TileType::BrickByRow { offset: 0.5 });
     assert_eq!(spec.expand(None).len(), 8);
+}
+
+/// A `gridType` without a `brickOffset` leaves each selected brick grid its own offset, also when it changes between the
+/// two brick types, and gives a plain grid an offset of 0.5. A `brickOffset` goes to every grid.
+#[test]
+fn a_grid_type_alone_keeps_each_brick_offset() {
+    let mut s = session();
+    let repeats = [None, Some(0.25), Some(0.75)].map(|offset| {
+        let r = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        sel(&mut s, &[r]);
+        let id = id_of(&s.execute("object.repeat.grid", &json!({})).unwrap());
+        if let Some(offset) = offset {
+            s.execute("object.repeat.options", &json!({"gridType": "brickByRow", "brickOffset": offset})).unwrap();
+        }
+        id
+    });
+    sel(&mut s, &repeats);
+    let grid_types = |s: &Session| {
+        repeats.map(|id| {
+            let NodeKind::Repeat(spec) = node(s, id).kind else { panic!("not a repeat") };
+            let RepeatKind::Grid { grid_type, .. } = spec.kind else { panic!("not a grid") };
+            grid_type
+        })
+    };
+    assert_eq!(grid_types(&s), [TileType::Grid, TileType::BrickByRow { offset: 0.25 }, TileType::BrickByRow { offset: 0.75 }]);
+    s.execute("object.repeat.options", &json!({"gridType": "brickByRow"})).unwrap();
+    assert_eq!(grid_types(&s), [0.5, 0.25, 0.75].map(|offset| TileType::BrickByRow { offset }));
+    s.execute("object.repeat.options", &json!({"gridType": "brickByColumn"})).unwrap();
+    assert_eq!(grid_types(&s), [0.5, 0.25, 0.75].map(|offset| TileType::BrickByColumn { offset }));
+    s.execute("object.repeat.options", &json!({"gridType": "brickByColumn", "brickOffset": 0.1})).unwrap();
+    assert_eq!(grid_types(&s), [TileType::BrickByColumn { offset: 0.1 }; 3]);
+    // A hex or plain grid stores no offset, so a brick type after one starts at 0.5.
+    s.execute("object.repeat.options", &json!({"gridType": "hexByRow"})).unwrap();
+    s.execute("object.repeat.options", &json!({"gridType": "brickByRow"})).unwrap();
+    assert_eq!(grid_types(&s), [TileType::BrickByRow { offset: 0.5 }; 3]);
 }
 
 #[test]

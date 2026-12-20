@@ -32,6 +32,12 @@ fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
 }
 
+/// Only a saved boolean enables per-object export; malformed values leave other preferences intact.
+fn export_selection_per_object<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let saved = <Value as serde::Deserialize>::deserialize(d)?;
+    Ok(saved.as_bool().unwrap_or(false))
+}
+
 /// A saved Default Language as its tag: older preferences hold the language's name, and one the list
 /// no longer has reads as the default.
 fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -95,6 +101,9 @@ pub struct Prefs {
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
+    /// The Align panel, the Control bar and the Properties panel show the outside-edge align
+    /// buttons (`object.align` with `outsideLeft`, `outsideRight`, `outsideTop` and `outsideBottom`).
+    pub align_outside_edges: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -131,6 +140,10 @@ pub struct Prefs {
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Scale Strokes in Symbol Instances (off by default): with Scale Strokes & Effects
+    /// on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance
+    /// only ([`vectorcraft_doc::Node::art_stroke_scale`]). Off, they keep their weight.
+    pub scale_symbol_art_strokes: bool,
     /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
     /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
     /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
@@ -342,6 +355,9 @@ pub struct Prefs {
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
+    /// default, a strip opens as one column. A strip that is already open keeps its layout.
+    pub tool_strips_in_row: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -405,6 +421,11 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
+    /// File Handling › Export Selection: one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when File › Export
+    /// Selection is invoked without that parameter. Off by default.
+    #[serde(deserialize_with = "export_selection_per_object")]
+    pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
@@ -557,6 +578,9 @@ pub struct Prefs {
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
+    /// Repeater Geometry presets available to every drawing.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
     /// Print or Done or a script: a document with no print settings of its own opens Print on it.
     /// Not a Preferences dialog field.
@@ -749,6 +773,7 @@ impl Default for Prefs {
             show_home_screen: true,
             use_preview_bounds: false,
             align_optical_centers: false,
+            align_outside_edges: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,
@@ -764,6 +789,7 @@ impl Default for Prefs {
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
             zoom_with_mouse_wheel: false,
@@ -872,6 +898,7 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
+            tool_strips_in_row: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
@@ -894,6 +921,7 @@ impl Default for Prefs {
             background_save: true,
             background_export: true,
             export_for_screens_extended: false,
+            export_selection_per_object: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),
@@ -947,6 +975,7 @@ impl Default for Prefs {
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
             print_presets: vec![],
+            repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,

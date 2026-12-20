@@ -312,7 +312,7 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         }],
         ..Default::default()
     };
-    let mut reported = None;
+    let mut asked = false;
     host_services::WindowsClipboardKeys::default().route(
         &ctx,
         &mut raw,
@@ -320,13 +320,13 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         || None,
         |offer| {
             assert!(offer.is_none());
-            let result = Err(craft::platform::clipboard::ClipboardError::Busy);
-            reported = result.as_ref().err().map(ToString::to_string);
-            result
+            asked = true;
+            Err(craft::platform::clipboard::ClipboardError::Busy)
         },
     );
-    assert_eq!(reported.as_deref(), Some(craft::platform::clipboard::ClipboardError::Busy.to_string().as_str()));
-    assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), reported);
+    assert!(asked, "the paste asked for the clipboard's text");
+    let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+    assert_eq!(reported.as_deref(), Some("another app is using the clipboard. Try pasting again."));
     assert!(raw.events.is_empty());
 }
 
@@ -1184,6 +1184,19 @@ const LINUX_TYPES: &[(&str, &str)] = &[
     ("af", "application/x-affinity"),
     ("afdesign", "application/x-affinity"),
     ("afpub", "application/x-affinity"),
+    ("fh", "application/x-freehand"),
+    ("fh3", "application/x-freehand"),
+    ("fh4", "application/x-freehand"),
+    ("fh5", "application/x-freehand"),
+    ("fh7", "application/x-freehand"),
+    ("fh8", "application/x-freehand"),
+    ("fh9", "application/x-freehand"),
+    ("fh10", "application/x-freehand"),
+    ("fh11", "application/x-freehand"),
+    ("ft8", "application/x-freehand"),
+    ("ft9", "application/x-freehand"),
+    ("ft10", "application/x-freehand"),
+    ("ft11", "application/x-freehand"),
     ("dwg", "image/vnd.dwg"),
     ("dws", "image/x-dwg-standards"),
     ("dwt", "image/x-dwg-template"),

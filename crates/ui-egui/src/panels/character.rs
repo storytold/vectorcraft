@@ -1276,10 +1276,20 @@ pub(crate) fn text_key(app: &mut VectorcraftApp, k: ToolKey, m: Mods) {
     }
 }
 
-pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) {
+/// Pastes `s`, or with `None` the clipboard's text, into the type being edited. While another app holds the clipboard
+/// open, pastes nothing and returns the message the status bar shows.
+pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<(), String> {
     let s = match s {
         Some(text) => text,
-        None if app.clipboard.readable_any_time() => app.written_clipboard_text().unwrap_or_default(),
+        None if app.clipboard.readable_any_time() => {
+            let text = app.field_paste_text();
+            let busy = text.is_err();
+            let text = app.text_or_paste_error(text);
+            if busy {
+                return Err(app.ui.status.clone());
+            }
+            text.unwrap_or_default()
+        }
         // The native menu can't read the system clipboard.
         None => app.session.clipboard.text().unwrap_or_default(),
     };
@@ -1299,6 +1309,7 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
     }
+    Ok(())
 }
 
 /// Edit-menu commands while the Type tool edits text act on the text (Cut/Copy/Paste/Clear;
@@ -1316,8 +1327,11 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
                 text_key(app, ToolKey::Delete, Mods::default());
             }
         }
-        "edit.paste" => text_paste(app, None, false),
-        "edit.pasteWithoutFormatting" => text_paste(app, None, true),
+        "edit.paste" | "edit.pasteWithoutFormatting" => {
+            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
+                return Some(Err(e));
+            }
+        }
         "edit.clear" => text_key(app, ToolKey::Delete, Mods::default()),
         _ => return None,
     }
@@ -1690,6 +1704,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     let mut source = FontPickerSource::new(catalog)
         .settings(Bind::bound(&mut hold.settings))
         .filters(Bind::bound(&mut hold.filters))
+        .properties(true)
         .sets(&sets)
         .scripts(&FontScript::ALL)
         .filter_layout(FilterLayout::Toolbar);

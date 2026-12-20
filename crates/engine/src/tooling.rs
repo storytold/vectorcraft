@@ -673,14 +673,31 @@ impl Session {
     where
         R: Default,
     {
-        self.with_tool_cx_for(view, false, f)
+        self.with_tool_cx_for(view, false, false, f)
     }
 
-    fn with_tool_cx_for<R>(&mut self, view: ViewInfo, lender: bool, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
+    /// [`Self::with_tool_cx`] for an edit of the text the active tool edits. While a dialog previews, the tool reads the
+    /// document without the preview, which the edit cancels as it begins ([`Session::tool_leaves_dialog_preview`]), so
+    /// the edit takes none of the previewed formatting.
+    fn with_text_edit_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
+    where
+        R: Default,
+    {
+        let edits_text = self.tool.wants_text();
+        self.with_tool_cx_for(view, false, edits_text, f)
+    }
+
+    /// [`Self::with_tool_cx`] for the active tool, or for the tool behind a lent one (`lender`). With `confirmed`, the
+    /// tool reads the document without a dialog's live preview.
+    fn with_tool_cx_for<R>(&mut self, view: ViewInfo, lender: bool, confirmed: bool, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
     where
         R: Default,
     {
         let Some(st) = self.active.and_then(|i| self.docs.get(i)) else { return R::default() };
+        let doc = match &st.interaction {
+            Some(it) if confirmed && it.dialog_preview => &it.doc,
+            _ => &st.doc,
+        };
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
@@ -693,8 +710,8 @@ impl Session {
             }
         });
         let cx = ToolContext {
-            doc: &st.doc,
-            ruler_origin: st.doc.ruler_origin_for(view.artboard),
+            doc,
+            ruler_origin: doc.ruler_origin_for(view.artboard),
             revision: (st.uid, st.revision),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
@@ -1534,7 +1551,12 @@ impl Session {
             }
             return Ok(vec![]);
         }
-        let acts = self.with_tool_cx(view, |t, cx| t.key(cx, key, mods));
+        // Keys that move the caret read the layout on show.
+        let acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) {
+            self.with_text_edit_cx(view, |t, cx| t.key(cx, key, mods))
+        } else {
+            self.with_tool_cx(view, |t, cx| t.key(cx, key, mods))
+        };
         self.take_tool_panic()?;
         // A key that cancels a gesture may put back options the gesture changed (Escape on an
         // arc, spiral or grid drag): keep them.
@@ -1554,7 +1576,7 @@ impl Session {
             return Err(EngineError::Busy);
         }
         self.tell_tool_history_moved();
-        let acts = self.with_tool_cx(view, |t, cx| t.text_input(cx, text));
+        let acts = self.with_text_edit_cx(view, |t, cx| t.text_input(cx, text));
         self.take_tool_panic()?;
         let result = self.apply_actions(acts);
         if self.lender.is_none() {
@@ -1596,7 +1618,7 @@ impl Session {
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts
     /// characters).
     pub fn tool_preedit(&mut self, text: &str, active_chars: Option<std::ops::Range<usize>>, view: ViewInfo) -> Result<Vec<UiRequest>> {
-        let acts = self.with_tool_cx(view, |t, cx| t.ime_preedit(cx, text, active_chars));
+        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_preedit(cx, text, active_chars));
         self.take_tool_panic()?;
         self.apply_actions(acts)
     }
@@ -1612,7 +1634,7 @@ impl Session {
         unit: vectorcraft_tools::SurroundingUnit,
         view: ViewInfo,
     ) -> Result<Vec<UiRequest>> {
-        let acts = self.with_tool_cx(view, |t, cx| t.ime_delete_surrounding(cx, before, after, unit));
+        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_delete_surrounding(cx, before, after, unit));
         self.take_tool_panic()?;
         self.apply_actions(acts)
     }
@@ -1856,6 +1878,22 @@ impl Session {
             return None;
         }
         self.with_tool_cx(view, |t, cx| t.hover_object(cx, p, mods))
+    }
+
+    /// The topmost editable object of the active document under `p` with `options`, kept with the
+    /// hit of the Selection tool's hover at the same point ([`vectorcraft_tools::select::selection_hit`]).
+    /// `smart_guides`: Smart Guides are on, so with the Selection tool the tool's hover may look inside
+    /// unfilled closed paths next.
+    pub fn selection_hit(&self, p: Point, options: vectorcraft_doc::hit::HitOptions, smart_guides: bool) -> Option<vectorcraft_doc::hit::Hit> {
+        let st = self.active()?;
+        let note_interiors = smart_guides && self.tool_id() == "selection";
+        vectorcraft_tools::select::selection_hit(Some(&self.preview_memo), &st.doc, (st.uid, st.revision), p, options, note_interiors).0
+    }
+
+    /// How many times [`Self::selection_hit`] and the Selection tool's hover hit-tested a document
+    /// ([`vectorcraft_tools::select::PreviewMemo::hit_tests`]).
+    pub fn selection_hit_tests(&self) -> u64 {
+        self.preview_memo.hit_tests()
     }
 
     pub fn tool_options(&self) -> Value {
@@ -2176,7 +2214,7 @@ impl Session {
             if self.in_tool_actions {
                 self.pending_deselection = true;
             } else {
-                self.with_tool_cx_for(self.last_view, lending, |t, cx| t.notify(cx, "select.none"));
+                self.with_tool_cx_for(self.last_view, lending, false, |t, cx| t.notify(cx, "select.none"));
             }
         }
     }
@@ -2322,6 +2360,7 @@ impl Session {
                     // symbol's 9-slice guide being dragged.
                     if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
                         self.clear_deferred_overlay_cache();
+                        self.journal_dropped_preview_commands();
                         let menu = self.menu.clone();
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {

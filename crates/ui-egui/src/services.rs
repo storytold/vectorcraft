@@ -8,6 +8,9 @@ pub type OpenApplicationFn = Box<dyn FnMut(&str, &str) -> Result<bool, String>>;
 
 pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 
+/// Open a regular file once so a document read can continue after a bounded probe.
+pub type OpenReaderFn = Box<dyn Fn(&str) -> Result<Box<dyn std::io::Read>, String>>;
+
 /// The first `max` bytes of the file at a path (all of it when it is shorter); the rest of the file
 /// is not read.
 pub type ReadHeadFn = Box<dyn Fn(&str, usize) -> Result<Vec<u8>, String>>;
@@ -60,8 +63,11 @@ pub struct Services {
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     /// Takes a clipboard snapshot whose data can be read on the paste worker.
     pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
-    /// The system clipboard's change counter, sampled around a paste of a picture beside its address.
-    /// The counter can also move when an app supplies a format on demand.
+    /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
+    /// and after a Copy that could not be written to notice a later copy of the same text.
+    /// The check beside a picture allows for a counter that also moves when an app supplies a format
+    /// on demand. The check after a failed Copy needs one that moves only when an app takes the
+    /// clipboard, as the macOS pasteboard's change count does.
     pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
@@ -74,6 +80,7 @@ pub struct Services {
     /// the tablet driver's Wintab context only while it does). Without it nothing is told.
     pub stylus_wheel: Option<Box<dyn FnMut(bool)>>,
     pub read: Option<ReadFn>,
+    pub open_reader: Option<OpenReaderFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one
     /// byte past the limit, so a larger file is refused without reading all of it. Without it, the
     /// whole file is read with `read`.

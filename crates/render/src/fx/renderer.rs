@@ -1,7 +1,7 @@
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 
 use super::bounds::{cull_bounds, dotted, drawn_bounds, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
-use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
+use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
@@ -403,7 +403,7 @@ impl Renderer {
         };
         let (linear, stamp, size) = (linear_key(f.view), self.stamp, reach.size());
         let fits = |k: &crate::frame::RasterKey, e: &ShadowEntry| {
-            (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)
+            (k.1, k.2, k.3, k.4, k.5) == (key.1, key.2, key.3, key.4, key.5)
                 && e.stamp < stamp
                 && e.linear == linear
                 && e.view.is_none()
@@ -613,12 +613,12 @@ impl Renderer {
     /// effects, see [`effects::reshape`]) with the raster effects painted around it as for paths,
     /// the art standing for the object's silhouette.
     pub(crate) fn draw_object_fx(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
-        let opacity = self.opacity_of(a);
-        if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
+        let (opacity, blend) = self.object_composite(f, a);
+        if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(a);
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite {
-                blend: a.blend,
+                blend,
                 editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, a),
                 opacity,
                 isolated: a.isolate,
@@ -1150,8 +1150,10 @@ impl Renderer {
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);
-                let grid = placements.and_then(|k| k.image.borrow().clone().filter(|i| matches!(i, KeptImage::Grid(..))));
-                let kept = (split > at).then(|| Kept { window, frame, image: std::cell::RefCell::new(grid), shared: false });
+                let kept = (split > at).then(|| Kept::for_split(window, frame));
+                if let (Some(shared), Some(kept)) = (placements, &kept) {
+                    kept.copy_grids_from(shared);
+                }
                 let inner = Content {
                     node: content.node,
                     owner: content.owner,
@@ -1177,11 +1179,8 @@ impl Renderer {
                 };
                 self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, false, paint));
                 // The image made on its own grid is the one the other placements draw.
-                if let (Some(shared), Some(kept)) = (placements, &kept)
-                    && shared.image.borrow().is_none()
-                    && let Some(grid @ KeptImage::Grid(..)) = kept.image.borrow().clone()
-                {
-                    *shared.image.borrow_mut() = Some(grid);
+                if let (Some(shared), Some(kept)) = (placements, &kept) {
+                    shared.copy_grids_from(kept);
                 }
                 return;
             }

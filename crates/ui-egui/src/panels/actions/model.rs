@@ -1,6 +1,8 @@
 //! Helpers over the framework's [`ActionList`]: addressing by set order, the app's own action
 //! options, the built-in set, and the limits an action set file keeps.
 
+use std::collections::{HashMap, HashSet};
+
 use craft::automation::actions::{Action, ActionList, ActionStep, ActionsFile};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -56,6 +58,32 @@ pub fn free_set_name(list: &ActionList, name: &str) -> String {
         return name.to_string();
     }
     (2..).map(|n| format!("{name} {n}")).find(|n| !taken(n)).unwrap_or_else(|| name.to_string())
+}
+
+/// Whether an action of `list` other than the one at list index `flat` has `name`. The app finds an action by its
+/// name (the one a recording goes into, the one Play Action plays), so action names are unique in the whole list. The
+/// list itself takes a repeated name.
+pub fn action_name_taken(list: &ActionList, flat: usize, name: &str) -> bool {
+    list.actions().iter().enumerate().any(|(i, action)| i != flat && action.name == name)
+}
+
+/// Gives each of `actions`, which go into `list`, a name no other action has: a free name stays, and a repeated one
+/// gets the next free number (`Nudge 2`). Every free name is kept before any number is given.
+pub fn give_free_action_names(list: &ActionList, actions: &mut [Action]) {
+    let mut taken: HashSet<String> = list.actions().iter().map(|action| action.name.clone()).collect();
+    let repeated: Vec<&mut Action> = actions.iter_mut().filter(|action| !taken.insert(action.name.clone())).collect();
+    let mut next: HashMap<String, u32> = HashMap::new();
+    for action in repeated {
+        let number = next.entry(action.name.clone()).or_insert(2);
+        loop {
+            let name = format!("{} {number}", action.name);
+            *number += 1;
+            if taken.insert(name.clone()) {
+                action.name = name;
+                break;
+            }
+        }
+    }
 }
 
 /// The function key a saved value holds; a value that is not a function key is none.
@@ -225,20 +253,32 @@ fn recording_target_steps(app: &VectorcraftApp) -> usize {
     recording_target(app).and_then(|(_, at)| app.ui.actions.action(at?)).map_or(0, |a| a.steps.len())
 }
 
-/// The bytes that the journal entries from `start` on add to an action set file after a step
-/// ([`files::step_bytes`]), at least as many as the steps recorded from them add. Only the entries
-/// journaled since the last count are counted, unless the journal rewrote entries since
+/// The number of steps the journal entries from `start` on record
+/// ([`vectorcraft_engine::Session::action_records`]), and the bytes they add to an action set file
+/// after a step ([`files::step_bytes`]), at least as many as the steps recorded from them add. Only
+/// the entries journaled since the last count are counted, unless the journal rewrote entries since
 /// ([`crate::UiState::recording_tail`]).
-fn recorded_bytes(app: &mut VectorcraftApp, start: usize) -> usize {
+fn recorded_tally(app: &mut VectorcraftApp, start: usize) -> (usize, usize) {
     let journal = &app.session.journal;
     let (rewrites, len) = (journal.rewrites(), journal.len());
-    let (from, counted) = match app.ui.recording_tail {
-        Some((r, s, counted_len, bytes)) if r == rewrites && s == start && counted_len <= len => (counted_len, bytes),
-        _ => (start, 0),
+    let (from, steps, bytes) = match app.ui.recording_tail {
+        Some((r, s, counted_len, steps, bytes)) if r == rewrites && s == start && counted_len <= len => (counted_len, steps, bytes),
+        _ => (start, 0, 0),
     };
-    let bytes = counted + journal.since(from).iter().map(|(c, p)| files::step_bytes(c, p)).sum::<usize>();
-    app.ui.recording_tail = Some((rewrites, start, len, bytes));
-    bytes
+    let recorded = journal.since(from).iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params));
+    let (steps, bytes) = recorded.fold((steps, bytes), |(steps, bytes), (c, p)| (steps + 1, bytes + files::step_bytes(c, p)));
+    app.ui.recording_tail = Some((rewrites, start, len, steps, bytes));
+    (steps, bytes)
+}
+
+/// The number of steps the journal entries from `start` on record ([`recorded_tally`]).
+fn recorded_count(app: &mut VectorcraftApp, start: usize) -> usize {
+    recorded_tally(app, start).0
+}
+
+/// The bytes that the journal entries from `start` on add to an action set file ([`recorded_tally`]).
+fn recorded_bytes(app: &mut VectorcraftApp, start: usize) -> usize {
+    recorded_tally(app, start).1
 }
 
 /// The length of the action set file that Stop Playing/Recording would leave without the steps
@@ -271,13 +311,16 @@ pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &V
 /// Checks all proposed steps together before any of their file writes can commit.
 pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &Value)]) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Err("no such action".into()) };
+    // Only the steps the action records count.
+    let proposed: Vec<_> =
+        proposed.iter().filter(|(command, params)| vectorcraft_engine::Session::action_records(command, params)).copied().collect();
+    // Steps the action leaves out add nothing to it, however full it is.
+    if proposed.is_empty() {
+        return Ok(());
+    }
     let Some((holder, _)) = recording_target(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    // The journal can hold entries the action leaves out ([`vectorcraft_engine::Session::journal_for_action`]), so
-    // only those it keeps are counted when the journal alone is past the limit.
-    if stored + app.session.journal.since(start).len() + proposed.len() > files::MAX_ACTION_STEPS
-        && stored + app.session.journal_for_action(start).len() + proposed.len() > files::MAX_ACTION_STEPS
-    {
+    if stored + recorded_count(app, start) + proposed.len() > files::MAX_ACTION_STEPS {
         return Err("the action already has 10,000 steps".into());
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
@@ -301,7 +344,7 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
 pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
-    let recorded = app.session.journal.since(start).len();
+    let recorded = recorded_count(app, start);
     let first = if stored == 0 && recorded > 0 { files::FIRST_STEP_BYTES } else { 0 };
     if stored + recorded <= files::MAX_ACTION_STEPS && recording_base(app) + recorded_bytes(app, start) + first <= files::MAX_SET_FILE {
         return Ok(());

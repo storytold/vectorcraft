@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             doc_set_saved
         ),
-        cmd!(query "document.inspect", "Inspect Document", [], None, "{depth?, childLimit?, ids?: [id…] (list just these nodes, of any level, in this order, under `nodes` in place of `layers`; an unknown id is an error; at most 10000), kind?: panel label such as Layer; Group; Path; Type or Image (exact, ignoring case; list every such node under `nodes`, each with `path`, its ancestor ids with the layer first, searching the subtrees of `ids` when given), limit?: at most this many entries of the list, offset?: entries skipped first (default 0; with `ids`, `kind`, `limit` or `offset` the reply adds `total`, the entries before paging)} → path (the document's file; null when automation read roots are in force and the file is outside them), layer tree (each node: id, name, kind, visible, locked, bounds, opacity (0–1) and opacityPct (0–100 %, the scale object.setProps takes) when below 1, blend when not Normal, fill, stroke and strokeWidth of objects and compound paths; a compound path's members have compoundMember: true instead of paint, which is the compound's), artboards, selection, history (a sliced tree reports childCount); without the scope options the reply is the whole layer tree", has_doc, doc_inspect),
+        cmd!(query "document.inspect", "Inspect Document", [], None, "{depth?, childLimit?, ids?: [id…] (list just these nodes, of any level, in this order, under `nodes` in place of `layers`; an unknown id is an error; at most 10000), kind?: panel label such as Layer; Group; Path; Type or Image (exact, ignoring case; list every such node under `nodes`, each with `path`, its ancestor ids with the layer first, searching the subtrees of `ids` when given), limit?: at most this many entries of the list, offset?: entries skipped first (default 0; with `ids`, `kind`, `limit` or `offset` the reply adds `total`, the entries before paging)} → path (the document's file; null when automation read roots are in force and the file is outside them), layer tree (each node: id, name, kind, visible, locked, bounds, opacity (0–1) and opacityPct (0–100 %, the scale object.setProps takes) when below 1, blend when not Normal, fill, stroke and strokeWidth of objects and compound paths; a compound path's members have compoundMember: true instead of paint, which is the compound's; text with Ruby readings omitted by layout reports `rubyOmitted: true`), artboards, selection, history (a sliced tree reports childCount); without the scope options the reply is the whole layer tree", has_doc, doc_inspect),
         cmd!(query "document.node", "Inspect Object", [], None, "{id, summary?: compact summary, depth?: child levels in the summary (default all), childLimit?: children shown per node (default all; a level that shows fewer reports childCount)} → one object", has_doc, doc_node),
         cmd!(query "document.find", "Find Objects", [], None, "{name?: substring of the Layers panel name, kind?: panel label such as Group; Path; Type or Image (exact), text?: substring of type content, within?: [x, y, width, height] (an object's geometric bounds inside this rectangle, edges included; document points as document.inspect's bounds; layers never match this or the size filters), intersects?: [x, y, width, height] (bounds touching or overlapping it), minWidth?, maxWidth?, minHeight?, maxHeight?: pt (the bounds' size), minThickness?, maxThickness?: pt (the smaller of the bounds' width and height), minArea?, maxArea?: pt² (the bounds' width × height), minAnchors?, maxAnchors?: anchor points of a path (a compound path's members together; other objects never match), select?: bool (also select the matches, leaving out hidden and locked ones, those inside another match, and a compound path's members unless the compound path is isolated; Select > Reselect repeats it), limit?: max matches listed (default 100, 0 counts only)} → {matches: [{id, name, kind, path}], total, selected (with select: the count selected)}; at least one filter, all of them matching", has_doc, doc_find),
         cmd!(
@@ -171,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163)",
+            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); a preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -180,7 +180,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),
@@ -726,6 +726,9 @@ fn dialog_preview_open(s: &Session) -> bool {
 
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
+    if s.previewing {
+        return Err(bad(C, "an undo group does not begin in a preview"));
+    }
     let label = match p.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= 200 => Some(l.trim().to_string()),
@@ -738,6 +741,9 @@ fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
     let cancel = switch_or(p, "cancel", false, "edit.undoGroup.end")?;
+    if s.previewing {
+        return Err(bad("edit.undoGroup.end", "an undo group does not end in a preview"));
+    }
     s.end_undo_group(cancel);
     ok()
 }
@@ -804,34 +810,52 @@ impl Unrecorded {
             plane: g.plane,
         }
     }
+
+    /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
+    /// and a part it changed is as in `back`.
+    pub(crate) fn moved(&self, step: &Self, back: &Self) -> Self {
+        fn pick<T: Clone + PartialEq>(back: &T, step: &T, now: &T) -> T {
+            if back == step { now.clone() } else { back.clone() }
+        }
+        Unrecorded {
+            grid: pick(&back.grid, &step.grid, &self.grid),
+            export_settings: pick(&back.export_settings, &step.export_settings, &self.export_settings),
+            brush: pick(&back.brush, &step.brush, &self.brush),
+            symbol: pick(&back.symbol, &step.symbol, &self.symbol),
+            options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &self.options[i])),
+            plane: pick(&back.plane, &step.plane, &self.plane),
+        }
+    }
+
+    /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
+    /// the state that comes with `d`.
+    pub(crate) fn held_by(mut self, d: &Document, back: &Self) -> Self {
+        if self.brush != back.brush && self.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
+            self.brush = back.brush.clone();
+        }
+        if self.symbol != back.symbol && self.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
+            self.symbol = back.symbol.clone();
+        }
+        self
+    }
 }
 
 /// Undo and redo bring back `d`; `step` is that state as the document on the step's other side had
 /// it. A part the step did not change (`d` has it as `step` does) stays as it is in `now`, the
 /// document before the undo or redo, since it changed after the step without an undo step. A part
-/// the step changed comes back with `d`. A current brush or symbol that `d` does not hold also
-/// comes back with `d`. The point Automatic Plane Positioning holds comes back with `d`, and is let go when the
-/// active plane kept is not the one it holds.
-fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
-    fn pick<T: Clone + PartialEq>(back: &T, step: &T, now: &T) -> T {
-        if back == step { now.clone() } else { back.clone() }
-    }
+/// the step changed comes back with `d`. Returns that state as `d` had it.
+fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) -> Unrecorded {
     let back = Unrecorded::of(d);
-    let cur = Unrecorded::of(now);
-    let mut want = Unrecorded {
-        grid: pick(&back.grid, &step.grid, &cur.grid),
-        export_settings: pick(&back.export_settings, &step.export_settings, &cur.export_settings),
-        brush: pick(&back.brush, &step.brush, &cur.brush),
-        symbol: pick(&back.symbol, &step.symbol, &cur.symbol),
-        options: std::array::from_fn(|i| pick(&back.options[i], &step.options[i], &cur.options[i])),
-        plane: pick(&back.plane, &step.plane, &cur.plane),
-    };
-    if want.brush != back.brush && want.brush.as_ref().and_then(Value::as_str).is_some_and(|n| vectorcraft_brush::find(d, n).is_none()) {
-        want.brush = back.brush.clone();
-    }
-    if want.symbol != back.symbol && want.symbol.as_ref().and_then(Value::as_str).is_some_and(|n| !d.symbols.iter().any(|s| s.name == n)) {
-        want.symbol = back.symbol.clone();
-    }
+    put_unrecorded(Unrecorded::of(now).moved(step, &back), d);
+    back
+}
+
+/// Give `d` the state `want`. A current brush or symbol that `d` does not hold stays as `d` has it.
+/// So does the point Automatic Plane Positioning holds, which is let go when the active plane of
+/// `want` is not the one it holds.
+pub(crate) fn put_unrecorded(want: Unrecorded, d: &mut Arc<Document>) {
+    let back = Unrecorded::of(d);
+    let want = want.held_by(d, &back);
     if want == back {
         return;
     }
@@ -870,13 +894,25 @@ fn follow_transform_again(
     if !group_step && st.undo_group.is_some() {
         let live = follow.then(|| st.live_transform_again());
         if let Some(group) = &mut st.undo_group {
-            if let Some(live) = live {
-                group.transform_again.0 = live;
-            }
-            group.transform_again.1 = st.history_transform_again.clone();
+            group.transform_again.moved(live, st.history_transform_again.clone());
         }
     }
     now
+}
+
+/// Keep what Undo (or Redo, without `undone`) of a step outside the open undo group leaves while a
+/// scope that joined the group is open ([`crate::UndoGroup::moved_states`]). The step goes from `step`
+/// to `back`, as [`keep_unrecorded`] takes and returns them.
+fn note_moved_state(st: &mut crate::DocState, undone: bool, group_step: bool, step: &Unrecorded, back: &Unrecorded) {
+    if !group_step
+        && let Some(group) = &mut st.undo_group
+        && !group.joined_scopes.is_empty()
+    {
+        for scope in &mut group.joined_scopes {
+            scope.kept = scope.kept.moved(step, back).held_by(&st.doc, back);
+        }
+        group.moved_states.push(crate::interaction::MovedState { undone, selection: st.selection.clone() });
+    }
 }
 
 /// The `transformAgainFollowsHistory` param of `edit.undo` and `edit.redo`: General › Transform
@@ -928,12 +964,13 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         recorded
     });
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
-    keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
@@ -942,6 +979,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -968,6 +1006,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    note_moved_state(st, true, group_step, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -981,7 +1020,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
-    Ok(json!({ "undone": label }))
+    Ok(json!({ "undone": label, "name": name }))
 }
 
 fn redo(s: &mut Session, p: &Value) -> Result<Value> {
@@ -999,12 +1038,13 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let (uid, restored) = (st.uid, e.gradient_marks);
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
+    let name = e.described();
     let costs = e.costs();
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
-    keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
@@ -1017,6 +1057,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
+    turned.subject = e.subject;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1041,6 +1082,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    note_moved_state(st, false, e.group_redo, &e.unrecorded, &back);
     let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
@@ -1054,7 +1096,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
-    Ok(json!({ "redone": label }))
+    Ok(json!({ "redone": label, "name": name }))
 }
 
 /// History panel › Clear History: removes the steps after the current state and the steps before

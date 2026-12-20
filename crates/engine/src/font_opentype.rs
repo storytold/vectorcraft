@@ -278,6 +278,35 @@ impl Plan {
         self.masters.get(&ch).into_iter().chain(self.intermediate_masters.get(&ch).into_iter().flat_map(BTreeMap::values)).copied()
     }
 
+    /// Removes the weight masters of `ch` that `keep` rejects and returns them. When `keep` rejects
+    /// the heavy master, the lightest intermediate master that `keep` accepts takes its place, so the
+    /// remaining masters can still be compared with the glyph.
+    pub(crate) fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
+        if let Some(&heavy) = self.masters.get(&ch).filter(|&&heavy| !keep(heavy)) {
+            self.masters.remove(&ch);
+            let mut dropped = vec![heavy];
+            let mut kept = self.intermediate_masters.remove(&ch).unwrap_or_default();
+            dropped.extend(kept.values().copied().filter(|&master| !keep(master)));
+            kept.retain(|_, master| !dropped.contains(master));
+            if let Some((_, master)) = kept.pop_first() {
+                self.masters.insert(ch, master);
+            }
+            if !kept.is_empty() {
+                self.intermediate_masters.insert(ch, kept);
+            }
+            return dropped;
+        }
+        let Some(intermediate) = self.intermediate_masters.get_mut(&ch) else {
+            return Vec::new();
+        };
+        let dropped: Vec<char> = intermediate.values().copied().filter(|&master| !keep(master)).collect();
+        intermediate.retain(|_, master| !dropped.contains(master));
+        if intermediate.is_empty() {
+            self.intermediate_masters.remove(&ch);
+        }
+        dropped
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty()
             && self.alternates.is_empty()
@@ -518,27 +547,48 @@ fn shaper_class(ch: char) -> u8 {
     }
 }
 
+/// What the characters of a substitution input stand for.
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    /// Typed text.
+    Typed,
+    /// Part of the characters that substitution sees, which the shaper may have moved or added. An
+    /// input that only misspelled text around it can produce, such as a syllable with two tone marks,
+    /// reads as typed text.
+    Shaped,
+}
+
 /// Returns the characters the shaper turns `text` into before substitution, when they differ from
-/// `text`. The Hangul shaper runs `preprocess_hangul`, and the Thai and Lao shaper runs
-/// `split_sara_am` first. Other shapers decompose a base and the marks after it into mapped parts,
-/// and the Indic, Khmer, Myanmar and Universal shapers decompose every character that way. A cluster
-/// with a variation selector is not decomposed. When a mark follows the first character, each run of
-/// marks is sorted by `shaper_class` and by the Hebrew or Arabic shaper's own reordering, and a mark
-/// that is not blocked joins the preceding starter when the shaper composes the pair into a mapped
-/// character.
-fn mapped_composition(letters: &Letters, text: &str, hebrew_mark_positioning: bool) -> Option<String> {
+/// `text`. With `Reading::Shaped`, dotted circles, tone marks and vowel signs also stay where the
+/// shaper puts them for other text. The Hangul shaper runs `preprocess_hangul`, the Thai and Lao
+/// shaper runs `split_sara_am` first, and the Indic and Universal shapers run `insert_dotted_circles`
+/// first. Other shapers decompose a base and the marks after it into mapped parts, and the Indic,
+/// Khmer, Myanmar and Universal shapers decompose every character that way. A cluster with a
+/// variation selector is not decomposed. When a mark follows the first character, each run of marks
+/// is sorted by `shaper_class` and by the Hebrew or Arabic shaper's own reordering, and a mark that is
+/// not blocked joins the preceding starter when the shaper composes the pair into a mapped character.
+fn mapped_composition(
+    letters: &Letters,
+    text: &str,
+    hebrew_mark_positioning: bool,
+    tone_has_advance: Option<&dyn Fn(char) -> bool>,
+    reading: Reading,
+) -> Option<String> {
     use unicode_normalization::char::is_combining_mark;
     let mapped = |ch: &char| letters.contains_key(ch);
     let shaper = ShaperNormalization::of(text);
     let original: Vec<char> = text.chars().collect();
     if shaper == ShaperNormalization::Hangul {
-        let mut chars = preprocess_hangul(&original, mapped);
+        let mut chars = preprocess_hangul(&original, mapped, tone_has_advance, reading);
         sort_marks(&mut chars, shaper);
         return chars.iter().map(|&(ch, _)| ch).ne(original).then(|| chars.into_iter().map(|(ch, _)| ch).collect());
     }
     let decomposes_all =
         matches!(shaper, ShaperNormalization::Indic | ShaperNormalization::Khmer | ShaperNormalization::Myanmar | ShaperNormalization::Universal);
-    let entered = split_sara_am(&original);
+    let entered = match shaper {
+        ShaperNormalization::Indic | ShaperNormalization::Universal => insert_dotted_circles(shaper, &original, &mapped, reading),
+        _ => split_sara_am(&original),
+    };
     let mut chars = Vec::with_capacity(entered.len());
     let mut all_simple = true;
     let mut rest = entered.as_slice();
@@ -596,61 +646,258 @@ fn split_sara_am(chars: &[char]) -> Vec<char> {
     out
 }
 
-/// The Hangul shaper's preprocessing, with each character's class for the mark sort that follows.
-/// Jamo join into a mapped syllable. A syllable without a glyph, or one before a trailing jamo it
-/// does not join, splits into mapped jamo. Tone marks stay where they are entered.
-fn preprocess_hangul(chars: &[char], mapped: impl Fn(&char) -> bool) -> Vec<(char, u8)> {
-    use unicode_normalization::char::{compose, decompose_canonical};
-    let leading = |ch| matches!(ch, '\u{1100}'..='\u{115f}' | '\u{a960}'..='\u{a97c}');
-    let vowel = |ch| matches!(ch, '\u{1160}'..='\u{11a7}' | '\u{d7b0}'..='\u{d7c6}');
-    let trailing = |ch| matches!(ch, '\u{11a8}'..='\u{11ff}' | '\u{d7cb}'..='\u{d7fb}');
-    let mut out = Vec::with_capacity(chars.len());
+const DOTTED_CIRCLE: char = '\u{25cc}';
+
+/// Whether the Indic and Universal shapers insert a dotted circle between `first` and `second`, a
+/// spelling that looks like another vowel.
+fn splits_vowel_pair(first: char, second: char) -> bool {
+    matches!(
+        (u32::from(first), u32::from(second)),
+        // Devanagari
+        (0x0905, 0x093a | 0x093b | 0x093e | 0x0945 | 0x0946 | 0x0949..=0x094c | 0x094f | 0x0956 | 0x0957)
+            | (0x0906, 0x093a | 0x0945..=0x0948)
+            | (0x0909, 0x0941)
+            | (0x090f, 0x0945..=0x0947)
+            // Bengali
+            | (0x0985, 0x09be)
+            | (0x098b, 0x09c3)
+            | (0x098c, 0x09e2)
+            // Gurmukhi
+            | (0x0a05, 0x0a3e | 0x0a48 | 0x0a4c)
+            | (0x0a72, 0x0a3f | 0x0a40 | 0x0a47)
+            | (0x0a73, 0x0a41 | 0x0a42 | 0x0a4b)
+            // Gujarati
+            | (0x0a85, 0x0abe | 0x0ac5 | 0x0ac7..=0x0ac9 | 0x0acb | 0x0acc)
+            | (0x0ac5, 0x0abe)
+            // Oriya
+            | (0x0b05, 0x0b3e)
+            | (0x0b0f | 0x0b13, 0x0b57)
+            // Tamil
+            | (0x0b85, 0x0bc2)
+            // Telugu
+            | (0x0c12, 0x0c4c | 0x0c55)
+            | (0x0c3f | 0x0c46 | 0x0c4a, 0x0c55)
+            // Kannada
+            | (0x0c89 | 0x0c8b, 0x0cbe)
+            | (0x0c92, 0x0ccc)
+            // Malayalam
+            | (0x0d07 | 0x0d09, 0x0d57)
+            | (0x0d0e, 0x0d46)
+            | (0x0d12, 0x0d3e | 0x0d57)
+            // Sinhala
+            | (0x0d85, 0x0dcf..=0x0dd1)
+            | (0x0d8b | 0x0d8f | 0x0d94, 0x0ddf)
+            | (0x0d8d, 0x0dd8)
+            | (0x0d91, 0x0dca | 0x0dd9 | 0x0dda | 0x0ddc..=0x0dde)
+            // Brahmi
+            | (0x11005, 0x11038)
+            | (0x1100b, 0x1103e)
+            | (0x1100f, 0x11042)
+            // Khojki
+            | (0x11200, 0x1122c | 0x11231 | 0x11233)
+            | (0x11206, 0x1122c)
+            | (0x1122c, 0x11230 | 0x11231)
+            | (0x11240, 0x1122e)
+            // Khudawadi
+            | (0x112b0, 0x112e0 | 0x112e5..=0x112e8)
+            // Tirhuta
+            | (0x11481, 0x114b0)
+            | (0x1148b | 0x1148d, 0x114ba)
+            | (0x114aa, 0x114b5 | 0x114b6)
+            // Modi
+            | (0x11600 | 0x11601, 0x11639 | 0x1163a)
+            // Takri
+            | (0x11680, 0x116ad | 0x116b4 | 0x116b5)
+            | (0x11686, 0x116b2)
+    )
+}
+
+/// Whether a Gurmukhi, Malayalam or Sinhala vowel sign drawn before its base moves in front of `base`:
+/// a letter or digit of its script, or a character the shaper takes for a letter.
+fn moves_before(sign: char, base: char) -> bool {
+    let in_block = u32::from(sign) & !0x7f == u32::from(base) & !0x7f;
+    match base {
+        '0'..='9' | '-' | '×' | '\u{2010}'..='\u{2014}' | DOTTED_CIRCLE => true,
+        // The Universal shaper, which sets Sinhala, does not take these for letters.
+        '\u{2015}' | '\u{2022}' | '\u{25fb}'..='\u{25fe}' => u32::from(sign) < 0xd80,
+        // Ek onkar, the Malayalam avagraha and the dot reph do not take a vowel sign.
+        '\u{a74}' | '\u{d3d}' | '\u{d4e}' => false,
+        '\u{a66}'..='\u{a6f}' | '\u{d66}'..='\u{d6f}' | '\u{de6}'..='\u{def}' => in_block,
+        _ => in_block && base.is_alphabetic() && !unicode_normalization::char::is_combining_mark(base) && !splits_vowel_pair(base, sign),
+    }
+}
+
+/// The Indic and Universal shapers' preprocessing: a dotted circle, mapped or not, separates the pairs
+/// of `splits_vowel_pair`, and ra and virama from the letter I. A vowel sign drawn before its base then
+/// moves in front of the circle.
+fn insert_dotted_circles(shaper: ShaperNormalization, chars: &[char], mapped: &impl Fn(&char) -> bool, reading: Reading) -> Vec<char> {
+    let drawn_before_base = |ch: char| matches!(ch, '\u{a3f}' | '\u{d46}' | '\u{dd9}' | '\u{dda}' | '\u{ddc}'..='\u{dde}');
+    let mut out = Vec::with_capacity(chars.len() + 1);
     let mut rest = chars;
-    while let Some((&ch, tail)) = rest.split_first() {
+    while let Some((&first, tail)) = rest.split_first() {
+        // The second character of one split pair does not start another, so after a circle it can stand
+        // next to a sign it splits from elsewhere. An input that starts with it reads as typed after a
+        // consonant, where the shaper does insert the circle.
+        let split_off = reading == Reading::Shaped && matches!(first, '\u{ac5}' | '\u{1122c}') && out.last() == Some(&DOTTED_CIRCLE);
+        out.push(first);
         rest = tail;
-        match ch {
-            l if leading(l) && tail.first().copied().is_some_and(vowel) => {
-                let t = tail.get(1).copied().filter(|&ch| trailing(ch));
-                let used = 2 + usize::from(t.is_some());
-                rest = &tail[used - 1..];
-                let composed = compose(l, tail[0]).and_then(|lv| match t {
-                    Some(t) => compose(lv, t),
-                    None => Some(lv),
-                });
-                if let Some(s) = composed.filter(&mapped) {
-                    out.push((s, 0));
-                } else {
-                    out.push((l, 0));
-                    out.extend(tail[..used - 1].iter().map(|&jamo| (jamo, 0)));
-                }
-            }
-            s @ '\u{ac00}'..='\u{d7a3}' => {
-                let has_glyph = mapped(&s);
-                let lv = (u32::from(s) - 0xac00) % 28 == 0;
-                let t = tail.first().copied().filter(|&ch| lv && trailing(ch));
-                if let Some(joined) = t.and_then(|t| compose(s, t)).filter(&mapped) {
-                    out.push((joined, 0));
-                    rest = &tail[1..];
-                    continue;
-                }
-                if !has_glyph || t.is_some() {
-                    let mut parts = Vec::new();
-                    decompose_canonical(s, |part| parts.push(part));
-                    if parts.iter().all(&mapped) {
-                        out.extend(parts.into_iter().map(|part| (part, 0)));
-                        if let Some(t) = t.filter(|_| has_glyph) {
-                            out.push((t, 0));
-                            rest = &tail[1..];
-                        }
-                        continue;
-                    }
-                }
-                out.push((s, 0));
-            }
-            _ => out.push((ch, shaper_class(ch))),
+        if let ('\u{930}', ['\u{94d}', '\u{907}', after @ ..]) = (first, tail) {
+            out.extend(['\u{94d}', DOTTED_CIRCLE, '\u{907}']);
+            rest = after;
+            continue;
         }
+        let Some((&second, after)) = tail.split_first().filter(|&(&second, _)| !split_off && splits_vowel_pair(first, second)) else { continue };
+        let parts = shaper.decompose(second, mapped).unwrap_or_else(|| vec![second]);
+        let moved = usize::from(drawn_before_base(parts[0]));
+        let moved_before_base = after.first().is_some_and(|&ch| moves_before(second, ch));
+        // The circle follows a vowel sign that moved, so a ligature can end before it. In shaped
+        // characters the sign can also belong to the base after it.
+        if moved == parts.len() && (after.is_empty() || reading == Reading::Shaped && moved_before_base) {
+            continue;
+        }
+        out.extend_from_slice(&parts[..moved]);
+        out.push(DOTTED_CIRCLE);
+        out.extend_from_slice(&parts[moved..]);
+        rest = after;
     }
     out
+}
+
+fn is_leading_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1100}'..='\u{115f}' | '\u{a960}'..='\u{a97c}')
+}
+
+fn is_vowel_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1160}'..='\u{11a7}' | '\u{d7b0}'..='\u{d7c6}')
+}
+
+fn is_trailing_jamo(ch: char) -> bool {
+    matches!(ch, '\u{11a8}'..='\u{11ff}' | '\u{d7cb}'..='\u{d7fb}')
+}
+
+/// Whether `chars` starts with a Hangul syllable or, at the end of an input, the start of one.
+fn starts_hangul_syllable(chars: &[char]) -> bool {
+    match chars {
+        ['\u{ac00}'..='\u{d7a3}', ..] => true,
+        [first, rest @ ..] => is_leading_jamo(*first) && rest.first().is_none_or(|&ch| is_vowel_jamo(ch)),
+        [] => false,
+    }
+}
+
+/// The text before a tone mark in a ligature input, as the Hangul shaper sees it.
+#[derive(Clone, Copy)]
+enum BeforeTone {
+    /// The start of the input.
+    Start,
+    /// Jamo of a syllable that starts before the input.
+    PartialSyllable,
+    /// A syllable without a tone mark, which starts at this index of the shaped characters.
+    Syllable(usize),
+    /// Anything a tone mark does not attach to, a syllable with a tone mark included.
+    Other,
+}
+
+/// The Hangul shaper's preprocessing, with each character's class for the mark sort that follows.
+/// Jamo join into a mapped syllable. A syllable without a glyph, or one before a trailing jamo it
+/// does not join, splits into mapped jamo.
+///
+/// `tone_has_advance` tells whether a tone mark has an advance in the font. One that does moves in
+/// front of its syllable, and one without stays after it. A mapped dotted circle stands in for a missing
+/// syllable. With `None`, tone marks stay where they are entered.
+fn preprocess_hangul(
+    chars: &[char],
+    mapped: impl Fn(&char) -> bool,
+    tone_has_advance: Option<&dyn Fn(char) -> bool>,
+    reading: Reading,
+) -> Vec<(char, u8)> {
+    let shaped = reading == Reading::Shaped;
+    let mut out = Vec::with_capacity(chars.len());
+    let mut before = BeforeTone::Start;
+    let mut next_has_tone = false;
+    let mut rest = chars;
+    while let Some((&ch, tail)) = rest.split_first() {
+        let start = out.len();
+        let used = push_hangul_syllable(rest, &mapped, &mut out);
+        if used > 0 {
+            rest = &rest[used..];
+            before = if next_has_tone { BeforeTone::Other } else { BeforeTone::Syllable(start) };
+            next_has_tone = false;
+            continue;
+        }
+        rest = tail;
+        let class = shaper_class(ch);
+        let Some(has_advance) = tone_has_advance.filter(|_| matches!(ch, '\u{302e}' | '\u{302f}')) else {
+            out.push((ch, class));
+            let continues_syllable = is_vowel_jamo(ch) || is_trailing_jamo(ch);
+            before = match before {
+                BeforeTone::Start | BeforeTone::PartialSyllable if continues_syllable => BeforeTone::PartialSyllable,
+                _ => BeforeTone::Other,
+            };
+            continue;
+        };
+        let circle = mapped(&DOTTED_CIRCLE).then_some((DOTTED_CIRCLE, 0));
+        match before {
+            // The tone mark of the syllable after it.
+            _ if shaped && has_advance(ch) && starts_hangul_syllable(rest) => {
+                out.push((ch, class));
+                next_has_tone = true;
+            }
+            BeforeTone::Syllable(start) => out.insert(if has_advance(ch) { start } else { out.len() }, (ch, class)),
+            _ if has_advance(ch) => {
+                let complete = matches!(before, BeforeTone::PartialSyllable) || rest.first() == Some(&DOTTED_CIRCLE);
+                out.push((ch, class));
+                out.extend(circle.filter(|_| !(rest.is_empty() || shaped && complete)));
+            }
+            _ => {
+                let complete = !matches!(before, BeforeTone::Other) || out.last().is_some_and(|&(ch, _)| ch == DOTTED_CIRCLE);
+                out.extend(circle.filter(|_| !(shaped && complete)));
+                out.push((ch, class));
+            }
+        }
+        before = BeforeTone::Other;
+    }
+    out
+}
+
+/// Appends the shaped form of the Hangul syllable that `chars` starts with to `out`. Returns the
+/// number of characters it takes, 0 when there is no syllable.
+fn push_hangul_syllable(chars: &[char], mapped: &impl Fn(&char) -> bool, out: &mut Vec<(char, u8)>) -> usize {
+    use unicode_normalization::char::{compose, decompose_canonical};
+    match *chars {
+        [l, v, ref after @ ..] if is_leading_jamo(l) && is_vowel_jamo(v) => {
+            let t = after.first().copied().filter(|&ch| is_trailing_jamo(ch));
+            let used = 2 + usize::from(t.is_some());
+            let composed = compose(l, v).and_then(|lv| match t {
+                Some(t) => compose(lv, t),
+                None => Some(lv),
+            });
+            match composed.filter(mapped) {
+                Some(s) => out.push((s, 0)),
+                None => out.extend(chars[..used].iter().map(|&jamo| (jamo, 0))),
+            }
+            used
+        }
+        [s @ '\u{ac00}'..='\u{d7a3}', ref after @ ..] => {
+            let has_glyph = mapped(&s);
+            let lv = (u32::from(s) - 0xac00) % 28 == 0;
+            let t = after.first().copied().filter(|&ch| lv && is_trailing_jamo(ch));
+            if let Some(joined) = t.and_then(|t| compose(s, t)).filter(mapped) {
+                out.push((joined, 0));
+                return 2;
+            }
+            if !has_glyph || t.is_some() {
+                let mut parts = Vec::new();
+                decompose_canonical(s, |part| parts.push(part));
+                if parts.iter().all(mapped) {
+                    out.extend(parts.into_iter().chain(t.filter(|_| has_glyph)).map(|part| (part, 0)));
+                    return 1 + usize::from(has_glyph);
+                }
+            }
+            out.push((s, 0));
+            1
+        }
+        _ => 0,
+    }
 }
 
 /// Sorts runs of up to 32 marks by modified class, preserving the order of equal classes before
@@ -729,13 +976,21 @@ fn compose_marks(chars: Vec<(char, u8)>, compose: impl Fn(char, char) -> Option<
 /// Rejects a substitution input that the shaper changes before substitution. The error suggests the
 /// changed characters when `fits` accepts them as an input of the same kind of rule and the shaper
 /// keeps them, and otherwise asks for other mapped glyphs.
-fn check_normalization(letters: &Letters, sequence: &str, hebrew_mark_positioning: bool, fits: impl Fn(&str) -> bool) -> Result<(), String> {
-    match mapped_composition(letters, sequence, hebrew_mark_positioning) {
-        None => Ok(()),
-        Some(composed) if fits(&composed) && mapped_composition(letters, &composed, hebrew_mark_positioning).is_none() => {
-            Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{composed}"))
-        }
-        Some(_) => Err(format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{sequence}")),
+fn check_normalization(
+    letters: &Letters,
+    sequence: &str,
+    hebrew_mark_positioning: bool,
+    tone_has_advance: Option<&dyn Fn(char) -> bool>,
+    fits: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let composition = |text: &str, reading| mapped_composition(letters, text, hebrew_mark_positioning, tone_has_advance, reading);
+    let kept = |text: &str| composition(text, Reading::Shaped).is_none();
+    if kept(sequence) {
+        return Ok(());
+    }
+    match composition(sequence, Reading::Typed).filter(|typed| fits(typed) && kept(typed)) {
+        Some(typed) => Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{typed}")),
+        None => Err(format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{sequence}")),
     }
 }
 
@@ -925,16 +1180,24 @@ impl Features {
             Some(ch) => self.character_masters(ch)?.map(|masters| (ch, masters)).into_iter().collect(),
             None => self.metric_masters()?,
         };
-        // Custom bearings measure the drawn weight masters together before components are joined.
-        for (base, masters) in families {
-            let family = || std::iter::once(base).chain(masters.iter().copied());
-            if family().any(|ch| self.glyph_metrics.contains_key(&ch))
-                && let Some(ch) = family().find(|ch| composed.contains(ch))
-            {
-                return Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}"));
-            }
+        let families = families.into_iter().map(|(base, masters)| std::iter::once(base).chain(masters).collect()).collect();
+        match self.composed_metric_masters(&composed, families).first() {
+            Some(ch) => Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}")),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first composed glyph of each weight family whose drawn glyphs have custom metrics. Custom bearings measure
+    /// the drawn weight masters together before components are joined. Metrics on a composed glyph are an error of their own.
+    pub(crate) fn composed_metric_masters(&self, composed: &BTreeSet<char>, families: Vec<Vec<char>>) -> Vec<char> {
+        if self.true_type_bearings == Some(false) {
+            return Vec::new();
+        }
+        families
+            .into_iter()
+            .filter(|family| family.iter().any(|ch| self.glyph_metrics.contains_key(ch) && !composed.contains(ch)))
+            .filter_map(|family| family.into_iter().find(|ch| composed.contains(ch)))
+            .collect()
     }
 
     fn component_plan(
@@ -989,12 +1252,16 @@ impl Features {
         // shaper finds it for Hebrew text whenever the font positions marks.
         let marks_positioned = crate::font_components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
         let all_mapped = |input: &str| input.chars().all(|ch| letters.contains_key(&ch));
+        let has_advance = |ch: char| match self.glyph_metrics.get(&ch) {
+            Some(metric) => metric.advance > 0,
+            None => letters.get(&ch).is_some_and(|(_, advance)| *advance > 0),
+        };
         for (seq, dst) in rules(&self.ligatures)? {
             let chars: Vec<_> = seq.chars().collect();
             if !(2..=32).contains(&chars.len()) {
                 return Err("Use 2 to 32 characters per ligature.".into());
             }
-            check_normalization(letters, seq, marks_positioned, |input| {
+            check_normalization(letters, seq, marks_positioned, Some(&has_advance), |input| {
                 (2..=32).contains(&input.chars().count()) && all_mapped(input) && fits_script_and_direction(input)
             })?;
             if !fits_script_and_direction(seq) {
@@ -1113,7 +1380,9 @@ impl Features {
                 return Err("Enter three characters for each contextual alternate, as in ABA=C.".into());
             };
             let replacement = glyph(output)?;
-            check_normalization(letters, input, marks_positioned, |normalized| {
+            // A tone mark after the last syllable can belong to the next syllable of the text, so the
+            // rule still applies and keeps the tone mark where it is entered.
+            check_normalization(letters, input, marks_positioned, None, |normalized| {
                 normalized.chars().count() == 3
                     && normalized.chars().nth(1) == Some(base)
                     && fits_contextual_scripts(normalized)
@@ -1208,14 +1477,8 @@ impl Features {
             if letters[&ch].0.is_empty() {
                 continue;
             }
-            let reference = self.bearing_reference(letters, ch, plan.weight_sources(ch))?;
-            plan.bearing_placements.insert(
-                ch,
-                BearingPlacement {
-                    offset: i32::from(metric.left_bearing) - i32::from(reference),
-                    point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
-                },
-            );
+            let placement = self.bearing_placement(letters, ch, metric, plan.weight_sources(ch))?;
+            plan.bearing_placements.insert(ch, placement);
         }
         self.apply_advances(letters);
         // Components use their sources as placed in the font, after custom metrics.
@@ -1235,11 +1498,63 @@ impl Features {
                 if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
                     return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
                 }
+                // The shaper puts a tone mark with an advance in front of its syllable or dotted circle
+                // and one without after it, so a mark that gains an advance can change place at that weight.
+                let shaped_with = |input: &[char], advance: bool| {
+                    let tone_has_advance = |ch: char| if ch == base { advance } else { letters[&ch].1 > 0 };
+                    mapped_composition(letters, &String::from_iter(input), marks_positioned, Some(&tone_has_advance), Reading::Typed)
+                };
+                if build
+                    && matches!(base, '\u{302e}' | '\u{302f}')
+                    && letters[&base].1 == 0
+                    && letters[&master].1 > 0
+                    && plan.ligatures.keys().any(|input| input.contains(&base) && shaped_with(input, false) != shaped_with(input, true))
+                {
+                    return Err(format!(
+                        "Give the weight masters of a tone mark in a ligature an advance of 0, as the tone mark has.\n{base}={master}"
+                    ));
+                }
                 plan.anchors.check_weight_anchors(base, master, check_horizontal && placed(base) && placed(master))?;
             }
         }
         letters.plan = plan;
         Ok(())
+    }
+
+    fn bearing_placement(
+        &self,
+        letters: &Letters,
+        ch: char,
+        metric: &GlyphMetrics,
+        masters: impl Iterator<Item = char>,
+    ) -> Result<BearingPlacement, String> {
+        let reference = self.bearing_reference(letters, ch, masters)?;
+        Ok(BearingPlacement {
+            offset: i32::from(metric.left_bearing) - i32::from(reference),
+            point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
+        })
+    }
+
+    /// How far export moves `ch` to its custom bearing, measured with the weight masters in `letters`' plan that
+    /// `usable` accepts. `None` when the glyph has no custom metrics or does not convert.
+    pub(crate) fn custom_offset(&self, letters: &Letters, ch: char, usable: impl Fn(char) -> bool) -> Option<i32> {
+        let metric = self.glyph_metrics.get(&ch)?;
+        let masters = letters.plan.weight_sources(ch).filter(|&master| usable(master));
+        self.bearing_placement(letters, ch, metric, masters).ok().map(|placement| placement.offset)
+    }
+
+    /// Converts `ch` at its custom bearing as TrueType export does, together with the weight masters in `letters`'
+    /// plan. Masters that do not convert with the glyph are left to the master comparison.
+    pub(crate) fn check_bearing(&self, letters: &mut Letters, ch: char) -> Result<(), String> {
+        let Some(metric) = self.glyph_metrics.get(&ch) else { return Ok(()) };
+        if base_outline(letters, ch).is_err() {
+            letters.plan.drop_weight_sources(ch, |_| false);
+        }
+        let placement = self.bearing_placement(letters, ch, metric, letters.plan.weight_sources(ch))?;
+        letters.plan.bearing_placements.insert(ch, placement);
+        let placed = base_outline(letters, ch).map(drop);
+        letters.plan.bearing_placements.remove(&ch);
+        placed
     }
 
     fn validate_metrics(&self, letters: &Letters) -> Result<(), String> {
@@ -1522,6 +1837,18 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
         std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::font_design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
     let regular = compiled.next().ok_or("Missing regular outline.")??;
     Ok((regular, compiled.collect::<Result<_, _>>()?))
+}
+
+/// Converts a glyph with its weight masters and compares their points as variable export does.
+pub(crate) fn check_weight_masters(letters: &Letters, ch: char) -> Result<(), String> {
+    let rules = || letters.plan.weight_sources(ch).map(|master| format!("{ch}={master}")).collect::<Vec<_>>().join(" ");
+    let (regular, compiled) =
+        converted_masters(letters, ch).map_err(|error| if error.contains('\n') { error } else { format!("{error}\n{}", rules()) })?;
+    let advance = letters[&ch].1;
+    for (master, outline) in letters.plan.weight_sources(ch).zip(&compiled) {
+        weight_deltas(&regular, outline, advance, letters[&master].1).map_err(|error| format!("{error}\n{ch}={master}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn base_outline(letters: &Letters, ch: char) -> Result<SimpleGlyph, String> {
@@ -2981,6 +3308,249 @@ mod tests {
         features.ligatures = "\u{931}\u{917}=A".into();
         features.apply(&mut glyphs)?;
         assert_eq!(glyphs.plan.ligatures.get(['\u{931}', '\u{917}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    /// Exports `glyphs` and returns whether a layout of `text` draws the glyph of `target`.
+    fn forms_ligature(glyphs: &Letters, text: &str, target: char) -> Result<bool, String> {
+        let bytes = export(glyphs, "Shaping Proof", "", "ttf")?;
+        let gid = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index(target).ok_or("Missing ligature glyph")?;
+        let (_, layout) = caret_layout(bytes, "Shaping Proof", text);
+        Ok(layout.glyphs.iter().any(|glyph| glyph.gid == u32::from(gid.0)))
+    }
+
+    /// The input that the error for ligature `input` suggests, `None` when the input is accepted.
+    fn suggested_input(glyphs: &mut Letters, features: &mut Features, input: &str) -> Result<Option<String>, String> {
+        features.ligatures = format!("{input}=A");
+        match features.apply(glyphs) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                let prefix = "Use the normalized characters in the substitution or change the mapped glyphs.\n";
+                error.strip_prefix(prefix).map(|suggestion| Some(suggestion.into())).ok_or(error)
+            }
+        }
+    }
+
+    #[test]
+    fn ligature_rules_follow_the_dotted_circles_the_shaper_inserts() -> Result<(), String> {
+        let blocks = (0x900..0xe00).chain(0x11000..0x11700).step_by(0x80);
+        let pairs = blocks.flat_map(|block| {
+            let letters = move || (block..block + 0x80).filter_map(char::from_u32);
+            letters().flat_map(move |first| letters().filter(move |&second| splits_vowel_pair(first, second)).map(move |second| (first, second)))
+        });
+        let mut checked = 0;
+        for (first, second) in pairs {
+            let typed = format!("{first}{second}");
+            for maps_parts in [false, true] {
+                let mut glyphs = sample();
+                let drawing = glyphs[&'A'].clone();
+                glyphs.glyphs.extend([first, second, DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+                if maps_parts {
+                    unicode_normalization::char::decompose_canonical(second, |part| {
+                        glyphs.glyphs.insert(part, drawing.clone());
+                    });
+                }
+                let mut features = Features::default();
+                if let Some(suggestion) = suggested_input(&mut glyphs, &mut features, &typed)? {
+                    assert!(suggestion.contains(DOTTED_CIRCLE), "{typed}: {suggestion}");
+                    assert_eq!(suggested_input(&mut glyphs, &mut features, &suggestion)?, None, "{typed}");
+                }
+                assert!(forms_ligature(&glyphs, &typed, 'A')?, "{typed} ({maps_parts}) as {}", features.ligatures);
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 99);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_place_dotted_circles_within_longer_inputs() -> Result<(), String> {
+        for (typed, shaped) in [
+            ("\u{905}\u{93e}\u{915}", "\u{905}◌\u{93e}\u{915}"),
+            ("\u{930}\u{94d}\u{907}", "\u{930}\u{94d}◌\u{907}"),
+            // The candra E that a circle separates from its letter does not start another pair.
+            ("\u{a85}\u{ac5}\u{abe}", "\u{a85}◌\u{ac5}\u{abe}"),
+            // The vowel sign moves in front of the circle, and the sign after it does not.
+            ("\u{a72}\u{a3f}\u{a02}", "\u{a72}\u{a3f}◌\u{a02}"),
+        ] {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            glyphs.glyphs.extend(typed.chars().map(|ch| (ch, drawing.clone())));
+            let mut features = Features { ligatures: format!("{typed}=A"), ..Default::default() };
+            // The shaper inserts the circle even when the font has no glyph for it.
+            let error = features.apply(&mut glyphs).err().ok_or("A split vowel pair was accepted without a dotted circle")?;
+            assert_eq!(error, format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{typed}"));
+            glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_vowel_signs_only_before_characters_they_move_in_front_of() -> Result<(), String> {
+        for (block, vowel, sign) in [(0xa00, '\u{a72}', '\u{a3f}'), (0xd00, '\u{d0e}', '\u{d46}'), (0xd80, '\u{d91}', '\u{dd9}')] {
+            let in_script = (block..block + 0x80)
+                .filter_map(char::from_u32)
+                // The Malayalam dot reph moves within its syllable on its own.
+                .filter(|&ch| ch.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(ch) && ch != '\u{d4e}');
+            let (mut kept, mut changed) = (0, 0);
+            for after in in_script.chain("09-!?/(×‐—―•◻◼◽◾◌।".chars()) {
+                let mut glyphs = sample();
+                let drawing = glyphs[&'A'].clone();
+                glyphs.glyphs.extend([vowel, sign, after, DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+                let mut features = Features::default();
+                let typed = match suggested_input(&mut glyphs, &mut features, &format!("{vowel}{sign}{after}"))? {
+                    None => {
+                        kept += 1;
+                        format!("{vowel}{after}{sign}")
+                    }
+                    Some(shaped) => {
+                        changed += 1;
+                        assert_eq!(shaped, format!("{vowel}{sign}◌{after}"));
+                        assert_eq!(suggested_input(&mut glyphs, &mut features, &shaped)?, None, "{shaped}");
+                        format!("{vowel}{sign}{after}")
+                    }
+                };
+                assert!(forms_ligature(&glyphs, &typed, 'A')?, "{typed} as {}", features.ligatures);
+            }
+            assert!(kept > 40 && changed > 4, "{kept} {changed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_vowel_signs_that_move_before_the_dotted_circle() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{a72}', '\u{a3f}', '\u{a15}', DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        for (input, typed) in [("\u{a72}\u{a3f}◌", "\u{a72}\u{a3f}"), ("\u{a72}\u{a3f}\u{a15}", "\u{a72}\u{a15}\u{a3f}")] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_follow_hangul_tone_marks() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['가', '나', '\u{1100}', '\u{1161}', '\u{302e}', '\u{302f}', '、'].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        // Each tone mark has an advance, so it moves in front of its syllable.
+        for (typed, shaped) in [
+            ("가\u{302e}", "\u{302e}가"),
+            ("나가\u{302f}", "나\u{302f}가"),
+            ("가\u{302e}、", "\u{302e}가、"),
+            ("\u{1100}\u{1161}\u{302e}", "\u{302e}가"),
+            ("가\u{302e}\u{302f}", "\u{302e}가\u{302f}"),
+            // The jamo join, so the suggestion is what the typed text becomes.
+            ("\u{1100}\u{1161}\u{302e}나", "\u{302e}가나"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        // A tone mark between syllables belongs to the second one.
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "가\u{302e}나")?, None);
+        assert!(forms_ligature(&glyphs, "가나\u{302e}", 'A')?);
+        // Contextual rules see the tone mark of the syllable after them.
+        features = Features { contextual: "나가\u{302e}=A".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        assert!(forms_ligature(&glyphs, "나가나\u{302e}", 'A')?);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_hangul_tone_marks_without_an_advance() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['가', '\u{302e}', '、'].map(|ch| (ch, drawing.clone())));
+        let metric = GlyphMetrics { advance: 0, left_bearing: 0 };
+        let mut features = Features { glyph_metrics: BTreeMap::from([('\u{302e}', metric)]), ..Default::default() };
+        for input in ["가\u{302e}", "、\u{302e}"] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert!(forms_ligature(&glyphs, input, 'A')?, "{input}");
+        }
+        // With a dotted circle in the font, a tone mark without a syllable takes one.
+        glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}")?.as_deref(), Some("、◌\u{302e}"));
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、◌\u{302e}")?, None);
+        assert!(forms_ligature(&glyphs, "、\u{302e}", 'A')?);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_need_hangul_tone_marks_without_an_advance_at_every_weight() -> Result<(), String> {
+        let metric = GlyphMetrics { advance: 0, left_bearing: 0 };
+        let features = Features {
+            glyph_metrics: BTreeMap::from([('\u{302e}', metric)]),
+            weight_masters: "\u{302e}=B".into(),
+            weight_instances: BTreeMap::from([(900, "Heavy".into())]),
+            ..Default::default()
+        };
+        let forms_at_both_weights = |glyphs: &Letters, text: &str| -> Result<[bool; 2], String> {
+            let bytes = export(glyphs, "Shaping Proof", "", "ttf")?;
+            let gid = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('A').ok_or("Missing ligature glyph")?;
+            let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+            db.add_font(bytes);
+            Ok(["Regular", "Heavy"].map(|font_style| {
+                let style = vectorcraft_doc::CharStyle {
+                    font_family: "Shaping Proof".into(),
+                    font_style: font_style.into(),
+                    size: 100.0,
+                    ..Default::default()
+                };
+                let layout = vectorcraft_text::layout(&db, &vectorcraft_text::TextObject::point(kurbo::Point::ZERO, text, style));
+                layout.glyphs.iter().any(|glyph| glyph.gid == u32::from(gid.0))
+            }))
+        };
+        for input in ["가\u{302e}", "가\u{302e}가"] {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            glyphs.glyphs.extend(['가', '\u{302e}'].map(|ch| (ch, drawing.clone())));
+            let mut features = features.clone();
+            features.apply(&mut glyphs)?;
+            // The heavy tone mark has an advance, so it moves in front of its syllable there.
+            glyphs.plan.ligatures = BTreeMap::from([(input.chars().collect(), 'A')]);
+            assert_eq!(forms_at_both_weights(&glyphs, input)?, [true, false], "{input}");
+            let error = suggested_input(&mut glyphs, &mut features, input).err().ok_or("The ligature was accepted")?;
+            assert!(error.starts_with("Give the weight masters of a tone mark"), "{error}");
+            features.glyph_metrics.insert('B', metric);
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert_eq!(forms_at_both_weights(&glyphs, input)?, [true, true], "{input}");
+        }
+
+        // A mark without a syllable stays in place at every weight when no dotted circle is mapped.
+        let typed = "、\u{302e}";
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['、', '\u{302e}'].map(|ch| (ch, drawing.clone())));
+        let mut features = features;
+        assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?, None);
+        assert_eq!(forms_at_both_weights(&glyphs, typed)?, [true, true]);
+        // The shaper puts a mapped circle in front of the mark at one weight and after it at the other.
+        glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+        glyphs.plan.ligatures = BTreeMap::from([("、\u{25cc}\u{302e}".chars().collect(), 'A')]);
+        assert_eq!(forms_at_both_weights(&glyphs, typed)?, [true, false]);
+        let error = suggested_input(&mut glyphs, &mut features, "、\u{25cc}\u{302e}").err().ok_or("The ligature was accepted")?;
+        assert!(error.starts_with("Give the weight masters of a tone mark"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_add_the_dotted_circle_after_a_spacing_tone_mark() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{302e}', '、', DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}")?, None);
+        assert!(forms_ligature(&glyphs, "、\u{302e}", 'A')?);
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}、")?.as_deref(), Some("、\u{302e}◌、"));
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}◌、")?, None);
+        assert!(forms_ligature(&glyphs, "、\u{302e}、", 'A')?);
         Ok(())
     }
 

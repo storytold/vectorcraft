@@ -374,6 +374,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} the Align panel's Vertical Align Bottom button: object.align {vertical: \"bottom\"} with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
     ),
     (
+        "align.horizontalOutsideLeft",
+        "Horizontal Align Outside Left",
+        "",
+        "{} the Align panel's Horizontal Align Outside Left button, shown while prefs alignOutsideEdges is on: object.align {horizontal: \"outsideLeft\"} (each object's right edge goes to the reference's left edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.horizontalOutsideRight",
+        "Horizontal Align Outside Right",
+        "",
+        "{} the Align panel's Horizontal Align Outside Right button, shown while prefs alignOutsideEdges is on: object.align {horizontal: \"outsideRight\"} (each object's left edge goes to the reference's right edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.verticalOutsideTop",
+        "Vertical Align Outside Top",
+        "",
+        "{} the Align panel's Vertical Align Outside Top button, shown while prefs alignOutsideEdges is on: object.align {vertical: \"outsideTop\"} (each object's bottom edge goes to the reference's top edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
+        "align.verticalOutsideBottom",
+        "Vertical Align Outside Bottom",
+        "",
+        "{} the Align panel's Vertical Align Outside Bottom button, shown while prefs alignOutsideEdges is on: object.align {vertical: \"outsideBottom\"} (each object's top edge goes to the reference's bottom edge) with to: \"key\" while there is a key, else \"artboard\" for one selected object without selected anchor points, else the Align To choice; with the Artboard tool chosen, artboard.align with the same direction on the artboards the tool has selected, to: \"artboard\" (the active artboard) while Align to Artboard is chosen, else \"selection\"",
+    ),
+    (
         "align.distributeVerticalTop",
         "Vertical Distribute Top",
         "",
@@ -847,7 +871,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panel.float",
         "Float Panel",
         "",
-        "{panel: id or \"tools\", x?, y?, width?, height?, group?: bool, column?: bool or n, onto?: id, above?: id, below?: id, collapsed?: bool} float a panel (with `group`, its whole group; with `column`, its whole dock column or floating window) as a floating window with its top-left corner at x, y in window points (default: inside the dock area, cascaded), as dragging its tab out does; a whole floating window keeps its rect unless given one. Supplied geometry also moves or resizes an existing native window when the float takes the whole window (a panel alone in it, `column`, or `group` on a tab group that fills it); omitted components keep their current values. A panel that shares its native window floats into a new window instead, and the shared window keeps its other panels. `onto` makes it a tab of the floating group holding that panel instead; `above` / `below` a group of its own above or below the group holding that panel, in its floating window or dock column. `collapsed` then minimizes (true) or restores (false) its window or group. A hidden panel shows first. \"tools\" floats the Tools panel at x, y. On Windows, native floating palettes use the tool-window style and stay outside Alt-Tab and FancyZones. Their position, size, and resizing controls remain available. Returns {layout, closed, floating}",
+        "{panel: id or \"tools\", x?, y?, width?, height?, group?: bool, column?: bool or n, onto?: id, above?: id, below?: id, collapsed?: bool} float a panel (with `group`, its whole group; with `column`, its whole dock column or floating window) as a floating window with its top-left corner at x, y in window points (default for a docked panel or group: the place and size of the floating window it was last in, moved inside the dock area when floats show in the main window, else inside the dock area, cascaded), as dragging its tab out does; a whole floating window keeps its rect unless given one. For a docked panel or group, omitted parts of a partial rect come from the last floating rect only when floats show in the main window. When floats open as windows of their own, omitted parts come from the dock's default placement. Supplied geometry also moves or resizes an existing native window when the float takes the whole window (a panel alone in it, `column`, or `group` on a tab group that fills it); omitted components keep their current values. A panel that shares its native window floats into a new window instead, and the shared window keeps its other panels. `onto` makes it a tab of the floating group holding that panel instead; `above` / `below` a group of its own above or below the group holding that panel, in its floating window or dock column. `collapsed` then minimizes (true) or restores (false) its window or group. A hidden panel shows first. \"tools\" floats the Tools panel at x, y. On Windows, native floating palettes use the tool-window style and stay outside Alt-Tab and FancyZones. Their position, size, and resizing controls remain available. Returns {layout, closed, floating}",
     ),
     (
         "window.panel.dock",
@@ -2111,7 +2135,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportSelection",
         "Export Selection…",
         "",
-        "{multiple?: false} collect the selected objects as assets (assets.add: one of them all, as one image; true: one per object) and open Export for Screens on its Assets tab with them checked → {assets: [asset id…]}; document.exportSelection exports the selection in one go instead",
+        "{multiple?} collect the selected objects as assets (assets.add: false: one combined asset; true: one per object, where an object inside another selected object is part of that object's asset and a path of a compound path stands for the compound path; omitted: use exportSelectionPerObject, off by default; explicit true or false overrides it; null: one combined asset) and open Export for Screens on its Assets tab with them checked → {assets: [asset id…]}; document.exportSelection exports the selection in one go instead",
     ),
     (
         "ui.collectForExport",
