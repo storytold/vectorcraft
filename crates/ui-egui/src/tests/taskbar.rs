@@ -20,6 +20,8 @@ use crate::canvas::task_bar::{Offer, chip_paints, images_with_other_art, offered
 use crate::dialogs::simplify_slider::StripKind;
 use crate::{VectorcraftApp, canvas};
 
+mod replay;
+
 /// The bar's access name, as the framework's `TaskBar` gives it.
 pub(crate) const BAR: &str = "Contextual Task Bar";
 
