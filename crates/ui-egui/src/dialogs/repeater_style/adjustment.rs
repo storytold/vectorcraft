@@ -343,23 +343,31 @@ mod tests {
 
     #[test]
     fn an_extent_or_space_that_leaves_no_cell_keeps_the_dialog_open() {
-        let mut panel = adjusting(json!({}));
-        let before = panel.app().session.active().unwrap().doc.clone();
-        let undo = steps(&panel);
-        for (key, refused) in [("extentW", 0.0), ("extentH", -1.0), ("spaceX", -20.0), ("spaceY", -10.0)] {
-            let start = option(&panel, key);
-            set(&mut panel, key, json!(refused));
+        for preview in [false, true] {
+            let mut panel = adjusting(json!({}));
+            if !preview {
+                panel.click("Preview");
+                panel.frame();
+            }
+            assert_eq!(panel.toggled("Preview"), Some(Mixed::Same(preview)));
+            let before = panel.app().session.active().unwrap().doc.clone();
+            let undo = steps(&panel);
+            for (key, refused) in [("extentW", 0.0), ("extentH", -1.0), ("spaceX", -20.0), ("spaceY", -10.0)] {
+                let start = option(&panel, key);
+                set(&mut panel, key, json!(refused));
+                assert_eq!(panel.app().session.active().unwrap().doc, before, "preview {preview}: {key} {refused} is not drawn");
+                ok(&mut panel);
+                let held = panel.app().dialogs().unwrap().with(|host| matches!(host.held_state(dialog_id(KEY)), Some(HeldOk::Refused(_))));
+                assert!(held, "preview {preview}: {key} {refused} is refused");
+                assert_eq!(panel.app().session.active().unwrap().doc, before);
+                set(&mut panel, key, start);
+            }
+            assert_eq!(steps(&panel), undo);
+            set(&mut panel, "extentW", json!(25.0));
             ok(&mut panel);
-            let held = panel.app().dialogs().unwrap().with(|host| matches!(host.held_state(dialog_id(KEY)), Some(HeldOk::Refused(_))));
-            assert!(held, "{key} {refused} is refused");
-            assert_eq!(panel.app().session.active().unwrap().doc, before);
-            set(&mut panel, key, start);
+            assert!(!is_open(&panel));
+            assert_eq!(option(&panel, "extentW"), json!(25.0));
         }
-        assert_eq!(steps(&panel), undo);
-        set(&mut panel, "extentW", json!(25.0));
-        ok(&mut panel);
-        assert!(!is_open(&panel));
-        assert_eq!(option(&panel, "extentW"), json!(25.0));
     }
 
     /// The rows show the stored values: distances in the General unit, and the flips as check boxes.
