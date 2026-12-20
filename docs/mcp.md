@@ -489,9 +489,12 @@ mapping list is incomplete. A mapped character may have no visible outline.
 In Create Font, **Browse font characters** opens the selected font before
 any drawing is made. Choose its physical face for a collection, search or
 page through the mappings, and select up to 256 distinct characters.
-Import checks the actual outlines and uses the captured font contents.
-Cancel leaves the current drawing untouched. The existing typed-character
-import remains available.
+Import checks the actual outlines. Browser imports use the captured font
+contents, and native collection imports check that the selected collection
+has not changed. For a native standalone font, **Choose font for import**
+enters the selected characters and opens the existing font picker again.
+The user chooses which file to import. Cancel leaves the current drawing
+untouched. The existing typed-character import remains available.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
 and the most bytes the rebuilt font can take, which is checked before the
