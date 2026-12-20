@@ -726,9 +726,11 @@ fn loop_span_at(p: &[(f64, f64, f64)], ends: (usize, usize), k: isize, t: f64) -
 }
 
 /// Expand the consecutive `<= 1e-9` knot run containing `idx` and return `(before, after, left_end, right_start)`.
-/// Exact-duplicate sub-clusters (`<= 1e-12`) supply boundary limits only when covering `u`;
-/// otherwise off-cut exact steps stay on their own piece. Runs without exact steps keep the whole run.
-fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
+/// Exact-duplicate sub-clusters (`<= 1e-12`) supply boundary limits only when covering `u`, picking
+/// the nearest covering one; otherwise off-cut exact steps stay on their own piece and an uncovered
+/// cut samples `profile.at(u)`. Runs without exact steps keep the whole run.
+fn cluster_at(profile: &WidthProfile, idx: usize, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
+    let p = &profile.points;
     let mut lo = idx;
     while lo > 0 && (p[lo].0 - p[lo - 1].0).abs() <= 1e-9 {
         lo -= 1;
@@ -738,6 +740,7 @@ fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f
         hi += 1;
     }
     let mut has_exact = false;
+    let mut best_exact: Option<(usize, usize, f64)> = None;
     let mut k = lo;
     while k <= hi {
         let t = p[k].0;
@@ -747,16 +750,20 @@ fn cluster_at(p: &[(f64, f64, f64)], idx: usize, u: f64) -> ((f64, f64), (f64, f
         }
         if m - k > 1 {
             has_exact = true;
-            if (u - t).abs() <= 1e-12 {
-                return ((p[k].1, p[k].2), (p[m - 1].1, p[m - 1].2), k, m);
+            let d = (u - t).abs();
+            if d <= 1e-12 && best_exact.is_none_or(|(_, _, bd)| d < bd) {
+                best_exact = Some((k, m, d));
             }
         }
         k = m;
     }
+    if let Some((k, m, _)) = best_exact {
+        return ((p[k].1, p[k].2), (p[m - 1].1, p[m - 1].2), k, m);
+    }
     if has_exact {
         let at_u = p.partition_point(|q| q.0 < u - 1e-12);
         let end_u = p.partition_point(|q| q.0 <= u + 1e-12).max(at_u);
-        let v = p.get(at_u).filter(|q| (q.0 - u).abs() <= 1e-12).map_or((p[idx].1, p[idx].2), |q| (q.1, q.2));
+        let v = p.get(at_u).filter(|q| (q.0 - u).abs() <= 1e-12).map_or_else(|| profile.at(u), |q| (q.1, q.2));
         return (v, v, at_u, end_u);
     }
     ((p[lo].1, p[lo].2), (p[hi].1, p[hi].2), lo, hi + 1)
@@ -769,11 +776,11 @@ fn split_limits(profile: &WidthProfile, u: f64) -> ((f64, f64), (f64, f64), usiz
     let p = &profile.points;
     let tight = p.partition_point(|q| q.0 < u - 1e-9);
     if p.get(tight).is_some_and(|q| (q.0 - u).abs() <= 1e-9) {
-        return cluster_at(p, tight, u);
+        return cluster_at(profile, tight, u);
     }
     let i = p.partition_point(|q| q.0 < u && (q.0 - u).abs() > STEP);
     if p.get(i).is_some_and(|q| (q.0 - u).abs() <= STEP) {
-        return cluster_at(p, i, u);
+        return cluster_at(profile, i, u);
     }
     let v = profile.at(u);
     (v, v, i, i)
@@ -1188,6 +1195,19 @@ mod tests {
         assert_eq!(l.points.last(), Some(&(1.0, 1.0, 1.0)));
         assert_eq!(r.points.first(), Some(&(0.0, 1.0, 1.0)));
         assert!(r.points.iter().any(|&(_, wl, _)| wl == 0.0));
+
+        // When two exact steps both cover `u`, pick the nearer one (matching StepClusters::at).
+        let overlap = WidthProfile {
+            points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.5, 0.5), (0.5 + 1.5e-12, 0.5, 0.5), (0.5 + 1.5e-12, 0.0, 0.0), (1.0, 0.0, 0.0)],
+        };
+        let (l, r) = overlap.split_at(0.5 + 0.9e-12);
+        assert_eq!(l.points.last(), Some(&(1.0, 0.5, 0.5)));
+        assert_eq!(r.points.first(), Some(&(0.0, 0.0, 0.0)));
+
+        // When no knot covers `u` near an off-cut exact step, sample the profile at `u`.
+        let step_off = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        let (_, r) = step_off.split_at(0.50000005);
+        assert_eq!(r.points.first(), Some(&(0.0, 0.0, 0.0)));
     }
 
     #[test]
