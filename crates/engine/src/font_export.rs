@@ -1559,23 +1559,23 @@ pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> 
         parse_font_options(p, st.doc.unknown.get(KEY), CMD, true, false)?;
     let doc = &st.doc;
     let update = (|| -> Result<Features, String> {
-            // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
-            for &ch in features.glyph_metric_links.keys() {
-                if !features.glyph_metrics.contains_key(&ch) {
-                    let glyphs =
-                        collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
-                    let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
-                    if outline.is_empty() {
-                        return Err("Draw the glyph before linking its metrics.".into());
-                    }
-                    let left_bearing = features.default_bearing(&glyphs, ch)?;
-                    features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+        // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
+        for &ch in features.glyph_metric_links.keys() {
+            if !features.glyph_metrics.contains_key(&ch) {
+                let glyphs =
+                    collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
+                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                if outline.is_empty() {
+                    return Err("Draw the glyph before linking its metrics.".into());
                 }
+                let left_bearing = features.default_bearing(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
             }
-            let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
-            let mut letters = collect_with_metrics(doc, sequence, baseline, auto_space, margin, &features, format)?;
-            features.glyph_metrics = features.updated_linked_metrics(&letters)?;
-            features.apply(&mut letters)?;
+        }
+        let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
+        let mut letters = collect_with_metrics(doc, sequence, baseline, auto_space, margin, &features, format)?;
+        features.glyph_metrics = features.updated_linked_metrics(&letters)?;
+        features.apply(&mut letters)?;
         Ok(features)
     })().map_err(|error| bad(CMD, error))?;
     Ok(json!({"features": update}))
