@@ -13,6 +13,7 @@ use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeId, NodeKind
 use vectorcraft_three_d::{Light, MeshProjection};
 
 use super::SolidMesh;
+use super::material_textures::{self, Textures};
 use super::wireframe::RenderSettings;
 
 /// The message a rendered image that can't be made is reported with; the effect then draws its
@@ -193,7 +194,9 @@ pub fn render(
     draft: bool,
     limits: &Limits,
 ) -> Result<Rendered, String> {
-    render_layer(meshes, lighting, Layer::All, settings, doc_ppi, draft, limits)
+    let textures = Textures::prepare(None, meshes, true)?;
+    let measured = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
+    render_layer(meshes, lighting, Layer::All, settings, measured, limits, &textures)
 }
 
 /// [`render`] of what `layer` draws. Every layer of the same meshes and lighting covers the same
@@ -203,13 +206,12 @@ fn render_layer(
     lighting: &Lighting,
     layer: Layer,
     settings: RenderSettings,
-    doc_ppi: f64,
-    draft: bool,
+    m: Measured,
     limits: &Limits,
+    textures: &Textures,
 ) -> Result<Rendered, String> {
     let too_large = || TOO_LARGE.to_string();
-    let m = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
-    let mut scene = scene(meshes, lighting, layer, &m).ok_or_else(too_large)?;
+    let mut scene = scene(meshes, lighting, layer, &m, textures).ok_or_else(too_large)?;
     let Measured { rect, cols, rows, samples: k, low, .. } = m;
     scene.ssaa = k;
     #[cfg(test)]
@@ -313,9 +315,17 @@ fn measure(
 /// drawn source triangle contributes one bounding box, without clipping or an alpha-discard search;
 /// a triangle `layer` does not draw adds no raster work. Raster and shadow work have separate
 /// budgets, as in the renderer. The scene takes its projection and raster dimensions from the measurement.
-fn check(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, settings: RenderSettings, ppi: f64, limits: &Limits) -> Result<(), String> {
+fn check(
+    meshes: &[SolidMesh],
+    lighting: &Lighting,
+    layer: Layer,
+    settings: RenderSettings,
+    ppi: f64,
+    limits: &Limits,
+    textures: &Textures,
+) -> Result<(), String> {
     let m = measure(meshes, lighting, settings, ppi, false, limits)?;
-    let s = scene(meshes, lighting, layer, &m).ok_or(TOO_LARGE)?;
+    let s = scene(meshes, lighting, layer, &m, textures).ok_or(TOO_LARGE)?;
     limits.check(s.width, s.height).map_err(|_| TOO_LARGE)?;
     if s.indices.len() as u64 / 3 > limits.max_triangles || s.vertices.len() as u64 > limits.max_vertices || s.lights.len() > limits.max_lights {
         return Err(TOO_LARGE.into());
@@ -490,7 +500,7 @@ fn clip(projection: MeshProjection, rect: Rect, z: [f64; 2]) -> Option<[[f32; 4]
 /// pixels per point, including the samples per image pixel. With a `layer` other than [`Layer::All`] only the solid or the
 /// shadow plane it names is drawn, opaque, and only the solids that cast in that layer cast
 /// shadows; the other casting solids stay in the scene unseen. Zero-opacity solids add no triangles.
-fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Measured) -> Option<Scene> {
+fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Measured, textures: &Textures) -> Option<Scene> {
     let Measured { projection, z, clip, .. } = *measured;
     let size = (measured.cols * measured.samples, measured.rows * measured.samples);
     let scale = f64::from(size.0) / measured.rect.width();
@@ -510,7 +520,7 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Mea
         };
         let casts = casts && shadows;
         let skipped = !visible && !casts;
-        materials.push(craft_raster3d::Material {
+        let mut material = craft_raster3d::Material {
             base: [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), 1.0],
             metallic: m.material.metallic() as f32,
             roughness: m.material.roughness() as f32,
@@ -520,7 +530,10 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Mea
             casts_shadows: casts,
             visible,
             ..Default::default()
-        });
+        };
+        textures.apply(index, m, &mut material);
+        let transparent = material.transparent();
+        materials.push(material);
         // A solid this image neither draws nor shadows with adds no triangles.
         if skipped {
             continue;
@@ -542,13 +555,14 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Mea
                 return None;
             }
             let tri = t.map(|i| base + i);
-            if alpha >= 1.0 {
+            if !transparent {
                 opaque.push(tri);
             } else {
                 let depth = t.iter().map(|&i| mesh.positions[i as usize][2]).sum::<f64>() / 3.0;
                 clear.push((tri, depth));
             }
         }
+        material_textures::mapped_vertices(m, vertices.get_mut(base as usize..)?, textures.has_normal(index));
     }
     clear.sort_by(|a, b| a.1.total_cmp(&b.1));
     // The shadow plane: drawn only where a shadow falls on it, black at the vector shadow's
@@ -636,8 +650,8 @@ fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Mea
         // Read only by the renderers with auxiliary outputs, which this one does not use.
         part_ids: vec![],
         materials,
-        textures: vec![],
-        texels: vec![],
+        textures: textures.info.clone(),
+        texels: textures.pixels.clone(),
         lights,
         shadows: vec![],
         shadow_texels: vec![],
@@ -762,8 +776,9 @@ fn parts(
     // The white background behind several images is measured as the images are.
     let white = if settings.white && !one { Some(measure(meshes, lighting, settings, ppi, false, &Limits::default())?) } else { None };
     if check_only {
+        let textures = Textures::prepare(doc, meshes, false)?;
         for (layer, _) in &layers {
-            check(meshes, lighting, *layer, settings, ppi, &limits)?;
+            check(meshes, lighting, *layer, settings, ppi, &limits, &textures)?;
         }
         return Ok(None);
     }
@@ -775,14 +790,21 @@ fn parts(
         let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
         out.front.push(Arc::new(Node::path(id, craft_geom::shapes::rectangle(m.rect), white)));
     }
+    let sources = material_textures::source_handles(doc, meshes);
+    let mut textures = None;
     for (layer, ink) in &layers {
-        let key = image_key(meshes, lighting, each, ppi, (*layer, layers.len()));
+        let key = image_key(meshes, lighting, each, ppi, (*layer, layers.len()), &sources);
         let made = match cached(key) {
             Some(made) => made,
             None => {
-                let made = render_layer(meshes, lighting, *layer, each, ppi, false, &limits)
+                if textures.is_none() {
+                    textures = Some(Textures::prepare(doc, meshes, true)?);
+                }
+                let prepared = textures.as_ref().ok_or(TOO_LARGE)?;
+                let made = measure(meshes, lighting, each, ppi, false, &limits)
+                    .and_then(|measured| render_layer(meshes, lighting, *layer, each, measured, &limits, prepared))
                     .and_then(|image| image_object(&image).ok_or_else(|| TOO_LARGE.to_string()));
-                keep(key, &made);
+                keep(key, &made, &sources);
                 made
             }
         };
@@ -876,7 +898,7 @@ const KEPT_IMAGES: usize = 32;
 const KEPT_BYTES: usize = 64 << 20;
 
 /// What [`art`] made, newest last, under the key of what it was made from ([`image_key`]).
-type Kept = Vec<(u128, Result<ImageObject, String>)>;
+type Kept = Vec<(u128, Result<ImageObject, String>, Vec<std::sync::Weak<Vec<u8>>>)>;
 
 #[cfg(not(test))]
 static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
@@ -903,7 +925,7 @@ fn with_kept<T>(f: impl FnOnce(&mut Kept) -> T) -> Option<T> {
 /// The image kept under `key`, moved to the newest place.
 fn cached(key: u128) -> Option<Result<ImageObject, String>> {
     with_kept(|kept| {
-        let at = kept.iter().position(|(k, _)| *k == key)?;
+        let at = kept.iter().position(|(k, _, _)| *k == key)?;
         let entry = kept.remove(at);
         let made = entry.1.clone();
         kept.push(entry);
@@ -913,15 +935,15 @@ fn cached(key: u128) -> Option<Result<ImageObject, String>> {
 }
 
 /// Keep `made` under `key`, letting the oldest go past [`KEPT_IMAGES`] or [`KEPT_BYTES`].
-fn keep(key: u128, made: &Result<ImageObject, String>) {
+fn keep(key: u128, made: &Result<ImageObject, String>, sources: &[std::sync::Weak<Vec<u8>>]) {
     let bytes = |m: &Result<ImageObject, String>| m.as_ref().ok().and_then(|o| o.pixels.as_ref()).map_or(0, |b| b.bytes.len());
     if bytes(made) > KEPT_BYTES {
         return;
     }
     with_kept(|kept| {
-        kept.retain(|(k, _)| *k != key);
-        kept.push((key, made.clone()));
-        while kept.len() > KEPT_IMAGES || kept.iter().map(|(_, m)| bytes(m)).sum::<usize>() > KEPT_BYTES {
+        kept.retain(|(k, _, _)| *k != key);
+        kept.push((key, made.clone(), sources.to_vec()));
+        while kept.len() > KEPT_IMAGES || kept.iter().map(|(_, m, _)| bytes(m)).sum::<usize>() > KEPT_BYTES {
             drop(kept.remove(0));
         }
     });
@@ -932,7 +954,14 @@ fn keep(key: u128, made: &Result<ImageObject, String>) {
 /// shading, shadows and shadow plane, the render settings and the resolution, and the layer the image
 /// draws with the number of images the object draws (`layer`). Moving, turning or reshaping the
 /// object, or changing any setting, changes it; panning and redrawing do not.
-fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, ppi: f64, layer: (Layer, usize)) -> u128 {
+fn image_key(
+    meshes: &[SolidMesh],
+    lighting: &Lighting,
+    settings: RenderSettings,
+    ppi: f64,
+    layer: (Layer, usize),
+    sources: &[std::sync::Weak<Vec<u8>>],
+) -> u128 {
     use std::hash::{Hash, Hasher};
     let half = |seed: u8| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -963,7 +992,13 @@ fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings
             .for_each(&mut f);
         [settings.quality as f64, settings.resolution.unwrap_or(f64::NAN), f64::from(u8::from(settings.white)), ppi].into_iter().for_each(&mut f);
         settings.color_model.id().hash(&mut h);
+        for source in sources {
+            source.as_ptr().hash(&mut h);
+        }
         for m in meshes {
+            if let Some(surface) = m.surface.as_ref() {
+                serde_json::to_string(surface.as_ref()).ok().hash(&mut h);
+            }
             m.mesh.triangles.hash(&mut h);
         }
         h.finish()

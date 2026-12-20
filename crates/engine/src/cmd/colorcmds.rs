@@ -17,7 +17,7 @@ use vectorcraft_color::cms::Model;
 use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
-use vectorcraft_color::{BlendMode, Color, Paint, keep_model};
+use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model};
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
@@ -69,12 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) → {changed, notChanged, warning?}",
             has_selection,
-            |s, p| {
-                recolor(s, p, "edit.colors.toRGB", "Convert to RGB", &|c| {
-                    let [r, g, b] = c.to_rgb();
-                    Color::rgb(r, g, b)
-                })
-            }
+            |s, p| { recolor(s, p, "edit.colors.toRGB", "Convert to RGB", &|c| c.in_model(Model::Rgb)) }
         ),
         cmd!(
             "edit.colors.toIndexed",
@@ -434,7 +429,8 @@ impl<'a> Recolor<'a> {
         let new = if let Some(remake) = self.remake {
             remake(blob)
         } else if self.gray_images {
-            blob.map_gray(|[r, g, b]| f(Color::rgb8(r, g, b)).to_rgba8(1.0)[0])
+            // The pass makes grays, so it takes each pixel as the gray of the display color it is.
+            blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
         } else {
             blob.map_colors(use_embedded_profile, f)
         };
@@ -887,7 +883,7 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
         if sat <= 0.0 || to == sat {
             return c;
         }
-        keep_model(c, Color::from_hsb(h, to, v))
+        Color::from_display_rgb_in(hsb_to_rgb([h, to, v]), c.model())
     })
 }
 
@@ -911,7 +907,10 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
             let (dr, dg, db) = (g("r"), g("g"), g("b"));
             Box::new(move |c| {
                 let [r, gg, b] = c.to_rgb();
-                Color::rgb(cl(r + dr), cl(gg + dg), cl(b + db))
+                let to = [cl(r + dr), cl(gg + dg), cl(b + db)];
+                // The kept model takes the display numbers themselves: the working RGB space may
+                // not hold them.
+                if convert { c.in_model(Model::Rgb).showing(to) } else { c.showing(to) }
             })
         }
         "cmyk" => {
@@ -989,7 +988,7 @@ fn fill_color(n: &Node) -> Option<Color> {
         NodeKind::Mesh(m) => {
             let k = m.points.len() as f32;
             let sum = m.points.iter().map(|p| p.color.to_rgb()).reduce(|a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]])?;
-            Some(Color::rgb(sum[0] / k, sum[1] / k, sum[2] / k))
+            Some(Color::from_display_rgb(sum.map(|v| v / k)))
         }
         _ => n.appearance.fill_paint().color(),
     }
@@ -1033,7 +1032,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
                     let ([cr, cg, cb], [mr, mg, mb]) = (c.to_rgb(), mean.to_rgb());
                     Box::new(move |p| {
                         let [r, g, b] = p.to_rgb();
-                        keep_model(p, Color::rgb((r + cr - mr).clamp(0.0, 1.0), (g + cg - mg).clamp(0.0, 1.0), (b + cb - mb).clamp(0.0, 1.0)))
+                        p.showing([r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0)))
                     })
                 }
                 _ => Box::new(move |_| c),
