@@ -336,7 +336,10 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
 /// Is `id` an export that writes one file at its `path`, which Override Export points into the
 /// destination folder?
 fn redirects_export_file(id: &str) -> bool {
-    matches!(id, "document.export" | "document.exportSelection" | "document.exportFont" | crate::font_specimen::COMMAND)
+    matches!(
+        id,
+        "document.export" | "document.exportSelection" | "document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND
+    )
 }
 
 /// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
@@ -1113,8 +1116,8 @@ struct DatasetOutput {
 /// the step writes one file ([`writes_one_file`]). A legacy AI save counts them for two or more
 /// artboards whatever `separateArtboards` says ([`writes_legacy_ai`]). A JPEG export whose `imageMap`
 /// is `client` or `server` also reserves the `.html` or `.map` file beside each image, when the
-/// document has an object with a URL and an Image Map shape ([`super::imagemap::has_areas`]). An
-/// Export for Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). The
+/// export shows an object with a URL and an Image Map shape ([`image_map`]), or, for an export after
+/// a step or data set that can change the art, when the document has one anywhere. An Export for Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). The
 /// Folder destination writes `default_ext` (`vectorcraft` when it is empty), with the artboard files
 /// [`destination_writes_artboards`] counts; `saved` holds the options the document remembers.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1129,7 +1132,8 @@ fn dataset_output_extensions(
 }
 
 /// Predict redirected outputs from the starting artboards to choose a source or data set stem. `saved`
-/// is as [`dataset_output_extensions`] reads it.
+/// is as [`dataset_output_extensions`] reads it. An export shows the starting art when only saves and
+/// exports come before it and the document has no data sets.
 #[cfg(not(target_arch = "wasm32"))]
 fn allocate_outputs(
     run: &Run<'_>,
@@ -1139,7 +1143,16 @@ fn allocate_outputs(
 ) -> (Option<DatasetOutput>, Vec<Option<DatasetOutput>>) {
     let destination_ext = output_extension(default_ext);
     let destination = destination_output(run, doc, saved, destination_ext);
-    let mut steps: Vec<_> = run.steps.iter().map(|step| redirected_output(run, step, doc, destination_ext)).collect();
+    let mut settled = doc.variables.datasets.is_empty();
+    let mut steps: Vec<_> = run
+        .steps
+        .iter()
+        .map(|step| {
+            let output = redirected_output(run, step, doc, destination_ext, settled);
+            settled &= is_save(step) || step.get("command").and_then(Value::as_str).is_some_and(|id| exports_folder(id) || redirects_export_file(id));
+            output
+        })
+        .collect();
     let parts = if destination.iter().chain(steps.iter().flatten()).any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
     // Every name shares the same source stem, so compare only the suffixes that follow it.
     let mut reserved: HashSet<_> = destination
@@ -1159,6 +1172,12 @@ fn allocate_outputs(
 #[cfg(not(target_arch = "wasm32"))]
 fn is_save(step: &Value) -> bool {
     matches!(step.get("command").and_then(Value::as_str), Some("document.save" | "file.saveAs"))
+}
+
+/// Whether `id` is an export that writes its files into a folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn exports_folder(id: &str) -> bool {
+    matches!(id, "document.exportForScreens" | "assets.export")
 }
 
 /// The Folder destination's final output in extension `ext`.
@@ -1236,11 +1255,12 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
     artboards
 }
 
-/// The unnumbered output of a step that Batch redirects.
+/// The unnumbered output of a step that Batch redirects. `settled`: the step writes the art as it is
+/// in `doc`, which no step or data set changes before it runs.
 #[cfg(not(target_arch = "wasm32"))]
-fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Document, default_ext: &str) -> Option<DatasetOutput> {
+fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Document, default_ext: &str, settled: bool) -> Option<DatasetOutput> {
     let id = step.get("command").and_then(Value::as_str).unwrap_or("");
-    if run.override_export && matches!(id, "document.exportForScreens" | "assets.export") {
+    if run.override_export && exports_folder(id) {
         return Some(DatasetOutput {
             ext: String::new(),
             step_number: 1,
@@ -1298,16 +1318,25 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
             && !writes_one_file(format_id, step)
     };
     let picked = if artboards { picked_artboard_parts(step, doc) } else { Vec::new() };
-    // A JPEG export with an image map also writes `{image stem}.html` or `.map` when the document has
-    // an object the map makes an area of. Export Selection writes no map.
-    let map = (id == "document.export" && format_id == "jpg")
-        .then(|| step_value(step, "imageMap"))
-        .flatten()
-        .and_then(Value::as_str)
-        .and_then(super::imagemap::MapKind::from_id)
-        .filter(|kind| *kind != super::imagemap::MapKind::None && super::imagemap::has_areas(doc))
-        .map(super::imagemap::MapKind::ext);
+    // Export Selection writes no map.
+    let map = if id == "document.export" && format_id == "jpg" { image_map(step, doc, settled) } else { None };
     Some(DatasetOutput { ext, step_number: 1, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false, picked, map })
+}
+
+/// The extension of the image map (`{image stem}.html` or `.map`) that the JPEG export `step` writes
+/// beside an image that shows an object the map makes an area of ([`super::imagemap::has_areas`]).
+/// Unless `settled` ([`redirected_output`]), such an object anywhere in `doc` counts, as it can be in
+/// the exported area when the step runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn image_map(step: &Value, doc: &vectorcraft_doc::Document, settled: bool) -> Option<&'static str> {
+    use super::imagemap::{MapKind, has_areas};
+
+    let kind = step_value(step, "imageMap").and_then(Value::as_str).and_then(MapKind::from_id)?;
+    if kind == MapKind::None {
+        return None;
+    }
+    let regions = if settled { super::encode::raster_regions(doc, super::format("jpg")?, step.get("params")?) } else { None };
+    has_areas(doc, regions.as_deref()).then(|| kind.ext())
 }
 
 /// Whether the options of the `document.export` step `step` in format `format_id` make it write one file
@@ -1677,17 +1706,18 @@ fn rewrite_paths<'a>(
 ) -> Option<PathBuf> {
     let PassNames { stem, ext, ref saved } = *pass;
     let folder = run.dest_folder?;
-    let mut output = redirected_output(run, step, doc, ext)?;
+    let mut output = redirected_output(run, step, doc, ext, true)?;
     if !output.folder && !is_save(step) {
-        let saves = run.steps.iter().filter(|step| is_save(step)).filter_map(|step| redirected_output(run, step, doc, ext));
+        let saves = run.steps.iter().filter(|step| is_save(step)).filter_map(|step| redirected_output(run, step, doc, ext, true));
         let reserved: Vec<_> = destination_output(run, doc, saved, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open: Vec<_> = if matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
-            sources.filter_map(|source| open_font_source(source, folder)).collect()
-        } else {
-            Vec::new()
-        };
+        let open: Vec<_> =
+            if matches!(step["command"].as_str(), Some("document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND)) {
+                sources.filter_map(|source| open_font_source(source, folder)).collect()
+            } else {
+                Vec::new()
+            };
         // Skip an existing file Batch may write in the destination folder that an earlier
         // step wrote, also through a link or under another spelling of its name.
         let leads_to_written = |path: &Path| {
@@ -1746,6 +1776,7 @@ fn file_step_stem(stem: &str, number: usize) -> Cow<'_, str> {
 fn step_extension(id: &str, format: Option<&str>, default_ext: &str) -> Option<String> {
     match id {
         crate::font_specimen::COMMAND => Some("pdf".into()),
+        "document.exportFontFeatures" => Some("fea".into()),
         // A web font package is one ZIP archive.
         "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(|f| if f == "web" { "zip" } else { f }.to_owned()),
         _ => match format {
@@ -2851,6 +2882,45 @@ mod tests {
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
         assert_eq!(file_names(&dest), written, "{r}");
+    }
+
+    /// A JPEG export writes an image map only for an image that shows an object with a URL and an Image
+    /// Map shape, so an `a.html` in the destination folder numbers the source file's name when the step
+    /// exports the artboard or the `rect` that shows the object, and not when it exports another one.
+    /// After a step that can change the art, an object anywhere in the document numbers the name.
+    #[test]
+    fn batch_reserves_an_image_map_only_where_the_export_shows_a_mapped_object() {
+        let src = tmp("keep-map-region-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 2})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let select = json!({"command": "select.all", "params": {}});
+        let shift = json!({"command": "object.move", "params": {"dx": 100, "dy": 100}});
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, before, options, expected) in [
+            ("first", vec![], json!({}), numbered),
+            ("second", vec![], json!({"artboard": 1}), plain),
+            ("range", vec![], json!({"range": "2"}), plain),
+            ("rect-on", vec![], json!({"rect": [0, 0, 10, 10]}), numbered),
+            ("rect-off", vec![], json!({"rect": [10, 10, 10, 10]}), plain),
+            ("art", vec![], json!({"useArtboards": false}), numbered),
+            // A step before the export moves the object into the exported area.
+            ("moved", vec![select, shift], json!({"rect": [100, 100, 10, 10]}), numbered),
+        ] {
+            let dest = tmp(&format!("keep-map-region-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            let mut params = json!({"format": "jpg", "imageMap": "client"});
+            params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            let mut commands = before;
+            commands.push(json!({"command": "document.export", "params": params}));
+            let r = batch_into(&src, &dest, json!({}), Value::Array(commands));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
     }
 
     /// A later number of an export counts what is already in the destination folder as the first one
@@ -4296,7 +4366,8 @@ mod tests {
         let dest = tmp("recorded-font-exports");
         let folder = dest.to_string_lossy();
         let doc = vectorcraft_doc::Document::new(100., 80.);
-        for (id, format, ext) in std::iter::once((crate::font_specimen::COMMAND, None, "pdf"))
+        for (id, format, ext) in [(crate::font_specimen::COMMAND, None, "pdf"), ("document.exportFontFeatures", None, "fea")]
+            .into_iter()
             .chain(["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"].map(|ext| ("document.exportFont", Some(ext), ext)))
         {
             let recorded = format!("original/Recorded.{ext}");
@@ -5688,6 +5759,7 @@ mod tests {
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "pairs": "AV nope"}),
                 "Enter pairs as AV -60, To -30 using mapped characters.",
             ),
+            ("document.exportFontFeatures", json!({"sequence": "A", "pairs": "AV nope"}), "Enter pairs as AV -60, To -30 using mapped characters."),
             (
                 "document.exportFont",
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewWeight": 399}}),

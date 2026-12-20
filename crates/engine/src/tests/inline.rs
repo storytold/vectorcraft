@@ -147,15 +147,13 @@ fn type_tool_inserts_at_its_caret_and_deletes_the_graphic_whole() {
     assert_eq!(inline_count(&obj(&s, id)), 1);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end:
-/// a graphic inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A graphic inserted while typing keeps the typing first, as a step of its own, and goes in at the
+/// caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_while_deferred_typing_keeps_the_typing() {
+fn inserting_while_typing_keeps_the_typing() {
     let mut s = session();
     s.prefs.real_time_drawing = false;
-    // The new type starts empty: the caret after "Pay " is past the end of the text until the
-    // typing is applied.
+    // The new type starts empty.
     s.prefs.placeholder_text = false;
     circle_symbol(&mut s, "Mana", 10.0);
     s.execute("symbol.setCurrent", &json!({"name": "Mana"})).unwrap();

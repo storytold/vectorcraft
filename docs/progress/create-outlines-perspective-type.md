@@ -1,0 +1,1 @@
+Type on a perspective plane: Type › Create Outlines and Object › Expand put the outlines where the plane shows the type and keep them attached to it. The type's geometry effects are applied before the projection, its inline graphics become symbol instances on the plane, and type in a clipping path or with a visible 3D effect keeps flat outlines.
