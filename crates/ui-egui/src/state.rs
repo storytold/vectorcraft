@@ -628,6 +628,9 @@ pub struct UiState {
     /// A font collection picked for the Create Font window, awaiting explicit face selection.
     #[serde(skip)]
     pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
+    /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
+    #[serde(skip)]
+    pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
     #[serde(skip)]
     pub(crate) scroll_to_font_import_error: bool,
     /// How many PDF specimen exports the Create Font window has started, which numbers each one.
@@ -1719,6 +1722,7 @@ impl Default for UiState {
             font_drafts: Default::default(),
             font_import_error: None,
             font_import_collection: None,
+            font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
             font_export_warnings: Default::default(),

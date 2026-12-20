@@ -438,7 +438,16 @@ impl Studio {
             let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff", "woff2", "ttc", "otc"]);
             let limit = vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES;
             app.ui.font_import_collection = None;
+            let ticket = std::sync::Arc::new(());
+            app.ui.font_import_pick = Some(ticket.clone());
             let pending = file_asks::ask_reading_at_most(app, request, limit, Owner::Free, move |app, picked| {
+                if !app.ui.font_import_pick.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, &ticket)) {
+                    return Ok(serde_json::Value::Null);
+                }
+                app.ui.font_import_pick = None;
+                if !app.ui.font_studio.as_ref().is_some_and(|studio| studio.open) {
+                    return Ok(serde_json::Value::Null);
+                }
                 let result = import_picked_font(app, &characters, picked);
                 if let Err(error) = &result
                     && app.ui.font_studio.as_ref().is_some_and(|studio| studio.open)
@@ -448,6 +457,7 @@ impl Studio {
                 result
             });
             if pending.is_null() {
+                app.ui.font_import_pick = None;
                 return Err("No file picker is available.".into());
             }
             return Ok(());
@@ -1280,6 +1290,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         app.ui.font_export_warnings.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
     }
     if !app.ui.font_studio.as_ref().is_some_and(|s| s.open) {
+        app.ui.font_import_pick = None;
         app.ui.font_import_collection = None;
         return;
     }
@@ -1977,6 +1988,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         ctx.request_repaint();
     }
     if !open {
+        app.ui.font_import_pick = None;
         app.ui.font_import_collection = None;
         app.ui.font_import_error = None;
         app.ui.scroll_to_font_import_error = false;
@@ -3685,6 +3697,49 @@ mod tests {
         finish_collection_import(&mut app, pending)?;
         assert_eq!(app.session.documents().len(), 1);
         assert_eq!(app.session.active().and_then(|doc| doc.imported_from.as_deref()), path.to_str());
+        Ok(())
+    }
+
+    #[test]
+    fn old_collection_reads_cannot_replace_a_new_choice_or_reopen_a_closed_picker() -> Result<(), String> {
+        use crate::tests::{panel_harness::Panel, picks};
+        use craft::host::ScriptedFiles;
+        use std::sync::Arc;
+
+        let mut source = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        family_drawing(&mut source, "regular")?;
+        family_drawing(&mut source, "bold")?;
+        let data = export_collection(&source.session, "ttc", None)?.bytes;
+        let answer = || Picked::Contents(vec![("Poster.ttc".into(), data.clone())]);
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let picker = Arc::new(ScriptedFiles::held().in_browser());
+        picks::install_window_files(&mut app, picker.clone());
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut studio = Studio { import_characters: "A".into(), ..Default::default() };
+        studio.perform_action(&mut app, "import");
+        studio.import_characters = "B".into();
+        studio.perform_action(&mut app, "import");
+        assert_eq!(picker.open(), 2);
+        picker.answer(answer());
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_collection.as_ref().ok_or("Missing current face picker")?.params["characters"], "B");
+        picker.answer(answer());
+        file_asks::poll(&mut app);
+        assert_eq!(app.ui.font_import_collection.as_ref().ok_or("Missing current face picker")?.params["characters"], "B");
+        assert!(app.session.documents().is_empty());
+
+        studio.perform_action(&mut app, "import");
+        let mut panel = Panel::showing(app, show);
+        panel.app().ui.font_studio.as_mut().ok_or("Missing Create Font")?.open = false;
+        panel.frame();
+        panel.app().ui.font_studio.as_mut().ok_or("Missing Create Font")?.open = true;
+        picker.answer(answer());
+        file_asks::poll(&mut panel.app());
+        panel.frame();
+        assert!(panel.app().ui.font_import_collection.is_none());
+        assert!(panel.app().ui.font_import_pick.is_none());
+        assert!(panel.app().session.documents().is_empty());
         Ok(())
     }
 
