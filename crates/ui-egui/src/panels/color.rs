@@ -199,6 +199,11 @@ fn whole_percents(c: Color) -> Color {
 /// document's assigned profile or else the working one) and back, when it is out of that gamut.
 /// It reads the active colour management when called, so a settings or profile change follows.
 pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
+    active_gamut()
+}
+
+/// [`gamut`] for a painter without the app.
+fn active_gamut() -> Gamut<'static> {
     Gamut::new(|c: Srgba| {
         let cms = cms::active();
         // The panel tests display sRGB: the same color in the working RGB space.
@@ -234,11 +239,17 @@ pub(crate) fn cmyk_document(app: &VectorcraftApp) -> bool {
 /// when it is in gamut or not an RGB colour. This is display only: the colour stored in the document
 /// keeps its RGB/HSB values, so the sliders still reach colours outside the CMYK gamut.
 pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
-    if !cmyk_document(app) || !matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
+    printable_color(cmyk_document(app), c)
+}
+
+/// [`indicator_color`] for a painter without the app: `cmyk` is whether the document it shows the colour for is in CMYK
+/// colour mode.
+pub(crate) fn printable_color(cmyk: bool, c: Color) -> Color {
+    if !cmyk || !matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
         return c;
     }
     let display = srgba(&c);
-    let Some(mapped) = gamut(app).nearest(display) else { return c };
+    let Some(mapped) = active_gamut().nearest(display) else { return c };
     // Keep this as Lab so `to_rgb` shows the mapped sRGB directly: converting it into a working RGB
     // profile narrower than sRGB would clamp it before it reaches the indicator.
     let lab = cms::lab::srgb_to_lab([mapped.r, mapped.g, mapped.b]);
@@ -248,13 +259,18 @@ pub(crate) fn indicator_color(app: &VectorcraftApp, c: Color) -> Color {
 /// A gradient shown in a CMYK document's colour indicators: each stop and freeform point shows
 /// the nearest CMYK reproduction, while the stored gradient keeps its colours.
 pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint) -> GradientPaint {
+    printable_gradient(cmyk_document(app), gradient)
+}
+
+/// [`indicator_gradient`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
     let mut gradient = gradient.clone();
     for stop in &mut gradient.gradient.stops {
-        stop.color = indicator_color(app, stop.color);
+        stop.color = printable_color(cmyk, stop.color);
     }
     if let Some(freeform) = &mut gradient.freeform {
         for point in &mut freeform.points {
-            point.color = indicator_color(app, point.color);
+            point.color = printable_color(cmyk, point.color);
         }
     }
     gradient
@@ -264,9 +280,14 @@ pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint)
 /// CMYK document shows its nearest CMYK reproduction, gradients map each stop or point, and the
 /// stored paint stays as it is.
 pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
+    printable_paint(cmyk_document(app), paint)
+}
+
+/// [`indicator_paint`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+pub(crate) fn printable_paint(cmyk: bool, paint: &Paint) -> Paint {
     match paint {
-        Paint::Solid { color, .. } => Paint::solid(indicator_color(app, *color)),
-        Paint::Gradient(gradient) => Paint::Gradient(Box::new(indicator_gradient(app, gradient))),
+        Paint::Solid { color, .. } => Paint::solid(printable_color(cmyk, *color)),
+        Paint::Gradient(gradient) => Paint::Gradient(Box::new(printable_gradient(cmyk, gradient))),
         _ => paint.clone(),
     }
 }

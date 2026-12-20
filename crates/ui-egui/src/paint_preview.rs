@@ -13,6 +13,8 @@ use egui::emath::GuiRounding;
 use egui::{Color32, Mesh, Rect, Shape, Stroke, pos2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 
+use crate::panels::color::printable_paint;
+
 /// A face drawing `gradient` as it would look on an object of the well's shape: linear along its
 /// angle, radial from the centre, freeform from its colour points. The rect is rounded to whole
 /// pixels, as filled rectangles are when drawn, so the face lines up with a colour well beside it
@@ -206,6 +208,19 @@ pub fn rect_face(paint: &Paint) -> FacePaint {
     serde_json::to_string(paint).unwrap_or_default().hash(&mut hasher);
     let paint = paint.clone();
     FacePaint::new(hasher.finish(), move |cx, rect| paint_rect(cx, rect, &paint))
+}
+
+/// [`rect_face`] showing `paint` as [`printable_paint`] gives it, mapped when the face is drawn, so a list that draws a
+/// few of its faces maps those alone. `cmyk` is as `printable_paint` takes it, and `colors` is the key of the color
+/// settings in use ([`crate::panels::color_key`]).
+pub(crate) fn printable_rect_face(cmyk: bool, colors: u64, paint: &Paint) -> FacePaint {
+    if !cmyk {
+        return rect_face(paint);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (colors, serde_json::to_string(paint).unwrap_or_default()).hash(&mut hasher);
+    let paint = paint.clone();
+    FacePaint::new(hasher.finish(), move |cx, rect| paint_rect(cx, rect, &printable_paint(cmyk, &paint)))
 }
 
 /// Paints `paint` into `rect` of a content painter (a `Picture::painter` body). Nothing is drawn
