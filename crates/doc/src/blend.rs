@@ -3080,7 +3080,7 @@ pub(crate) fn visual_bounds(
 
 /// For a pair whose enclosing paired groups' strokes reach `extra`, return the step bounds and the
 /// largest amount it grows a box by ([`point_pair_pad`]). `outgrown` says whether the strokes of
-/// one of those groups reach past both its keys' own.
+/// one of those groups reach past both its keys' own, or paint steps of a hidden member.
 fn point_pair_reach_with(
     a: &Arc<Node>,
     b: &Arc<Node>,
@@ -3100,7 +3100,9 @@ fn point_pair_reach_with(
                     let (Some(x), Some(y)) = (pair.0.and_then(|i| member_of(a, i)), pair.1.and_then(|i| member_of(b, i))) else {
                         return (acc, pad);
                     };
-                    let (r, p) = point_pair_reach_with(x, y, symbols, extra, measure);
+                    // The strokes of these groups paint the steps of a hidden member, not the member.
+                    let shown = extra.0 > 0.0 && !(x.visible && y.visible);
+                    let (r, p) = point_pair_reach_with(x, y, symbols, (extra.0, extra.1 || shown), measure);
                     (craft_geom::union_opt(acc, r), pad.max(p))
                 })
             };
@@ -11148,6 +11150,14 @@ mod tests {
             let reach = point_pair_reach(&a, &b, None).expect("the group's stroke outgrows the keys");
             assert_steps_within(&a, &b, reach);
             assert!(point_pair_pad(&a, &b, None) > 8.0);
+        }
+        // A group's stroke does not paint its hidden members, but does paint the steps made of them.
+        let mut hidden = filled_square(0.0, 1000.0, 10.0);
+        hidden.visible = false;
+        let framed = outlined(vec![filled_square(0.0, 0.0, 10.0), hidden], round_stroke(Paint::solid(Color::BLACK), 200.0, None));
+        let (framed, lone) = (Arc::new(framed), Arc::new(filled_square(0.0, 0.0, 10.0)));
+        for (a, b) in [(&framed, &lone), (&lone, &framed)] {
+            assert_steps_within(a, b, point_pair_reach(a, b, None).expect("the hidden member's steps are stroked"));
         }
         // Strokes that only change weight stay inside the keys' own reach.
         let plain = |w| Arc::new(group_of(vec![line(0.0, w, None)]));
