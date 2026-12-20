@@ -197,7 +197,7 @@ fn across_has_no_jump_round_a_corner() {
 /// miter past its limit too). Outline Stroke's mesh has the same colors.
 #[test]
 fn across_follows_the_join_the_stroke_draws() {
-    for turn in [-179.5, -170.0, -120.0, -90.0, -40.0, 40.0, 90.0, 120.0, 170.0, 179.5_f64] {
+    for turn in [-179.98, -179.5, -170.0, -120.0, -90.0, -40.0, 40.0, 90.0, 120.0, 170.0, 179.5, 179.95, 179.98_f64] {
         let (din, dout) = (Vec2::new(1.0, 0.0), Vec2::from_angle(turn.to_radians()));
         let bp = poly(&[(-80.0, 0.0), (0.0, 0.0), (80.0 * dout.x, 80.0 * dout.y)], false);
         // From the corner square to each side, on the outside of the turn.
@@ -253,6 +253,30 @@ fn slices_cover_a_path_that_turns_straight_back() {
     let sl = slices(&back, &st);
     let (beside, round) = (param(&sl, Point::new(10.0, -4.0)).unwrap(), param(&sl, Point::new(64.0, 0.1)).unwrap());
     assert!((beside - round).abs() < 0.003, "{beside} vs {round}");
+}
+
+/// The bevel of a path that turns back by 180° or next to it has no depth to speak of. Its slices
+/// keep a gradient whose ends differ in a file with two decimals, also on a slant: with no length it
+/// would draw in the last color alone, and a dash's cap past the corner has the color of the side it
+/// is on.
+#[test]
+fn a_flat_bevels_gradient_keeps_a_length() {
+    for slant in [0.0, 45.0_f64] {
+        for turn in [179.999, 179.99999, 180.0_f64] {
+            let (din, dout) = (Vec2::from_angle(slant.to_radians()), Vec2::from_angle((slant + turn).to_radians()));
+            let bp = poly(&[(-60.0 * din.x, -60.0 * din.y), (0.0, 0.0), (60.0 * dout.x, 60.0 * dout.y)], false);
+            let mut st = stroke(12.0, StrokeGradientMode::Across);
+            st.join = LineJoin::Bevel;
+            // Flattened as `written_slices` does.
+            let sl = gradient_slices(&bp, FillRule::NonZero, &st, 0.05, 0.5, 0.0);
+            let written = |p: Point| ((p.x * 100.0).round(), (p.y * 100.0).round());
+            assert!(sl.iter().all(|s| written(s.from) != written(s.to)), "slant {slant}°, turning {turn}°: {sl:?}");
+            for y in [-4.0, 4.0] {
+                let p = Point::ORIGIN + turned(Vec2::new(3.0, y), slant.to_radians());
+                assert_eq!(param(&sl, p), Some(0.0), "slant {slant}°, turning {turn}°, {y}");
+            }
+        }
+    }
 }
 
 /// On a stroke so wide that the slices' margin is little beside it, the slices of a round join reach

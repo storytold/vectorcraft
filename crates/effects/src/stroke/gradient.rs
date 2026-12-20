@@ -39,8 +39,12 @@ const SOFT: f64 = 1.001;
 /// stays within 0.3% of the distance from the corner.
 const FAN_STEP: f64 = std::f64::consts::PI / 24.0;
 /// The least a bevel join's gradient is shortened to, as a fraction of its length across the sides:
-/// a path that turns straight back (by more than about 179.9°) has a bevel of next to no depth.
-const FLAT_BEVEL: f64 = 0.001;
+/// a path that turns straight back (within about 0.0001° of 180°) has a bevel of no depth.
+const FLAT_BEVEL: f64 = 1e-6;
+/// The least length of an across gradient in a corner's slices, as a fraction of the flattening
+/// tolerance (0.02 pt in a file, whose ends differ in two decimals): rounded to no length, it would
+/// draw in its last color alone.
+const MIN_AXIS: f64 = 0.4;
 /// Rows of a mesh across the stroke (more where the gradient has stops).
 const MESH_ROWS: usize = 16;
 /// The most stops of the gradient [`gradient_meshes`] puts rows or columns at
@@ -621,9 +625,15 @@ pub fn gradient_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64,
             }
             let (from, to, span) = if across {
                 let axis = b.c - a.c;
-                let n = if axis.hypot() > 1e-9 { left(unit(axis)) } else { a.axis };
                 let mid = a.c.midpoint(b.c);
                 let (l, r) = ((a.band.0 + b.band.0) / 2.0, (a.band.1 + b.band.1) / 2.0);
+                let n = if axis.hypot() > 1e-9 {
+                    left(unit(axis))
+                } else {
+                    // Keep the gradient of a nearly flat bevel long enough to draw and to write.
+                    let (length, least) = (a.axis.hypot() * (l + r), (tol * MIN_AXIS).min(l + r));
+                    if length > 0.0 { a.axis * (least / length).max(1.0) } else { a.axis }
+                };
                 (mid + n * l, mid - n * r, (0.0, 1.0))
             } else {
                 (a.c, b.c, (a.t, b.t))
