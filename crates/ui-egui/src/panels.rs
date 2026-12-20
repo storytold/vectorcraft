@@ -1396,6 +1396,9 @@ enum PaintPopoverHost {
 }
 
 pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, fill_visible: bool, stroke_visible: bool) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
     let hidden = match app.ui.paint_popover.map(|p| p.host) {
         Some(PaintPopoverHost::TaskBar { document, view, viewport, stroke }) => {
             let visible = if stroke { stroke_visible } else { fill_visible };
@@ -1453,6 +1456,11 @@ pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool
         .popup_mark(PopupMark::Menu)
         .tooltip(tip)
         .show(ui);
+    // The Task Bar measures its members before drawing them at their actual location. Only the
+    // drawn chip owns the palette, so a measuring chip must leave its state alone.
+    if task_bar && (ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
+        return;
+    }
     let chip = out.edit.response.id;
     if task_bar
         && app
