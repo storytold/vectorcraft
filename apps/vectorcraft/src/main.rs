@@ -742,7 +742,7 @@ fn graphics_startup_status(
     app: &mut VectorcraftApp,
     summary: &str,
     chosen_gpu: bool,
-    crash: Option<&gpu::Crash>,
+    left_out: &gpu::LeftOut,
     startup: &gpu::Startup,
     gpu_pref: &craft_gpu_device::Preference,
 ) {
@@ -762,14 +762,21 @@ fn graphics_startup_status(
         } else {
             app.status(format!("The graphics processor tried first couldn't show the window, so VectorCraft started again on {summary}"));
         }
-    } else if let Some(crash) = crash {
+    } else if let Some(crash) = &left_out.crash {
         app.status(match crash {
             gpu::Crash::Adapter { name, .. } => format!(
                 "The last start of VectorCraft ended on {name} before its window appeared, so it started on {summary}. To try that graphics processor again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
             ),
-            gpu::Crash::Listing => format!(
-                "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary} with OpenGL alone. To try the other graphics backends again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
-            ),
+            gpu::Crash::Listing => {
+                let mode = match left_out.listing {
+                    gpu::ListingRecovery::Normal => "",
+                    gpu::ListingRecovery::Dx12 => " with Direct3D 12 alone",
+                    gpu::ListingRecovery::OpenGl => " with OpenGL alone",
+                };
+                format!(
+                    "The last start of VectorCraft ended while it listed the graphics processors, so it started on {summary}{mode}. To try the other graphics backends again, change Preferences › Performance › Graphics Processor, or start with WGPU_BACKEND set"
+                )
+            }
         });
     }
     for notice in startup.notices() {
@@ -954,6 +961,8 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "wgpu")]
     let uses_display_context = gpu::uses_display_context(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
+    let chosen_gpu = power_env.is_some() || !matches!(&gpu_pref, craft_gpu_device::Preference::Auto);
+    #[cfg(feature = "wgpu")]
     if uses_display_context {
         let listed: Vec<String> = displays.iter().map(ToString::to_string).collect();
         log::info!("display GPUs (PCI vendor:device): {}", if listed.is_empty() { "unknown".to_string() } else { listed.join(", ") });
@@ -972,8 +981,6 @@ fn main() -> std::process::ExitCode {
         Some(dir) => startup.track(&dir, &gpu_pref, gpu::explicit_choice()),
         None => gpu::LeftOut::default(),
     };
-    #[cfg(feature = "wgpu")]
-    let crash = left_out.crash.clone();
     // winit picks Wayland whenever `WAYLAND_DISPLAY` is set; Preferences › User Interface › Linux
     // Display Server › X11 opens the window through XWayland instead, where file drops work (#1151),
     // and the other choices do so when a pen is attached, where the pen draws (#2028, #4967).
@@ -1270,7 +1277,7 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    graphics_startup_status(&mut app, &summary, chosen_gpu, crash.as_ref(), &window_startup, &gpu_pref);
+                    graphics_startup_status(&mut app, &summary, chosen_gpu, &left_out, &window_startup, &gpu_pref);
                     app.graphics_adapter = Some(summary);
                     app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
                 }
