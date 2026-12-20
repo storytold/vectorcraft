@@ -106,7 +106,7 @@ fn filter_transpose([sw, sh]: [u32; 2], [w, h]: [u32; 2]) -> Option<bool> {
     // Material decode permits at most 256 MiB as RGBA8 and export at most 4096 squared samples.
     // Their geometric mean bounds the cheaper intermediate to 32 Mi RGBA32F samples.
     let pixels = |a, b| u64::from(a) * u64::from(b);
-    if pixels(sw, sh) > (256_u64 << 20) / 4 || pixels(w, h) > 4096 * 4096 {
+    if pixels(sw, sh) > (256_u64 << 20) / 4 || w > 4096 || h > 4096 {
         return None;
     }
     let direct = pixels(sw, h);
@@ -506,6 +506,7 @@ mod filter_tests {
         assert_eq!(filter_transpose([8192, 8192], [4096, 4096]), Some(false));
         assert_eq!(filter_transpose([8193, 8192], [4096, 4096]), None);
         assert_eq!(filter_transpose([4, 4], [0, 1]), None);
+        assert_eq!(filter_transpose([4, 4], [4097, 1]), None);
         let surface = SurfaceMaterial::default();
         for [w, h] in [[128, 1], [1, 128]] {
             let source = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba([64, 128, 192, 255])));
