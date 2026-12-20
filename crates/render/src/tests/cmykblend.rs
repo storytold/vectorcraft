@@ -1474,3 +1474,67 @@ fn separation_masks_keep_original_overprinting_symbol_luminance() {
     let separated = RenderOptions { proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }), ..opts };
     assert_eq!(renderer.render(&document, 20, 20, Affine::IDENTITY, &separated).pixel(10, 10)[3], expected[3]);
 }
+
+#[test]
+fn separation_keeps_original_mask_luminance_inside_a_bitmap() {
+    use vectorcraft_color::cms::ProofSetup;
+    let mut document = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    document.setup.discard_white_overprint = false;
+    let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut white = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    *white.appearance.items[0].overprint_mut() = true;
+    let art = Arc::new(Node::group(document.alloc_id(), vec![Arc::new(black), Arc::new(white)]));
+    document.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bitmap mask".into(), art });
+    let mask = Node::new(document.alloc_id(), NodeKind::SymbolInstance { symbol: "Bitmap mask".into(), xf: Affine::IDENTITY });
+    let mut owner = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    owner.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let group = Node::group(document.alloc_id(), vec![Arc::new(owner)]);
+    let group_id = group.id;
+    add(&mut document, group);
+    let options = RenderOptions {
+        background: None,
+        artboards: false,
+        proof: Some(ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() }),
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let before = renderer.render(&document, 20, 20, Affine::IDENTITY, &options).pixel(10, 10);
+    assert_eq!(before[3], 255, "the original white mask is opaque");
+    document.node_mut(group_id).unwrap().appearance.effects.push(transparent_bitmap());
+    let bitmap = renderer.render(&document, 20, 20, Affine::IDENTITY, &options).pixel(10, 10);
+    assert_eq!(bitmap[3], before[3], "the white mask remains opaque inside the Bitmap");
+}
+
+#[test]
+fn pattern_text_overprint_cache_follows_discard_white_setting() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut document = Document::new_with_mode(100.0, 80.0, ColorMode::Cmyk);
+    let area = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let black = rect(&mut document, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let text = TextObject::point(
+        craft_geom::Point::new(20.0, 60.0),
+        "H",
+        CharStyle { size: 50.0, fill: Paint::solid(Color::WHITE), overprint_fill: true, ..Default::default() },
+    );
+    let white = Node::new(document.alloc_id(), NodeKind::Text(Box::new(text)));
+    let mut pattern = PatternDef::new("Overprinting type", vec![Arc::new(black), Arc::new(white)]);
+    pattern.tile = area;
+    document.patterns.push(pattern);
+    let owner = Node::path(document.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Overprinting type"), Paint::None, 0.0));
+    add(&mut document, owner);
+    let options = RenderOptions { background: None, artboards: false, overprint_preview: true, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let light = |renderer: &mut Renderer, document: &Document| {
+        let image = renderer.render(document, 100, 80, Affine::IDENTITY, &options);
+        (10..70).flat_map(|y| (10..90).map(move |x| (x, y))).filter(|&(x, y)| image.pixel(x, y)[0] > 180).count()
+    };
+    document.setup.discard_white_overprint = false;
+    let honored = light(&mut renderer, &document);
+    assert_eq!(honored, 0, "white overprinting type leaves the black tile visible");
+    document.setup.discard_white_overprint = true;
+    assert!(light(&mut renderer, &document) > 100, "the cached tile must redraw with white knockout type");
+    document.setup.discard_white_overprint = false;
+    assert_eq!(light(&mut renderer, &document), honored);
+}
