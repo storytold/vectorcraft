@@ -40,7 +40,8 @@
 //! blend, the marquee pick several, which drag together; a key object on a point moves with it)
 //! and, once a point is clicked, its
 //! handles; and the points of selected gradient meshes
-//! and of mesh and warp envelopes and their handles ([`MeshEdit`]): Shift-clicks and the marquee pick several,
+//! and of mesh and warp envelopes, and the anchors of a top object envelope's outline, and their
+//! handles ([`MeshEdit`]): Shift-clicks and the marquee pick several,
 //! a click on a gradient mesh's line picks its two ends and one inside a patch the four points
 //! around it, a drag of picked points moves them all, the arrow keys nudge them, and a solid fill
 //! colour or the Transparency panel's opacity goes to a gradient mesh's picked points. Dragging a
@@ -81,7 +82,7 @@ use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
 use crate::distort::perspective::PerspectiveGrid;
 use crate::guides::{HandleSnap, Leave, PointSnap, Targets};
-use crate::meshedit::{MeshEdit, grid_of};
+use crate::meshedit::{EditPoints, MeshEdit};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
 use crate::select::{MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds};
@@ -774,8 +775,8 @@ fn anchor_in_fill(cx: &ToolContext, id: NodeId, p: Point, tol: f64, fill: &Hit) 
     id == fill.leaf || fill.ancestry.contains(&id) || compound_part_hit(cx.doc, fill.leaf, p, tol) == Some(id)
 }
 
-/// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh point, a
-/// blend's spine point or segment, an anchor or the end of a direction handle, within the
+/// Is `p` on a point of a selected object that Direct Selection edits: a gradient mesh or envelope
+/// point, a blend's spine point or segment, an anchor or the end of a direction handle, within the
 /// selection tolerance? A selected group or compound path counts through the editable paths
 /// inside it. A path's segments do not count: a Cmd press there with Select Behind on selects
 /// the object behind, which a stroke-only path can only be pressed on.
@@ -1308,6 +1309,9 @@ impl Tool for DirectSelectionTool {
     fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
         Some(self.mesh.selection())
     }
+    fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
+        self.mesh.keep(picked);
+    }
     /// Direct Selection picks the gradient mesh points the tool chosen before held (`meshPoints`); Group
     /// Selection, which selects whole objects, does not.
     /// The session sets `lentByCmd` on the tool Cmd/Ctrl lends for one gesture
@@ -1654,7 +1658,7 @@ impl Tool for DirectSelectionTool {
                 out
             }
             (PointerKind::Drag, State::SpineHandle { id, anchor, out }) => drag_spine_handle(cx, ev, (id, anchor, out), p, self.mirrors(ev)),
-            (PointerKind::Drag, State::Mesh { stored }) => self.mesh.drag_to(stored * p).unwrap_or_default(),
+            (PointerKind::Drag, State::Mesh { stored }) => self.mesh.drag_to(stored * p, ev.mods.alt).unwrap_or_default(),
             (PointerKind::Up, State::Mesh { .. }) => {
                 self.state = State::Idle;
                 self.mesh.release(cx).unwrap_or_default()
@@ -1941,7 +1945,7 @@ impl DirectSelectionTool {
     }
 
     /// The candidate for Highlight anchors on mouse over at `p`: a point of a selected gradient mesh,
-    /// mesh envelope or warp envelope ([`MeshEdit::hit`]); else the path anchor [`hovered_anchor`]
+    /// an envelope or its top object's outline ([`MeshEdit::hit`]); else the path anchor [`hovered_anchor`]
     /// finds; else the point of the unselected gradient mesh under `p` that a press picks
     /// ([`crate::meshedit::part_points`]). A mesh point is not marked where a press takes something
     /// else first (the focused point's handle, a corner widget, a bracket, a spine control, and for
@@ -1956,7 +1960,7 @@ impl DirectSelectionTool {
             if g.handle.is_some() || self.press_comes_before_mesh_point(cx, p, mods) {
                 return None;
             }
-            return cx.doc.node(g.id).and_then(grid_of).and_then(|grid| grid.points.get(g.index).map(|q| (g.id, q.p)));
+            return cx.doc.node(g.id).and_then(EditPoints::of).and_then(|points| points.get(g.index)).map(|(q, _)| (g.id, q));
         }
         let hit = hit_test(cx.doc, p, cx.selection_hit_options());
         hovered_anchor_with_hit(cx, p, hit.as_ref()).or_else(|| {
@@ -2825,9 +2829,9 @@ impl DirectSelectionTool {
             let mut inside: Vec<(NodeId, usize)> = vec![];
             walk_pickable(cx.doc, cx.isolation, |n| {
                 if editable(n.id)
-                    && let Some(grid) = grid_of(n)
+                    && let Some(points) = EditPoints::of(n)
                 {
-                    inside.extend(grid.points.iter().enumerate().filter(|(_, q)| r.contains(q.p)).map(|(i, _)| (n.id, i)));
+                    inside.extend(points.filter(|q| r.contains(q)).into_iter().map(|i| (n.id, i)));
                 }
             });
             for (id, any) in self.mesh.marquee(&inside, toggle) {

@@ -19,6 +19,8 @@ pub struct Interaction {
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
+    /// The baseline document and mesh picks before the first drop, for the active and lending tools respectively.
+    pub(crate) mesh_picks_before_drop: [Option<(Arc<Document>, vectorcraft_tools::meshedit::MeshPointSelection)>; 2],
     /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
     /// Row at the document baseline, independent of panel actions during a preview.

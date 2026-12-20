@@ -6861,6 +6861,9 @@ overrides selected anchors or guides. Every explicit id is validated before any 
 or unknown id leaves the document unchanged. An empty `ids` array does nothing. Layers themselves
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
+Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove, by default
+those picked with the active tool on a selected envelope; the envelope keeps its other anchors and stays selected, while
+the rest of the selection is deleted in the same undo step. `points` together with `ids` is an error.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -22033,6 +22036,21 @@ editing it fails with "this warp's points can't be edited: use Reset with Mesh f
 page on reshaping envelopes:
 https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-objects-with-envelopes.html
 
+A top object envelope is edited by the anchors of its outline with the same commands, and the content follows the new
+outline. `index` numbers the anchors from 0, through the outline's subpaths in order, and `handle` is 0 (to the next
+anchor) or 1 (to the one before), except on the straight closing segment of an open outline; 2 and 3 are errors.
+A smooth anchor's other handle stays in line if present, unless `independent: true`, which makes the anchor a corner.
+`object.mesh.deletePoint` removes an anchor and joins its neighbors, and `object.mesh.addLine` refuses the envelope.
+On the canvas Direct Selection and the Mesh tool drag the anchors and the clicked anchor's handles (Alt frees a handle
+from the other one), the Mesh tool's Alt-click removes an anchor, and Delete (`edit.clear`) removes the picked anchors
+and leaves the envelope selected. The help page above describes dragging an envelope's anchor points with either tool
+and deleting them. These are VectorCraft's own rules: the envelope stays a top object envelope; the content's corners
+stay on the anchors they were on when the first anchor moved, unless one of those anchors is removed or the edit makes
+another subpath of the outline the largest one, in which case the corners are found from the outline again; at least
+3 anchors must be left in the outline; and Delete with every anchor picked deletes the envelope. Each edit is one undo
+step, and an edit that moves nothing records none. While the contents are edited, the outline shows no anchors and
+editing it is an error.
+
 The Control bar shows Edit Envelope / Edit Contents, the warp's
 style, orientation, bend and distortions (or the mesh's rows and columns), Reset (an unbent warp, a flat mesh) and
 Envelope Options.
@@ -22047,7 +22065,7 @@ Envelope Options.
 Hold Shift before pressing a single gradient mesh point with the Mesh tool to slide it along a mesh line.
 The first drag chooses the nearer row or column and keeps that choice until release. A Shift-click still adds
 or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
-point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
+point-selection behavior. Envelopes are not supported by this slide gesture.
 
 `object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt}` exposes the same operation.
 It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
@@ -22060,7 +22078,8 @@ command run during the slide is its own undo step and the slide goes on from the
 that adds or removes rows or columns of that mesh ends the slide without an edit of its own. The same holds for a
 drag of mesh points or handles. `command.batch` keeps a drag in progress as its own undo step before it runs.
 
-The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes. A click picks one point
+The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
+object envelope's outline. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two
