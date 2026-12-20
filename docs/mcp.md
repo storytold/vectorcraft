@@ -10131,7 +10131,8 @@ the patterns the styles paint with come along. `apply: true` also applies the fi
 (`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
 `applied`. With nothing selected or targeted and no `ids`, the next object drawn takes the style instead, as with
 `graphicStyle.apply`, and the result has `newArt: true` in place of `applied`. Undoing the add then takes the style out
-of the document; the next object still takes the look that was set, and is not linked to the style. Setting a style the
+of the document; the next object still takes the look that was set, and is not linked to the style. A pattern that the
+undo takes out with the style is not drawn on that object. Setting a style the
 document already has is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
 Clicking a style in the library panel runs this with `apply: true`. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
