@@ -419,7 +419,7 @@ pub struct PasteOrigin {
     /// screen.
     pub(crate) document: Option<u64>,
     /// Whether a drawing tool's open value box had the keyboard.
-    pub(crate) value_box: bool,
+    pub value_box: bool,
 }
 
 /// Reads (and decodes) what a paste takes off the UI thread and reports whether the text saved after

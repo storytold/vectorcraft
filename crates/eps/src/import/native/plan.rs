@@ -1,12 +1,55 @@
+use std::collections::BTreeMap;
+
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
     path_glyph_box, region_boxes, same_type, word_pieces, words,
 };
-use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
+use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
 /// A slot's type made from the file's text document, and roughly where it lies on the document.
 pub(super) type Made = (Box<Node>, Option<Rect>);
+
+/// The stories of a file's text document as its text objects name them, each decoded once however
+/// many name it, with their sizes known before they are decoded.
+pub(super) struct StoryReads<'a> {
+    texts: Option<&'a Texts>,
+    sizes: BTreeMap<u32, Option<(usize, usize)>>,
+    read: BTreeMap<u32, Option<Arc<Story>>>,
+}
+
+impl<'a> StoryReads<'a> {
+    /// The stories of `texts`: none without a text document.
+    pub(super) fn of(texts: Option<&'a Texts>) -> Self {
+        Self { texts, sizes: BTreeMap::new(), read: BTreeMap::new() }
+    }
+
+    /// The frames and size of the story slot `info` names ([`Texts::story_size`]).
+    pub(super) fn size(&mut self, info: &SlotInfo) -> Option<(usize, usize)> {
+        let n = info.story?;
+        *self.sizes.entry(n).or_insert_with(|| self.texts?.story_size(n as usize))
+    }
+
+    /// The sizes of the stories `infos` name, added up for each slot.
+    pub(super) fn size_of_all(&mut self, infos: &[SlotInfo]) -> usize {
+        infos.iter().filter_map(|i| self.size(i)).fold(0, |sum, (_, size)| sum.saturating_add(size))
+    }
+
+    /// The story each of `infos` names, where the text document makes it.
+    pub(super) fn stories(&mut self, infos: &[SlotInfo]) -> Vec<Option<Arc<Story>>> {
+        let story = |i: &SlotInfo| {
+            let n = i.story?;
+            self.read.entry(n).or_insert_with(|| self.texts?.story(n as usize).map(Arc::new)).clone()
+        };
+        infos.iter().map(story).collect()
+    }
+
+    /// The own scale ([`Story::own_scale`]) of the text object made from frame `frame` of story
+    /// `story`, once [`Self::stories`] has read it.
+    pub(super) fn own_scale(&self, story: u32, frame: usize) -> Option<f64> {
+        self.read.get(&story)?.as_ref()?.own_scale(frame)
+    }
+}
 
 /// Match page objects to the nearest slot that `open` (the slots whose type wasn't made) has and
 /// whose story describes them, including hidden slots.
@@ -2595,6 +2638,11 @@ mod tests {
         Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 100.0), s, style))))
     }
 
+    /// The shown slot of `frame` of `story`, with no look, group or path of its own.
+    fn slot_info(story: Option<u32>, frame: usize) -> SlotInfo {
+        SlotInfo { id: NodeId(0), story, frame, shown: true, art_path: None, look: None, group: None }
+    }
+
     /// The page's type is searched for in every made text object that draws where it lies, word by
     /// word: those searches stop when their budget runs out, saying they didn't finish, however many
     /// made text objects lie there. A word is searched for only until a text object has it.
@@ -2638,7 +2686,7 @@ mod tests {
         assert!(!laid.glyphs.is_empty(), "the glyphs are laid out");
         let made = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
         let (path, glyphs) = (made.visual_bounds().unwrap(), laid.bounds);
-        let info = || SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = || slot_info(Some(0), 0);
         let left_out = |at: Point| {
             let page = TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
             let page = vec![Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))))];
@@ -2661,7 +2709,7 @@ mod tests {
             let page = TextObject::point(at, "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
             let page = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))));
             let copy = page.visual_bounds().unwrap().inflate(2.0, 2.0);
-            let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(copy), group: Some(NodeId(9)) };
+            let look = SlotInfo { look: Some(copy), group: Some(NodeId(9)), ..slot_info(Some(1), 0) };
             let mut warn = vec![];
             let content =
                 made_only(&[info(), look], &[None, None], vec![Some((Box::new(made.clone()), None)), None], [&[vec![page]], &[]], &mut warn);
@@ -2686,7 +2734,7 @@ mod tests {
         let (a, b) = (first.visual_bounds().unwrap(), second.visual_bounds().unwrap());
         let copy = a.inflate(2.0, 2.0);
         assert!(copy.intersect(b).is_zero_area() && glyphs.contains(b.center()) && path.intersect(b).is_zero_area(), "{a:?} {b:?} {glyphs:?}");
-        let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(copy), group: Some(NodeId(9)) };
+        let look = SlotInfo { look: Some(copy), group: Some(NodeId(9)), ..slot_info(Some(1), 0) };
         let mut warn = vec![];
         let content = made_only(
             &[info(), look],
@@ -2721,8 +2769,8 @@ mod tests {
         let page = TextObject::point(Point::new(glyphs.x0 + 5.0, glyphs.center().y), "TOP", CharStyle { size: 8.0, ..CharStyle::default() });
         let page = Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(page))));
         let copy = page.visual_bounds().unwrap().inflate(2.0, 2.0);
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
-        let look = SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: Some(copy), group: Some(NodeId(9)) };
+        let info = slot_info(Some(0), 0);
+        let look = SlotInfo { look: Some(copy), group: Some(NodeId(9)), ..slot_info(Some(1), 0) };
         let mut warn = vec![];
         let content = made_only(&[info, look], &[None, None], vec![Some((Box::new(made), Some(region))), None], [&[vec![page]], &[]], &mut warn);
         assert!(matches!(content.first(), Some(Content::Made(_, _, true))), "{warn:?}");
@@ -2758,7 +2806,7 @@ mod tests {
                 && near(glyphs) == 0.0
                 && near(path) < 0.5 * piece.area();
             assert!(alone, "{path:?} {glyphs:?} {piece:?}");
-            let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+            let info = slot_info(Some(0), 0);
             let mut warn = vec![];
             let content = made_only(&[info], &[None], vec![Some((Box::new(made), Some(region)))], [&[vec![page]], &[]], &mut warn);
             assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
@@ -2793,7 +2841,7 @@ mod tests {
                 let b = n.visual_bounds().unwrap();
                 assert!(!glyphs.is_zero_area() && path.intersect(b).is_zero_area() && glyphs.contains(b.center()), "{b:?} {path:?} {glyphs:?}");
             }
-            let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+            let info = slot_info(Some(0), 0);
             let page: Vec<Vec<Arc<Node>>> = page.into_iter().map(|n| vec![n]).collect();
             let mut warn = vec![];
             let _ = made_only(&[info], &[None], vec![Some((Box::new(made.clone()), None))], [&page, &[]], &mut warn);
@@ -2837,7 +2885,7 @@ mod tests {
         let (a, b) = (on_path.visual_bounds().unwrap(), on_glyphs.visual_bounds().unwrap());
         let near = |r: Rect, p: Rect| r.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(p).area();
         assert!(near(path, a) >= 0.5 * a.area() && near(path, b) == 0.0 && glyphs.contains(b.center()), "{a:?} {b:?} {path:?} {glyphs:?}");
-        let info = || SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = || slot_info(Some(0), 0);
         let left_out = |page: &[Vec<Arc<Node>>]| {
             let mut warn = vec![];
             let _ = made_only(&[info()], &[None], vec![Some((Box::new(made.clone()), None))], [page, &[]], &mut warn);
@@ -2876,7 +2924,7 @@ mod tests {
         };
         // Both in the first path's box, as in `a_word_the_path_s_box_holds_leaves_none_for_the_glyphs_box`.
         let page = [word(3, Point::new(150.0, 108.0)), word(4, Point::new(60.0, 108.0))];
-        let info = |frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None };
+        let info = |frame| slot_info(Some(0), frame);
         let left_out = |infos: &[SlotInfo], made: Vec<Option<Made>>| {
             let mut warn = vec![];
             let _ = made_only(infos, &vec![None; infos.len()], made, [&page, &[]], &mut warn);
@@ -2915,7 +2963,7 @@ mod tests {
             let b = n.visual_bounds().unwrap();
             assert!(path.intersect(b).is_zero_area() && glyphs.contains(b.center()), "{b:?} {path:?} {glyphs:?}");
         }
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = slot_info(Some(0), 0);
         let mut warn = vec![];
         let _ = made_only(&[info], &[None], vec![Some((Box::new(made), None))], [&[vec![fill], stroke], &[]], &mut warn);
         assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
@@ -2960,8 +3008,7 @@ mod tests {
         };
         let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
         let mut content = vec![frame(1, share, first), frame(2, "", second)];
-        let infos: Vec<SlotInfo> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<SlotInfo> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let result = see_page_type(&mut content, &[], shown, Some(&infos));
         (!result.unchecked).then_some(result.left_out)
     }
@@ -2988,7 +3035,7 @@ mod tests {
             t.xf = Affine::IDENTITY;
             t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(region) };
             content.push(Content::Made(Box::new(Node::new(NodeId(i as u64 + 1), NodeKind::Text(Box::new(t)))), Some(region), false));
-            infos.push(SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None });
+            infos.push(slot_info(Some(story), frame));
             boxes.push(Some(parts));
         }
         compare_page_type(&mut content, &mut boxes, shown, Some(&infos)).unwrap()
@@ -3010,7 +3057,7 @@ mod tests {
         let shown = vec![vec![Arc::clone(&outline), Arc::clone(&piece)]; 1001];
         let mut content: Vec<_> = (0..2000).map(|_| Content::Empty).collect();
         content[0] = Content::Made(Box::new(text(1, "TOP")), Some(region), false);
-        let infos: Vec<_> = (0..2000).map(|_| SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2000).map(|_| slot_info(None, 0)).collect();
         let compared = see_page_type(&mut content, &[], &shown, Some(&infos));
         assert_eq!((compared.left_out, compared.unchecked), (0, false));
         assert!(matches!(content[0], Content::Made(_, _, true)));
@@ -3020,7 +3067,7 @@ mod tests {
     fn geometry_retry_keeps_an_uncovered_piece_of_a_held_page_object() {
         let held = Rect::new(0.0, 0.0, 100.0, 100.0);
         let shown = [vec![review_page_piece(10, "TOP", 20.0), review_page_piece(11, "EXTRA", 200.0)]];
-        let info = SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = slot_info(None, 0);
         let mut ordinary = vec![Content::Made(Box::new(text(1, "TOP")), Some(held), false)];
         let compared = see_page_type(&mut ordinary, &[], &shown, Some(std::slice::from_ref(&info)));
         assert_eq!((compared.left_out, compared.unchecked), (1, false));
@@ -3117,7 +3164,7 @@ mod tests {
         let path = Rect::new(0.0, 0.0, 100.0, 100.0);
         let glyphs = Rect::new(120.0, 0.0, 400.0, 100.0);
         let region = path.union(glyphs);
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = slot_info(Some(0), 0);
         let page_piece = |id, x| {
             let mut n = text(id, "TOP");
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
@@ -3148,7 +3195,7 @@ mod tests {
     fn a_join_on_one_page_piece_cannot_use_the_holder_of_another_piece() {
         let first = Rect::new(0.0, 0.0, 100.0, 100.0);
         let second = Rect::new(200.0, 0.0, 400.0, 100.0);
-        let info = |story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = |story| slot_info(Some(story), 0);
         let infos = [info(0), info(1)];
         let piece = |id, value, x| {
             let mut node = text(id, value);
@@ -3259,7 +3306,7 @@ mod tests {
             "the page word lies outside original path geometry"
         );
         assert!(glyph_box.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(page_box).area() >= 0.5 * page_box.area());
-        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let made = vec![Some((Box::new(Node::new(NodeId(1), NodeKind::Text(Box::new(first)))), Some(first_rect))), Some((Box::new(path), None))];
         (infos, made, vec![Arc::new(word)])
     }
@@ -3281,7 +3328,7 @@ mod tests {
         let (mut measured, boxes, _) = made_content(&infos, made, true);
         let mut budget = MAX_PAIRS;
         let glyph_box = threaded_shares(&infos, &measured, &mut budget, true).glyph_boxes[&1];
-        infos.push(SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None });
+        infos.push(slot_info(None, 0));
         measured.push(Content::Made(Box::new(text(4, &"X".repeat(MAX_PAIRS + 1))), Some(glyph_box), false));
         let retried = see_page_type(&mut measured, &boxes, &[page], Some(&infos));
         assert!(retried.unchecked, "the long unrelated word exhausts the comparison budget");
@@ -3309,7 +3356,7 @@ mod tests {
         let region = Rect::new(0.0, 0.0, 200.0, 100.0);
         let mut content =
             vec![Content::Made(Box::new(text(1, "ONE TOP")), Some(region), false), Content::Made(Box::new(text(2, "")), Some(region), false)];
-        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         FLOWS.with(|n| n.set(0));
         let compared = see_page_type(&mut content, &[], &[], Some(&infos));
         assert_eq!((compared.left_out, compared.unchecked), (0, false));
@@ -3458,8 +3505,7 @@ mod tests {
         let unavailable = "X".repeat(MAX_PAIRS / 3 + 1);
         let mut content = vec![frame(1, "TWO", known), frame(2, "", far), frame(3, &unavailable, path.union(glyphs)), frame(4, "", far)];
         let mut boxes = vec![None, None, Some([path, glyphs]), None];
-        let infos: Vec<_> =
-            (0..4).map(|i| SlotInfo { story: Some((i / 2) as u32), frame: i % 2, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..4).map(|i| slot_info(Some((i / 2) as u32), i % 2)).collect();
         let page = |id, x| {
             let mut piece = text(id, "TWO");
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3484,8 +3530,7 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
         let make = || vec![frame(1, "IN", first), frame(2, "", far), frame(3, "A", second), frame(4, "", far)];
-        let infos: Vec<_> =
-            (0..4).map(|i| SlotInfo { story: Some((i / 2) as u32), frame: i % 2, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..4).map(|i| slot_info(Some((i / 2) as u32), i % 2)).collect();
         let page = |id, x| {
             let mut piece = text(id, "INA");
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3509,7 +3554,7 @@ mod tests {
         t.kind = TextKind::OnPath { path: craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
         let node = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
         let path = node.visual_bounds().unwrap();
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: None, look: None, group: None };
+        let info = slot_info(Some(0), 0);
         let (content, boxes, _) = made_content(&[info], vec![Some((Box::new(node), None))], false);
         assert_eq!(boxes, [Some([path, path])]);
         assert!(matches!(&content[0], Content::Made(_, Some(region), _) if *region == path));
@@ -3550,8 +3595,7 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 400.0, 100.0), Rect::new(0.0, 200.0, 400.0, 300.0));
-        let infos: Vec<SlotInfo> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<SlotInfo> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let page = |id: u64, s: &str, y: f64| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3579,7 +3623,7 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 220.0));
-        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let page = |id, s, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3608,9 +3652,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(100.0, 0.0, 300.0, 20.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let page = |id, x| {
             let mut piece = text(id, "INA");
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3647,10 +3690,8 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let ordinary = Rect::new(100.0, 0.0, 400.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let mut infos: Vec<_> = (0..2)
-            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
-            .collect();
-        infos.extend((2..4).map(|story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None }));
+        let mut infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
+        infos.extend((2..4).map(|story| slot_info(Some(story), 0)));
         let make = || vec![frame(1, "TWO IN", first), frame(2, "", far), frame(3, "NO", second), frame(4, "", far), frame(5, "A", ordinary), None];
         let page = |id, s, x| {
             let mut piece = text(id, s);
@@ -3683,10 +3724,8 @@ mod tests {
         let second = Rect::new(100.0, 0.0, 350.0, 100.0);
         let alternative = Rect::new(0.0, 0.0, 120.0, 100.0);
         let far = Rect::new(0.0, 200.0, 400.0, 300.0);
-        let mut infos: Vec<_> = (0..2)
-            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
-            .collect();
-        infos.extend((2..4).map(|story| SlotInfo { story: Some(story), frame: 0, shown: true, art_path: None, look: None, group: None }));
+        let mut infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
+        infos.extend((2..4).map(|story| slot_info(Some(story), 0)));
         let shown = [vec![review_page_piece(10, "END", 30.0)], vec![review_page_piece(11, "END INA", 150.0)]];
         let make =
             || vec![frame(1, "END IN", first), frame(2, "", far), frame(3, "END", alternative), frame(4, "", far), frame(5, "A", second), None];
@@ -3705,9 +3744,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let page = |id, s, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3753,8 +3791,7 @@ mod tests {
         // This story's byte-by-frame estimate exceeds the matching budget, before any flow is attempted.
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let infos: Vec<_> =
-            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..count).map(|frame| slot_info(Some(0), frame)).collect();
         let make = || {
             (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == count - 1 { last } else { first })).collect::<Vec<_>>()
         };
@@ -3780,8 +3817,7 @@ mod tests {
         let last = Rect::new(0.0, 200.0, 200.0, 240.0);
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let infos: Vec<_> =
-            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..count).map(|frame| slot_info(Some(0), frame)).collect();
         let made = (0..count)
             .map(|i| {
                 let r = if i == count - 1 { last } else { first };
@@ -3814,9 +3850,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second, ordinary) = (Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(0.0, 200.0, 200.0, 240.0), Rect::new(10.0, 30.0, 65.0, 65.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let make = || vec![frame(1, "TWO", first), frame(2, "", second), frame(3, "TWO", ordinary)];
         let page = |id, x| {
             let mut piece = text(id, "TWO");
@@ -3842,9 +3877,8 @@ mod tests {
             Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
         };
         let (first, second) = (Rect::new(0.0, 0.0, 200.0, 20.0), Rect::new(0.0, 200.0, 200.0, 240.0));
-        let mut infos: Vec<_> =
-            (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.push(SlotInfo { story: Some(1), frame: 0, shown: true, art_path: None, look: None, group: None });
+        let mut infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.push(slot_info(Some(1), 0));
         let page = |id, s, x, y| {
             let mut piece = text(id, s);
             let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
@@ -3899,9 +3933,7 @@ mod tests {
         let narrow = Rect::new(10.0, 30.0, 65.0, 65.0);
         let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
         let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
-        let infos: Vec<_> = (0..2)
-            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
-            .collect();
+        let infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
         let make = || vec![frame(1, "TWO", wide), frame(2, "", tail_a), frame(3, "TWO", narrow), frame(4, "", tail_b)];
         let page = |id, x| {
             let mut piece = text(id, "TWO");
@@ -3931,9 +3963,8 @@ mod tests {
         let tail = Rect::new(0.0, 200.0, 200.0, 240.0);
         let story = "ONE ".repeat(550) + "TWO";
         let count = 2000;
-        let mut infos: Vec<_> =
-            (0..count).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
-        infos.extend((0..2).map(|frame| SlotInfo { story: Some(1), frame, shown: true, art_path: None, look: None, group: None }));
+        let mut infos: Vec<_> = (0..count).map(|frame| slot_info(Some(0), frame)).collect();
+        infos.extend((0..2).map(|frame| slot_info(Some(1), frame)));
         let make = || {
             let mut made: Vec<_> =
                 (0..count).map(|i| frame(i as u64 + 1, if i == 0 { &story } else { "" }, if i == 0 { narrow } else { tail })).collect();
@@ -4009,10 +4040,8 @@ mod tests {
         let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
         let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
         let distant = Rect::new(10000.0, 10000.0, 10200.0, 10100.0);
-        let mut infos: Vec<_> = (0..2)
-            .flat_map(|story| (0..2).map(move |frame| SlotInfo { story: Some(story), frame, shown: true, art_path: None, look: None, group: None }))
-            .collect();
-        infos.extend((0..1000).map(|_| SlotInfo { story: None, frame: 0, shown: true, art_path: None, look: None, group: None }));
+        let mut infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
+        infos.extend((0..1000).map(|_| slot_info(None, 0)));
         let mut made = vec![frame(1, "TWO", wide), frame(2, "", tail_a), frame(3, "TWO", narrow), frame(4, "", tail_b)];
         made.extend((0..1000).map(|i| frame(i + 100, "", distant)));
         let page = |id, value, x, y| {
@@ -4265,7 +4294,7 @@ mod tests {
             t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
             Content::Made(Box::new(node), Some(r), false)
         };
-        let infos: Vec<_> = (0..2).map(|frame| SlotInfo { story: Some(0), frame, shown: true, art_path: None, look: None, group: None }).collect();
+        let infos: Vec<_> = (0..2).map(|frame| slot_info(Some(0), frame)).collect();
         let content = [frame(1, "ONE TWO"), frame(2, "")];
         let mut budget = 1;
         let shares = threaded_shares(&infos, &content, &mut budget, false);
@@ -4273,7 +4302,7 @@ mod tests {
         assert_eq!(shares.unknown, [0, 1].into_iter().collect());
         // A large story must not discard another eligible, affordable story's share.
         let mut infos = infos;
-        infos.extend((0..2).map(|frame| SlotInfo { story: Some(1), frame, shown: true, art_path: None, look: None, group: None }));
+        infos.extend((0..2).map(|frame| slot_info(Some(1), frame)));
         let content = [frame(1, "ONE TWO"), frame(2, ""), frame(3, "X"), frame(4, "")];
         let mut budget = 4;
         let shares = threaded_shares(&infos, &content, &mut budget, false);
@@ -4449,7 +4478,7 @@ mod tests {
         t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
         t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
         let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
-        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);
         let NodeKind::Text(t) = &node.kind else { panic!("type") };
