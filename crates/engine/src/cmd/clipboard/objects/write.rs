@@ -120,6 +120,14 @@ impl<'a> Writer<'a> {
         w
     }
 
+    /// The color spaces the payload's colors are in, which the art's colors convert through while
+    /// it is written, whatever document is active then: the profiles the objects were copied with,
+    /// and sRGB for RGB without a profile in the payload.
+    pub(super) fn color_spaces(&self) -> Arc<cms::Cms> {
+        let [rgb, cmyk] = self.clip.source_profiles.as_ref().map_or([None, None], |p| p.each_ref().map(|name| Some(name.as_str())));
+        cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
+    }
+
     pub(super) fn payload(mut self) -> Payload {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());

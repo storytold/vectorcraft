@@ -1136,6 +1136,13 @@ fn ink_tints_do_not_depend_on_the_working_rgb_space() {
     assert!(cms::unregister_icc(&narrow));
     let midpoint = |tints: &[(f32, f32, f32)]| tints.iter().find(|t| t.0 == 0.5).unwrap().1;
     assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
+    // Mixed linearly between its stops, the ramp has the same tints at every stop of the other.
+    for &(t, want, _) in &srgb {
+        let k = mixed.partition_point(|m| m.0 < t).clamp(1, mixed.len() - 1);
+        let ((t0, a, _), (t1, b, _)) = (mixed[k - 1], mixed[k]);
+        let got = a + (b - a) * (t - t0) / (t1 - t0);
+        assert!((got - want).abs() < 0.5 / 255.0, "at {t}: tint {got}, not {want}");
+    }
 }
 
 /// A Perceptual gradient's curve as mixes of its stops' inks: the stops on the curve at their

@@ -228,6 +228,13 @@ pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
     }
 }
 
+/// Run `write` (a whole PDF of `doc`) with `doc`'s color spaces ([`document_cms`]) as the active
+/// ones, so colors worked out while it writes, as between two gradient stops, are in the space
+/// [`ColorOut`] reads them in.
+pub(crate) fn in_document_spaces<T>(doc: &Document, write: impl FnOnce() -> T) -> T {
+    cms::with_active(document_cms(doc).0, write)
+}
+
 /// The profile of `set`'s destination and its colour model; `None` without conversion. A blank
 /// destination is the profile of a document in colour mode `mode`. PDF/X-1a files always convert,
 /// to a CMYK destination: blank, their output intent's profile ([`crate::pdfx::cmyk_destination`]).

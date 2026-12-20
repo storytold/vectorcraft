@@ -522,6 +522,32 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
 }
 
+/// A gray stop among RGB ones is written in the RGB space the objects were copied in, whatever
+/// the active space is when the copy is written. Objects from outside a document are in sRGB.
+#[test]
+fn mixed_gradient_stops_are_in_the_space_the_objects_were_copied_in() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let cmyk = cms::working_settings().cmyk;
+    let wide = Arc::new(Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() }).unwrap());
+    let gray = Color::gray(0.4);
+    let geom = GradientGeom { start: Point::ZERO, end: Point::new(10.0, 0.0), aspect: 1.0, focal: None };
+    let blend = gradient(GradientKind::Linear, geom, vec![GradientStop::new(0.0, Color::rgb(0.5, 0.3, 0.4)), GradientStop::new(1.0, gray)]);
+    let n = path(1, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), vec![fill(blend)]);
+    let in_srgb = gray.to_rgb();
+    let in_p3 = cms::for_document(Some(cms::DISPLAY_P3), None).srgb_to_rgb(in_srgb);
+    for (source, want) in [(None, in_srgb), (Some(cms::SRGB), in_srgb), (Some(cms::DISPLAY_P3), in_p3)] {
+        let clip = Clipboard { nodes: vec![n.clone()], source_profiles: source.map(|rgb| [rgb.into(), cmyk.clone()]), ..Clipboard::default() };
+        let out = cms::with_active(Arc::clone(&wide), || to_objects(&clip));
+        let CoKind::Path(p) = &out.nodes[0].kind else { panic!("{:?}", out.nodes[0].kind) };
+        let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        let colour = &g.stops[1].colour;
+        assert_eq!((colour.space, colour.components.len()), (ColourSpace::Rgb, 3), "from {source:?}");
+        for (got, want) in colour.components.iter().zip(want) {
+            assert!((got - f64::from(want)).abs() < 1e-3, "from {source:?}: {:?}, not {want}", colour.components);
+        }
+    }
+}
+
 /// A frame of two 40 pt columns, a one-line paragraph, then an inline table `height` high,
 /// pasted: the bounds of the table's cells.
 fn inline_table_in_columns(height: f64) -> Rect {
