@@ -374,8 +374,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let p = params(&fields, &open.initial);
     let wants_preview = previewing && !p.is_empty();
     // Typing in progress is kept as its own step before the story is checked, as the preview would keep it
-    // before it runs; a failure is shown on the status line and nothing previews this frame.
+    // before it runs; a failure is shown on the status line and nothing previews this frame. Typing that took the
+    // preview off is one step, which the preview waits for.
     if wants_preview
+        && !app.session.dialog_preview_suspended()
         && app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
         && crate::panels::character::text_editing_kept(app).is_err()
     {
