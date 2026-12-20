@@ -1833,6 +1833,79 @@ fn scissors_with_alt_adds_an_anchor_point() {
 }
 
 #[test]
+fn scissors_alt_shift_splits_open_path_width_profile() {
+    let mut s = session();
+    let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let lens = vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    let v = view();
+    s.select_tool("scissors", v).unwrap();
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::Scissors);
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    let left_prof = s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
+    let right_prof = s.doc().unwrap().doc.node(ps[1].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
+    assert_eq!(left_prof.points, vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]);
+    assert_eq!(right_prof.points, vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)]);
+    // Undo restores the single path and original profile.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 1);
+    assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
+fn scissors_alt_shift_rotates_closed_path_width_profile() {
+    let mut s = session();
+    // Square perimeter 400: anchors (100,100) [0.0], (200,100) [0.25], (200,200) [0.5], (100,200) [0.75].
+    let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let bulge = vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": bulge.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("stroke.widthProfile.setStart", &json!({"id": id.0, "start": 0.25})).unwrap();
+    let v = view();
+    s.select_tool("scissors", v).unwrap();
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    // Cut at anchor 2 (200, 200), path_t = 0.5 -> profile u = 0.25.
+    gesture(&mut s, &[(200.0, 200.0)], alt_shift);
+    let p = path(&s, id);
+    assert!(!p.is_closed());
+    let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+    assert_eq!(st.profile_start, 0.0);
+    let w25 = vectorcraft_doc::WidthProfile { points: bulge }.at(0.25);
+    assert_eq!(st.profile.unwrap().points, vec![(0.0, w25.0, w25.1), (0.25, 2.0, 2.0), (0.75, 1.0, 1.0), (1.0, w25.0, w25.1)]);
+}
+
+#[test]
+fn scissors_without_alt_shift_and_multi_subpath_keep_vsw_unchanged() {
+    let mut s = session();
+    let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let lens = vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    click(&mut s, "scissors", 200.0, 100.0);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    for (nid, _) in ps {
+        assert_eq!(s.doc().unwrap().doc.node(nid).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+    }
+
+    // Multi-subpath path with Alt+Shift leaves shared VSW unchanged.
+    let multi = two_subpaths(&mut s);
+    s.execute("select.set", &json!({"ids": [multi.0]})).unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [multi.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("path.split", &json!({"id": multi.0, "subpath": 0, "anchor": 1, "cutWidthProfile": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(multi).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
 fn scissors_splits_open_path_in_two() {
     let mut s = session();
     let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);

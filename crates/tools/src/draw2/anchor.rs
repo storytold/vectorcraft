@@ -13,7 +13,8 @@
 //! the anchor, handles and all, as while drawing with the Pen. Blend spine points and handles
 //! follow the same conversions (#2544).
 //! Scissors: hover and click snap as the Pen does; click a path to split it there (Alt = add,
-//! as the Add Anchor Point tool does). While hovering, the point a click would cut is marked;
+//! as the Add Anchor Point tool does; Alt+Shift = also split/rotate a variable-width stroke
+//! profile so widths stay in place). While hovering, the point a click would cut is marked;
 //! with Highlight Nearest Scissors Cut Point on, the nearest point a click could cut is also
 //! highlighted while the pointer is not on it.
 //! Add, Delete and Anchor Point edit the path of selected type on a path outside perspective as
@@ -556,19 +557,20 @@ impl AnchorTool {
 
     fn scissors_press(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        if ev.mods.alt {
+        if ev.mods.alt && !ev.mods.shift {
             return Self::add(cx, p);
         }
+        let cut_vsw = ev.mods.alt && ev.mods.shift;
         let snapped = self.scissors_snap.press(cx, p, &[], None);
-        match self.resolve_scissors_snap(cx, p, snapped) {
-            Some(ScissorsCut::Anchor { id, si, ai }) => {
-                vec![Action::Exec("path.split".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))]
-            }
-            Some(ScissorsCut::Segment { id, si, seg, t }) => {
-                vec![Action::Exec("path.split".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))]
-            }
-            None => vec![],
+        let mut params = match self.resolve_scissors_snap(cx, p, snapped) {
+            Some(ScissorsCut::Anchor { id, si, ai }) => json!({"id": id.0, "subpath": si, "anchor": ai}),
+            Some(ScissorsCut::Segment { id, si, seg, t }) => json!({"id": id.0, "subpath": si, "segment": seg, "t": t}),
+            None => return vec![],
+        };
+        if cut_vsw {
+            params["cutWidthProfile"] = json!(true);
         }
+        vec![Action::Exec("path.split".into(), params)]
     }
 
     /// The cut exactly at `p`. With `selected_first`, a selected path's anchor or segment comes
@@ -862,7 +864,7 @@ impl Tool for AnchorTool {
     /// back and the release does nothing. Escape after a press that has not moved yet drops the
     /// press, so its release converts nothing.
     fn key(&mut self, _cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
-        if self.id == "scissors" && (key == ToolKey::Escape || mods.alt) {
+        if self.id == "scissors" && (key == ToolKey::Escape || (mods.alt && !mods.shift)) {
             self.clear_scissors_snap();
         }
         if key != ToolKey::Escape || matches!(self.state, State::Idle) {
@@ -886,7 +888,7 @@ impl Tool for AnchorTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        if self.id == "scissors" && ev.mods.alt {
+        if self.id == "scissors" && ev.mods.alt && !ev.mods.shift {
             self.clear_scissors_snap();
         }
         match (self.id, ev.kind) {
@@ -905,7 +907,7 @@ impl Tool for AnchorTool {
                 }
             }
             ("scissors", PointerKind::Move) => {
-                if !ev.mods.alt {
+                if !(ev.mods.alt && !ev.mods.shift) {
                     let snapped = self.scissors_snap.hover(cx, p, &[], None);
                     let _ = self.resolve_scissors_snap(cx, p, snapped);
                 }
@@ -1199,7 +1201,7 @@ impl Tool for AnchorTool {
             "addAnchor" => Cursor::PenDelete,
             "deleteAnchor" if !m.alt => Cursor::PenDelete,
             "deleteAnchor" => Cursor::PenAdd,
-            "scissors" if m.alt => Cursor::PenAdd,
+            "scissors" if m.alt && !m.shift => Cursor::PenAdd,
             "scissors" => {
                 let cut = self.current_scissors_hover(cx).filter(|h| h.raw == p).map_or_else(
                     || {

@@ -332,6 +332,77 @@ impl WidthProfile {
         out.push((1.0, before_s.0, before_s.1));
         Self { points: out }
     }
+    /// Split this profile at `t` (`0..=1`) for an open subpath cut there, keeping only the
+    /// original width points on each side plus the cut boundary width(s) (preserving a step if
+    /// `t` lands on a discontinuous point).
+    pub fn split_at(&self, t: f64) -> (Self, Self) {
+        let p = &self.points;
+        if p.is_empty() {
+            return (Self::default(), Self::default());
+        }
+        let cut = t.clamp(0.0, 1.0);
+        let (before, after, left_end, right_start) = split_limits(self, cut);
+        let left = if cut <= 1e-12 {
+            vec![(0.0, before.0, before.1), (1.0, before.0, before.1)]
+        } else {
+            let mut pts: Vec<(f64, f64, f64)> = p[..left_end].iter().map(|&(q, l, r)| ((q / cut).clamp(0.0, 1.0), l, r)).collect();
+            if pts.is_empty() {
+                let start = self.at(0.0);
+                pts.push((0.0, start.0, start.1));
+            }
+            pts.push((1.0, before.0, before.1));
+            pts
+        };
+        let right = if cut >= 1.0 - 1e-12 {
+            vec![(0.0, after.0, after.1), (1.0, after.0, after.1)]
+        } else {
+            let rest = 1.0 - cut;
+            let mut pts = Vec::with_capacity(p.len() - right_start + 2);
+            pts.push((0.0, after.0, after.1));
+            pts.extend(p[right_start..].iter().map(|&(q, l, r)| (((q - cut) / rest).clamp(0.0, 1.0), l, r)));
+            if pts.len() == 1 {
+                pts.push((1.0, after.0, after.1));
+            }
+            pts
+        };
+        (Self { points: left }, Self { points: right })
+    }
+    /// Rotate this profile for a closed subpath opened at arc-length fraction `cut_path_t`
+    /// (`0..=1`), given its previous `profile_start`, so every width point stays at its old
+    /// position on the newly open path (with `profile_start` reset to `0.0`). Keeps only the
+    /// original width points, the cut boundary width(s), and the old seam point(s).
+    pub fn rotated_to_open(&self, cut_path_t: f64, profile_start: f64) -> Self {
+        let p = &self.points;
+        if p.is_empty() {
+            return self.clone();
+        }
+        let start = super::normalize_profile_start(profile_start);
+        let u = (cut_path_t - start).rem_euclid(1.0);
+        if u <= 1e-12 || u >= 1.0 - 1e-12 {
+            return self.clone();
+        }
+        let (before_u, after_u, left_end, right_start) = split_limits(self, u);
+        let (before_seam, after_seam) = self.seam_limits();
+        let seam_t = (1.0 - u).clamp(0.0, 1.0);
+        let mut out = Vec::with_capacity(p.len() + 4);
+        out.push((0.0, after_u.0, after_u.1));
+        for &(q, l, r) in &p[right_start..] {
+            if q < 1.0 - 1e-12 {
+                out.push(((q - u).clamp(0.0, 1.0), l, r));
+            }
+        }
+        out.push((seam_t, before_seam.0, before_seam.1));
+        if before_seam != after_seam {
+            out.push((seam_t, after_seam.0, after_seam.1));
+        }
+        for &(q, l, r) in &p[..left_end] {
+            if q > 1e-12 {
+                out.push(((q + seam_t).clamp(0.0, 1.0), l, r));
+            }
+        }
+        out.push((1.0, before_u.0, before_u.1));
+        Self { points: out }
+    }
     /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
     /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
     pub fn step_clusters(&self) -> StepClusters {
@@ -653,6 +724,19 @@ fn loop_span_at(p: &[(f64, f64, f64)], ends: (usize, usize), k: isize, t: f64) -
     span_at(&window, 1, t)
 }
 
+/// Width limits `(before, after)` at `u` in `profile`, plus the slice bounds `(left_end, right_start)`
+/// for points strictly before and strictly after `u`.
+fn split_limits(profile: &WidthProfile, u: f64) -> ((f64, f64), (f64, f64), usize, usize) {
+    let p = &profile.points;
+    let i = p.partition_point(|q| q.0 < u && (q.0 - u).abs() > STEP);
+    if let Some(first) = p.get(i).filter(|q| (q.0 - u).abs() <= STEP) {
+        let j = i + p[i..].partition_point(|q| q.0 - first.0 <= 1e-9) - 1;
+        ((first.1, first.2), (p[j].1, p[j].2), i, j + 1)
+    } else {
+        let v = profile.at(u);
+        (v, v, i, i)
+    }
+}
 /// The slope of one side (`v` reads it from a point) of width profile `p` at its point `j`, in
 /// width per unit of position: Fritsch–Carlson's choice for a monotone cubic curve. It is 0 where
 /// the point is wider or narrower than both neighbours, and the weighted harmonic mean of the
@@ -955,5 +1039,43 @@ mod tests {
         assert_eq!(shifted.points.last().map(|p| p.0), Some(1.0));
         assert_eq!(shifted.seam_limits(), ((0.75, 0.75), (0.75, 0.75)));
         assert_eq!(shifted.step_clusters().at(0.25), Some(((1.0, 1.0), (0.0, 0.0))));
+    }
+
+    #[test]
+    fn split_at_slices_clean_knots_and_preserves_steps() {
+        let (l, r) = WidthProfile::lens().split_at(0.5);
+        assert_eq!(l.points, vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)]);
+        assert_eq!(r.points, vec![(0.0, 1.0, 1.0), (1.0, 0.0, 0.0)]);
+
+        let step = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.5, 0.5, 0.25), (1.0, 1.0, 1.0)] };
+        let (l, r) = step.split_at(0.5);
+        assert_eq!(l.points, vec![(0.0, 1.0, 1.0), (1.0, 2.0, 2.0)]);
+        assert_eq!(r.points, vec![(0.0, 0.5, 0.25), (1.0, 1.0, 1.0)]);
+
+        let (l, r) = WidthProfile::taper_start().split_at(0.25);
+        assert_eq!(l.points, vec![(0.0, 0.0, 0.0), (1.0, 0.25, 0.25)]);
+        assert_eq!(r.points, vec![(0.0, 0.25, 0.25), (1.0, 1.0, 1.0)]);
+    }
+
+    #[test]
+    fn rotated_to_open_retains_positions_and_seams() {
+        let taper = WidthProfile::taper_start();
+        // Cut at old seam: profile stays as-is (caller resets profile_start to 0).
+        assert_eq!(taper.rotated_to_open(0.25, 0.25).points, taper.points);
+
+        // Stepped seam at profile_start=0.0 cut at 0.25 lands at new t=0.75.
+        let r = taper.rotated_to_open(0.25, 0.0);
+        assert_eq!(r.points, vec![(0.0, 0.25, 0.25), (0.75, 1.0, 1.0), (0.75, 0.0, 0.0), (1.0, 0.25, 0.25)]);
+
+        // Matched seam with profile_start=0.25 and bulge at profile u=0.5 (path_t=0.75), cut at path_t=0.5 (u=0.25).
+        let bulge = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] };
+        let r = bulge.rotated_to_open(0.5, 0.25);
+        let w25 = bulge.at(0.25);
+        assert_eq!(r.points, vec![(0.0, w25.0, w25.1), (0.25, 2.0, 2.0), (0.75, 1.0, 1.0), (1.0, w25.0, w25.1)]);
+
+        // Interior discontinuous point right at the cut puts outgoing width at 0.0 and incoming width at 1.0.
+        let step = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (0.5, 0.5, 0.25), (1.0, 1.0, 1.0)] };
+        let r = step.rotated_to_open(0.5, 0.0);
+        assert_eq!(r.points, vec![(0.0, 0.5, 0.25), (0.5, 1.0, 1.0), (1.0, 2.0, 2.0)]);
     }
 }
