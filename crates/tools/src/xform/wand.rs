@@ -16,7 +16,7 @@ use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{AnchorRef, NodeId, NodeKind};
 
 use super::paint_owner;
-use crate::meshedit::{MeshEdit, grid_of};
+use crate::meshedit::{MeshEdit, drawn_grid, may_have_grid};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -118,11 +118,14 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
     crate::draw2::walk_pickable(cx, |n| {
-        if let Some(grid) = grid_of(n) {
+        if may_have_grid(n)
+            && let Some(grid) = drawn_grid(cx.doc, n.id)
+        {
             inside.extend(grid.points.iter().enumerate().filter(|(_, q)| point_in_polygon(poly, q.p)).map(|(i, _)| (n.id, i)));
         }
-        if let NodeKind::Path { path, guide, .. } = &n.kind
+        if let NodeKind::Path { guide, .. } = &n.kind
             && (cx.guides || !*guide)
+            && let Some(path) = crate::drawn::path(cx.doc, n.id)
         {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
             if !v.is_empty() {

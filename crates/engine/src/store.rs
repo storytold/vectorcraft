@@ -266,7 +266,7 @@ pub(crate) fn read_capped_plain(path: &Path, max: u64) -> Result<Vec<u8>, String
 /// `path` opened for reading, without following a link there. A pipe put in its place does not hold
 /// the open up.
 #[cfg(unix)]
-fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     std::fs::OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path)
@@ -274,14 +274,14 @@ fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// `path` opened for reading; a link or junction there is opened itself, not its target.
 #[cfg(windows)]
-fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_no_link(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 

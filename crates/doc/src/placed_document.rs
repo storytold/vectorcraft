@@ -152,6 +152,12 @@ impl PlacedDocument {
         Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
     }
 
+    /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
+    /// key of its own ([`Self::art_read`]).
+    pub fn within(&self, outer: &PlacedDocument) -> PlacedDocument {
+        PlacedDocument { key: format!("{}{}", prefix(&outer.key), self.key), ..self.clone() }
+    }
+
     /// The effective read and brush scope used by live expansion.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
         match doc.and_then(|d| d.placed_reads.get(&self.key)) {
@@ -910,8 +916,15 @@ fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
                 }
             }
         }
+        let remap_materials = |appearance: &mut crate::Appearance| {
+            appearance.map_material_texture_keys(|key| *key = format!("{prefix}{key}"));
+        };
+        remap_materials(&mut n.appearance);
         match &mut n.kind {
             NodeKind::Text(t) => {
+                if let Some(paint) = t.type_path_paint.as_deref_mut() {
+                    remap_materials(paint);
+                }
                 for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
                     inline.symbol.insert_str(0, prefix);
                 }

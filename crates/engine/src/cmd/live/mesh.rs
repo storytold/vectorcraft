@@ -10,6 +10,8 @@ use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, S
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::oncanvas::{holding, stored_offset};
+use super::super::switch_or;
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -959,9 +961,10 @@ fn image_mesh_samples(
         return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
     }
     if d.color_mode == ColorMode::Rgb {
-        let grid = blob.grid_samples(rows, cols).ok_or(UNREADABLE)?;
+        let (grid, profile, model) = blob.grid_samples_rgb8_with_profile(rows, cols).ok_or(UNREADABLE)?;
+        let space = super::super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), model == ProfileKind::Rgb);
         return Ok((
-            grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(),
+            grid.into_iter().map(|[r, g, b, alpha]| (space.color([r, g, b].map(unit)), unit(alpha))).collect(),
             recovered.then_some(RECOVERED).into_iter().collect(),
         ));
     }
@@ -1130,7 +1133,7 @@ fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
     Ok(merged.into_iter().collect())
 }
 
-/// Run `f` on each mesh point `items` names, as one undo step `label` (an index out of range
+/// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an index out of range
 /// fails it, changing nothing); with `envelopes`, on warp and mesh envelopes' points too. When `f`
 /// changes no point, nothing changes and no undo step is recorded.
 fn with_points(
@@ -1139,7 +1142,7 @@ fn with_points(
     cmd: &str,
     label: &str,
     envelopes: bool,
-    mut f: impl FnMut(&mut live::MeshPoint) -> Result<()>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut changes = false;
@@ -1148,7 +1151,7 @@ fn with_points(
         for i in points {
             let q = m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?;
             let before = q.clone();
-            f(q)?;
+            f(*id, q)?;
             changes |= *q != before;
         }
     }
@@ -1159,7 +1162,7 @@ fn with_points(
         for (id, points) in items {
             edit_grid(d, *id, cmd, envelopes, |m| {
                 for i in points {
-                    f(m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
                 }
                 Ok(())
             })?;
@@ -1218,7 +1221,7 @@ pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
-    with_points(s, &items, C, "Mesh Point Color", false, |pt| {
+    with_points(s, &items, C, "Mesh Point Color", false, |_, pt| {
         if let Some(c) = &paint {
             pt.set_paint(c);
         }
@@ -1274,12 +1277,23 @@ pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
-    let (dx, dy) = (f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let drawn = switch_or(p, "drawn", false, C)?;
+    let doc = &s.doc()?.doc;
+    // The move as each mesh is stored.
+    let offsets: BTreeMap<NodeId, Vec2> = items.iter().map(|(id, _)| (*id, if drawn { stored_offset(doc, *id, d) } else { d })).collect();
     // `Session::edit` refuses a move past the canvas's coordinate range.
-    with_points(s, &items, C, "Move Mesh Points", true, |pt| {
-        pt.p = Point::new(pt.p.x + dx, pt.p.y + dy);
-        Ok(())
-    })?;
+    let edit = |s: &mut Session| {
+        with_points(s, &items, C, "Move Mesh Points", true, |id, pt| {
+            pt.p += offsets.get(&id).copied().unwrap_or(d);
+            Ok(())
+        })
+    };
+    if drawn {
+        holding(s, offsets.keys().copied(), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 
@@ -1809,6 +1823,86 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// Making a mesh from untagged pixels keeps their displayed color and opacity,
+    /// even when the document stores RGB colors in a wider working space.
+    #[test]
+    fn image_mesh_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        let png = vectorcraft_trace::Raster::from_fn(4, 4, |_, _| [200, 60, 40, 128]).encode_png();
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+                run(&mut s, "edit.assignProfile", json!({"rgb": profile}));
+                run(&mut s, "file.place", json!({"name": "mesh.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+                let before = s.doc().unwrap();
+                let id = before.selection.objects[0];
+                let n = before.doc.node(id).unwrap();
+                let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
+                assert!(before.doc.images[&im.key].grid_samples_with_profile(1, 1).unwrap().1.is_none(), "untagged source");
+                let bounds = n.geometric_bounds().unwrap();
+                let undo = before.history.undo.len();
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb(want[0], want[1], want[2]).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0));
+                }
+                run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+                let after = s.doc().unwrap();
+                assert_eq!(after.history.undo.len(), undo + 1);
+                let n = after.doc.node(id).unwrap();
+                assert_eq!(n.geometric_bounds().unwrap(), bounds);
+                let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+                assert_eq!(mesh.points.len(), 4);
+                for point in &mesh.points {
+                    assert!((point.opacity - 128.0 / 255.0).abs() < 1e-6);
+                    let shown = point.color.to_rgb();
+                    assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                }
+                run(&mut s, "edit.undo", json!({}));
+                assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Image(_)));
+                run(&mut s, "edit.redo", json!({}));
+                assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Mesh(_)));
+            });
+        }
+    }
+
+    #[test]
+    fn image_mesh_preserves_tagged_working_rgb() {
+        use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+            run(&mut s, "edit.assignProfile", json!({"rgb": cms::PROPHOTO_RGB}));
+            run(&mut s, "file.place", json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+            let before = s.doc().unwrap();
+            let id = before.selection.objects[0];
+            let n = before.doc.node(id).unwrap();
+            let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
+            let expected = tagged_working_display(&before.doc.images[&im.key]);
+            let bounds = n.geometric_bounds().unwrap();
+            let undo = before.history.undo.len();
+            run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+            let after = s.doc().unwrap();
+            assert_eq!(after.history.undo.len(), undo + 1);
+            let n = after.doc.node(id).unwrap();
+            assert_eq!(n.geometric_bounds().unwrap(), bounds);
+            let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+            assert_eq!(mesh.points.len(), 4);
+            for point in &mesh.points {
+                assert!((point.opacity - 128.0 / 255.0).abs() < 1e-6);
+                assert_tagged_ink(point.color, expected);
+            }
+        });
     }
 
     /// A selected 2 × 2 gradient mesh on a 40 pt square at `x`, its points shading across both sides.

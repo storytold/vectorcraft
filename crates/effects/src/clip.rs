@@ -13,7 +13,12 @@ use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 /// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
 /// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
-    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
+    reshaped_clip_outline(clip).unwrap_or_else(|| geometric_clip_outline(clip))
+}
+
+/// The clipping region before live geometry effects are applied.
+pub fn geometric_clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    clip.clip_outline(Some(&outline_text), &unite, &intersect)
 }
 
 /// The clipping outline being drawn or written, with warnings from the baked geometry it uses.
@@ -88,24 +93,123 @@ pub(crate) fn with_clip_effects_applied_while(n: &Node, take: fn() -> bool) -> O
     Some(m)
 }
 
-/// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
-/// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
-/// strokes are left out.
-fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
-    let mut m: Option<Node> = None;
+/// The members of `n` that shape the region it clips to, with their places among its children: a
+/// group or layer clips by its visible members after its shaper, a compound path by all of its
+/// paths, and a nested clip group by its clipping path, shown or hidden ([`Node::clip_shapes`]).
+pub fn clip_members(n: &Node) -> impl Iterator<Item = (usize, &std::sync::Arc<Node>)> {
     let members: &[std::sync::Arc<Node>] = match &n.kind {
         NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => children,
         _ => &[],
     };
-    // A group or layer clips by its visible members after its shaper; a compound path by all of
-    // its paths, and a nested clip group by its clipping path, shown or hidden
-    // ([`Node::clip_shapes`]).
     let all = matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Group { clip: true, .. });
     let skip = usize::from(matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. }) && n.extras().shaper.is_some());
+    members.iter().enumerate().skip(skip).filter(move |(_, c)| all || c.visible)
+}
+
+/// Has `clip`, the clipping path of a clip group, or anything it clips by an effect of its own or
+/// on a fill or stroke, shown or hidden? The art that a nested clip group clips does not count, nor
+/// do the hidden members of a group.
+pub fn clip_has_effects(clip: &Node) -> bool {
+    !clip.appearance.effects.is_empty()
+        || clip.appearance.items.iter().any(|i| !i.effects().is_empty())
+        || clip_members(clip).any(|(_, c)| clip_has_effects(c))
+}
+
+/// `clip`, the clipping path of a clip group, as Expand Appearance leaves one that paints nothing:
+/// its geometry effects, and those of what it clips by, are in its shape, and its other effects,
+/// which do not change the region, are gone. [`clip_outline`] gives the same region for both. An
+/// object that a geometry effect reshapes becomes one path of its region, a group or layer keeps
+/// its members unless its own geometry effect reshapes their overlap, and an object with other
+/// effects only stays what it is. Pieces can share an id.
+/// `None` when it has no effects ([`clip_has_effects`]).
+pub fn expanded_clip(clip: &Node) -> Option<Node> {
+    if !clip_has_effects(clip) {
+        return None;
+    }
+    let mut m = with_clip_effects_applied(clip);
+    if m.is_some() && !matches!(clip.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+        m = crate::reshape::clip_region_path(clip);
+        if let Some(m) = &mut m {
+            m.set_clipping_path(clip.is_clipping_path());
+        }
+    }
+    let mut m = m.unwrap_or_else(|| clip.clone());
+    strip_clip_effects(&mut m);
+    Some(m)
+}
+
+/// Does clipping path `clip` paint anything ([`Node::clip_paint`])?
+pub fn clip_paints(clip: &Node) -> bool {
+    let paint = clip.clip_paint();
+    paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
+}
+
+/// Clip group or clipping layer `n` with its clipping path as Expand Appearance leaves it: clipping
+/// to the region the canvas clips to, without effects. What the clipping path paints, with its
+/// effects, becomes art beside that region for the caller to expand
+/// ([`crate::reshape::separate_clip`]): fills behind the clipped art, strokes over it. One without
+/// an outline clips to an empty path, so the art it clips stays hidden. `None` when the clipping
+/// path neither paints nor has effects, or `n` does not clip. The new pieces can share an id.
+pub fn expand_clipping(n: &Node) -> Option<Node> {
+    let (first, rest) = n.children().filter(|_| n.clips())?.split_first()?;
+    let clipped_to = |mut clip: Node| {
+        if matches!(clip.kind, NodeKind::Path { .. }) {
+            clip.set_clipping_path(true);
+        }
+        let mut m = n.clone();
+        *m.children_mut()?.first_mut()? = std::sync::Arc::new(clip);
+        Some(m)
+    };
+    if !clip_paints(first) {
+        return clipped_to(expanded_clip(first)?);
+    }
+    let mut m = crate::reshape::separate_clip(n)?;
+    if clip_outline(first).is_some() {
+        return Some(m);
+    }
+    // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
+    let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
+    (empty.name, empty.visible) = (first.name.clone(), first.visible);
+    let background = usize::from(first.clip_paint().background.is_some());
+    let guides = Node::guide_run_start(rest);
+    let pieces = m.children_mut()?;
+    if matches!(first.kind, NodeKind::Text(_)) {
+        pieces.drain(background..pieces.len() - (rest.len() - guides));
+    }
+    if pieces.len() == rest.len() - guides {
+        return clipped_to(empty);
+    }
+    empty.set_clipping_path(true);
+    let members = std::iter::once(std::sync::Arc::new(empty)).chain(rest[..guides].iter().cloned()).collect();
+    let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
+    crate::reshape::move_clip_appearance(n, &mut m, &mut inner);
+    m.children_mut()?.insert(background, std::sync::Arc::new(inner));
+    Some(m)
+}
+
+/// Remove the effects that [`clip_has_effects`] finds.
+fn strip_clip_effects(n: &mut Node) {
+    n.appearance.effects.clear();
+    for i in &mut n.appearance.items {
+        i.effects_mut().clear();
+    }
+    let members: Vec<usize> = clip_members(n).filter(|(_, c)| clip_has_effects(c)).map(|(i, _)| i).collect();
+    if let Some(children) = n.children_mut() {
+        for i in members {
+            strip_clip_effects(std::sync::Arc::make_mut(&mut children[i]));
+        }
+    }
+}
+
+/// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
+/// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
+/// strokes are left out.
+fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
+    let mut m: Option<Node> = None;
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
-    for (i, c) in members.iter().enumerate().skip(skip).filter(|(_, c)| all || c.visible) {
+    for (i, c) in clip_members(n) {
         if !take() {
             break;
         }
@@ -175,17 +279,30 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         }
         return Some(p);
     }
-    // Type, as its painted outlines that its effects reshape as an export evaluates them.
-    if matches!(cur.kind, NodeKind::Text(_))
-        && let Some(mut o) = crate::reshape::outline_text_with_frame(cur, false)
+    // Type clips by its glyphs; uneven transforms turn painted strokes into extra paths.
+    if let NodeKind::Text(t) = &cur.kind
+        && let Some(mut o) = if crate::reshape::is_similarity(t.xf) {
+            crate::reshape::outline_text_with_frame(cur, false)
+        } else {
+            let mut glyphs = cur.clone();
+            crate::reshape::clear_clipping_text_paint(&mut glyphs);
+            crate::reshape::outline_text_with_frame(&glyphs, false)
+        }
     {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects.clone();
-        if let Some(e) = crate::group::evaluate_container(None, &o) {
+        if let Some(mut e) = crate::group::evaluate_container(None, &o) {
+            if let Some(h) = cur.projection() {
+                crate::reshape::project_leaves(&mut e, &h, None);
+            }
             return Some(e);
         }
     }
-    let (bp, rule) = cur.clip_outline(Some(&outline_text), &unite, &intersect)?;
+    // As with painted type, reshape its flat glyphs before projecting the result.
+    let outline = |m: &Node| {
+        if matches!(cur.kind, NodeKind::Text(_)) { flat_clip_glyphs(m, None) } else { outline_text(m) }
+    };
+    let (bp, rule) = cur.clip_outline(Some(&outline), &unite, &intersect)?;
     let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
     let mut p = Node::path(n.id, g, Appearance::default());
     if let NodeKind::Path { rule: r, .. } = &mut p.kind {
@@ -193,6 +310,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     p.visible = n.visible;
     p.set_clipping_path(n.is_clipping_path());
+    if let Some(h) = cur.projection() {
+        crate::reshape::project_leaves(&mut p, &h, None);
+    }
     Some(p)
 }
 
@@ -458,6 +578,14 @@ fn outline_text(n: &Node) -> Option<Node> {
 /// Text as one path of its glyph outlines, in document space. Inline symbols can affect
 /// layout through their bounds. Only the glyph contours supply clipping geometry.
 pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
+    let mut glyphs = flat_clip_glyphs(n, inline_bounds)?;
+    if let Some(h) = n.projection() {
+        crate::reshape::project_leaves(&mut glyphs, &h, None);
+    }
+    Some(glyphs)
+}
+
+fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
     let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();

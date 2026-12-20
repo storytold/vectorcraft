@@ -459,6 +459,199 @@ fn configure_refuses_values_outside_their_ranges_before_changing_any_shape() {
     assert!(matches!(shape_of(&s, rect), CustomShape::Rectangle { radii, .. } if radii == [40.0; 4]));
 }
 
+/// A 100 by 60 rectangle with square corners, the transform `xf` and, where `relative`, radii kept
+/// as fractions.
+fn rect_with(s: &mut Session, xf: Affine, relative: bool) -> NodeId {
+    rect_storing(s, xf, [0.0; 4], relative)
+}
+
+/// [`rect_with`] with `radii` as the stored radii.
+fn rect_storing(s: &mut Session, xf: Affine, radii: [f64; 4], relative: bool) -> NodeId {
+    let id = id_of(s, "addon.shapes.rectangle", json!({"x": 0.0, "y": 0.0, "width": 100.0, "height": 60.0}));
+    let shape = LiveShape::Rectangle { w: 100.0, h: 60.0, radii, kinds: Default::default(), radii_relative: relative, xf };
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path, live, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+    *path = shape.to_path();
+    *live = Some(Box::new(shape));
+    id
+}
+
+fn assert_same_path(a: &PathData, b: &PathData, what: &str) {
+    let layout = |p: &PathData| p.subpaths.iter().map(|sp| (sp.closed, sp.anchors.len())).collect::<Vec<_>>();
+    assert_eq!(layout(a), layout(b), "{what}");
+    for ((_, _, a), (_, _, b)) in a.anchors().zip(b.anchors()) {
+        assert_eq!(a.kind, b.kind, "{what}");
+        let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(a, b)| a.distance(b));
+        assert!(off.iter().all(|d| *d < 1e-6), "{what}: {a:?} vs {b:?}");
+    }
+}
+
+const SHEARED: Affine = Affine::new([2.0, 0.0, 1.0, 1.0, 10.0, 20.0]);
+
+/// An uneven scale, as older files keep it in a rectangle's transform.
+const SCALED: Affine = Affine::new([4.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+
+/// `configure` takes document lengths however a rectangle stores its radii: relative, sheared,
+/// unevenly scaled or several of these, it draws the corners `object.setLiveShape` draws for the
+/// same radius, and a repeated call changes nothing.
+#[test]
+fn configure_takes_document_radii_on_relative_and_sheared_rectangles() {
+    let c = "addon.shapes.configure";
+    for (xf, relative) in [(Affine::translate((10.0, 20.0)), true), (SHEARED, false), (SHEARED, true), (SCALED, false), (SCALED, true)] {
+        // The second radius is larger than any corner takes.
+        for radius in [7.0, 1000.0] {
+            let what = format!("{xf:?} relative {relative} radius {radius}");
+            let mut s = new_session();
+            let (a, b) = (rect_with(&mut s, xf, relative), rect_with(&mut s, xf, relative));
+            s.execute(c, &json!({"ids": [a.0], "radius": radius})).unwrap();
+            s.execute("object.setLiveShape", &json!({"ids": [b.0], "radius": radius})).unwrap();
+            assert_same_path(&path_of(&s, a), &path_of(&s, b), &what);
+            assert!(matches!(shape_of(&s, a), CustomShape::Rectangle { radii_relative, .. } if radii_relative == relative), "{what}");
+
+            let undo = s.doc().unwrap().history.undo.len();
+            let lengths = shape_of(&s, a).corner_lengths().unwrap();
+            for same in [json!({"ids": [a.0], "radius": radius}), json!({"ids": [a.0], "radii": lengths})] {
+                assert_eq!(s.execute(c, &same).unwrap()["updated"], 0, "{what}: {same}");
+            }
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}");
+        }
+    }
+}
+
+/// A rectangle from an older file is drawn again with circular corners at the radius it has, once.
+#[test]
+fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_file() {
+    let local = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, 100.0, 60.0), [10.0; 4], Default::default());
+    for (xf, scale) in [(SCALED, 2.0), (SHEARED, 2f64.sqrt())] {
+        let mut s = new_session();
+        let id = rect_storing(&mut s, xf, [10.0; 4], false);
+        {
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+            *path = local.transformed(xf);
+        }
+        let twin = rect_with(&mut s, xf, false);
+        s.execute("object.setLiveShape", &json!({"ids": [twin.0], "radius": 10.0 * scale})).unwrap();
+        let same = json!({"ids": [id.0], "radius": 10.0 * scale});
+        assert_eq!(s.execute("addon.shapes.configure", &same).unwrap()["updated"], 1, "{xf:?}");
+        assert_same_path(&path_of(&s, id), &path_of(&s, twin), &format!("{xf:?}"));
+        assert_eq!(s.execute("addon.shapes.configure", &same).unwrap()["updated"], 0, "{xf:?}");
+    }
+}
+
+/// A sheared rectangle cut to an arc in an older file is drawn again at the radii it has too, once.
+/// It has no live shape, only its stored settings.
+#[test]
+fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_slice() {
+    let c = "addon.shapes.configure";
+    for (mode, arc) in [("pie", shapes::EllipseMode::Slice), ("chord", shapes::EllipseMode::Chord), ("arc", shapes::EllipseMode::Arc)] {
+        for (relative, stored, length) in [(false, 10.0, 10.0 * 2f64.sqrt()), (true, 0.5, f64::NAN)] {
+            let what = format!("{mode} relative {relative}");
+            let mut s = new_session();
+            let cut = json!({"arcMode": mode, "startAngle": 20.0, "endAngle": 250.0});
+            let sliced = |s: &mut Session| {
+                let id = rect_storing(s, SHEARED, [stored; 4], relative);
+                let mut p = cut.clone();
+                p["ids"] = json!([id.0]);
+                s.execute(c, &p).unwrap();
+                id
+            };
+            let (id, today) = (sliced(&mut s), sliced(&mut s));
+            assert!(s.doc().unwrap().doc.node(id).unwrap().live_shape().is_none(), "{what}");
+            // Half of a 60 pt side leaves 30 pt to a corner, and 0.5 of that is 15 pt.
+            let r = if relative { 15.0 } else { stored };
+            let rounded = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, 100.0, 60.0), [r; 4], Default::default());
+            let older = shapes::apply_shape_arc(rounded, Point::new(50.0, 30.0), 20.0, 250.0, arc).transformed(SHEARED);
+            {
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+                assert_ne!(*path, older, "{what}");
+                *path = older;
+            }
+            let lengths = shape_of(&s, id).corner_lengths().unwrap();
+            for l in lengths {
+                assert!(relative || (l - length).abs() < 1e-9, "{what}: {lengths:?}");
+            }
+            for (target, updated) in [(id, 1), (id, 0), (today, 0)] {
+                assert_eq!(s.execute(c, &json!({"ids": [target.0], "radii": lengths})).unwrap()["updated"], updated, "{what}");
+            }
+            assert_same_path(&path_of(&s, id), &path_of(&s, today), &what);
+        }
+    }
+}
+
+/// `corners` picks the corners `radius` sets on each rectangle, whose others keep their radius, also
+/// where they are stored as fractions or the rectangle is sheared.
+#[test]
+fn configure_sets_the_radius_of_the_corners_it_lists() {
+    let c = "addon.shapes.configure";
+    let mut s = new_session();
+    let ids = [
+        rect_storing(&mut s, Affine::IDENTITY, [2.0, 4.0, 6.0, 8.0], false),
+        rect_storing(&mut s, Affine::IDENTITY, [0.1, 0.2, 0.3, 0.4], true),
+        rect_storing(&mut s, SHEARED, [1.0, 2.0, 3.0, 4.0], false),
+    ];
+    let before = ids.map(|id| shape_of(&s, id).corner_lengths().unwrap());
+    let all = json!(ids.map(|id| id.0));
+    // An empty list picks none.
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(s.execute(c, &json!({"ids": all, "radius": 9.0, "corners": []})).unwrap()["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(s.execute(c, &json!({"ids": all, "radius": 9.0, "corners": [1, 3, 1]})).unwrap()["updated"], 3);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    for (id, [tl, _, br, _]) in ids.into_iter().zip(before) {
+        let now = shape_of(&s, id).corner_lengths().unwrap();
+        assert!(now.iter().zip([tl, 9.0, br, 9.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{now:?}");
+    }
+
+    for corners in [json!([4]), json!([-1]), json!([0.5]), json!(["0"]), json!(0)] {
+        let what = format!("`corners` must list corners from 0 to 3 (tl, tr, br, bl), not {corners}");
+        refused(&mut s, c, json!({"ids": all, "radius": 5.0, "corners": corners}), &what);
+    }
+    for p in [json!({"ids": all, "corners": [0]}), json!({"ids": all, "corners": [0], "radius": 5.0, "radii": [1.0, 2.0, 3.0, 4.0]})] {
+        refused(&mut s, c, p, "`corners` goes with `radius`, not with `radii`");
+    }
+}
+
+/// Giving a rectangle the lengths it already has records no undo step, also where the stored radii
+/// come back from a length with a rounding difference and where one corner is rounder than half
+/// the shorter side.
+#[test]
+fn configuring_the_lengths_a_rectangle_has_changes_nothing() {
+    for (xf, radii, relative) in
+        [(Affine::IDENTITY, [0.03, 0.06, 0.12, 0.24], true), (SHEARED, [3.3, 3.5, 3.9, 5.7], false), (Affine::IDENTITY, [50.0, 0.0, 0.0, 0.0], false)]
+    {
+        let mut s = new_session();
+        let id = rect_storing(&mut s, xf, radii, relative);
+        let lengths = shape_of(&s, id).corner_lengths().unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        assert_eq!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "radii": lengths})).unwrap()["updated"], 0, "{radii:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{radii:?}");
+        assert!(matches!(shape_of(&s, id), CustomShape::Rectangle { radii: kept, .. } if kept == radii), "{radii:?}");
+    }
+}
+
+/// Each of `radii` goes to its own corner, over a `radius` given beside them, also as the rectangle
+/// is cut to an arc: it draws what a rectangle created with those radii draws.
+#[test]
+fn configure_sets_each_relative_corner_to_its_own_length() {
+    for arc in [json!({}), json!({"arcMode": "pie", "startAngle": 20.0, "endAngle": 250.0})] {
+        let mut s = new_session();
+        let relative = rect_with(&mut s, Affine::IDENTITY, true);
+        let mut p = arc.clone();
+        p["radii"] = json!([3.0, 6.0, 12.0, 24.0]);
+        p["radius"] = json!(1.0);
+        let mut create = p.clone();
+        p["ids"] = json!([relative.0]);
+        s.execute("addon.shapes.configure", &p).unwrap();
+        for (k, v) in [("x", 0.0), ("y", 0.0), ("width", 100.0), ("height", 60.0)] {
+            create[k] = json!(v);
+        }
+        let plain = id_of(&mut s, "addon.shapes.rectangle", create);
+        assert_same_path(&path_of(&s, relative), &path_of(&s, plain), &arc.to_string());
+    }
+}
+
 #[test]
 fn configure_records_no_undo_step_when_nothing_changes() {
     let mut s = new_session();
@@ -472,4 +665,152 @@ fn configure_records_no_undo_step_when_nothing_changes() {
     assert_eq!(r["updated"], 1);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
     assert!(matches!(shape_of(&s, poly), CustomShape::Polygon { sides: 6, .. }));
+}
+
+/// The star's ratio, or `None` for a polygon.
+fn spoke_of(s: &Session, id: NodeId) -> Option<f64> {
+    let CustomShape::Polygon { spoke_ratio, .. } = shape_of(s, id) else { panic!("a polygon or star") };
+    spoke_ratio
+}
+
+fn star_with_ratio(s: &mut Session, ratio: f64) -> NodeId {
+    id_of(s, "shape.star", json!({"cx": 100.0, "cy": 100.0, "radius1": 50.0, "radius2": 50.0 * ratio, "points": 5}))
+}
+
+#[test]
+fn a_star_made_a_polygon_takes_its_own_ratio_back() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    let other = star_with_ratio(&mut s, 0.7);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0, other.0], "isStar": false})).unwrap();
+    assert_eq!(spoke_of(&s, star), None);
+    let n = s.doc().unwrap().doc.node(star).unwrap();
+    assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Polygon { sides: 5, .. })));
+
+    // Made a polygon a second time, it is unchanged and still keeps its ratio.
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // Each star gets its own ratio back, not the default.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0, other.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.382).abs() < 1e-9, "{:?}", spoke_of(&s, star));
+    assert!((spoke_of(&s, other).unwrap() - 0.7).abs() < 1e-9, "{:?}", spoke_of(&s, other));
+    let n = s.doc().unwrap().doc.node(star).unwrap();
+    assert!(matches!(&n.kind, NodeKind::Path { live: Some(live), .. } if matches!(live.as_ref(), LiveShape::Star { points: 5, .. })));
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { star_ratio: None, .. }), "a star keeps no second ratio");
+
+    // A ratio given with the switch wins over the kept one.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true, "spokeRatio": 0.25})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.25).abs() < 1e-9);
+
+    // A polygon that was never a star takes the default ratio.
+    let poly = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 50.0, "cy": 50.0, "radius": 40.0, "sides": 5}));
+    s.execute("addon.shapes.configure", &json!({"ids": [poly.0], "isStar": true})).unwrap();
+    assert_eq!(spoke_of(&s, poly), Some(0.5));
+}
+
+/// A file can hold any number as a polygon's kept ratio. One outside a star's range is not used.
+#[test]
+fn a_kept_ratio_outside_a_stars_range_gives_the_default() {
+    let mut s = new_session();
+    let poly = id_of(&mut s, "addon.shapes.polygon", json!({"cx": 50.0, "cy": 50.0, "radius": 40.0, "sides": 5}));
+    for (kept, want) in [(5.0, 0.5), (-1.0, 0.5), (0.3, 0.3)] {
+        let mut shape = shape_of(&s, poly);
+        let CustomShape::Polygon { star_ratio, .. } = &mut shape else { panic!("a polygon") };
+        *star_ratio = Some(kept);
+        assert!(super::apply_shape_params(&mut shape, &json!({"isStar": true}), false));
+        assert!(matches!(shape, CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. } if r == want), "{kept}: {shape:?}");
+    }
+}
+
+/// An expanded polygon is a plain path: the ratio it kept as a star is not used to draw it again.
+#[test]
+fn an_expanded_polygon_that_was_a_star_is_a_plain_path() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [star.0]})).unwrap();
+    s.execute("object.expandShape", &json!({})).unwrap();
+    let node = s.doc().unwrap().doc.node(star).unwrap();
+    assert!(CustomShape::read(node).is_none());
+    let stored = node.extras().attrs.as_deref().is_some_and(|a| a.data.iter().any(|(k, _)| k == vectorcraft_tools::addons::box3d::KEY));
+    assert!(!stored, "the stored shape settings go with the live shape");
+}
+
+/// Moving an anchor makes a polygon a plain path, and its stored settings do not redraw it.
+#[test]
+fn a_polygon_that_was_a_star_stays_as_edited_by_its_anchors() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id": star.0, "anchor": 0, "x": 100.0, "y": 20.0})).unwrap();
+    let path = path_of(&s, star);
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), path);
+
+    // Live Corners on the edited path do not bring the polygon back either.
+    s.execute("object.setLiveShape", &json!({"id": star.0, "radius": 4})).unwrap();
+    let rounded = path_of(&s, star);
+    assert_ne!(rounded, path, "the corners are rounded");
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), rounded);
+}
+
+/// A star with stored settings stays as edited too, also when its outline still looks like a star.
+#[test]
+fn a_star_with_stored_settings_stays_as_edited_by_its_anchors() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    // An angle kept for a later arc mode is stored beside the live star.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "startAngle": 45})).unwrap();
+    s.execute("path.moveAnchor", &json!({"id": star.0, "anchor": 0, "x": 100.0, "y": 49.0})).unwrap();
+    let path = path_of(&s, star);
+    assert!(CustomShape::detect_star_from_path(&path).is_some(), "the edited outline still looks like a star");
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "spokeRatio": 0.6})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(path_of(&s, star), path);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// `spokeRatio` is applied after `isStar`, so the two together always give a star with that ratio.
+#[test]
+fn a_ratio_given_with_is_star_false_leaves_a_star() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false, "spokeRatio": 0.7})).unwrap();
+    assert!(matches!(shape_of(&s, star), CustomShape::Polygon { spoke_ratio: Some(r), star_ratio: None, .. } if (r - 0.7).abs() < 1e-9));
+
+    // The former ratio is not kept: made a polygon and a star again, it has the new one.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.7).abs() < 1e-9);
+}
+
+#[test]
+fn reset_keeps_a_stars_ratio() {
+    let mut s = new_session();
+    let star = star_with_ratio(&mut s, 0.382);
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "rounded": 0.5, "randomized": 0.3})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "reset": true})).unwrap();
+    let CustomShape::Polygon { sides, spoke_ratio, rounded, randomized, .. } = shape_of(&s, star) else { panic!("a star") };
+    assert_eq!((sides, rounded, randomized), (5, 0.0, 0.0));
+    assert!((spoke_ratio.unwrap() - 0.382).abs() < 1e-9, "{spoke_ratio:?}");
+
+    // With nothing left to clear, Reset changes nothing and records no undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [star.0], "reset": true})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    // A polygon that was a star keeps that ratio through Reset too.
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": false})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "reset": true})).unwrap();
+    s.execute("addon.shapes.configure", &json!({"ids": [star.0], "isStar": true})).unwrap();
+    assert!((spoke_of(&s, star).unwrap() - 0.382).abs() < 1e-9);
 }

@@ -46,6 +46,7 @@ pub(super) mod compare;
 pub(super) mod layers;
 mod plan;
 mod slots;
+mod symbol_type;
 
 #[cfg(test)]
 pub(crate) use build::READ_AFRESH;

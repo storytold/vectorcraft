@@ -376,9 +376,10 @@ impl VectorcraftApp {
 
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
-    /// may change it. The app's own commands (its dialogs, panels and view) wait too.
+    /// may change it. The app's own commands (its dialogs, panels and view) wait too, except the
+    /// History panel's Add Bookmark, which applies the edit itself after it checks that it can run.
     pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
-        let ui_command = vectorcraft_engine::find_command(id).is_none();
+        let ui_command = vectorcraft_engine::find_command(id).is_none() && id != "ui.history.addBookmark";
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();
             canvas::apply_requests(self, r);
@@ -904,7 +905,7 @@ impl VectorcraftApp {
     }
 
     /// Keep typing in progress as one undo step and end the Type tool's typing session, with the
-    /// typing that Real-time Drawing off left unapplied applied first; its warning shows in the
+    /// typing that isn't in the document yet applied first; its warning shows in the
     /// status bar.
     pub(crate) fn keep_typing(&mut self) -> Result<(), String> {
         let warnings = self.session.keep_typing().map_err(|e| e.to_string())?;

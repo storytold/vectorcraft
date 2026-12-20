@@ -15,6 +15,7 @@ pub mod font_collection;
 mod font_components;
 mod font_design;
 pub mod font_export;
+mod font_feature_io;
 mod font_formats;
 mod font_import;
 mod font_metadata;
@@ -275,6 +276,8 @@ pub struct Session {
     pub(crate) pending_paint: Option<Paint>,
     /// User Defined and loaded swatch libraries (Window → Swatch Libraries); not saved.
     pub swatch_libraries: cmd::swatchlib::Libraries,
+    /// The local folder of material packages, set by the desktop app without loading their images.
+    pub material_library_dir: Option<String>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
@@ -396,9 +399,9 @@ pub struct Session {
     /// its first edit). Each document opened or created meanwhile opens an undo group of its own
     /// ([`Session::add_document`]). `None` otherwise.
     pub(crate) explicit_undo_group: Option<Option<String>>,
-    /// While `command.batch` runs: the documents its steps closed or replaced (Revert), which an
-    /// error brings back; `None` otherwise.
-    pub(crate) batch_stash: Option<Vec<DocState>>,
+    /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
+    /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
+    pub(crate) batch_stash: Option<interaction::BatchStash>,
     /// Selection commands to replay before a batch step switches documents. Present only
     /// while running that step. The optional document UID identifies the departing undo group.
     pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
@@ -558,6 +561,9 @@ pub struct Session {
     previewing: bool,
     /// While [`Session::check_before_edit`] runs a command: its first edit stops it.
     checking_before_edit: bool,
+    /// While [`cmd::oncanvas::holding`] runs a command: the turned blend keys its edit keeps in the
+    /// placement they are drawn in.
+    held_keys: Option<vectorcraft_doc::hit::HeldKeys>,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when
     /// it ends ([`cmd::DecodedImages`]).
     pub(crate) decoded_images: cmd::DecodedImages,
@@ -579,6 +585,14 @@ pub struct Session {
     /// applied before any other action of the tool, before a preview of another command, and when the
     /// samples end.
     pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
+    /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
+    /// an interaction opened since ([`Session::tool_drag_ended`]).
+    pub(crate) tool_drag: Option<u64>,
+    /// The tool closed its drag while the press goes on, so a drag the same press starts over does not
+    /// join an interaction opened since. Cleared when that drag opens its own interaction and when the
+    /// press ends.
+    pub(crate) ended_gesture: bool,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,
@@ -670,7 +684,7 @@ pub(crate) fn runs_with_empty_params(id: &str) -> bool {
 use tests::{
     adjust as tests_adjust, clip as tests_clip, colormgmt as tests_colormgmt, expand as tests_expand, large_edits as tests_large_edits,
     links as tests_links, linkspanel as tests_linkspanel, menucmds as tests_menucmds, outlinestroke as tests_outlinestroke,
-    persp_select as tests_persp_select, textimport as tests_textimport,
+    persp_select as tests_persp_select, textimport as tests_textimport, typeclip as tests_typeclip,
 };
 
 mod command_sets;
@@ -694,7 +708,10 @@ pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRow
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
-pub use history::{History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject, default_history_budget};
+pub use history::{
+    BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
+    default_history_budget,
+};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};

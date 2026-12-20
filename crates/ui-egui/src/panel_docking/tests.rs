@@ -12,8 +12,10 @@ use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
 mod color_flyout;
+mod font_menu;
 mod stop_popover;
 mod tool_rail;
+mod typing_focus;
 
 const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
 
@@ -55,7 +57,7 @@ impl Harness {
 
     /// Draw one application frame and retain its accessibility output and shapes for assertions.
     fn run(&mut self, input: egui::RawInput) {
-        let out = crate::testing::sound_app_frame(&mut self.app, &self.ctx, input);
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
         let update = out.platform_output.accesskit_update;
         self.focus = update.as_ref().map(|update| update.focus);
         self.nodes = update.map_or_else(Vec::new, |update| update.nodes);
@@ -127,7 +129,7 @@ impl Harness {
         self.ctx.data_mut(|d| d.insert_temp(flag, true));
         self.time += 0.05;
         let input = egui::RawInput { time: Some(self.time), events: vec![button(at, false)], screen_rect: Some(SCREEN), ..Default::default() };
-        let out = crate::testing::sound_app_frame(&mut self.app, &self.ctx, input);
+        let out = crate::testing::app_frame(&mut self.app, &self.ctx, input);
         let passes = out.platform_output.num_completed_passes;
         let update = out.platform_output.accesskit_update;
         self.focus = update.as_ref().map(|update| update.focus);
@@ -2160,7 +2162,7 @@ fn the_docked_tools_card_keeps_its_rounded_top_corners() {
             let mut shapes = Vec::new();
             for frame in 0..4 {
                 let input = egui::RawInput { time: Some(f64::from(frame) * 0.05), screen_rect: Some(SCREEN), ..Default::default() };
-                shapes = crate::testing::sound_app_frame(&mut app, &ctx, input).shapes;
+                shapes = crate::testing::app_frame(&mut app, &ctx, input).shapes;
             }
             let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
             let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
