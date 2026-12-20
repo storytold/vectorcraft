@@ -226,6 +226,10 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
         }
         // Basic and Advanced share this command id, so the label, not the id, is what translates.
         "window.toolbarAdvanced" => crate::i18n::tr(lang, label).to_string(),
+        // Radial, Grid and Mirror end in "…" while they open Repeat Options after the make: the plain label translates.
+        "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror" if label.ends_with('…') => {
+            format!("{}…", crate::i18n::tr_id(lang, id, label.trim_end_matches('…')))
+        }
         "effect.last" => match &app.last_effect {
             Some((e, _)) => {
                 // A plug-in's name is already in the UI language from its translations.

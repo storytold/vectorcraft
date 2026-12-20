@@ -224,9 +224,9 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
     if editing(s).is_some() { Err("finish editing the pattern first".into()) } else { Ok(()) }
 }
 
-/// The repeats of the selection: selected ones, and those around a selected object. None while
-/// an object of a dynamic symbol instance's art is selected.
-pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+/// Shared repeats appear once. The result is empty during dynamic symbol part selection.
+pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
@@ -1092,15 +1092,13 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
-    if n.id == NodeId(0) {
-        n.id = d.alloc_id();
-        mark_placed_sample(n, placed);
-    }
-    if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
+    n.id = d.alloc_id();
+    mark_placed_sample(n, placed);
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
             fix_ids(d, Arc::make_mut(c), placed);
         }
-    }
+    });
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
         fix_ids(d, Arc::make_mut(&mut mask.art), placed);
     }
@@ -1192,8 +1190,7 @@ impl<'a> RepeatExpansion<'a> {
     /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
     /// attributes ([`super::live::keep_own_look`]).
     fn copies(&mut self, d: &mut Document, n: &Node) -> Result<Node> {
-        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
-        let (mut group, _) = vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.copies_left)
+        let (mut group, _) = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left)
             .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
         super::live::keep_own_look(n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
@@ -1364,7 +1361,7 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod expansion_tests {
     use super::*;
-    use craft_geom::{Affine, shapes};
+    use craft_geom::{Affine, PathData, SubPath, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::node::OpacityMask;
     use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
@@ -1393,6 +1390,50 @@ mod expansion_tests {
             assert_eq!(inst.isolate, isolate);
             assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
         }
+    }
+
+    #[test]
+    fn expanding_a_repeat_keeps_the_stretched_blends_middle_step() {
+        use vectorcraft_doc::blend::{blend_expand, blend_matches};
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+        let member_step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let (id, before) = s
+            .edit("Add repeated blend", |doc, sel| {
+                let keys: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+                    .into_iter()
+                    .map(|points| {
+                        let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+                        let member = Node::path(doc.alloc_id(), path, Appearance::default_art());
+                        Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(member)]))
+                    })
+                    .collect();
+                let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+                let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+                let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+                blend.transform(Affine::scale_non_uniform(1.0, 4.0), false);
+                let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+                let before = member_step(children, spec);
+                assert_ne!(before, member_step(children, &plain));
+
+                let repeat = RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
+                let id = doc.alloc_id();
+                doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(repeat)))?;
+                sel.set([id]);
+                Ok((id, before))
+            })
+            .unwrap();
+
+        s.execute("object.repeat.expand", &json!({})).unwrap();
+        let expanded = s.doc().unwrap().doc.node(id).unwrap();
+        // The first grid copy sits at the source position.
+        let copy = &expanded.children().unwrap()[0].children().unwrap()[0];
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected an expanded blend copy") };
+        assert_eq!(member_step(children, spec), before);
+        assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id]);
+        assert_eq!(spec.matches[0].members, vec![[Some(children[0].children().unwrap()[0].id), Some(children[1].children().unwrap()[0].id)]]);
     }
 
     #[test]

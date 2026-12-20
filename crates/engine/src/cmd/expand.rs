@@ -1055,6 +1055,17 @@ fn drawn(n: &Node) -> bool {
     n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. })
 }
 
+/// Fresh ids for everything under `n`: copies of the same art share theirs.
+fn fresh_ids(d: &mut Document, n: &mut Node) {
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            let c = Arc::make_mut(c);
+            c.id = d.alloc_id();
+            fresh_ids(d, c);
+        }
+    });
+}
+
 /// Expand the shown blends, envelopes, repeats and Intertwine groups under `root` that hold a
 /// pattern fill [`holds_transparent_image_patterns_within`] counts with `levels` into the art the exporters write for
 /// them ([`expand_live_deep`](vectorcraft_render::effects::expand_live_deep), under one budget for
@@ -1091,14 +1102,6 @@ fn expand_live_with_transparent_image_patterns(
                 children.iter().for_each(|c| outermost(d, c, see_through, colorize, levels, out));
             }
             _ => {}
-        }
-    }
-    /// Fresh ids for everything under `n`: copies of the same art share theirs.
-    fn fresh_ids(d: &mut Document, n: &mut Node) {
-        for c in n.children_mut().into_iter().flatten() {
-            let c = Arc::make_mut(c);
-            c.id = d.alloc_id();
-            fresh_ids(d, c);
         }
     }
     let mut live = vec![];
@@ -1927,4 +1930,20 @@ fn diamond_perimeter(u: f64) -> Point {
     let f = s - i as f64;
     let ((x0, y0), (x1, y1)) = (CORNERS.get(i).copied().unwrap_or((1.0, 0.0)), CORNERS.get(i + 1).copied().unwrap_or((1.0, 0.0)));
     Point::new(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f)
+}
+
+#[cfg(test)]
+mod blend_id_tests {
+    use super::*;
+    use crate::tests::blendfidelity::{blend_middle, stretched_blend};
+
+    #[test]
+    fn numbering_expanded_live_art_keeps_blend_matches() {
+        let mut doc = Document::new(100.0, 100.0);
+        let blend = stretched_blend(&mut doc);
+        let expected = blend_middle(&blend);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+        fresh_ids(&mut doc, &mut group);
+        assert_eq!(blend_middle(&group.children().unwrap()[0]), expected);
+    }
 }

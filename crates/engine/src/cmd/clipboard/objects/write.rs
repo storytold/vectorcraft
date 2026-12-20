@@ -46,6 +46,7 @@ pub(super) mod needs {
     pub const DASH_CORNERS: &str = "vectorcraft_dash_corners";
     pub const ARROWHEAD_SHAPE: &str = "vectorcraft_arrowhead_shape";
     pub const ARROWHEAD_TIP: &str = "vectorcraft_arrowhead_tip";
+    pub const ARROWHEAD_SUBPATH: &str = "vectorcraft_arrowhead_subpath";
     pub const LIVE_OBJECT: &str = "vectorcraft_live_object";
     pub const TEXT: &str = "vectorcraft_text";
     pub const VERTICAL_TEXT: &str = "vectorcraft_vertical_text";
@@ -120,6 +121,14 @@ impl<'a> Writer<'a> {
         w
     }
 
+    /// The color spaces the payload's colors are in, which the art's colors convert through while
+    /// it is written, whatever document is active then: the profiles the objects were copied with,
+    /// and sRGB for RGB without a profile in the payload.
+    pub(super) fn color_spaces(&self) -> Arc<cms::Cms> {
+        let [rgb, cmyk] = self.clip.source_profiles.as_ref().map_or([None, None], |p| p.each_ref().map(|name| Some(name.as_str())));
+        cms::for_document(rgb.filter(|_| self.profiles[0].is_some()).or(Some(cms::SRGB)), cmyk)
+    }
+
     pub(super) fn payload(mut self) -> Payload {
         let origin = self.clip.source_artboard.map_or(Point::ZERO, |r| r.origin());
         let to_page = Affine::translate(-origin.to_vec2());
@@ -186,6 +195,9 @@ impl<'a> Writer<'a> {
         }
         if n.appearance.effects.iter().any(|e| e.visible) {
             own.push(needs::EFFECTS);
+        }
+        if n.has_end_arrow_before_last() {
+            own.push(needs::ARROWHEAD_SUBPATH);
         }
         own.sort_unstable();
         own.dedup();
