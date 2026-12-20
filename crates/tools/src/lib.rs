@@ -292,6 +292,12 @@ pub trait Tool: Send {
     fn value_box_takes(&self, _text: &str) -> bool {
         false
     }
+    /// Select All, or the emptying half of Cut, in the open value box's active value
+    /// ([`value_box::ValueEdit`]). Returns whether the box changed; with the box closed nothing
+    /// changes.
+    fn value_box_edit(&mut self, _cx: &ToolContext, _edit: value_box::ValueEdit) -> bool {
+        false
+    }
     /// IME composition (marked text) for the tool that wants text: `text` replaces the previous
     /// marked text (or the selection); an empty `text` ends the composition. `active_chars` is the
     /// clause being converted, in characters of `text`. The committed result arrives through
