@@ -346,7 +346,7 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
         ui.label(tr("Linked values update when you set a link or select Update linked metrics."));
         let target_label = tr("Target character");
         ui.label(target_label);
-        TextField::new(target_label, Bind::bound(&mut studio.metric_character)).limit(None).escape_keeps().show(ui);
+        let target_field = TextField::new(target_label, Bind::bound(&mut studio.metric_character)).limit(None).escape_keeps().show(ui).response.id;
         let target = studio.metric_link_target.unwrap_or(Metric::Advance);
         let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
         let entries = [Metric::Advance, Metric::Left, Metric::Right].map(|metric| Entry::new(metric, tr(metric_label(metric))));
@@ -383,15 +383,16 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
                                 link.scale,
                                 link.offset
                             ));
-                            if ui.button(tr("Remove link")).clicked() {
-                                remove = Some((ch, metric));
+                            let button = ui.button(tr("Remove link"));
+                            if button.clicked() {
+                                remove = Some((ch, metric, button.has_focus()));
                             }
                         });
                     });
                 }
             }
         }
-        if let Some((ch, metric)) = remove
+        if let Some((ch, metric, had_focus)) = remove
             && let Some(links) = studio.features.glyph_metric_links.get_mut(&ch)
         {
             match metric {
@@ -401,6 +402,9 @@ fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option
             }
             if links.advance.is_none() && links.left.is_none() && links.right.is_none() {
                 studio.features.glyph_metric_links.remove(&ch);
+            }
+            if had_focus {
+                focus::request(ui.ctx(), FocusTarget::Id(target_field));
             }
             changed = true;
         }
@@ -3715,6 +3719,36 @@ mod tests {
         assert_eq!(reopened.features.glyph_metric_links, studio.features.glyph_metric_links);
         Ok(())
     }
+    #[test]
+    fn removing_a_link_with_the_keyboard_restores_focus_to_the_target_character() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(linked_metrics_document()?, None);
+        let uid = session.active().map(|state| state.uid);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Linked Proof".into(), ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Linked glyph metrics");
+        panel.frame();
+        panel.set_text("Target character", "B");
+        panel.set_text("Source character", "A");
+        panel.click("Set metric link");
+        panel.frame();
+        panel.focus("Remove link");
+        assert!(panel.focused("Remove link"), "the link button has keyboard focus");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?;
+        assert!(studio.features.glyph_metric_links.is_empty(), "the link is removed");
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 }, "the numeric metrics are retained");
+        assert!(panel.focused("Target character"), "keyboard focus returns to the existing editor");
+        Ok(())
+    }
+
     #[test]
     fn custom_metrics_can_replace_an_out_of_range_default_advance() -> Result<(), String> {
         let doc = metrics_document(16_001.)?;
