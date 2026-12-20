@@ -256,6 +256,11 @@ pub struct CanvasCache {
     pub(crate) value_keys: Vec<canvas::value_box::ValueKey>,
     /// The arrivals and command IDs of pastes already typed by the box.
     pub(crate) value_pastes: Vec<(f64, String)>,
+    /// The arrivals and command IDs of the Select All, Copy and Cut keys the box has read, each with whether the box
+    /// took it (it does not while it shows no value).
+    pub(crate) value_edits: Vec<(f64, String, bool)>,
+    /// The text the box's Copy or Cut put on the clipboard in this pass, which a paste after it in the pass types.
+    pub(crate) value_copied: Option<String>,
     /// The pastes into the value box that wait for the clipboard's text.
     pub(crate) value_reads: canvas::value_box::ValueReads,
     /// What a screen reader was last told of the value box.

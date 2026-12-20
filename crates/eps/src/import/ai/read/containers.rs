@@ -32,6 +32,7 @@ impl<'a> Reader<'a> {
             pending_unread_fill: self.pending_unread_fill,
             pending_unread_stroke: self.pending_unread_stroke,
             base,
+            start: self.lex.offset(),
             clips: Vec::new(),
             compound_members: false,
             unread: Vec::new(),
@@ -511,8 +512,14 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// An operator the reader doesn't know is scoped to its top-level object when possible.
+    /// An operator the reader doesn't know is scoped to its top-level object when possible. `An`
+    /// inside a text object is not counted.
     pub(super) fn note_unknown(&mut self, w: &str, hidden: bool) {
+        // `An` sets no geometry in a text object's frame or path, which
+        // [`crate::import::ai::text_frames`] reads from its `/Art` block.
+        if w == "An" && self.frames.iter().any(|f| matches!(&f.kind, Kind::Obj(o) if o.ty == "AI11Text")) {
+            return;
+        }
         let op: String = w.chars().take(24).collect();
         // A pattern definition or an owning mask can be on `%_` lines while still
         // determining visible art. Unknown operators there must remain unread.
@@ -583,7 +590,7 @@ impl<'a> Reader<'a> {
         while let Some(p) = self.envelopes.pop_if(|p| p.depth > depth) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        let Frame { kind, children, base, hidden, gs, pending_unread_fill, pending_unread_stroke, after, mesh_ended, state, .. } = f;
+        let Frame { kind, children, base, start, hidden, gs, pending_unread_fill, pending_unread_stroke, after, mesh_ended, state, .. } = f;
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
@@ -635,7 +642,7 @@ impl<'a> Reader<'a> {
                 }
             }
             "Document" => self.document(&o),
-            "AI11Text" => self.text_slot(&o)?,
+            "AI11Text" => self.text_slot(&o, start)?,
             "SymbolInstance" => self.symbol_instance(&o)?,
             "ForeignObject" => self.foreign_art(&o)?,
             _ => {}
@@ -817,6 +824,7 @@ impl<'a> Reader<'a> {
         if std::mem::replace(&mut self.symbols_checked, true) {
             return;
         }
+        self.leave_out_scaled_type();
         // The symbols are all read now: the heads of those defined after the styles.
         self.read_arrowheads();
         // Each symbol's name in the file (none for one named as an earlier one), and the names its
@@ -1106,9 +1114,9 @@ fn envelope_text_slots(node: &Node, out: &mut Vec<Node>) {
     }
 }
 
-/// The text objects written twice, plainly and on `%_` lines: the commented copy (`hidden`) of a
-/// story that also has a plain one goes.
-pub(super) fn drop_commented_copies(layers: &mut [Arc<Node>], hidden: &HashSet<NodeId>) {
+/// The text objects written twice in `nodes` (a file's layers, or a symbol's art), plainly and on
+/// `%_` lines: the commented copy (`hidden`) of a story that also has a plain one goes.
+pub(super) fn drop_commented_copies(nodes: &mut Vec<Arc<Node>>, hidden: &HashSet<NodeId>) {
     fn plain(nodes: &[Arc<Node>], hidden: &HashSet<NodeId>, out: &mut HashSet<u32>) {
         for n in nodes {
             match slot_of(n.name.as_deref()) {
@@ -1134,14 +1142,9 @@ pub(super) fn drop_commented_copies(layers: &mut [Arc<Node>], hidden: &HashSet<N
         }
     }
     let mut stories = HashSet::new();
-    plain(layers, hidden, &mut stories);
-    if stories.is_empty() {
-        return;
-    }
-    for l in layers.iter_mut() {
-        if let Some(c) = Arc::make_mut(l).children_mut() {
-            drop(c, hidden, &stories);
-        }
+    plain(nodes, hidden, &mut stories);
+    if !stories.is_empty() {
+        drop(nodes, hidden, &stories);
     }
 }
 

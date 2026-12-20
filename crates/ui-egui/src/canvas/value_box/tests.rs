@@ -513,6 +513,54 @@ fn keyboard_paste_reads_the_captured_windows_offer_on_a_worker() {
     assert_eq!(objects(&app), before);
 }
 
+/// A Copy or Cut after a Windows paste whose read has finished acts on the value with the pasted text typed first, even
+/// with measurement labels off, when the box shows no value until the paste types.
+#[test]
+fn copy_and_cut_after_a_finished_windows_paste_take_the_pasted_value() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    let (mut app, ctx) = typed_with_art_selected(&[]);
+    app.session.prefs.measurement_labels = false;
+    let before = objects(&app);
+    let jobs = manual_jobs(&ctx);
+    press_paste(&mut app, &ctx, 10.0, "25", vec![]);
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    assert!(shown(&mut app).is_none(), "the read is not typed yet and the box shows no value");
+    let menu = |id: &str| Fired::new(craft::keymap::CommandRef::new(id), FireSource::Menu, FirePhase::Press, 0.0);
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("edit.copy"));
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("edit.cut"));
+    let outs = [step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["25", "25"]);
+    assert_eq!(objects(&app), before, "the selected art stays");
+}
+
+/// Select All and Cut cancel a paste that is still being read, as typing does. A Copy changes nothing, so it leaves that
+/// paste running, and a Paste of the copied value in that frame types after it.
+#[test]
+fn select_all_and_cut_cancel_an_unfinished_paste_and_copy_does_not() {
+    for edit in [chord(Key::A), clip_chord(Key::X, Event::Cut)] {
+        let (mut app, ctx) = with_clipboard("99");
+        place_first_point(&mut app, &ctx);
+        let jobs = manual_jobs(&ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        press_paste(&mut app, &ctx, 10.0, "25", edit);
+        assert_eq!(app.ui.status, CANCELED);
+        let after = shown(&mut app);
+        assert!(jobs.run_all() > 0, "the canceled read still runs");
+        step(&mut app, &ctx, vec![]);
+        assert_eq!(shown(&mut app), after, "the canceled paste types nothing");
+    }
+
+    let (mut app, ctx) = with_clipboard("99");
+    place_first_point(&mut app, &ctx);
+    let jobs = manual_jobs(&ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    press_paste(&mut app, &ctx, 10.0, "25", [clip_chord(Key::C, Event::Copy), clip_chord(Key::V, Event::Paste("99".into()))].concat());
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3", "both pastes wait for the read");
+    assert!(jobs.run_all() > 0, "the clipboard read was queued");
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "3253");
+}
+
 /// A system clipboard another app holds open: the app's writes fail, and reads give the text it held before.
 struct HeldOpen(String);
 
@@ -1008,6 +1056,23 @@ fn a_later_copy_cancels_a_paste_waiting_for_the_one_it_replaced() {
     assert_eq!(shown(&mut app).unwrap()[0].text, "1");
 }
 
+/// A Copy of the box's value replaces an earlier Copy that is still writing its formats, so a paste waiting for those is
+/// canceled too and the status bar says so; the box's value goes to the clipboard and the frame does not wait.
+#[test]
+fn a_copy_in_the_box_cancels_a_paste_waiting_for_the_copy_it_replaces() {
+    let (mut app, ctx, hold) = while_a_copy_is_writing();
+    let jobs = manual_jobs(&ctx);
+    press_paste(&mut app, &ctx, 10.0, "99", vec![]);
+    let outs = [step(&mut app, &ctx, clip_chord(Key::C, Event::Copy)), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["1"]);
+    assert_eq!(app.ui.status, CANCELED);
+    drop(hold);
+    crate::background::wait_all(&mut app);
+    jobs.run_all();
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "1", "the canceled paste types nothing");
+}
+
 /// Alt+E opening the Edit menu keeps a paste whose read is running, and the text is typed while the menu is open.
 #[test]
 fn a_pending_paste_outlives_a_menu_opened_from_the_keyboard() {
@@ -1377,6 +1442,93 @@ fn the_edit_menu_s_paste_types_in_the_open_box() {
     assert_eq!(objects(&app), before);
 }
 
+/// Picking Edit Paste delivers the command before the menu's popup has left the previous pass.
+#[test]
+fn paste_fired_while_the_edit_menu_is_open_reaches_the_value_box() {
+    for command in ["edit.paste", "edit.pasteWithoutFormatting"] {
+        let (mut app, ctx) = with_clipboard("50 mm\n7");
+        place_first_point(&mut app, &ctx);
+        let before = objects(&app);
+        click_edit_menu(&mut app, &ctx);
+        assert!(craft::ui::menu::bar::is_open(&ctx), "the Edit menu is open");
+        assert!(keys_on_canvas(&app, &ctx), "the menu was opened from the canvas");
+        assert!(app.dialog_has_keys(), "the menu's popup still has the keys");
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+        assert_eq!(objects(&app), before, "{command} must not paste artwork");
+        assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "50mm", "{command}");
+        click_edit_menu(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Enter, ""));
+        let r = circle(&app).expect("Enter draws the circle");
+        assert!((r.width() - Unit::Millimeters.to_pt(50.0)).abs() < 1e-6, "{command}: {r:?}");
+        assert_eq!(objects(&app), before + 1);
+    }
+}
+
+/// A real dialog or another popup must still keep menu Paste out of the value box.
+#[test]
+fn paste_fired_with_an_unrelated_layer_open_leaves_the_value_box_alone() {
+    for layer in ["preferences", "context menu"] {
+        let (mut app, ctx) = with_clipboard("25");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        if layer == "preferences" {
+            app.run("edit.preferences", json!({})).unwrap();
+        } else {
+            let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            step(&mut app, &ctx, vec![Event::PointerMoved(at), button(true)]);
+            step(&mut app, &ctx, vec![button(false)]);
+        }
+        step(&mut app, &ctx, vec![]);
+        step(&mut app, &ctx, vec![]);
+        assert!(app.dialog_has_keys(), "{layer} is open");
+        assert!(!craft::ui::menu::bar::is_open(&ctx), "{layer} is not the menu bar");
+        assert!(app.session.tool_value_box_open(), "{layer} leaves the box open");
+        let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+        assert!(!paste_command(&mut app, &ctx, &fired), "{layer} owns the keys");
+        assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3", "{layer}");
+    }
+}
+/// A command from the bar must leave the value box alone while a separate popup remains beneath the bar.
+#[test]
+fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
+    use craft::ui::contract::{Bind, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    click_edit_menu(&mut app, &ctx);
+    assert!(craft::ui::menu::bar::is_open(&ctx));
+    let menu = craft::ui::runtime::overlay::open_popups(&ctx)
+        .iter()
+        .find(|(id, _, _)| craft::ui::menu::bar::owns_popup(&ctx, *id))
+        .expect("Edit menu is open")
+        .0;
+    crate::testing::part_frame(
+        &mut app,
+        &ctx,
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 850.))), ..Default::default() },
+        |app, ui| {
+            app.tick(ui.ctx());
+            Popover::new("Independent options", Bind::given(true)).at_point(pos2(500., 300.)).show(ui, |ui, _| {
+                Text::new("Other popup").show(ui);
+            });
+            app.ui(ui);
+            craft::ui::runtime::overlay::raise(&ctx, menu);
+        },
+    );
+    let popups = craft::ui::runtime::overlay::open_popups(&ctx);
+    assert!(popups.iter().any(|(id, _, _)| *id == menu), "Edit menu remains open");
+    assert!(popups.iter().any(|(id, _, _)| !craft::ui::menu::bar::owns_popup(&ctx, *id)));
+    assert_eq!(craft::ui::runtime::overlay::top(&ctx), Some(menu));
+    let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+    assert!(!paste_command(&mut app, &ctx, &fired));
+    assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3");
+}
+
 /// An automation client's `ui.menu.invoke` of Paste and Paste Without Formatting with no params types in the open box
 /// as the menu items do; with params, and from `engine.execute`, they paste objects.
 #[test]
@@ -1461,6 +1613,53 @@ fn a_menu_paste_cancels_an_unfinished_keyboard_paste() {
         assert_eq!(shown(&mut app).unwrap()[0].text, "2", "automation {automation}");
         assert_eq!(objects(&app), before);
     }
+}
+
+/// A numeric text field in Properties keeps Paste while a drawing tool's value box is open.
+#[test]
+fn paste_fired_with_a_properties_text_field_focused_leaves_the_value_box_alone() {
+    use egui::accesskit::Role;
+
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    let out = step(&mut app, &ctx, vec![]);
+    let nodes = out.platform_output.accesskit_update.expect("the window's accessible controls").nodes;
+    let field = nodes
+        .iter()
+        .find(|(_, n)| matches!(n.role(), Role::TextInput | Role::SpinButton) && n.label() == Some("Keyboard Increment"))
+        .and_then(|(_, n)| n.bounds())
+        .expect("the Properties panel's Keyboard Increment field");
+    let at = pos2(((field.x0 + field.x1) / 2.0) as f32, ((field.y0 + field.y1) / 2.0) as f32);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
+        step(&mut app, &ctx, events);
+    }
+    assert!(WindowHost::of(&ctx).typing(), "the Properties field has the keys");
+    assert!(!app.dialog_has_keys(), "the field is in the docked panel");
+    assert!(app.session.tool_value_box_open(), "the drawing box remains open");
+    let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
+    assert!(!paste_command(&mut app, &ctx, &fired), "the Properties field keeps Paste");
+    click_edit_menu(&mut app, &ctx);
+    assert!(craft::ui::menu::bar::is_open(&ctx), "the Edit menu is open");
+    assert!(!keys_on_canvas(&app, &ctx), "the menu was opened from the Properties field");
+    assert!(!paste_command(&mut app, &ctx, &fired), "the menu's Paste still does not belong to the value box");
+    assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3");
+}
+
+/// Automation invoking the same menu row while Edit is open also types in the canvas value box.
+#[test]
+fn automation_menu_paste_with_the_edit_menu_open_reaches_the_value_box() {
+    let (mut app, ctx) = with_clipboard("25");
+    place_first_point(&mut app, &ctx);
+    let before = objects(&app);
+    click_edit_menu(&mut app, &ctx);
+    assert!(craft::ui::menu::bar::is_open(&ctx), "the Edit menu is open");
+    let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.paste"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["handledBy"], "valueBox", "{reply}");
+    assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "25");
+    assert_eq!(objects(&app), before);
 }
 
 /// While a panel control that takes no text has the keys, Paste from its key or from an automation client types nothing
@@ -1619,8 +1818,232 @@ fn a_screen_reader_hears_typed_values_and_not_the_pointer() {
     assert_eq!((size.role(), size.value()), (egui::accesskit::Role::TextInput, Some("8")));
     assert!(size.description().is_some(), "the value typing goes to says so");
     let before = app.canvas.value_said.clone();
-    assert_eq!(before, Some(("Diameter", Some("8".into()), false)));
+    assert_eq!(before, Some(("Diameter", Some("8".into()), false, false)));
     let view = app.canvas_view().unwrap();
     step(&mut app, &ctx, vec![Event::PointerMoved(view.to_screen(Point::new(150.0, 120.0)))]);
     assert_eq!(app.canvas.value_said, before);
+    // Select All selects the typed value, and the screen reader hears that the next character replaces it.
+    let out = step(&mut app, &ctx, chord(Key::A));
+    assert!(said(&out, "Diameter 8, selected"), "Select All is announced");
+    assert_eq!(app.canvas.value_said, Some(("Diameter", Some("8".into()), false, true)));
+}
+
+/// The text of each copy the frames' outputs ask the platform to make.
+fn copied(outs: &[egui::FullOutput]) -> Vec<String> {
+    outs.iter()
+        .flat_map(|out| &out.platform_output.commands)
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ids of the selected objects.
+fn selected(app: &VectorcraftApp) -> Vec<vectorcraft_doc::NodeId> {
+    app.session.active().unwrap().selection.objects.clone()
+}
+
+/// [`with_clipboard`] with a second rectangle, not the copied one, selected, the first point placed and `typed` typed
+/// in the box.
+fn typed_with_art_selected(typed: &[(Key, &str)]) -> (VectorcraftApp, egui::Context) {
+    let (mut app, ctx) = with_clipboard("");
+    let id = app.session.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 30, "height": 30})).unwrap()["id"].clone();
+    place_first_point(&mut app, &ctx);
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for (k, text) in typed {
+        step(&mut app, &ctx, key(*k, text));
+    }
+    step(&mut app, &ctx, vec![]);
+    assert!(app.session.tool_value_box_open() && !selected(&app).is_empty(), "the box is open with art selected");
+    (app, ctx)
+}
+
+/// Cmd+A with the box open selects the typed value, so a digit typed after it in the same frame replaces it; the
+/// selected art stays selected and nothing else is selected.
+#[test]
+fn select_all_in_the_box_selects_its_value_and_not_the_art() {
+    let (mut app, ctx) = typed_with_art_selected(&[(Key::Num3, "3"), (Key::Num0, "0")]);
+    let art = selected(&app);
+    step(&mut app, &ctx, [chord(Key::A), key(Key::Num5, "5")].concat());
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "5");
+    assert_eq!(selected(&app), art, "the document's Select All did not run");
+}
+
+/// Copy with the box open puts the active value's text on the clipboard; Cut does too and empties it, and Enter in the
+/// same frame then draws the circle the pointer sizes. The art stays, and the app's own clipboard keeps the earlier copy.
+#[test]
+fn copy_and_cut_in_the_box_copy_its_value_and_leave_the_art() {
+    let (mut app, ctx) = typed_with_art_selected(&[(Key::Num3, "3"), (Key::Num0, "0")]);
+    let before = objects(&app);
+    let clipboard = app.session.clipboard.clone();
+    let outs = [step(&mut app, &ctx, vec![Event::Copy]), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["30"]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "30", "Copy leaves the value");
+    let outs = [step(&mut app, &ctx, [vec![Event::Cut], key(Key::Enter, "")].concat()), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["30"]);
+    assert_eq!(objects(&app), before + 1, "the rectangle stays and the circle is drawn");
+    let r = circle(&app).expect("a circle is drawn");
+    assert!((r.width() - 40.0).abs() < 1e-6, "Cut emptied the value, so the pointer sized it: {r:?}");
+    assert_eq!(app.session.clipboard, clipboard, "the document's Copy and Cut did not run");
+}
+
+/// A press of `key` with Cmd held and the clipboard `event` sent with it, as the desktop and the web send a Copy or Cut
+/// chord.
+fn clip_chord(key: Key, event: Event) -> Vec<Event> {
+    let [press, release] = <[Event; 2]>::try_from(chord(key)).unwrap();
+    vec![Event::ModifiersChanged(Modifiers::COMMAND), press, event, release, Event::ModifiersChanged(Modifiers::NONE)]
+}
+
+/// [`clip_chord`] with the clipboard event sent before the press.
+fn clip_chord_event_first(key: Key, event: Event) -> Vec<Event> {
+    let mut events = clip_chord(key, event);
+    events.swap(1, 2);
+    events
+}
+
+/// With nothing typed, Copy and Cut take the value the pointer gives and leave it. Cut of a typed angle empties that value
+/// only: the typed diameter stays.
+#[test]
+fn copy_and_cut_take_the_active_value_as_the_box_shows_it() {
+    let (mut app, ctx) = typed_with_art_selected(&[]);
+    let pointer = shown(&mut app).unwrap();
+    let outs = [step(&mut app, &ctx, vec![Event::Copy]), step(&mut app, &ctx, vec![Event::Cut]), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), [pointer[0].text.clone(), pointer[0].text.clone()]);
+    assert_eq!(shown(&mut app), Some(pointer), "nothing typed to empty");
+
+    step(&mut app, &ctx, key(Key::Num3, "3"));
+    step(&mut app, &ctx, [key(Key::Tab, ""), key(Key::Num4, "4"), key(Key::Num5, "5")].concat());
+    let outs = [step(&mut app, &ctx, vec![Event::Cut]), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["45"]);
+    let cells = shown(&mut app).unwrap();
+    assert_eq!((cells[0].text.as_str(), cells[0].typed, cells[1].typed), ("3", true, false));
+}
+
+/// A Paste in the frame of a Cut types the value just cut, not the text the clipboard held before the frame. A Paste in
+/// a later frame types what the clipboard holds then.
+#[test]
+fn a_paste_after_a_cut_in_one_frame_types_the_cut_value() {
+    let (mut app, ctx) = with_clipboard("5");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, [key(Key::Num3, "3"), key(Key::Num0, "0")].concat());
+    step(&mut app, &ctx, [clip_chord(Key::X, Event::Cut), clip_chord(Key::V, Event::Paste("5".into()))].concat());
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "30");
+    step(&mut app, &ctx, vec![Event::Paste("5".into())]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "305");
+}
+
+/// A Copy key and the Copy event sent with it are one copy, two Copy chords in one frame are two, also when the platform
+/// sends only the press of one and only the event of the other, and a Cut key with its Cut event, in either order,
+/// empties the value once: a second Cut would copy the value the pointer gives.
+#[test]
+fn a_chord_and_its_clipboard_event_are_one_edit() {
+    let (mut app, ctx) = typed_with_art_selected(&[(Key::Num7, "7")]);
+    let outs = [step(&mut app, &ctx, clip_chord(Key::C, Event::Copy)), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["7"]);
+    let twice = [clip_chord(Key::C, Event::Copy), clip_chord_event_first(Key::C, Event::Copy)].concat();
+    let outs = [step(&mut app, &ctx, twice), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["7", "7"]);
+    let outs = [step(&mut app, &ctx, [chord(Key::C), key(Key::Num8, "8"), vec![Event::Copy]].concat()), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["7", "78"]);
+    let outs = [step(&mut app, &ctx, clip_chord_event_first(Key::X, Event::Cut)), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["78"]);
+    assert!(!shown(&mut app).unwrap()[0].typed);
+}
+
+/// With the box open and nothing selected, Select › All, Edit › Copy and Edit › Cut are on and act on the value; once the
+/// box closes, Copy and Cut are off again.
+#[test]
+fn the_menus_act_on_the_open_box() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    let (mut app, ctx) = with_clipboard("");
+    let off = |app: &VectorcraftApp, id: &str| !crate::menus::enabled(app, id);
+    assert!(off(&app, "edit.copy") && off(&app, "edit.cut"), "nothing to copy");
+    place_first_point(&mut app, &ctx);
+    step(&mut app, &ctx, key(Key::Num4, "4"));
+    // The rows' cache key reads the box, so a click that opens it or Escape that closes it brings the rows up to date.
+    assert_eq!(menu_key(&app), (true, true));
+    for id in ["select.all", "edit.copy", "edit.cut"] {
+        assert!(!off(&app, id), "{id} acts on the box");
+    }
+    let menu = |id: &str| Fired::new(craft::keymap::CommandRef::new(id), FireSource::Menu, FirePhase::Press, 0.0);
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("select.all"));
+    assert!(shown(&mut app).unwrap()[0].selected, "Select All selected the typed 4");
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("edit.copy"));
+    crate::shortcuts::run_fired(&mut app, &ctx, &menu("edit.cut"));
+    let outs = [step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["4", "4"]);
+    assert!(!shown(&mut app).unwrap()[0].typed, "Cut emptied the value");
+    assert!(selected(&app).is_empty(), "the document's Select All did not run");
+    step(&mut app, &ctx, key(Key::Escape, ""));
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(menu_key(&app), (false, false));
+    assert!(off(&app, "edit.copy") && off(&app, "edit.cut"), "the box closed");
+}
+
+/// With measurement labels off and nothing typed the box shows no value, so Edit › Cut acts on the selected art; once a
+/// value is typed the box shows it and takes Cut, and the Cut after that, with the value emptied, cuts the art.
+#[test]
+fn cut_with_no_value_shown_cuts_the_art() {
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    let (mut app, ctx) = typed_with_art_selected(&[]);
+    app.session.prefs.measurement_labels = false;
+    step(&mut app, &ctx, vec![]);
+    assert!(app.session.tool_value_box_open() && shown(&mut app).is_none());
+    assert_eq!(menu_key(&app), (true, false));
+    let before = objects(&app);
+    step(&mut app, &ctx, key(Key::Num2, "2"));
+    assert_eq!(menu_key(&app), (true, true));
+    let cut = Fired::new(craft::keymap::CommandRef::new("edit.cut"), FireSource::Menu, FirePhase::Press, 0.0);
+    crate::shortcuts::run_fired(&mut app, &ctx, &cut);
+    let outs = [step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["2"]);
+    assert_eq!(objects(&app), before, "the box shows the typed 2 and takes Cut");
+    assert!(app.session.tool_value_box_open() && shown(&mut app).is_none(), "Cut emptied the 2");
+    crate::shortcuts::run_fired(&mut app, &ctx, &cut);
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(objects(&app), before - 1, "the document's Cut ran");
+}
+
+/// A Cut key pressed while the box shows no value does not take the digit typed after it in the same frame. As other
+/// shortcuts between the tool's clicks, it runs no document command either.
+#[test]
+fn a_cut_key_with_no_value_shown_leaves_the_digit_typed_after_it() {
+    let (mut app, ctx) = typed_with_art_selected(&[]);
+    app.session.prefs.measurement_labels = false;
+    step(&mut app, &ctx, vec![]);
+    let before = objects(&app);
+    let outs = [step(&mut app, &ctx, [chord(Key::X), key(Key::Num7, "7")].concat()), step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), Vec::<String>::new());
+    assert_eq!(shown(&mut app).unwrap()[0].text, "7");
+    assert_eq!(objects(&app), before);
+}
+
+/// An automation client's `ui.menu.invoke` of Select All, Copy and Cut with no params acts on the open box. With params, or
+/// while a panel control has the keys, it acts on the document.
+#[test]
+fn an_automation_menu_edit_acts_on_the_open_box() {
+    let (mut app, ctx) = typed_with_art_selected(&[(Key::Num9, "9")]);
+    let art = selected(&app);
+    let clipboard = app.session.clipboard.clone();
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "edit.copy", "params": {"art": false}}));
+    assert_eq!((&r["ok"], r["result"]["handledBy"].is_null()), (&json!(true), true), "{r}");
+    assert_ne!(app.session.clipboard, clipboard, "the selected art was copied");
+    let requests = [json!({"command": "select.all"}), json!({"command": "edit.copy", "params": null}), json!({"command": "edit.cut", "params": {}})];
+    for request in requests {
+        let command = &request["command"];
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", request.clone());
+        assert_eq!(r["result"]["handledBy"], "valueBox", "{command}: {r}");
+    }
+    let outs = [step(&mut app, &ctx, vec![])];
+    assert_eq!(copied(&outs), ["9", "9"]);
+    assert!(!shown(&mut app).unwrap()[0].typed);
+    assert_eq!(selected(&app), art);
+
+    ctx.memory_mut(|m| m.request_focus(egui::Id::unique("a panel's button")));
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": "select.all"}));
+    assert!(r["result"]["handledBy"].is_null(), "{r}");
+    assert_eq!(selected(&app).len(), objects(&app), "the document's Select All ran");
 }

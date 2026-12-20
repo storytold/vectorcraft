@@ -151,6 +151,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
+    // A drawing tool's value box opened or closed by a click or Escape, which Select All, Copy, Cut and Paste act on.
+    crate::canvas::value_box::menu_key(app).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open, app.ui.home.is_some()).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
@@ -159,6 +161,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // What the in-window labels read.
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
+    prefs.repeat_options_on_make.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
@@ -1263,6 +1266,14 @@ mod tests {
         let ctx = crate::testing::ui_context();
         refresh(&mut app, &ctx);
         (app, ctx)
+    }
+
+    #[test]
+    fn repeat_options_on_make_changes_the_menu_rows_key() {
+        let (mut app, _) = app_with_document();
+        let before = rows_key(&app, None);
+        app.session.execute("prefs.set", &json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        assert_ne!(rows_key(&app, None), before);
     }
 
     /// An app with a document and its window's keymap. The fonts and plug-ins the tree lists are the whole process's, so

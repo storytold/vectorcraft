@@ -1561,10 +1561,14 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
-    // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, as
-    // the menu items do; with params, and from `engine.execute`, they paste objects.
+    // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, and
+    // Select All, Copy and Cut act on its value, as the menu items do; with params, and from `engine.execute`, they act
+    // on the document.
     if !params.as_object().is_some_and(serde_json::Map::is_empty) {
         return None;
+    }
+    if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
+        return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
     }
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }

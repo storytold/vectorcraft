@@ -6,10 +6,11 @@
 //! order they came. [`feed`] gives keys up to the first barrier to the open box when the pass starts. After each
 //! delivered Enter, Escape or primary button event, its barrier is removed and keys up to the next barrier reach the
 //! open box. The Paste command a paste key fires then runs nothing more ([`paste_command`]); a menu's Paste types in
-//! the box there.
-//! A screen reader hears the box when it opens, after each typed change and when Tab moves to another value
-//! ([`announce`]), not while the pointer moves; the box is also a group in the access tree, with a text input for each
-//! value, the one typing goes to marked current.
+//! the box there. Select All, Copy and Cut act on the box's active value as in a text field, in the order of the keys
+//! too ([`edit_command`]).
+//! A screen reader hears the box when it opens, after each typed change, when Tab moves to another value and when
+//! Select All selects a typed value ([`announce`]), not while the pointer moves; the box is also a group in the access
+//! tree, with a text input for each value, the one typing goes to marked current.
 
 use craft::behavior::PartKey;
 use craft::ui::canvas::canvas_space;
@@ -52,6 +53,43 @@ pub(crate) enum ValueKey {
         command: String,
         input: PasteInput,
     },
+    /// Select All, Copy or Cut ([`edit`]): the input time it arrived at, the command its key is bound to, whether a
+    /// Copy or Cut event brought it rather than a key press, whether the press or event sent with it has been matched
+    /// to it, and how many times the key stage fires the command for it ([`note_edit`]).
+    Edit {
+        arrival: f64,
+        command: String,
+        by_event: bool,
+        paired: bool,
+        fires: u8,
+    },
+}
+
+/// Keeps an edit of `command` that a key press (`by_event` false) or a Copy or Cut event brought, unless it is the
+/// other half of the press or event kept last: the platform sends a Copy or Cut chord's press and its event next to each
+/// other, in either order, and they are one edit. Each press pairs with at most one event.
+///
+/// The key stage fires the command once for each press, and once for an event unless a press of the same chord came
+/// before it in the batch, so a chord whose event comes first fires twice. `fires` counts those fires, which
+/// [`edit_command`] then runs nothing for.
+fn note_edit(keys: &mut Vec<ValueKey>, arrival: f64, command: String, by_event: bool) {
+    let pressed_before =
+        keys.iter().any(|key| matches!(key, ValueKey::Edit { arrival: at, command: id, by_event: false, .. } if *at == arrival && *id == command));
+    match keys.last_mut() {
+        Some(ValueKey::Edit { arrival: at, command: id, by_event: other, paired, fires })
+            if *at == arrival && *id == command && *other != by_event && !*paired =>
+        {
+            *paired = true;
+            // A press after its event fires too.
+            if !by_event {
+                *fires += 1;
+            }
+        }
+        _ => {
+            let fires = u8::from(!(by_event && pressed_before));
+            keys.push(ValueKey::Edit { arrival, command, by_event, paired: false, fires });
+        }
+    }
 }
 
 /// Matches only the input events delivered by the tool host.
@@ -86,11 +124,45 @@ pub(crate) fn takes_paste(id: &str) -> bool {
     matches!(id, "edit.paste" | "edit.pasteWithoutFormatting")
 }
 
+/// What Select All, Copy and Cut do in the open box ([`edit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoxEdit {
+    SelectAll,
+    Copy,
+    Cut,
+}
+
+/// The edit command `id` makes in the open box, as in a text field: Select All (the document's or the framework's),
+/// Copy or Cut.
+fn box_edit(id: &str) -> Option<BoxEdit> {
+    match id {
+        "select.all" | "edit.select_all" => Some(BoxEdit::SelectAll),
+        "edit.copy" => Some(BoxEdit::Copy),
+        "edit.cut" => Some(BoxEdit::Cut),
+        _ => None,
+    }
+}
+
+/// Whether command `id` is Select All, Copy or Cut, which the open box takes as a text field does.
+pub(crate) fn takes_edit(id: &str) -> bool {
+    box_edit(id).is_some()
+}
+
 /// The paste command a press of `key` with `modifiers` is bound to, if it is Paste or Paste Without Formatting.
 fn paste_chord(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers) -> Option<String> {
+    bound_command(ctx, key, modifiers, takes_paste)
+}
+
+/// The edit command a press of `key` with `modifiers` is bound to, if it is Select All, Copy or Cut.
+fn edit_chord(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers) -> Option<String> {
+    bound_command(ctx, key, modifiers, takes_edit)
+}
+
+/// The command a press of `key` with `modifiers` is bound to in the window's keymap, if `takes` takes it.
+fn bound_command(ctx: &egui::Context, key: Key, modifiers: egui::Modifiers, takes: fn(&str) -> bool) -> Option<String> {
     let chord = crate::keymap::chord_of_press(key, modifiers, crate::keymap::platform())?;
     let command = craft::ui::runtime::commands::holder(ctx, &chord)?;
-    takes_paste(&command.id).then_some(command.id)
+    takes(&command.id).then_some(command.id)
 }
 
 /// What a paste event brings: its text, or no text for a picture.
@@ -157,6 +229,14 @@ pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egu
                     app.canvas.value_keys.push(ValueKey::Paste { arrival, command, input });
                 }
             }
+            // A Copy or Cut event stands for its chord, as the key stage reads it. The platform may also send the chord's
+            // press, before or after it, and the two are one edit ([`note_edit`]).
+            Event::Copy | Event::Cut => {
+                let key = if matches!(event, Event::Copy) { Key::C } else { Key::X };
+                if let Some(command) = edit_chord(ctx, key, egui::Modifiers { command: true, ..modifiers }) {
+                    note_edit(&mut app.canvas.value_keys, arrival, command, true);
+                }
+            }
             // The box's own editing keys come before a paste binding on the same key.
             Event::Key { key: Key::Backspace | Key::Delete, pressed: true, modifiers, .. } if !(modifiers.command || modifiers.ctrl) => {
                 app.canvas.value_keys.push(ValueKey::Erase);
@@ -172,6 +252,9 @@ pub(crate) fn note_keys(app: &mut VectorcraftApp, ctx: &egui::Context, raw: &egu
                     PasteInput::Clipboard
                 };
                 app.canvas.value_keys.push(ValueKey::Paste { arrival, command, input });
+            }
+            Event::Key { key, pressed: true, modifiers, .. } if let Some(command) = edit_chord(ctx, *key, *modifiers) => {
+                note_edit(&mut app.canvas.value_keys, arrival, command, false);
             }
             _ => {}
         }
@@ -229,6 +312,15 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
                 paste(app, ui.ctx(), input, decimal, view);
                 continue;
             }
+            ValueKey::Edit { arrival, command, fires, .. } => {
+                // The box does not take the command its key fires when it showed no value here, whatever the keys after
+                // it type ([`edit_command`]).
+                let taken = edit(app, ui.ctx(), &command, decimal, view).is_some();
+                for _ in 0..fires {
+                    app.canvas.value_edits.push((arrival, command.clone(), taken));
+                }
+                continue;
+            }
             ValueKey::Text(text) => {
                 let text = swap_marks(&text, decimal);
                 if !app.session.tool_value_box_takes(&text) {
@@ -256,8 +348,12 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
 /// Whether the active tool's value box is open and has the keys: the canvas has them ([`keys_on_canvas`]), the Home
 /// screen does not cover it, and no text field, dialog or Type tool edit has them.
 pub(crate) fn has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    has_keys_for(app, ctx, false)
+}
+
+fn has_keys_for(app: &mut VectorcraftApp, ctx: &egui::Context, menu_pick: bool) -> bool {
     !WindowHost::of(ctx).typing()
-        && !app.dialog_has_keys()
+        && !(if menu_pick { app.dialog_has_keys_for_menu_pick() } else { app.dialog_has_keys() })
         && !crate::menus::home_covers_document(app)
         && !app.session.tool_wants_text()
         && app.session.tool_value_box_open()
@@ -293,6 +389,9 @@ const FOCUS: &str = "vectorcraft.value-box.focus-on-canvas";
 /// Where [`settle_focus`] saves [`focus_on_canvas`] of the last pass without the menu bar.
 const ON_CANVAS: &str = "vectorcraft.value-box.keys-on-canvas";
 
+/// Where each pass saves whether the box has the keys and shows a value ([`note_has_keys`]).
+const SHOWS_VALUE: &str = "vectorcraft.value-box.shows-value";
+
 /// Takes, as the window's pass starts, what the pass before it saved of the focus ([`save_focus`]). The menu bar
 /// takes the focus in the pass it opens in and is known to be open only in the next one. When that pass had the focus on
 /// neither the canvas nor the bar, the pastes that have not typed are canceled, even if the canvas has the focus again.
@@ -317,21 +416,27 @@ fn save_focus(app: &VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Saves after the window's pass whether the box has the keys, for a paste the host takes between passes
-/// ([`had_keys`]), and whether the canvas has the focus, for [`settle_focus`]. The keys [`note_keys`] kept in a pass that
-/// ends with the Home screen over the canvas are dropped and the pastes that have not typed are canceled, so the box
-/// does not take them once the document shows again.
+/// ([`had_keys`]), whether it also shows a value, for the menus ([`menu_key`]), and whether the canvas has the focus, for
+/// [`settle_focus`]. The keys [`note_keys`] kept in a pass that ends with the Home screen over the canvas are dropped and
+/// the pastes that have not typed are canceled, so the box does not take them once the document shows again. The text of
+/// a Copy or Cut made in the pass goes to the system clipboard with the pass's output, so a later paste reads it there.
 pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    app.canvas.value_copied = None;
     if crate::menus::home_covers_document(app) {
         app.canvas.value_keys.clear();
         cancel_pastes(app);
     }
     let has = has_keys(app, ctx);
+    let shows = has && active_cell(app, app.view_info()).is_some();
     // A document in an OS window of its own has saved that window's focus in this pass ([`feed`]). While the bar has the
     // keys the focus is not saved: the bar still has it in the pass that closes its menu.
     if ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(FOCUS))).is_none() && !menu_bar_has_keys(ctx) {
         save_focus(app, ctx);
     }
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(HAS_KEYS), has));
+    ctx.data_mut(|data| {
+        data.insert_temp(egui::Id::unique(HAS_KEYS), has);
+        data.insert_temp(egui::Id::unique(SHOWS_VALUE), shows);
+    });
     // A canceled read can end after the box has closed: what it shows of the clipboard is taken here.
     while let Some((paste, result)) = app.canvas.value_reads.take_finished(false) {
         let _ = result.map(|held| read_text(app, held, paste.failed));
@@ -343,11 +448,99 @@ pub(crate) fn had_keys(ctx: &egui::Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(HAS_KEYS))).unwrap_or(false)
 }
 
+/// What the Edit and Select menus' rows read of the box after the last pass ([`note_has_keys`]): whether it had the keys, for
+/// Paste, and whether it also showed a value, for Select All, Copy and Cut.
+pub(crate) fn menu_key(app: &VectorcraftApp) -> (bool, bool) {
+    let Some(ctx) = &app.ui_ctx else { return (false, false) };
+    let shows = ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(SHOWS_VALUE))).unwrap_or(false);
+    (had_keys(ctx), shows)
+}
+
+/// Whether menu row `id` acts on the open box ([`paste_command`], [`edit_command`]), so it is on whatever is selected
+/// or on the clipboard.
+pub(crate) fn menu_takes(app: &VectorcraftApp, id: &str) -> bool {
+    let (keys, shows) = menu_key(app);
+    (takes_paste(id) && keys) || (takes_edit(id) && shows)
+}
+
+/// Select All, Copy and Cut for the open value box ([`edit`]). One its key fired, which [`feed`] already ran in the
+/// order of the keys, runs nothing more, unless the box showed no value then. Another, from a menu, runs here while the
+/// box has the keys ([`has_keys`]). Returns whether the command went to the box; with no value shown it goes on as any
+/// other shortcut or menu command.
+pub(crate) fn edit_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    if !takes_edit(&fired.command.id) || fired.phase == FirePhase::Release {
+        return false;
+    }
+    if fired.source == FireSource::Key {
+        // A deferred shortcut keeps the time its input arrived, even if the box has since closed.
+        app.canvas.value_edits.retain(|(arrival, _, _)| *arrival >= fired.time);
+        if let Some(at) = app.canvas.value_edits.iter().position(|(arrival, id, _)| *arrival == fired.time && *id == fired.command.id) {
+            return app.canvas.value_edits.remove(at).2;
+        }
+    }
+    has_keys(app, ctx) && edit(app, ctx, &fired.command.id, decimal_sign(&Env::of_root(ctx).units()), app.view_info()).is_some()
+}
+
+/// Select All, Copy or Cut (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
+/// [`edit_command`] runs the menu's: `None` when the box does not have the keys or shows no value, else the result of
+/// the edit.
+pub(crate) fn menu_edit(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
+    if !takes_edit(id) || !has_keys(app, ctx) {
+        return None;
+    }
+    edit(app, ctx, id, decimal_sign(&Env::of_root(ctx).units()), app.view_info())
+}
+
+/// The open box's active value as it shows it, if it shows one.
+fn active_cell(app: &mut VectorcraftApp, view: ViewInfo) -> Option<ValueCell> {
+    cells(&app.session.overlays(view)).and_then(|cells| cells.iter().find(|cell| cell.active)).cloned()
+}
+
+/// Select All, Copy or Cut (`id`) in the open box's active value, as in a text field. Select All selects its typed
+/// text, so the next character replaces it. Copy puts the value's text, as the box shows it, on the clipboard; Cut does
+/// the same and empties a typed value. The document does not change and no undo step is recorded. Returns `None` when
+/// the box does not take the command, while it shows no value (measurement labels off and nothing typed), else the
+/// result of the edit: one the tool refuses leaves the value, the clipboard and the pastes that wait as they were, and
+/// the status bar says why.
+fn edit(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, decimal: char, view: ViewInfo) -> Option<Result<(), String>> {
+    let edit = box_edit(id)?;
+    // Pastes whose text has come type first. Select All and Cut cancel the others, as typing does. A Copy leaves the
+    // ones whose read has started; one that still waits for an earlier Copy's or Cut's formats is canceled, since this
+    // Copy replaces them ([`start_reads`]).
+    type_finished(app, ctx, decimal, view);
+    let cell = active_cell(app, view)?;
+    let text = swap_marks(&cell.text, decimal);
+    let change = match edit {
+        BoxEdit::SelectAll => vectorcraft_tools::value_box::ValueEdit::SelectAll,
+        BoxEdit::Copy => {
+            ctx.copy_text(text.clone());
+            app.canvas.value_copied = Some(text);
+            return Some(Ok(()));
+        }
+        BoxEdit::Cut => vectorcraft_tools::value_box::ValueEdit::Clear,
+    };
+    match app.session.tool_value_box_edit(change, view) {
+        Ok(_) => {
+            cancel_pastes(app);
+            if edit == BoxEdit::Cut {
+                ctx.copy_text(text.clone());
+                app.canvas.value_copied = Some(text);
+            }
+            Some(Ok(()))
+        }
+        Err(e) => {
+            let message = e.to_string();
+            super::apply_requests(app, Err(e));
+            Some(Err(message))
+        }
+    }
+}
+
 /// Paste and Paste Without Formatting for the open value box: they type in its active value as in a text field, and
 /// the document does not change. A Paste its key fired, which [`feed`] already ran in the order of the keys, runs
-/// nothing more. Another, from a menu, runs here while the box has the keys ([`has_keys`]), and cancels the keyboard
-/// pastes still being read. Returns whether the command went to the box; a text field, a dialog or the Type tool with
-/// the keys keeps it.
+/// nothing more. Another, from a menu, runs here while the box has the keys, with the bar's own popup left out of the
+/// dialog check, and cancels the keyboard pastes still being read. Returns whether the command went to the box; a text
+/// field, a dialog or the Type tool with the keys keeps it.
 pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
     if !takes_paste(&fired.command.id) || fired.phase == FirePhase::Release {
         return false;
@@ -360,7 +553,7 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
             return true;
         }
     }
-    if !has_keys(app, ctx) {
+    if !has_keys_for(app, ctx, fired.source == FireSource::Menu) {
         return false;
     }
     let (decimal, view) = (decimal_sign(&Env::of_root(ctx).units()), app.view_info());
@@ -389,10 +582,10 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
 pub(crate) const NO_TEXT: &str = "The clipboard holds no text to paste";
 
 /// Paste or Paste Without Formatting (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
-/// [`paste_command`] runs the menu's: `None` when the box does not have the keys ([`has_keys`]), else an error when the
+/// [`paste_command`] runs the menu's: `None` when the box does not have the keys, else an error when the
 /// clipboard could not be read or held no text or the box took none of it.
 pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
-    if !takes_paste(id) || !has_keys(app, ctx) {
+    if !takes_paste(id) || !has_keys_for(app, ctx, true) {
         return None;
     }
     let view = app.view_info();
@@ -400,7 +593,11 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
     type_finished(app, ctx, decimal, view);
     cancel_pastes(app);
     let before = cells(&app.session.overlays(view)).map(<[ValueCell]>::to_vec);
-    let text = app.field_paste_text();
+    // A Copy or Cut of the box's value earlier in the pass is not on the system clipboard yet ([`paste`]).
+    let text = match app.canvas.value_copied.clone() {
+        Some(copied) => Ok(Some(copied)),
+        None => app.field_paste_text(),
+    };
     let error = match &text {
         Err(error) => Some(format!("Couldn't paste from the clipboard: {error}")),
         Ok(text) => text.as_deref().is_none_or(str::is_empty).then(|| NO_TEXT.to_owned()),
@@ -416,8 +613,15 @@ pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str
 
 /// Types the first line of `input`'s text, trimmed, in the open box's active value, as typed characters: those the
 /// value does not take are left out. With no text to paste the status bar says so. While a Copy or Cut is writing its
-/// formats, or an earlier paste waits for its text, the paste waits too ([`PendingPaste`]).
+/// formats, or an earlier paste waits for its text, the paste waits too ([`PendingPaste`]). After a Copy or Cut of the
+/// box's value in the same pass, whose text reaches the system clipboard only at the end of the pass, it types that text
+/// ([`edit`]), behind any earlier paste that waits.
 fn paste(app: &mut VectorcraftApp, ctx: &egui::Context, input: PasteInput, decimal: char, view: ViewInfo) {
+    if let Some(copied) = app.canvas.value_copied.clone() {
+        let stage = Stage::Read(Ok(Some(copied.into_bytes())));
+        app.canvas.value_reads.pending.push(PendingPaste { stage, failed: None, canceled: false });
+        return type_finished(app, ctx, decimal, view);
+    }
     let latest = app.clipboard_publishing.latest();
     let stage = match input {
         PasteInput::Clipboard if !app.canvas.value_reads.waits() && !publishing(app, ctx) => {
@@ -690,28 +894,34 @@ fn cells(overlays: &[Overlay]) -> Option<&[ValueCell]> {
     })
 }
 
-/// A cell as a screen reader says it: `Diameter 30 mm`.
+/// A cell as a screen reader says it: `Diameter 30 mm`, with `selected` after a typed value the next character
+/// replaces.
 fn spoken(cell: &ValueCell, decimal: char) -> String {
-    let said = format!("{} {}", crate::i18n::t(cell.name), swap_marks(&cell.text, decimal));
-    if cell.invalid { format!("{said}, {}", tl!("not a valid value")) } else { said }
+    let mut said = format!("{} {}", crate::i18n::t(cell.name), swap_marks(&cell.text, decimal));
+    if cell.invalid {
+        said = format!("{said}, {}", tl!("not a valid value"));
+    }
+    if cell.typed && cell.selected { format!("{said}, {}", tl!("selected")) } else { said }
 }
 
-/// Announces the active value of the box among `overlays` when the box opened, its typed text changed or another value
-/// became active since the last call. A value that follows the pointer is not announced again.
+/// Announces the active value of the box among `overlays` when the box opened, its typed text changed, its typed text
+/// was selected or another value became active since the last call. A value that follows the pointer is not announced
+/// again.
 pub(super) fn announce(app: &mut VectorcraftApp, ctx: &egui::Context, units: &Units, overlays: &[Overlay]) {
     let Some(cell) = cells(overlays).and_then(|cells| cells.iter().find(|c| c.active)) else {
         app.canvas.value_said = None;
         return;
     };
-    let now = (cell.name, cell.typed.then(|| cell.text.clone()), cell.invalid);
+    let now = (cell.name, cell.typed.then(|| cell.text.clone()), cell.invalid, cell.typed && cell.selected);
     if app.canvas.value_said.as_ref() != Some(&now) {
         craft::ui::runtime::access::announce(ctx, spoken(cell, decimal_sign(units)), Politeness::Polite);
         app.canvas.value_said = Some(now);
     }
 }
 
-/// What [`announce`] said last: the value's name, its typed text and whether it gives nothing to draw.
-pub(crate) type Said = (&'static str, Option<String>, bool);
+/// What [`announce`] said last: the value's name, its typed text, whether it gives nothing to draw and whether that
+/// text is selected.
+pub(crate) type Said = (&'static str, Option<String>, bool, bool);
 
 /// Shows the value box among `overlays`, over the canvas of `rect`.
 pub(super) fn show(ui: &mut egui::Ui, rect: Rect, overlays: &[Overlay]) {

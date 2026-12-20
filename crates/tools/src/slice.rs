@@ -49,7 +49,7 @@ enum Phase {
 }
 
 /// Snap `p` as the drawing tools do ([`DrawSnap`]), then to the nearest ruler guide within reach
-/// (guides win, and the Smart Guides are then not shown).
+/// (guides win, and the Smart Guides are then not shown), unless the guides are hidden.
 fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point, Vec<Overlay>) {
     let mut q = match phase {
         Phase::Hover => draw.hover(cx, p, &[], None),
@@ -58,7 +58,7 @@ fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point
     };
     let mut ov = draw.guides().to_vec();
     let tol = cx.tol(5.0);
-    let guides = cx.doc.ruler_guides();
+    let guides = if cx.guides_visible { cx.doc.ruler_guides() } else { vec![] };
     let nearest = |vertical: bool, v: f64| {
         guides
             .iter()
@@ -204,6 +204,10 @@ impl ResizeSnap {
     fn scale(&self, cx: &ToolContext, rect: Rect, handle: Handle, a: Affine, m: Mods) -> (Affine, Vec<Overlay>) {
         let bx = OrientedBox::aligned(rect);
         let (a, ov) = self.art.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
+        // The ruler guides may have been hidden or locked since the press.
+        if !cx.guides {
+            return (a, ov);
+        }
         let (b, guide) = self.rulers.snap_scale(&bx, handle, a, m.shift, m.alt, cx.tol(5.0));
         let (r, s) = (a.transform_rect_bbox(rect), b.transform_rect_bbox(rect));
         let moved = [r.x0 - s.x0, r.y0 - s.y0, r.x1 - s.x1, r.y1 - s.y1].iter().any(|d| d.abs() > 1e-9);
@@ -597,6 +601,36 @@ mod tests {
         // With Snap to Grid on, the guide takes the corner's x and the grid still takes its y.
         let grid = ToolContext { snap_to_grid: true, ..cx(&d, &sel, &p) };
         assert!(near(resize(&grid, (60.0, 40.0), (99.0, 46.0), none), Rect::new(10.0, 10.0, 98.0, 45.0)));
+    }
+
+    /// A drawn slice's corner and a resized slice's side land on a ruler guide until the guides are
+    /// hidden, before the press or during the drag. Locked, they still pull the drawn corner only.
+    #[test]
+    fn slices_leave_hidden_ruler_guides_alone() {
+        let (mut d, a, _) = doc_with_slices();
+        d.add_ruler_guide(&Guide::new(true, 78.0));
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let shown = cx(&d, &sel, &p);
+        let hidden = guides_hidden(&shown);
+        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        for (down, drag, corner, side) in [
+            (&shown, &shown, 78.0, 78.0),
+            (&shown, &locked, 78.0, 80.0),
+            (&locked, &locked, 78.0, 80.0),
+            (&shown, &hidden, 80.0, 80.0),
+            (&hidden, &hidden, 80.0, 80.0),
+        ] {
+            let mut t = SliceTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 30.0, 60.0));
+            let v = create_preview(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 75.0))).unwrap();
+            assert_eq!(v["width"], corner - 30.0, "{v}");
+            let mut t = SliceSelectionTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 60.0, 25.0));
+            let r = set_rect(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 25.0)));
+            assert!(near(r, Rect::new(10.0, 10.0, side, 40.0)), "{r:?}");
+        }
     }
 
     #[test]

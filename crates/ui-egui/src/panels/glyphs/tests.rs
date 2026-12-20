@@ -1425,7 +1425,7 @@ fn type_tool_glyph_insertion_failure_preserves_the_error() {
     }
 }
 
-/// A glyph follows pending text in the same undo step with live and deferred drawing.
+/// A glyph follows the text just typed in the same undo step, with Real-time Drawing on and off.
 #[test]
 fn glyph_insertion_after_typing_preserves_text_and_undo() {
     for real_time in [false, true] {
@@ -1444,9 +1444,9 @@ fn glyph_insertion_after_typing_preserves_text_and_undo() {
     }
 }
 
-/// A glyph replaces pending marked text even when drawing is deferred.
+/// A glyph replaces marked text, with Real-time Drawing off too.
 #[test]
-fn glyph_insertion_replaces_deferred_preedit() {
+fn glyph_insertion_replaces_preedit() {
     let (mut app, id) = editing("BB");
     app.session.prefs.real_time_drawing = false;
     select(&mut app, 1, 1);
