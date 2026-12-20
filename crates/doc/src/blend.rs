@@ -3635,18 +3635,18 @@ fn contour_members(n: &Node) -> Vec<NodeId> {
 }
 
 impl Lerp {
-    /// How much this prepared pair holds, counted in anchors, mesh points, gradient stops, width
-    /// points and samples of pen recordings, with 64 for the rest of each pair of objects in it.
+    /// How much this prepared pair holds, counted in anchors, mesh points, the data of paints
+    /// ([`paint_weight`]), width points and samples of pen recordings, with 64 for the rest of each
+    /// pair of objects in it.
     fn held_points(&self) -> usize {
-        let stops = |p: &Paint| if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 };
         let own = |n: &Node| {
             let mesh = if let NodeKind::Mesh(m) = &n.kind { m.points.len() } else { 0 };
             let rows = n.appearance.items.iter().map(|it| match it {
-                AppearanceItem::Fill(f) => stops(&f.paint),
+                AppearanceItem::Fill(f) => paint_weight(&f.paint) + f.plate_source.as_deref().map_or(0, paint_weight),
                 AppearanceItem::Stroke(s) => {
                     let width = s.profile.as_ref().map_or(0, |p| p.points.len());
                     let pen = [&s.pressure, &s.tilt, &s.wheel].into_iter().flatten().map(|p| p.points.len()).sum::<usize>();
-                    stops(&s.paint) + width + pen + [&s.bearing, &s.rotation].into_iter().flatten().map(|p| p.points.len()).sum::<usize>()
+                    paint_weight(&s.paint) + width + pen + [&s.bearing, &s.rotation].into_iter().flatten().map(|p| p.points.len()).sum::<usize>()
                 }
             });
             mesh + rows.sum::<usize>() + n.path_data().map_or(0, |p| p.subpaths.iter().map(|sp| sp.anchors.len()).sum())
@@ -5398,59 +5398,75 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
 /// [`appearance_profile_weight`], where `folds` says whether an open front key's profile is still
 /// to run out and back against a closed back key. It already does in a pair prepared for its steps.
 fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure), folds: bool) -> usize {
-    let stroke_cost = |x: &StrokeLayer, y: &StrokeLayer| {
+    // Short and thinned profiles count at most the free tuples, so on their own they cost nothing.
+    let stroke_tuples = |x: &StrokeLayer, y: &StrokeLayer| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
         let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
         // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
         // copied whole into every step, and a back key's stroke is hidden in the nearer key's row.
         match painted_against_none(source_paint(x), source_paint(y), 0.5) {
             // An open front key blended with a closed one runs its stroke out and back, doubling it.
-            Some(Side::B) => return profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny }),
-            Some(Side::A) => return profile_tuple_weight(nx.max(ny)),
+            Some(Side::B) => return if folds { ny.saturating_mul(2) } else { ny },
+            Some(Side::A) => return nx.max(ny),
             None => {}
         }
         let sum = nx.saturating_add(ny);
-        if profiles_cost_nothing(sum) {
+        let sampled = sum.saturating_add(2).saturating_mul(8);
+        if sum == 0 {
             return 0;
+        }
+        if profiles_cost_nothing(sum) {
+            return sampled;
         }
         let xs = if closure.0 == StrokeClosure::Open { 0.0 } else { x.profile_start_norm() };
         let ys = if closure.1 == StrokeClosure::Open { 0.0 } else { y.profile_start_norm() };
         let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
         // Thinned profiles get added samples only while they fit MAX_BLEND_PROFILE_POINTS.
-        if thinned && sum <= 2 * MAX_BLEND_PROFILE_POINTS {
-            return 0;
-        }
-        let est = if !thinned {
+        if !thinned {
             let uniform = uniform_profile();
-            unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform))
-        } else {
-            let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
-            mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS).min(sum.saturating_mul(2))
-        };
-        profile_tuple_weight(est)
+            return unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform));
+        }
+        let mandatory = x.profile.as_ref().map_or(0, profile_step_tuples) + y.profile.as_ref().map_or(0, profile_step_tuples);
+        let most = mandatory.saturating_add(MAX_BLEND_PROFILE_POINTS);
+        if sum <= 2 * MAX_BLEND_PROFILE_POINTS { most.min(sampled).min(2 * MAX_BLEND_PROFILE_POINTS) } else { most.min(sum.saturating_mul(2)) }
     };
     if appearance_stacks_match(a, b) {
         a.items
             .iter()
             .zip(&b.items)
             .map(|(x, y)| match (x, y) {
-                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => stroke_cost(x, y),
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => profile_tuple_weight(stroke_tuples(x, y)),
                 _ => 0,
             })
             .sum()
     } else {
+        // Beside the top stroke, a step keeps the nearer key's lower ones.
+        let back = lower_profiles(a, profile_points);
+        let front = lower_profiles(b, |s| if folds { profile_points(s).saturating_mul(2) } else { profile_points(s) });
         // A front key's stroke against a back key with no stroke row is not interpolated: it is
         // copied whole (out and back when an open key blends with a closed one) or switched in
         // halfway.
-        match (a.stroke(), b.stroke()) {
-            (Some(x), Some(y)) => stroke_cost(x, y),
+        let top = match (a.stroke(), b.stroke()) {
+            (Some(x), Some(y)) => stroke_tuples(x, y),
             (None, Some(y)) => {
-                let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
-                profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny })
+                let ny = profile_points(y);
+                if folds { ny.saturating_mul(2) } else { ny }
             }
-            _ => 0,
-        }
+            (Some(x), None) => profile_points(x),
+            (None, None) => 0,
+        };
+        profile_tuple_weight(top.saturating_add(back.max(front)))
     }
+}
+
+fn profile_points(s: &StrokeLayer) -> usize {
+    s.profile.as_ref().map_or(0, |p| p.points.len())
+}
+
+/// What `points` gives for the strokes of `ap` below its top one, together.
+fn lower_profiles(ap: &Appearance, points: impl Fn(&StrokeLayer) -> usize) -> usize {
+    let strokes = ap.items.iter().rev().filter_map(|it| if let AppearanceItem::Stroke(s) = it { Some(s) } else { None });
+    strokes.skip(1).map(points).fold(0, usize::saturating_add)
 }
 
 fn node_profile_weight(n: &Node) -> usize {
@@ -5570,21 +5586,28 @@ fn scaled_profile_weight(a: &Node, b: &Node, cut: (bool, bool)) -> usize {
         Some(points) if closure == StrokeClosure::Closed => cut_points(points),
         Some(points) => cut_points(points.saturating_add(1).saturating_mul(2)),
     };
-    let weigh = |x: Option<&StrokeLayer>, y: Option<&StrokeLayer>| {
+    let sampled = |x: Option<&StrokeLayer>, y: Option<&StrokeLayer>| {
         let points = turned(x, closure.0, cut.0).saturating_add(turned(y, closure.1, cut.1));
         // At most 8 samples from each place to the next, as many as fit 4096, and a second one at
         // each step ([`unlimited_profile_samples`]).
-        profile_tuple_weight(points.saturating_mul(8).min(points.max(4096).saturating_add(points / 2)))
+        points.saturating_mul(8).min(points.max(4096).saturating_add(points / 2))
     };
     let turned = if appearance_stacks_match(&a.appearance, &b.appearance) {
         let rows = a.appearance.items.iter().zip(&b.appearance.items);
         rows.map(|row| match row {
-            (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) if x.profile.is_some() || y.profile.is_some() => weigh(Some(x), Some(y)),
+            (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) if x.profile.is_some() || y.profile.is_some() => {
+                profile_tuple_weight(sampled(Some(x), Some(y)))
+            }
             _ => 0,
         })
         .fold(0, usize::saturating_add)
     } else {
-        weigh(a.appearance.stroke(), b.appearance.stroke())
+        // Beside the top stroke, a step keeps the nearer key's lower ones, also turned.
+        let lower = |n: &Node, closure: StrokeClosure, cut: bool| {
+            lower_profiles(&n.appearance, |s| if s.profile.is_some() { turned(Some(s), closure, cut) } else { 0 })
+        };
+        let top = sampled(a.appearance.stroke(), b.appearance.stroke());
+        profile_tuple_weight(top.saturating_add(lower(a, closure.0, cut.0).max(lower(b, closure.1, cut.1))))
     };
     own.max(turned)
 }
@@ -10661,8 +10684,42 @@ mod tests {
         let mut pen = (*dense[1]).clone();
         let samples = (0..=CountedBlend::MAX_POINTS).map(|i| (i as f64 / CountedBlend::MAX_POINTS as f64, 1.0)).collect();
         pen.appearance.stroke_mut().unwrap().pressure = Some(PressureProfile { points: samples });
-        let keys = [dense[0].clone(), Arc::new(pen)];
-        assert!(CountedBlend::new(&keys, &turned_spec(2)).pairs.is_empty());
+        // So does a freeform gradient's points.
+        let mut freeform = (*dense[1]).clone();
+        let fill = freeform_fill(0.0, &vec![Color::BLACK; CountedBlend::MAX_POINTS]);
+        freeform.appearance.items.insert(0, AppearanceItem::Fill(crate::FillLayer::new(fill)));
+        for key in [pen, freeform] {
+            let keys = [dense[0].clone(), Arc::new(key)];
+            assert!(CountedBlend::new(&keys, &turned_spec(2)).pairs.is_empty());
+        }
+    }
+
+    /// A step between keys with other rows keeps the nearer key's lower strokes beside the top one,
+    /// and is charged for them together, as they are drawn.
+    #[test]
+    fn a_step_is_charged_for_the_lower_strokes_it_keeps() {
+        let key = |i: usize, start: f64, fills: bool| {
+            let mut n = profiled_square(i, &zigzag_profile(2 * MAX_BLEND_PROFILE_POINTS), 0.0);
+            let mut top = n.appearance.stroke().unwrap().clone();
+            top.profile = Some(zigzag_profile(if i == 0 { 12 } else { MAX_BLEND_PROFILE_POINTS }));
+            top.profile_start = start;
+            n.appearance.items.push(AppearanceItem::Stroke(top));
+            if fills {
+                n.appearance.items.insert(0, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK))));
+            }
+            Arc::new(n)
+        };
+        let drawn = |pair: &[Arc<Node>; 2], starts: (Option<u32>, Option<u32>)| {
+            let lerp = Lerp::new(&pair[0], &pair[1], (starts.0.map(|s| s as usize), starts.1.map(|s| s as usize)));
+            [0.25, 0.75].map(|t| copied_profile_weight(&lerp.at(t).appearance)).into_iter().max().unwrap()
+        };
+        let keys = [key(0, 0.0, false), key(1, 0.25, true)];
+        for starts in [vec![], vec![Some(0), Some(1)], vec![Some(1), Some(1)]] {
+            let picks = (starts.first().copied().flatten(), starts.get(1).copied().flatten());
+            let spec = BlendSpec { starts, ..turned_spec(2) };
+            let (cost, drawn) = (step_costs(&keys, &spec)[0], 1 + drawn(&keys, picks));
+            assert!(cost >= drawn && cost <= drawn + 6, "{cost} for {drawn}, started at {picks:?}");
+        }
     }
 
     /// The profile of an open key against a closed one, which already runs out and back in the
