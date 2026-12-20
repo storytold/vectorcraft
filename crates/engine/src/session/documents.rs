@@ -509,12 +509,22 @@ impl Session {
     /// and once it has run ([`Session::execute`]). The active tool hears of type that changed in its document
     /// (the Type tool's caret follows the text that flowed).
     pub fn poll_fonts(&mut self) -> bool {
+        self.poll_fonts_with_selection_remap(true)
+    }
+
+    /// History restores its own selected objects. Keep the current Type frame until the
+    /// history notification places its caret in the restored text.
+    pub(super) fn poll_fonts_before_history_navigation(&mut self) -> bool {
+        self.poll_fonts_with_selection_remap(false)
+    }
+
+    fn poll_fonts_with_selection_remap(&mut self, remap_selection: bool) -> bool {
         // A batch can close a document temporarily and then restore it. Once it has ended,
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
         }
-        let (_, waits, selection_lost) = self.poll_fonts_inner(true);
+        let (_, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
         if selection_lost && let Some(uid) = self.active().map(|st| st.uid) {
             log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
             self.font_reflow_selection_lost.insert(uid);
@@ -533,11 +543,11 @@ impl Session {
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
     /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
-        let (changed, waits, _) = self.poll_fonts_inner(false);
+        let (changed, waits, _) = self.poll_fonts_inner(false, false);
         (changed, waits)
     }
 
-    fn poll_fonts_inner(&mut self, notify: bool) -> (bool, bool, bool) {
+    fn poll_fonts_inner(&mut self, notify: bool, remap_selection: bool) -> (bool, bool, bool) {
         let now = cmd::fonts::generation();
         if self.docs.iter().all(|st| st.doc.type_measured.get() == now) {
             return (false, false, false);
@@ -545,7 +555,7 @@ impl Session {
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
             return (false, true, false);
         }
-        let before = notify.then(|| cmd::font_reflow_selection(self)).flatten();
+        let before = remap_selection.then(|| cmd::font_reflow_selection(self)).flatten();
         let (active_changed, waits) = self.measure_type_in_fonts_now(true);
         let selection_lost = if active_changed && notify {
             self.notify_text_tool("text.relayout");

@@ -187,7 +187,16 @@ impl Session {
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
-        self.poll_fonts();
+        let restoring_history = match id {
+            "edit.undo" => cmd::can_undo(self).is_ok(),
+            "edit.redo" => cmd::can_redo(self).is_ok(),
+            _ => false,
+        };
+        if restoring_history {
+            self.poll_fonts_before_history_navigation();
+        } else {
+            self.poll_fonts();
+        }
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
