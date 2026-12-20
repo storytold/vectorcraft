@@ -198,6 +198,12 @@ impl PointSnap {
         snap
     }
 
+    /// Snapping for a transform tool's dragged reference point: a drawn point's, onto the targets
+    /// of [`Targets::for_reference_point`].
+    pub(crate) fn reference_point(cx: &ToolContext) -> Self {
+        Self::new(cx, || Targets::for_reference_point(cx))
+    }
+
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
         let targets = if cx.snaps_to_pixel(op) || cx.snap_to_grid {
             None
@@ -725,17 +731,33 @@ impl HandleSnap {
     }
 }
 
-/// Snap a picked point (a transform tool's reference point) to the nearest anchor or centre of the
-/// selection or of the object under the pointer, when Snap to Point or Smart Guides is on.
+/// Snap a picked point (where a transform drag takes hold of the art) to the nearest anchor or
+/// centre of the selection or of the object under the pointer, when Snap to Point or Smart Guides
+/// is on.
 pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
+    snap_near(cx, p, false, |t| t)
+}
+
+/// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, else to the
+/// ruler guides (shown and unlocked) and, with Smart Guides on, to the path segments of the same
+/// objects. An anchor or a centre in reach wins, then a crossing, then a path.
+pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
+    snap_near(cx, p, cx.smart_guides, |t| t.with_rulers(cx))
+}
+
+/// Snap `p` to the anchors and centres (with `segments`, the path segments too) of the selection
+/// and of the object under the pointer, and to what `add` adds to those targets, when Snap to
+/// Point or Smart Guides is on. Guide objects count unless the guides are hidden.
+fn snap_near(cx: &ToolContext, p: Point, segments: bool, add: impl FnOnce(Targets) -> Targets) -> (Point, Vec<Overlay>) {
     if !(cx.snap_to_point || cx.smart_guides) {
         return (p, vec![]);
     }
     let tol = if cx.smart_guides { cx.snap_tol() } else { cx.tol(cx.snap_tolerance) };
+    let skip_guides = !cx.guides_visible;
     let mut roots = cx.selection.objects.clone();
-    roots.extend(hit_test(cx.doc, p, HitOptions { tol, skip_guides: false, ..cx.hit_options() }).map(|h| h.leaf));
+    roots.extend(hit_test(cx.doc, p, HitOptions { tol, skip_guides, ..cx.hit_options() }).map(|h| h.leaf));
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
-    Targets::points_near(cx.doc, &roots, near).styled(cx).snap_point(p, tol)
+    add(Targets::near(cx.doc, &roots, near, segments, skip_guides)).styled(cx).snap_point(p, tol)
 }
 
 /// Distance Guides (Smart Guides → Invoke Distance Guides): how far the selection's bounds `from`
