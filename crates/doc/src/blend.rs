@@ -15,6 +15,13 @@
 //!   key's stroke against a front key's stroke with no paint is not drawn. Between two paths or
 //!   compound paths of which one is a single point, the point takes the other key's fills and
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
+//!   Gradients move with the steps: a placed one keeps its place relative to the step, and its
+//!   angle turns the shorter way round. Two freeform gradients with the same number of points
+//!   interpolate point by point. A solid against a freeform gradient is sampled at its points,
+//!   as is a linear, radial, conic or diamond gradient against a freeform one when neither
+//!   gradient has linked stops or plates. When exactly one gradient is freeform, the pair switches
+//!   halfway if either has linked stops or plates, preserving their inks. Other pairs of gradient
+//!   kinds also switch halfway.
 //! - **Groups** pair their children in stacking order ([`member_pairing`]); the children that one
 //!   group has more of pair with the other group's children in turn, from its first; one whose
 //!   turn falls on a group or a live object such as a blend, an envelope or a repeat grows out of
@@ -41,10 +48,11 @@ use std::sync::Arc;
 use craft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
-use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
+use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 
 use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile,
+    stroke_paint_bounds,
 };
 use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
 use crate::node::{LiveShape, Node, NodeExtras, NodeId, NodeKind};
@@ -209,9 +217,185 @@ fn common_stops(a: &Gradient, b: &Gradient) -> Option<(Gradient, Gradient)> {
     Some((resample_stops(a, &at), resample_stops(b, &at)))
 }
 
-fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, t: f32) -> Option<GradientPaint> {
-    let (ga, gb) = common_stops(&a.gradient, &b.gradient)?;
+/// The boxes the gradients of a pair of keys and of the step between them fit, in the space the
+/// gradients are placed in, and where the step's shape is between the keys (`t`).
+#[derive(Clone, Copy, Debug)]
+struct StepBoxes {
+    a: Rect,
+    b: Rect,
+    step: Rect,
+    t: f64,
+    /// Whether each key's linear, radial, conic or diamond gradient is painted across its box, not
+    /// along or across its stroke.
+    in_box: (bool, bool),
+}
+
+impl StepBoxes {
+    /// The boxes of strokes of these weights on the same objects.
+    fn strokes(&self, a: f64, b: f64, step: f64) -> Self {
+        Self { a: stroke_paint_bounds(self.a, a), b: stroke_paint_bounds(self.b, b), step: stroke_paint_bounds(self.step, step), ..*self }
+    }
+
+    /// The box of the key on `side`.
+    fn key(&self, side: Side) -> Rect {
+        if side == Side::A { self.a } else { self.b }
+    }
+
+    /// `g`, painted on the key on `side`, at the same place relative to the key's center about the
+    /// step's center; an unplaced one is fitted to the key first.
+    fn centered(&self, g: &GradientPaint, side: Side) -> GradientPaint {
+        let (key, mut g) = (self.key(side), g.clone());
+        g.pin(key);
+        g.transform(Affine::translate(self.step.center() - key.center()));
+        g
+    }
+}
+
+/// Move gradient paint `p`, copied from the key on `side`, onto the step
+/// ([`GradientPaint::refit`]).
+fn move_paint(p: &mut Paint, boxes: Option<&StepBoxes>, side: Side) {
+    if let (Paint::Gradient(g), Some(boxes)) = (p, boxes) {
+        g.refit(boxes.key(side), boxes.step);
+    }
+}
+
+/// The nearer of two paints, a gradient moved onto the step.
+fn nearer_paint(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>) -> Paint {
+    let side = if t < 0.5 { Side::A } else { Side::B };
+    let mut p = (if side == Side::A { a } else { b }).clone();
+    move_paint(&mut p, boxes, side);
+    p
+}
+
+/// Whether the steps need boxes ([`StepBoxes`]) to interpolate this paint: it is a gradient, whose
+/// placement follows the step's shape.
+fn needs_boxes(p: &Paint) -> bool {
+    matches!(p, Paint::Gradient(_))
+}
+
+/// `free`, a freeform gradient on box `from`, as a gradient `of` another kind on box `on` paints:
+/// its points at the same places relative to `on`, each in the color `of` has there. `None` when
+/// `of` has no color at a place ([`GradientPaint::colors_at`]).
+fn freeform_like(of: &GradientPaint, on: Rect, free: &GradientPaint, from: Rect) -> Option<GradientPaint> {
+    let mut out = free.clone();
+    out.refit(from, on);
+    out.swatch = None;
+    let mut points = out.freeform.take()?;
+    let places: Vec<Point> = points.points.iter().map(|p| p.at).collect();
+    for (p, (color, opacity)) in points.points.iter_mut().zip(of.colors_at(on, &places)?) {
+        (p.color, p.opacity) = (color, opacity);
+    }
+    out.set_freeform(points);
+    Some(out)
+}
+
+/// Interpolate the points of two freeform gradients with the same number of them, the lines
+/// through them switching halfway.
+fn lerp_freeform(a: &Freeform, b: &Freeform, t: f64, tc: f32) -> Option<Freeform> {
+    if a.points.len() != b.points.len() {
+        return None;
+    }
+    let near = if tc < 0.5 { a } else { b };
+    let points = a.points.iter().zip(&b.points).map(|(x, y)| FreeformPoint {
+        at: x.at.lerp(y.at, t),
+        color: lerp_color(&x.color, &y.color, tc),
+        opacity: lerp_f32(x.opacity, y.opacity, tc),
+        spread: lerp_f32(x.spread, y.spread, tc),
+    });
+    Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode })
+}
+
+/// Unplaced gradient angle `a` (degrees) turned toward `b` by `t`, the shorter way round.
+fn lerp_degrees(a: f64, b: f64, t: f64) -> f64 {
+    if (b - a).abs() <= 180.0 {
+        return lerp_f64(a, b, t);
+    }
+    let turn = (b - a + 180.0).rem_euclid(360.0) - 180.0;
+    (a + turn * t + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Whether any stop carries a swatch link or plates that freeform points cannot carry.
+fn has_ink_stops(g: &Gradient) -> bool {
+    g.stops.iter().any(|s| s.swatch.is_some() || s.plates.is_some())
+}
+
+/// Interpolate two gradients: their colors at `tc` and, with `boxes`, their placement at the
+/// step's shape position. `None` when they don't interpolate: they differ in kind and neither is
+/// freeform, exactly one is a contour gradient, one is freeform and the other runs along or across
+/// its stroke, exactly one is freeform and either has a stop with a swatch link or plates, or
+/// their freeform points differ in number when either key has its own points. With `boxes`, two
+/// freeform gradients without points interpolate their automatic key points if the counts agree
+/// and no stop has a swatch link or plates; otherwise the colors interpolate and the points fit
+/// each step automatically.
+/// Without `boxes`, gradients are placed in one space, and one that fits its object takes the
+/// other's place.
+fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, tc: f32, boxes: Option<&StepBoxes>) -> Option<GradientPaint> {
+    let free = |g: &GradientPaint| g.gradient.kind == GradientKind::Freeform;
+    if let Some(boxes) = boxes {
+        if free(a) != free(b) {
+            let side = if free(a) { Side::A } else { Side::B };
+            // A gradient along or across a stroke has no color at a point of the box.
+            if !(if side == Side::A { boxes.in_box.1 } else { boxes.in_box.0 }) {
+                return None;
+            }
+            if has_ink_stops(&a.gradient) || has_ink_stops(&b.gradient) {
+                return None;
+            }
+            let mut own = (if side == Side::A { a } else { b }).clone();
+            own.pin(boxes.key(side));
+            let like = match side {
+                Side::A => freeform_like(b, boxes.b, &own, boxes.a)?,
+                Side::B => freeform_like(a, boxes.a, &own, boxes.b)?,
+            };
+            let (a, b) = if side == Side::A { (&own, &like) } else { (&like, &own) };
+            return lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t);
+        }
+        if a.is_positioned() || b.is_positioned() {
+            return lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t);
+        }
+        if free(a)
+            && free(b)
+            && !has_ink_stops(&a.gradient)
+            && !has_ink_stops(&b.gradient)
+            && let Some(g) = lerp_placed_gradient(&boxes.centered(a, Side::A), &boxes.centered(b, Side::B), tc, boxes.t)
+        {
+            return Some(g);
+        }
+    }
+    lerp_placed_gradient(a, b, tc, boxes.map_or(f64::from(tc), |boxes| boxes.t))
+}
+
+/// [`lerp_gradient`] of gradients placed in one space: the colors at `t` and the placement at
+/// `place`.
+fn lerp_placed_gradient(a: &GradientPaint, b: &GradientPaint, t: f32, place: f64) -> Option<GradientPaint> {
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
+    out.angle = lerp_degrees(a.angle, b.angle, place);
+    out.geom = match (a.geom, b.geom) {
+        (Some(x), Some(y)) => Some(x.lerp(&y, out.gradient.kind, place)),
+        (x, y) => x.or(y),
+    };
+    if let Some(g) = out.geom.filter(|g| g.length() > 1e-9) {
+        out.angle = g.angle_deg();
+    }
+    // One gradient on both keys keeps its swatch link; only its placement interpolates.
+    let same = a.gradient == b.gradient;
+    if !(same && a.swatch == b.swatch) {
+        out.swatch = None;
+    }
+    if a.gradient.kind == GradientKind::Freeform && a.gradient.kind == b.gradient.kind && (a.has_freeform_points() || b.has_freeform_points()) {
+        // Its points color it. The stops follow them.
+        let points = lerp_freeform(a.freeform.as_ref()?, b.freeform.as_ref()?, place, t)?;
+        if same {
+            out.freeform = Some(points);
+        } else {
+            out.set_freeform(points);
+        }
+        return Some(out);
+    }
+    if same {
+        return Some(out);
+    }
+    let (ga, gb) = common_stops(&a.gradient, &b.gradient)?;
     out.gradient.stops = ga
         .stops
         .iter()
@@ -238,25 +422,39 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, t: f32) -> Option<Gradien
     if a.gradient.is_spread() && a.gradient.spread == b.gradient.spread {
         out.gradient.repeats = lerp_f32(a.gradient.repeat_count() as f32, b.gradient.repeat_count() as f32, t).round() as u32;
     }
-    out.angle = a.angle + (b.angle - a.angle) * t as f64;
-    out.swatch = None;
-    if let (Some(ga), Some(gb)) = (a.geom, b.geom) {
-        let mut g = ga;
-        g.start = ga.start.lerp(gb.start, t as f64);
-        g.end = ga.end.lerp(gb.end, t as f64);
-        g.aspect = ga.aspect + (gb.aspect - ga.aspect) * t as f64;
-        g.focal = (ga.focal.is_some() || gb.focal.is_some()).then(|| ga.focal_point().lerp(gb.focal_point(), t as f64));
-        out.geom = Some(g);
-    } else {
-        out.geom = None;
-    }
     Some(out)
 }
 
+/// `g` with every color replaced by the solid `color` (linked to `swatch` at `tint`), its freeform
+/// points included.
+fn solid_like(color: Color, swatch: Option<&str>, tint: f32, g: &GradientPaint) -> GradientPaint {
+    let mut out = GradientPaint { gradient: solid_gradient(color, swatch, tint, &g.gradient), swatch: None, ..g.clone() };
+    for p in out.freeform.iter_mut().flat_map(|f| &mut f.points) {
+        (p.color, p.opacity) = (color, 1.0);
+    }
+    out
+}
+
 /// Interpolate paints: solid↔solid, gradients of one kind (stops resampled to a common set),
-/// solid↔gradient; otherwise switch halfway. Blend steps keep a color or gradient against no
-/// paint before they get here ([`lerp_appearance`]).
+/// solid↔gradient; otherwise switch halfway. Gradients are placed in one space: a blend's steps
+/// also move them with the step ([`Lerp`]), and interpolate a freeform gradient with one of another
+/// kind. Blend steps keep a color or gradient against no paint before they get here
+/// ([`lerp_appearance`]).
 pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
+    lerp_paint_on(a, b, t, None)
+}
+
+/// [`lerp_paint`] of the paints of two keys, their gradients placed on the step in `boxes`.
+fn lerp_paint_on(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>) -> Paint {
+    let against_solid = |color: &Color, swatch: &Option<String>, tint: f32, g: &GradientPaint, side: Side| {
+        let mut g = g.clone();
+        if let Some(boxes) = boxes {
+            g.refit(boxes.key(side), boxes.step);
+        }
+        let solid = solid_like(*color, swatch.as_deref(), tint, &g);
+        let (x, y) = if side == Side::A { (&g, &solid) } else { (&solid, &g) };
+        Paint::Gradient(Box::new(lerp_gradient(x, y, t, None).unwrap_or_else(|| g.clone())))
+    };
     match (a, b) {
         // Two tints of one swatch blend into tints of that swatch (a spot stays a spot on export).
         (Paint::Solid { color: x, swatch: Some(sa), tint: ta }, Paint::Solid { color: y, swatch: Some(sb), tint: tb }) if sa == sb => {
@@ -264,20 +462,19 @@ pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
         }
         (Paint::Solid { color: x, .. }, Paint::Solid { color: y, .. }) => Paint::solid(lerp_color(x, y, t)),
         // Two keys with one gradient (a point key that took the other key's) keep it, swatch link included.
-        (Paint::Gradient(ga), Paint::Gradient(gb)) if ga == gb => a.clone(),
-        (Paint::Gradient(ga), Paint::Gradient(gb)) => match lerp_gradient(ga, gb, t) {
+        // Placed gradients and automatic freeform points still move with the step.
+        (Paint::Gradient(ga), Paint::Gradient(gb))
+            if ga == gb && (boxes.is_none() || (!ga.is_positioned() && ga.gradient.kind != GradientKind::Freeform)) =>
+        {
+            a.clone()
+        }
+        (Paint::Gradient(ga), Paint::Gradient(gb)) => match lerp_gradient(ga, gb, t, boxes) {
             Some(g) => Paint::Gradient(Box::new(g)),
-            None => (if t < 0.5 { a } else { b }).clone(),
+            None => nearer_paint(a, b, t, boxes),
         },
-        (Paint::Solid { color, swatch, tint }, Paint::Gradient(g)) => {
-            let ga = GradientPaint { gradient: solid_gradient(*color, swatch.as_deref(), *tint, &g.gradient), ..(**g).clone() };
-            Paint::Gradient(Box::new(lerp_gradient(&ga, g, t).unwrap_or_else(|| (**g).clone())))
-        }
-        (Paint::Gradient(g), Paint::Solid { color, swatch, tint }) => {
-            let gb = GradientPaint { gradient: solid_gradient(*color, swatch.as_deref(), *tint, &g.gradient), ..(**g).clone() };
-            Paint::Gradient(Box::new(lerp_gradient(g, &gb, t).unwrap_or_else(|| (**g).clone())))
-        }
-        _ => (if t < 0.5 { a } else { b }).clone(),
+        (Paint::Solid { color, swatch, tint }, Paint::Gradient(g)) => against_solid(color, swatch, *tint, g, Side::B),
+        (Paint::Gradient(g), Paint::Solid { color, swatch, tint }) => against_solid(color, swatch, *tint, g, Side::A),
+        _ => nearer_paint(a, b, t, boxes),
     }
 }
 
@@ -752,10 +949,25 @@ fn prepare_appearance_profiles(a: &Appearance, b: &Appearance, closure: (StrokeC
     }
 }
 
-/// Interpolate a stroke's paint, weight, opacity, miter limit, dashes, arrowhead scale, width
-/// profile and the pen pressure, tilt, bearing, rotation and wheel its brush reads into `o` (a
-/// copy of the nearer stroke, so caps, joins, alignment, arrowheads and brushes switch halfway).
-/// `closure` reports whether each key's stroke runs on open, mixed, or closed subpaths.
+/// [`lerp_paint_on`] of two strokes' paints. The placement interpolates with the step's shape, and
+/// is then fitted to `width`, the width of the step's stroke, which follows the colors.
+fn lerp_stroke_paint(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>, widths: (f64, f64), width: f64) -> Paint {
+    let strokes = boxes.map(|boxes| boxes.strokes(widths.0, widths.1, lerp_f64(widths.0, widths.1, boxes.t)));
+    let mut paint = lerp_paint_on(a, b, t, strokes.as_ref());
+    if let (Paint::Gradient(g), Some(boxes), Some(strokes)) = (&mut paint, boxes, strokes) {
+        let actual = stroke_paint_bounds(boxes.step, width);
+        if strokes.step != actual {
+            g.refit(strokes.step, actual);
+        }
+    }
+    paint
+}
+
+/// Interpolate a stroke's paint, opacity, miter limit, dashes, arrowhead scale, width profile and
+/// the pen pressure, tilt, bearing, rotation and wheel its brush reads into `o` (a copy of the
+/// nearer stroke, so caps, joins, alignment, arrowheads and brushes switch halfway), whose width
+/// the caller has set to the step's. `closure` reports whether each key's stroke runs on open,
+/// mixed, or closed subpaths.
 fn lerp_stroke(
     o: &mut StrokeLayer,
     x: &StrokeLayer,
@@ -763,17 +975,20 @@ fn lerp_stroke(
     t: f64,
     closure: (StrokeClosure, StrokeClosure),
     prepared: Option<&PreparedProfile>,
+    boxes: Option<&StepBoxes>,
 ) {
     let tf = t as f32;
-    o.paint = lerp_paint(&x.paint, &y.paint, tf);
+    let in_box = |s: &StrokeLayer| s.gradient_mode == StrokeGradientMode::Within;
+    let boxes = boxes.map(|boxes| StepBoxes { in_box: (in_box(x), in_box(y)), ..*boxes });
+    let widths = (x.width, y.width);
+    o.paint = lerp_stroke_paint(&x.paint, &y.paint, tf, boxes.as_ref(), widths, o.width);
     o.plate_source = if x.plate_source.is_some() || y.plate_source.is_some() {
         let a = x.plate_source.as_deref().unwrap_or(&x.paint);
         let b = y.plate_source.as_deref().unwrap_or(&y.paint);
-        Some(Box::new(lerp_paint(a, b, tf)))
+        Some(Box::new(lerp_stroke_paint(a, b, tf, boxes.as_ref(), widths, o.width)))
     } else {
         None
     };
-    o.width = lerp_f64(x.width, y.width, t);
     o.opacity = lerp_f32(x.opacity, y.opacity, tf);
     o.miter_limit = lerp_f64(x.miter_limit, y.miter_limit, t);
     o.dash = lerp_dash(x.dash.as_ref(), y.dash.as_ref(), t);
@@ -883,9 +1098,13 @@ fn keep_contents_sides(out: &mut Appearance, a: &Appearance, b: &Appearance, t: 
 /// Set `o` to the front key's stroke `y` against a back key's stroke with no paint: every step
 /// draws `y` (paint, caps, joins, dashes, arrowheads, brush and profile) at `t` of its weight.
 /// `closure` is whether `y`'s key runs on open, mixed or closed subpaths.
-fn grow_stroke(o: &mut StrokeLayer, y: &StrokeLayer, t: f64, closure: StrokeClosure) {
+fn grow_stroke(o: &mut StrokeLayer, y: &StrokeLayer, t: f64, closure: StrokeClosure, boxes: Option<&StepBoxes>) {
     *o = y.clone();
     o.width = y.width * t;
+    let boxes = boxes.map(|boxes| boxes.strokes(y.width, y.width, o.width));
+    for paint in std::iter::once(&mut o.paint).chain(o.plate_source.as_deref_mut()) {
+        move_paint(paint, boxes.as_ref(), Side::B);
+    }
     // An open key's strokes ignore their `profile_start` (see `lerp_appearance_prepared`).
     if closure == StrokeClosure::Open {
         o.profile_start = 0.0;
@@ -992,21 +1211,23 @@ fn lerp_profile_start(a: f64, b: f64, t: f64) -> f64 {
 }
 
 fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
-    let mut out = lerp_appearance_prepared(a, b, t, closure, &[]);
+    let mut out = lerp_appearance_prepared(a, b, t, closure, &[], None);
     keep_contents_sides(&mut out, a, b, t);
     out
 }
 
-/// [`lerp_appearance`] with the keys' prepared `profiles`, before [`keep_contents_sides`] moves
-/// any row: matching stacks keep their row order.
+/// [`lerp_appearance`] with the keys' prepared `profiles` and the `boxes` their gradients move
+/// between, before [`keep_contents_sides`] moves any row: matching stacks keep their row order.
 fn lerp_appearance_prepared(
     a: &Appearance,
     b: &Appearance,
     t: f64,
     closure: (StrokeClosure, StrokeClosure),
     profiles: &[Option<PreparedProfile>],
+    boxes: Option<&StepBoxes>,
 ) -> Appearance {
     let tf = t as f32;
+    let near = if t < 0.5 { Side::A } else { Side::B };
     let mut out = if t < 0.5 { a.clone() } else { b.clone() };
     // An open key's strokes ignore their `profile_start`; a copy of them must not carry that
     // dormant offset onto steps whose contours close.
@@ -1019,19 +1240,30 @@ fn lerp_appearance_prepared(
             match (it, x, y) {
                 (AppearanceItem::Fill(o), AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => {
                     match painted_against_none(fill_source(x), fill_source(y), t) {
-                        Some(Side::A) => *o = x.clone(),
-                        Some(Side::B) => *o = y.clone(),
+                        Some(side) => {
+                            *o = (if side == Side::A { x } else { y }).clone();
+                            move_paint(&mut o.paint, boxes, side);
+                            if let Some(source) = o.plate_source.as_deref_mut() {
+                                move_paint(source, boxes, side);
+                            }
+                        }
                         None => {
-                            o.paint = lerp_paint(&x.paint, &y.paint, tf);
+                            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
                             o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+                            if let Some(source) = o.plate_source.as_deref_mut() {
+                                move_paint(source, boxes, near);
+                            }
                         }
                     }
                 }
                 (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => {
                     match painted_against_none(source_paint(x), source_paint(y), t) {
-                        Some(Side::B) => grow_stroke(o, y, t, closure.1),
+                        Some(Side::B) => grow_stroke(o, y, t, closure.1, boxes),
                         Some(Side::A) => hide_stroke(o),
-                        None => lerp_stroke(o, x, y, t, closure, prep),
+                        None => {
+                            o.width = lerp_f64(x.width, y.width, t);
+                            lerp_stroke(o, x, y, t, closure, prep, boxes);
+                        }
                     }
                 }
                 _ => {}
@@ -1039,11 +1271,19 @@ fn lerp_appearance_prepared(
         }
         return out;
     }
+    // Refit all the nearer key's rows, including the top fill's source if it is kept.
+    if let Some(boxes) = boxes {
+        out.refit_gradients(boxes.key(near), boxes.step);
+    }
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
     match painted_against_none(&top_fill_source(a), &top_fill_source(b), t) {
         Some(side) => {
             let painted = if side == Side::A { a } else { b };
-            if let Some(src) = painted.fill().cloned() {
+            if let Some(mut src) = painted.fill().cloned() {
+                move_paint(&mut src.paint, boxes, side);
+                if let Some(source) = src.plate_source.as_deref_mut() {
+                    move_paint(source, boxes, side);
+                }
                 match out.fill_mut() {
                     Some(f) => *f = src,
                     None => {
@@ -1060,7 +1300,7 @@ fn lerp_appearance_prepared(
                 }
             }
         }
-        None if !(fa.is_none() && fb.is_none()) => out.set_fill(lerp_paint(&fa, &fb, tf)),
+        None if !(fa.is_none() && fb.is_none()) => out.set_fill(lerp_paint_on(&fa, &fb, tf, boxes)),
         None => {}
     }
     let (sa, sb) = (a.stroke_paint(), b.stroke_paint());
@@ -1068,10 +1308,10 @@ fn lerp_appearance_prepared(
         Some(Side::B) => {
             if let Some(src) = b.stroke() {
                 match out.stroke_mut() {
-                    Some(s) => grow_stroke(s, src, t, closure.1),
+                    Some(s) => grow_stroke(s, src, t, closure.1, boxes),
                     None => {
                         let mut s = src.clone();
-                        grow_stroke(&mut s, src, t, closure.1);
+                        grow_stroke(&mut s, src, t, closure.1, boxes);
                         let source_index = b.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_)));
                         if source_index.is_some_and(|i| i < b.contents_at()) {
                             let k = out.contents_at();
@@ -1094,15 +1334,17 @@ fn lerp_appearance_prepared(
         None => {}
     }
     if !(sa.is_none() && sb.is_none()) {
-        out.set_stroke(lerp_paint(&sa, &sb, tf));
-        let w = a.stroke_width() + (b.stroke_width() - a.stroke_width()) * t;
-        let (xs, ys) = (a.stroke().cloned(), b.stroke().cloned());
-        if let Some(s) = out.stroke_mut() {
-            if let (Some(x), Some(y)) = (&xs, &ys) {
-                let prep = profiles.first().and_then(|p| p.as_ref());
-                lerp_stroke(s, x, y, t, closure, prep);
-            }
+        let widths = (a.stroke_width(), b.stroke_width());
+        let w = lerp_f64(widths.0, widths.1, t);
+        if let (Some(s), Some(x), Some(y)) = (out.stroke_mut(), a.stroke(), b.stroke()) {
             s.width = w;
+            let prep = profiles.first().and_then(|p| p.as_ref());
+            lerp_stroke(s, x, y, t, closure, prep, boxes);
+        } else {
+            out.set_stroke(lerp_stroke_paint(&sa, &sb, tf, boxes, widths, w));
+            if let Some(s) = out.stroke_mut() {
+                s.width = w;
+            }
         }
     }
     out
@@ -2485,6 +2727,8 @@ pub struct Lerp {
     /// Use this key's contours for both arrowhead ends when the other key is a single point.
     heads_from: Option<Side>,
     profiles: Vec<Option<PreparedProfile>>,
+    /// The keys' boxes, when either has a gradient ([`needs_boxes`]).
+    boxes: Option<(Rect, Rect)>,
 }
 
 /// A live rectangle's size, transform, corner kinds and corner radii in document units.
@@ -3265,7 +3509,7 @@ fn point_pair_reach_with(
             let reach = |point: &Node, shape: &Node| {
                 if supplies_point_paint(shape) {
                     let mut painted = (*point.appearance).clone();
-                    paint_like(&mut painted, &shape.appearance);
+                    paint_like(&mut painted, &shape.appearance, None);
                     step_stroke_reach(&painted, &shape.appearance)
                 } else {
                     let own = step_stroke_reach(&point.appearance, &shape.appearance);
@@ -3331,16 +3575,31 @@ fn point_paint_pairs(point: &Appearance, shape: &Appearance) -> impl Iterator<It
 /// strokes), the point's painted ones replace `shape`'s painted ones in order (its first painted
 /// stroke the first painted stroke of `shape`, and so on), so their colors and weights still
 /// interpolate. A replaced stroke's end arrowhead goes on the subpath that `shape`'s stroke names,
-/// because the steps have `shape`'s contours.
-fn paint_like(point: &mut Appearance, shape: &Appearance) {
-    let mut items = shape.items.clone();
+/// because the steps have `shape`'s contours. With the `boxes` of the shape and of the point, the
+/// gradients `point` takes are moved onto it.
+fn paint_like(point: &mut Appearance, shape: &Appearance, boxes: Option<(Rect, Rect)>) {
+    let mut taken = shape.clone();
+    if let Some((from, to)) = boxes {
+        taken.refit_gradients(from, to);
+    }
     for (slot, index) in point_paint_pairs(point, shape) {
-        items[slot] = point.items[index].clone();
-        if let (AppearanceItem::Stroke(own), AppearanceItem::Stroke(replaced)) = (&mut items[slot], &shape.items[slot]) {
+        taken.items[slot] = point.items[index].clone();
+        if let (AppearanceItem::Stroke(own), AppearanceItem::Stroke(replaced)) = (&mut taken.items[slot], &shape.items[slot]) {
             own.end_arrow_subpath = replaced.end_arrow_subpath;
         }
     }
-    point.items = items;
+    point.items = taken.items;
+}
+
+/// Whether a fill or stroke of `ap` needs the steps' boxes ([`needs_boxes`]).
+fn appearance_needs_boxes(ap: &Appearance) -> bool {
+    ap.items.iter().any(|item| {
+        needs_boxes(item.paint())
+            || match item {
+                AppearanceItem::Fill(f) => f.plate_source.as_deref().is_some_and(needs_boxes),
+                AppearanceItem::Stroke(s) => s.plate_source.as_deref().is_some_and(needs_boxes),
+            }
+    })
 }
 
 fn center_of(n: &Node) -> Point {
@@ -3493,6 +3752,9 @@ impl Lerp {
             a.extras_mut().mask = None;
             b.extras_mut().mask = None;
         }
+        let boxes = (appearance_needs_boxes(&a.appearance) || appearance_needs_boxes(&b.appearance))
+            .then(|| a.flat_geometric_bounds().zip(b.flat_geometric_bounds()))
+            .flatten();
         let mut closure = (StrokeClosure::of(&a), StrokeClosure::of(&b));
         let mut heads_from = None;
         if let Shape::Path { pair, rules, members } = &mut shape {
@@ -3510,7 +3772,7 @@ impl Lerp {
                     if closure.0 == StrokeClosure::Open {
                         clear_profile_start(&mut a.appearance);
                     }
-                    paint_like(&mut a.appearance, &b.appearance);
+                    paint_like(&mut a.appearance, &b.appearance, boxes.map(|(a, b)| (b, a)));
                     closure.0 = closure.1;
                     rules.0 = rules.1;
                     Some(Side::B)
@@ -3519,7 +3781,7 @@ impl Lerp {
                     if closure.1 == StrokeClosure::Open {
                         clear_profile_start(&mut b.appearance);
                     }
-                    paint_like(&mut b.appearance, &a.appearance);
+                    paint_like(&mut b.appearance, &a.appearance, boxes);
                     closure.1 = closure.0;
                     rules.1 = rules.0;
                     Some(Side::A)
@@ -3528,7 +3790,14 @@ impl Lerp {
             };
         }
         let profiles = prepare_appearance_profiles(&a.appearance, &b.appearance, closure);
-        Self { a, b, closure, shape, heads_from, profiles }
+        Self { a, b, closure, shape, heads_from, profiles, boxes }
+    }
+
+    /// The fills and strokes of the step whose shape is at `t` and whose colors are at `tc`, its
+    /// gradients placed on the box `step` gives (asked for only when a key has a gradient).
+    fn appearance_on(&self, t: f64, tc: f64, step: impl FnOnce() -> Option<Rect>) -> Appearance {
+        let boxes = self.boxes.and_then(|(a, b)| Some(StepBoxes { a, b, step: step()?, t, in_box: (true, true) }));
+        lerp_appearance_prepared(&self.a.appearance, &self.b.appearance, tc, self.closure, &self.profiles, boxes.as_ref())
     }
 
     /// The object at `t` (0 = `a`, 1 = `b`), with id 0.
@@ -3541,7 +3810,8 @@ impl Lerp {
     pub fn at_eased(&self, t: f64, tc: f64) -> Node {
         let (a, b) = (&self.a, &self.b);
         let base = if t < 0.5 { a } else { b };
-        let mut appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles);
+        // Made before the step's contours, whose order it decides, or else from the step.
+        let mut made = None;
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let mut g =
@@ -3567,6 +3837,7 @@ impl Lerp {
             }
             Shape::Path { pair, rules, members } => {
                 let mut path = pair.at(t);
+                let mut appearance = self.appearance_on(t, tc, || path.bounds());
                 let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
                 let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
                 let heads = (sources.start.is_some(), sources.end.is_some());
@@ -3594,6 +3865,7 @@ impl Lerp {
                         stroke.end_arrow_subpath = pair.end_arrow_subpath(from(source), order.as_deref(), &drawn);
                     }
                 }
+                made = Some(appearance);
                 n
             }
             Shape::LiveRect(parts) => {
@@ -3621,7 +3893,12 @@ impl Lerp {
             Shape::Placed => {
                 let mut n = base.clone();
                 match (&mut n.kind, &a.kind, &b.kind) {
-                    (NodeKind::Text(o), NodeKind::Text(x), NodeKind::Text(y)) => lerp_text(o, x, y, t, tc),
+                    (NodeKind::Text(o), NodeKind::Text(x), NodeKind::Text(y)) => {
+                        // Point type has no frame to measure, and a step of another size no layout.
+                        let local = (self.boxes.is_some() && matches!(o.kind, crate::text::TextKind::Point)).then(|| text_step_box(o, x, y, t));
+                        lerp_text(o, x, y, t, tc);
+                        made = Some(self.appearance_on(t, tc, || local.map(|b| o.xf.transform_rect_bbox(b)).or_else(|| o.bounds())));
+                    }
                     (NodeKind::SymbolInstance { xf: o, .. }, NodeKind::SymbolInstance { xf: x, .. }, NodeKind::SymbolInstance { xf: y, .. }) => {
                         *o = lerp_affine(*x, *y, t)
                     }
@@ -3672,6 +3949,7 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
+        let mut appearance = made.unwrap_or_else(|| self.appearance_on(t, tc, || n.flat_geometric_bounds()));
         // The rows of a step with no contents row (a path) stay in order.
         if n.contents_label().is_some() {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
@@ -3792,14 +4070,140 @@ fn run_middles(runs: &[crate::text::TextRun]) -> Vec<f64> {
         .collect()
 }
 
+/// Whether two point-type keys differ only in placement, layout caches, run sizes or paint.
+/// Their run boundaries and all other type attributes must match to interpolate measured boxes.
+fn same_point_type(x: &TextObject, y: &TextObject) -> bool {
+    if x.runs.len() != y.runs.len()
+        || x.vertical != y.vertical
+        || x.para != y.para
+        || x.paras != y.paras
+        || x.runs
+            .iter()
+            .zip(&y.runs)
+            .any(|(a, b)| a.text != b.text || a.style.font_family != b.style.font_family || a.style.font_style != b.style.font_style)
+    {
+        return false;
+    }
+    let normalized = |text: &TextObject| {
+        let mut text = text.clone();
+        text.xf = Affine::IDENTITY;
+        text.cached_bounds = None;
+        text.cached_baselines.clear();
+        text.cached_ink = None;
+        for run in &mut text.runs {
+            let s = &mut run.style;
+            s.size = 0.0;
+            s.fill = Paint::None;
+            s.stroke = Paint::None;
+            s.fill_plate_source = None;
+            s.stroke_plate_source = None;
+            s.fill_source_inks = Default::default();
+            s.stroke_source_inks = Default::default();
+            s.stroke_width = 0.0;
+            s.overprint_fill = false;
+            s.overprint_stroke = false;
+            s.stroke_cap = Default::default();
+            s.stroke_join = Default::default();
+            s.stroke_miter_limit = 0.0;
+            s.stroke_dash = None;
+            s.stroke_align = Default::default();
+        }
+        text
+    };
+    normalized(x) == normalized(y)
+}
+
+/// The box, in text space, of the step at `t` between text objects `x` and `y`, whose type is that
+/// of the nearer key `near`: interpolate the keys' boxes for area type or matching point type
+/// with only run sizes, paint, placement or caches differing. For other point type, map
+/// `near`'s box between estimates using the character-weighted mean font sizes of the nearer
+/// key and the step, keeping its box if no sizes change.
+fn text_step_box(near: &TextObject, x: &TextObject, y: &TextObject, t: f64) -> Rect {
+    use crate::text::TextKind;
+    let b = near.local_bounds();
+    if matches!((&near.kind, &x.kind, &y.kind), (TextKind::Area { .. }, TextKind::Area { .. }, TextKind::Area { .. }))
+        || (matches!((&near.kind, &x.kind, &y.kind), (TextKind::Point, TextKind::Point, TextKind::Point)) && same_point_type(x, y))
+    {
+        let (p, q) = (x.local_bounds(), y.local_bounds());
+        return Rect::new(lerp_f64(p.x0, q.x0, t), lerp_f64(p.y0, q.y0, t), lerp_f64(p.x1, q.x1, t), lerp_f64(p.y1, q.y1, t));
+    }
+    match (&near.kind, &x.kind, &y.kind) {
+        (TextKind::Point, ..) => {
+            let mut count = 0;
+            let (mut before_size, mut after_size) = (0.0, 0.0);
+            let mut resized = false;
+            for (r, u) in near.runs.iter().zip(run_middles(&near.runs)) {
+                let size = match (run_at(x, u), run_at(y, u)) {
+                    (Some(rx), Some(ry)) => lerp_f64(rx.style.size, ry.style.size, t),
+                    _ => r.style.size,
+                };
+                let size = if size.is_finite() { size } else { r.style.size };
+                let len = r.text.chars().count();
+                count += len;
+                before_size += r.style.size * len as f64;
+                after_size += size * len as f64;
+                resized |= size != r.style.size;
+            }
+            if !resized || count == 0 {
+                return b;
+            }
+            // The estimate uses the first style's size and leading. Retain the leading and use
+            // the mean size to account for all the runs.
+            let mut estimated = near.clone();
+            estimated.runs[0].style.size = before_size / count as f64;
+            let before = estimated.estimate_bounds();
+            estimated.runs[0].style.size = after_size / count as f64;
+            let after = estimated.estimate_bounds();
+            if near.cached_bounds.is_none() {
+                return after;
+            }
+            let scale = |from: f64, to: f64| {
+                let ratio = to / from;
+                if from.is_finite() && from > 0.0 && to.is_finite() && to > 0.0 && ratio.is_finite() { ratio } else { 1.0 }
+            };
+            let (sx, sy) = (scale(before.width(), after.width()), scale(before.height(), after.height()));
+            Rect::new(
+                after.x0 + (b.x0 - before.x0) * sx,
+                after.y0 + (b.y0 - before.y0) * sy,
+                after.x0 + (b.x1 - before.x0) * sx,
+                after.y0 + (b.y1 - before.y0) * sy,
+            )
+        }
+        _ => b,
+    }
+}
+
 fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64) {
+    let painted = |s: &crate::text::CharStyle| {
+        needs_boxes(&s.fill)
+            || needs_boxes(&s.stroke)
+            || s.fill_plate_source.as_deref().is_some_and(needs_boxes)
+            || s.stroke_plate_source.as_deref().is_some_and(needs_boxes)
+    };
+    let boxes = x.runs.iter().chain(&y.runs).any(|r| painted(&r.style)).then(|| StepBoxes {
+        a: x.local_bounds(),
+        b: y.local_bounds(),
+        step: text_step_box(o, x, y, t),
+        t,
+        in_box: (true, true),
+    });
+    // The nearer key's type path fills and strokes are copied; their gradients move with the path.
+    let frame = |o: &TextObject| o.type_path_outline().and_then(|p| p.bounds());
+    let from = if o.type_path_paint.as_deref().is_some_and(appearance_needs_boxes) { frame(o) } else { None };
     o.xf = lerp_affine(x.xf, y.xf, t);
     if let (crate::text::TextKind::Area { frame: f }, crate::text::TextKind::Area { frame: fx }, crate::text::TextKind::Area { frame: fy }) =
         (&mut o.kind, &x.kind, &y.kind)
     {
         *f = lerp_path(fx, fy, t);
     }
+    if let Some(from) = from
+        && let Some(to) = frame(o)
+        && let Some(ap) = o.type_path_paint.as_deref_mut()
+    {
+        ap.refit_gradients(from, to);
+    }
     let tf = tc as f32;
+    let near = if t < 0.5 { Side::A } else { Side::B };
     let mut resized = false;
     let middles = run_middles(&o.runs);
     for (r, u) in o.runs.iter_mut().zip(middles) {
@@ -3811,11 +4215,20 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             Some(side) => {
                 let from = if side == Side::A { sx } else { sy };
                 r.style.fill = from.fill.clone();
+                move_paint(&mut r.style.fill, boxes.as_ref(), side);
                 r.style.fill_plate_source = from.fill_plate_source.clone();
+                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
+                    move_paint(source, boxes.as_ref(), side);
+                }
                 r.style.overprint_fill = from.overprint_fill;
                 r.style.fill_source_inks = from.fill_source_inks.clone();
             }
-            None => r.style.fill = lerp_paint(&sx.fill, &sy.fill, tf),
+            None => {
+                r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
+                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
+                    move_paint(source, boxes.as_ref(), near);
+                }
+            }
         }
         match painted_against_none(
             sx.stroke_plate_source.as_deref().unwrap_or(&sx.stroke),
@@ -3826,6 +4239,10 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.stroke = sy.stroke.clone();
                 r.style.stroke_plate_source = sy.stroke_plate_source.clone();
                 r.style.stroke_width = sy.stroke_width * t;
+                let boxes = boxes.map(|boxes| boxes.strokes(sy.stroke_width, sy.stroke_width, r.style.stroke_width));
+                for paint in std::iter::once(&mut r.style.stroke).chain(r.style.stroke_plate_source.as_deref_mut()) {
+                    move_paint(paint, boxes.as_ref(), Side::B);
+                }
                 r.style.stroke_cap = sy.stroke_cap;
                 r.style.stroke_join = sy.stroke_join;
                 r.style.stroke_miter_limit = sy.stroke_miter_limit;
@@ -3841,8 +4258,12 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.stroke_source_inks = Default::default();
             }
             None => {
-                r.style.stroke = lerp_paint(&sx.stroke, &sy.stroke, tf);
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+                let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
+                r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
+                if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
+                    move_paint(source, boxes.as_ref(), near);
+                }
             }
         }
         let size = lerp_f64(sx.size, sy.size, t);
@@ -9022,6 +9443,552 @@ mod tests {
         let Paint::Gradient(m) = lerp_paint(&Paint::solid(Color::BLACK), &gradient, 0.5) else { panic!() };
         assert_eq!(m.gradient.stops.len(), 2);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.is_none() && s.plates.is_none()), "{:?}", m.gradient.stops);
+    }
+
+    /// A 100 by 100 square centered at (`x`, 50) with `fill` and no stroke.
+    fn shaded_square(x: f64, fill: Paint) -> Node {
+        smooth_key((x, 50.0), (100.0, 100.0), fill, Paint::None, 0.0)
+    }
+
+    fn red_to_blue(kind: GradientKind) -> GradientPaint {
+        GradientPaint::new(Gradient::new(kind, vec![GradientStop::new(0.0, Color::rgb8(255, 0, 0)), GradientStop::new(1.0, Color::rgb8(0, 0, 255))]))
+    }
+
+    fn gradient_fill(g: GradientPaint) -> Paint {
+        Paint::Gradient(Box::new(g))
+    }
+
+    /// `g` placed as it fits a [`shaded_square`] at `x`.
+    fn placed_at(x: f64, mut g: GradientPaint) -> Paint {
+        g.pin(Rect::new(x - 50.0, 0.0, x + 50.0, 100.0));
+        gradient_fill(g)
+    }
+
+    /// A freeform gradient of `colors` in a row across the middle of a [`shaded_square`] at `x`.
+    fn freeform_fill(x: f64, colors: &[Color]) -> Paint {
+        let mut g = red_to_blue(GradientKind::Freeform);
+        let n = colors.len() as f64;
+        let points = colors.iter().enumerate().map(|(i, c)| FreeformPoint::new(Point::new(x - 50.0 + (i as f64 + 0.5) / n * 100.0, 50.0), *c));
+        g.set_freeform(Freeform { points: points.collect(), ..Default::default() });
+        gradient_fill(g)
+    }
+
+    fn step_gradient(n: &Node) -> GradientPaint {
+        let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient fill, not {:?}", n.appearance.fill_paint()) };
+        *g
+    }
+
+    fn step_geom(n: &Node) -> vectorcraft_color::GradientGeom {
+        step_gradient(n).geom.unwrap_or_else(|| panic!("a placed gradient"))
+    }
+
+    fn step_points(n: &Node) -> Vec<FreeformPoint> {
+        step_gradient(n).freeform.unwrap_or_else(|| panic!("freeform points")).points
+    }
+
+    /// How far apart angles `a` and `b` (degrees) are, the shorter way round.
+    fn turn_between(a: f64, b: f64) -> f64 {
+        ((b - a + 180.0).rem_euclid(360.0) - 180.0).abs()
+    }
+
+    #[test]
+    fn unplaced_gradient_angles_turn_the_shorter_way_round() {
+        let at = |angle: f64| shaded_square(50.0, gradient_fill(GradientPaint { angle, ..red_to_blue(GradientKind::Linear) }));
+        let step = Lerp::new(&at(90.0), &at(-180.0), (None, None)).at(0.5);
+        let g = step_gradient(&step);
+        assert!(g.geom.is_none() && turn_between(g.angle, 135.0) < 1e-9, "{g:?}");
+        // Less than half a turn apart, the angle is between the two as they are.
+        assert_eq!(step_gradient(&Lerp::new(&at(-30.0), &at(90.0), (None, None)).at(0.25)).angle, 0.0);
+        // It follows the step's shape when the colors are eased apart from it.
+        assert_eq!(step_gradient(&Lerp::new(&at(-30.0), &at(90.0), (None, None)).at_eased(0.25, 0.75)).angle, 0.0);
+    }
+
+    #[test]
+    fn a_reflected_gradient_key_blends_from_the_way_it_runs() {
+        let mut reflected = shaded_square(50.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        reflected.transform(Affine::new([-1.0, 0.0, 0.0, 1.0, 100.0, 0.0]), false);
+        let key = step_geom(&reflected);
+        let plain = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        let lerp = Lerp::new(&reflected, &plain, (None, None));
+        let near = step_geom(&lerp.at(0.05));
+        assert!(turn_between(near.angle_deg(), key.angle_deg()) < 20.0, "{near:?} against {key:?}");
+        // Halfway between opposite vectors the step's is turned, as long as theirs and on the step.
+        let middle = step_geom(&lerp.at(0.5));
+        assert!((middle.length() - key.length()).abs() < 1e-6, "{middle:?}");
+        assert!(middle.start.midpoint(middle.end).distance(Point::new(200.0, 50.0)) < 1e-6, "{middle:?}");
+    }
+
+    #[test]
+    fn opposite_placed_gradients_keep_their_length() {
+        let a = shaded_square(50.0, placed_at(50.0, red_to_blue(GradientKind::Linear)));
+        let b = shaded_square(350.0, placed_at(350.0, GradientPaint { angle: 180.0, ..red_to_blue(GradientKind::Linear) }));
+        let geom = step_geom(&Lerp::new(&a, &b, (None, None)).at(0.5));
+        assert!((geom.length() - 100.0).abs() < 1e-6, "{geom:?}");
+    }
+
+    #[test]
+    fn a_color_shift_leaves_a_placed_gradient_on_its_step() {
+        let a = shaded_square(50.0, placed_at(50.0, red_to_blue(GradientKind::Radial)));
+        let green = Gradient::new(GradientKind::Radial, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]);
+        let b = shaded_square(450.0, placed_at(450.0, GradientPaint::new(green)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        assert!(step_geom(&step).start.distance(center_of(&step)) < 1e-6, "{:?}", step_geom(&step));
+    }
+
+    #[test]
+    fn a_color_shift_keeps_gradients_fitted_to_the_stroke() {
+        let key = |x: f64, width: f64| {
+            let mut g = red_to_blue(GradientKind::Linear);
+            g.pin(Rect::new(x - 50.0 - width / 2.0, -width / 2.0, x + 50.0 + width / 2.0, 100.0 + width / 2.0));
+            let paint = gradient_fill(g);
+            let mut n = smooth_key((x, 50.0), (100.0, 100.0), Paint::None, paint.clone(), width);
+            let Some(stroke) = n.appearance.stroke_mut() else { panic!("a stroke") };
+            stroke.plate_source = Some(Box::new(paint));
+            n
+        };
+        let (a, mut b) = (key(50.0, 4.0), key(450.0, 20.0));
+        for different_stacks in [false, true] {
+            if different_stacks {
+                b.appearance.items.insert(0, AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::None)));
+            }
+            let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+            let Some(stroke) = step.appearance.stroke() else { panic!("a stroke") };
+            let bounds = step.geometric_bounds().unwrap_or_else(|| panic!("step bounds"));
+            for paint in [&stroke.paint, stroke.plate_source.as_deref().unwrap_or_else(|| panic!("plate source"))] {
+                let Paint::Gradient(g) = paint else { panic!("a gradient stroke") };
+                let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+                assert!((geom.start.x - (bounds.x0 - stroke.width / 2.0)).abs() < 1e-6, "{geom:?}");
+                assert!((geom.end.x - (bounds.x1 + stroke.width / 2.0)).abs() < 1e-6, "{geom:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_placed_gradient_moves_with_the_steps_against_a_solid_or_no_paint() {
+        let placed = shaded_square(350.0, placed_at(350.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
+        let solid = shaded_square(50.0, Paint::solid(Color::BLACK));
+        let bare = shaded_square(50.0, Paint::None);
+        for step in [Lerp::new(&solid, &placed, (None, None)).at(0.5), Lerp::new(&placed, &bare, (None, None)).at(0.5)] {
+            let geom = step_geom(&step);
+            assert!(geom.start.midpoint(geom.end).distance(Point::new(200.0, 50.0)) < 1e-6, "{geom:?}");
+            assert!(turn_between(geom.angle_deg(), 90.0) < 1e-6 && (geom.length() - 100.0).abs() < 1e-6, "{geom:?}");
+        }
+    }
+
+    #[test]
+    fn a_growing_stroke_takes_its_placed_gradient_along() {
+        let mut g = red_to_blue(GradientKind::Linear);
+        g.pin(Rect::new(295.0, -5.0, 405.0, 105.0));
+        let stroked = smooth_key((350.0, 50.0), (100.0, 100.0), Paint::None, gradient_fill(g), 10.0);
+        let step = Lerp::new(&shaded_square(50.0, Paint::None), &stroked, (None, None)).at(0.5);
+        let Paint::Gradient(g) = step.appearance.stroke_paint() else { panic!("a gradient stroke") };
+        let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+        // It spans the box of a 5 pt stroke about the step.
+        assert!(geom.start.distance(Point::new(147.5, 50.0)) < 1e-6 && geom.end.distance(Point::new(252.5, 50.0)) < 1e-6, "{geom:?}");
+    }
+
+    #[test]
+    fn keys_with_one_placed_gradient_keep_its_swatch_and_place() {
+        let mut g = red_to_blue(GradientKind::Linear);
+        g.swatch = Some("Shading".into());
+        let a = shaded_square(50.0, placed_at(50.0, g));
+        let mut b = a.clone();
+        b.transform(Affine::translate((300.0, 0.0)), false);
+        let step = Lerp::new(&a, &b, (None, None)).at(0.5);
+        assert_eq!(step_gradient(&step).swatch.as_deref(), Some("Shading"));
+        assert!(step_geom(&step).start.distance(Point::new(150.0, 50.0)) < 1e-6, "{:?}", step_geom(&step));
+        // One gradient laid across both keys is laid across the step too.
+        let across = shaded_square(350.0, a.appearance.fill_paint());
+        let step = Lerp::new(&a, &across, (None, None)).at(0.5);
+        assert!(step_geom(&step).start.distance(step_geom(&a).start) < 1e-6, "{:?}", step_geom(&step));
+    }
+
+    #[test]
+    fn a_point_key_takes_a_placed_gradient_onto_itself() {
+        let shape = shaded_square(50.0, placed_at(50.0, GradientPaint { angle: 45.0, ..red_to_blue(GradientKind::Linear) }));
+        let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(350.0, 50.0)], false)), Appearance::default());
+        for step in [Lerp::new(&shape, &point, (None, None)).at(0.5), Lerp::new(&point, &shape, (None, None)).at(0.5)] {
+            let geom = step_geom(&step);
+            assert!(geom.start.midpoint(geom.end).distance(Point::new(200.0, 50.0)) < 1e-6, "{geom:?}");
+            assert!(turn_between(geom.angle_deg(), 45.0) < 1e-6, "{geom:?}");
+            assert!((geom.length() - step_geom(&shape).length() / 2.0).abs() < 1e-6, "half the size: {geom:?}");
+        }
+    }
+
+    /// Each member of a group blended to a path takes that path's placed gradient onto its own step.
+    #[test]
+    fn a_placed_gradient_moves_with_each_member_of_a_group_blended_to_its_path() {
+        let xs = [50.0, 250.0];
+        let group = Node::group(NodeId(1), xs.iter().map(|&x| Arc::new(shaded_square(x, Paint::solid(Color::BLACK)))).collect());
+        let path = shaded_square(650.0, placed_at(650.0, GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) }));
+        for (a, b, t) in [(&group, &path, 0.25), (&path, &group, 0.75)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let NodeKind::Group { children, .. } = &step.kind else { panic!("the step is a group") };
+            assert_eq!(children.len(), 2);
+            for (member, x) in children.iter().zip(xs) {
+                let geom = step_geom(member);
+                let center = Point::new(lerp_f64(x, 650.0, 0.25), 50.0);
+                assert!(geom.start.midpoint(geom.end).distance(center) < 1e-6, "{geom:?}");
+                assert!(turn_between(geom.angle_deg(), 90.0) < 1e-6 && (geom.length() - 100.0).abs() < 1e-6, "{geom:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_lower_row_moves_its_gradient_onto_the_step() {
+        let mut two_fills = shaded_square(50.0, Paint::solid(Color::BLACK));
+        let lower = crate::appearance::FillLayer::new(placed_at(50.0, red_to_blue(GradientKind::Linear)));
+        two_fills.appearance.items.insert(0, AppearanceItem::Fill(lower));
+        let step = Lerp::new(&two_fills, &shaded_square(450.0, Paint::solid(Color::WHITE)), (None, None)).at(0.25);
+        let Some(AppearanceItem::Fill(f)) = step.appearance.items.first() else { panic!("the lower fill") };
+        let Paint::Gradient(g) = &f.paint else { panic!("a gradient") };
+        assert!(g.geom.is_some_and(|g| g.start.distance(Point::new(100.0, 50.0)) < 1e-6), "{g:?}");
+    }
+
+    #[test]
+    fn freeform_gradients_interpolate_point_by_point() {
+        let a = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::BLACK]));
+        let b = shaded_square(450.0, freeform_fill(450.0, &[Color::WHITE, Color::WHITE]));
+        let points = step_points(&Lerp::new(&a, &b, (None, None)).at(0.25));
+        assert_eq!(points.len(), 2);
+        assert!(points[0].at.distance(Point::new(125.0, 50.0)) < 1e-6 && points[1].at.distance(Point::new(175.0, 50.0)) < 1e-6, "{points:?}");
+        assert!(points.iter().all(|p| (p.color.to_rgb()[0] - 0.25).abs() < 1e-4), "{points:?}");
+    }
+
+    #[test]
+    fn automatic_freeform_points_travel_between_a_wide_and_a_tall_key() {
+        let mut g = red_to_blue(GradientKind::Freeform);
+        g.swatch = Some("Shading".into());
+        let key = |x, size| smooth_key((x, 50.0), size, gradient_fill(g.clone()), Paint::None, 0.0);
+        let wide = key(50.0, (400.0, 100.0));
+        let tall = key(450.0, (100.0, 400.0));
+        let square = key(450.0, (100.0, 100.0));
+        let automatic = |n: &Node| Freeform::auto(n.geometric_bounds().unwrap(), &g.gradient, &|_| true).points;
+        let (a, b) = (automatic(&wide), automatic(&tall));
+        assert_eq!(a.len(), b.len());
+        assert_ne!(a.len(), automatic(&square).len());
+        let lerp = Lerp::new(&wide, &tall, (None, None));
+        let different_counts = Lerp::new(&square, &wide, (None, None));
+        let mut other = g.clone();
+        other.gradient.stops[0].color = Color::WHITE;
+        other.swatch = None;
+        let other_square = shaded_square(450.0, gradient_fill(other));
+        let different_colors = Lerp::new(&other_square, &wide, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let step = lerp.at(t);
+            let points = step_points(&step);
+            assert_eq!(points.len(), a.len());
+            for ((p, x), y) in points.iter().zip(&a).zip(&b) {
+                assert!(p.at.distance(x.at.lerp(y.at, t)) < 1e-6, "{p:?} between {x:?} and {y:?}");
+            }
+            assert_eq!(step_gradient(&step).swatch.as_deref(), Some("Shading"));
+            let gradient = step_gradient(&different_counts.at(t));
+            assert!(!gradient.has_freeform_points());
+            assert_eq!(gradient.swatch.as_deref(), Some("Shading"));
+            let gradient = step_gradient(&different_colors.at(t));
+            assert!(!gradient.has_freeform_points());
+            let first = gradient.gradient.stops[0].color.to_rgb();
+            assert!((first[1] - (1.0 - t as f32)).abs() < 1e-4, "from white to red: {first:?}");
+        }
+    }
+
+    #[test]
+    fn linked_freeform_stops_keep_points_automatic() {
+        let mut g = red_to_blue(GradientKind::Freeform);
+        g.gradient.stops[0].swatch = Some("Ink".into());
+        g.gradient.stops[0].tint = 0.5;
+        g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
+        let wide = smooth_key((50.0, 50.0), (400.0, 100.0), gradient_fill(g.clone()), Paint::None, 0.0);
+        let tall = smooth_key((450.0, 50.0), (100.0, 400.0), gradient_fill(g), Paint::None, 0.0);
+        let step = Lerp::new(&wide, &tall, (None, None)).at(0.5);
+        let gradient = step_gradient(&step);
+        assert!(!gradient.has_freeform_points());
+        assert_eq!(gradient.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+        assert_eq!(gradient.gradient.stops[0].tint, 0.5);
+    }
+
+    #[test]
+    fn freeform_gradients_of_other_point_counts_switch_halfway_on_the_step() {
+        let a = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::BLACK]));
+        let b = shaded_square(450.0, freeform_fill(450.0, &[Color::WHITE, Color::WHITE, Color::WHITE]));
+        let lerp = Lerp::new(&a, &b, (None, None));
+        for (t, count) in [(0.25, 2), (0.75, 3)] {
+            let step = lerp.at(t);
+            let (points, bounds) = (step_points(&step), step.geometric_bounds().unwrap_or(Rect::ZERO));
+            assert_eq!(points.len(), count);
+            assert!(points.iter().all(|p| bounds.contains(p.at)), "{points:?} in {bounds:?}");
+        }
+    }
+
+    #[test]
+    fn a_solid_colors_the_points_of_a_freeform_gradient() {
+        let solid = shaded_square(50.0, Paint::solid(Color::BLACK));
+        let free = shaded_square(350.0, freeform_fill(350.0, &[Color::WHITE, Color::WHITE]));
+        // Both steps are a quarter of the way from the solid to the freeform gradient.
+        for (lerp, t) in [(Lerp::new(&solid, &free, (None, None)), 0.25), (Lerp::new(&free, &solid, (None, None)), 0.75)] {
+            let points = step_points(&lerp.at(t));
+            assert!(points.len() == 2 && points.iter().all(|p| (p.color.to_rgb()[0] - 0.25).abs() < 1e-4), "{points:?}");
+            assert!(points[0].at.distance(Point::new(100.0, 50.0)) < 1e-6 && points[1].at.distance(Point::new(150.0, 50.0)) < 1e-6, "{points:?}");
+        }
+    }
+
+    #[test]
+    fn a_linear_gradient_is_sampled_at_a_freeform_gradients_points() {
+        let green = Color::rgb8(0, 255, 0);
+        let free = shaded_square(50.0, freeform_fill(50.0, &[green, green]));
+        let linear = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        for (lerp, t) in [(Lerp::new(&free, &linear, (None, None)), 0.75), (Lerp::new(&linear, &free, (None, None)), 0.25)] {
+            let step = lerp.at(t);
+            let (points, bounds) = (step_points(&step), step.geometric_bounds().unwrap_or(Rect::ZERO));
+            assert_eq!((step_gradient(&step).gradient.kind, points.len()), (GradientKind::Freeform, 2));
+            assert!(points.iter().all(|p| bounds.contains(p.at)), "{points:?} in {bounds:?}");
+            // The points sit a quarter and three quarters along the linear gradient.
+            let [left, right] = [points[0].color.to_rgb(), points[1].color.to_rgb()];
+            assert!((left[1] - 0.25).abs() < 1e-4 && (right[1] - 0.25).abs() < 1e-4, "{left:?} {right:?}");
+            assert!(left[0] > left[2] && right[2] > right[0], "{left:?} {right:?}");
+        }
+        // Nothing jumps halfway.
+        let lerp = Lerp::new(&free, &linear, (None, None));
+        let (before, after) = (step_points(&lerp.at(0.499)), step_points(&lerp.at(0.501)));
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), 2);
+        assert!(before.iter().zip(&after).all(|(p, q)| (p.color.to_rgb()[1] - q.color.to_rgb()[1]).abs() < 0.01), "{before:?} {after:?}");
+    }
+
+    #[test]
+    fn a_contour_gradient_still_switches_with_a_freeform_one() {
+        let free = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
+        let contour = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Contour)));
+        let lerp = Lerp::new(&free, &contour, (None, None));
+        assert_eq!(step_gradient(&lerp.at(0.75)).gradient.kind, GradientKind::Contour);
+        let points = step_points(&lerp.at(0.25));
+        assert!(points[0].at.distance(Point::new(100.0, 50.0)) < 1e-6, "{points:?}");
+    }
+
+    #[test]
+    fn a_gradient_along_a_stroke_still_switches_with_a_freeform_one() {
+        let stroked = |x: f64, paint: Paint, mode: StrokeGradientMode| {
+            let mut n = smooth_key((x, 50.0), (100.0, 100.0), Paint::None, paint, 4.0);
+            n.appearance.stroke_mut().unwrap_or_else(|| panic!("a stroke")).gradient_mode = mode;
+            n
+        };
+        let free = stroked(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]), StrokeGradientMode::Within);
+        for (mode, kind) in [
+            (StrokeGradientMode::Along, GradientKind::Linear),
+            (StrokeGradientMode::Across, GradientKind::Linear),
+            (StrokeGradientMode::Within, GradientKind::Freeform),
+        ] {
+            let other = stroked(350.0, gradient_fill(red_to_blue(GradientKind::Linear)), mode);
+            let Paint::Gradient(g) = Lerp::new(&free, &other, (None, None)).at(0.75).appearance.stroke_paint() else { panic!("a gradient stroke") };
+            assert_eq!(g.gradient.kind, kind, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_linked_gradient_still_switches_with_a_freeform_one() {
+        let free = shaded_square(50.0, freeform_fill(50.0, &[Color::BLACK, Color::WHITE]));
+        let mut g = red_to_blue(GradientKind::Linear);
+        g.gradient.stops[0].swatch = Some("Ink".into());
+        g.gradient.stops[0].tint = 0.5;
+        g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
+        let linear = shaded_square(350.0, placed_at(350.0, g));
+        let step = Lerp::new(&free, &linear, (None, None)).at(0.75);
+        let gradient = step_gradient(&step);
+        assert_eq!(gradient.gradient.kind, GradientKind::Linear);
+        assert_eq!(gradient.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+        assert_eq!(gradient.gradient.stops[0].tint, 0.5);
+        let geom = step_geom(&step);
+        assert!(geom.start.distance(Point::new(225.0, 50.0)) < 1e-6, "{geom:?}");
+        assert!(geom.end.distance(Point::new(325.0, 50.0)) < 1e-6, "{geom:?}");
+
+        let mut g = red_to_blue(GradientKind::Freeform);
+        g.gradient.stops[0].swatch = Some("Ink".into());
+        g.gradient.stops[0].tint = 0.5;
+        g.gradient.stops[0].color = g.gradient.stops[0].color.tinted(0.5);
+        let free = shaded_square(50.0, gradient_fill(g));
+        let linear = shaded_square(350.0, gradient_fill(red_to_blue(GradientKind::Linear)));
+        for (lerp, t) in [(Lerp::new(&free, &linear, (None, None)), 0.25), (Lerp::new(&linear, &free, (None, None)), 0.75)] {
+            let gradient = step_gradient(&lerp.at(t));
+            assert_eq!(gradient.gradient.kind, GradientKind::Freeform);
+            assert!(!gradient.has_freeform_points());
+            assert_eq!(gradient.gradient.stops[0].swatch.as_deref(), Some("Ink"));
+            assert_eq!(gradient.gradient.stops[0].tint, 0.5);
+        }
+    }
+
+    #[test]
+    fn a_run_gradient_fits_the_nearer_keys_font() {
+        let text = |font: &str, bounds: Rect, gradient: bool| {
+            let style = crate::CharStyle { font_family: font.into(), size: 20.0, ..Default::default() };
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", style);
+            t.cached_bounds = Some(bounds);
+            let mut g = red_to_blue(GradientKind::Linear);
+            g.pin(bounds);
+            t.runs[0].style.fill = if gradient { gradient_fill(g) } else { Paint::solid(Color::BLACK) };
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let (a_bounds, b_bounds) = (Rect::new(0.0, -16.0, 20.0, 4.0), Rect::new(2.0, -18.0, 42.0, 6.0));
+        let a = text("Serif", a_bounds, true);
+        let b = text("Sans", b_bounds, false);
+        let lerp = Lerp::new(&a, &b, (None, None));
+        for (fraction, font, bounds) in [(0.25, "Serif", a_bounds), (0.75, "Sans", b_bounds)] {
+            let step = lerp.at(fraction);
+            let NodeKind::Text(t) = &step.kind else { panic!("type") };
+            assert_eq!(t.runs[0].style.font_family, font);
+            assert_eq!(t.local_bounds(), bounds);
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("a gradient run") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?}");
+            assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?}");
+        }
+    }
+
+    #[test]
+    fn fill_plate_source_gradients_fit_the_step() {
+        let key = |x: f64, paints: bool, drawn: bool| {
+            let mut n = shaded_square(x, if paints && drawn { Paint::solid(Color::BLACK) } else { Paint::None });
+            let fill = n.appearance.fill_mut().unwrap_or_else(|| panic!("a fill"));
+            fill.plate_source = paints.then(|| Box::new(placed_at(x, red_to_blue(GradientKind::Linear))));
+            n
+        };
+        let fits = |fill: &crate::appearance::FillLayer, bounds: Rect| {
+            let Some(Paint::Gradient(g)) = fill.plate_source.as_deref() else { panic!("a gradient plate source") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+            assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+        };
+        for (a_paints, b_paints) in [(true, true), (true, false), (false, true)] {
+            for drawn in [false, true] {
+                let a = key(50.0, a_paints, drawn);
+                let mut b = key(450.0, b_paints, drawn);
+                for different_stacks in [false, true] {
+                    if different_stacks {
+                        let lower = key(450.0, true, drawn).appearance.fill().cloned().unwrap_or_else(|| panic!("a lower fill"));
+                        b.appearance.items.insert(0, AppearanceItem::Fill(lower));
+                    }
+                    let lerp = Lerp::new(&a, &b, (None, None));
+                    for fraction in [0.25, 0.75] {
+                        let step = lerp.at_eased(fraction, 1.0 - fraction);
+                        let bounds = step.geometric_bounds().unwrap_or_else(|| panic!("step bounds"));
+                        fits(step.appearance.fill().unwrap_or_else(|| panic!("a top fill")), bounds);
+                        if different_stacks && fraction < 0.5 {
+                            let Some(AppearanceItem::Fill(lower)) = step.appearance.items.first() else { panic!("a lower fill") };
+                            fits(lower, bounds);
+                            assert_eq!(step.appearance.items.iter().filter(|item| item.is_fill()).count(), 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn run_plate_source_gradients_fit_the_step() {
+        let text = |size: f64, width: f64, stroke_width: f64, fill_source: bool, stroke_source: bool| {
+            let mut t = crate::TextObject::point(
+                Point::ZERO,
+                "Hi",
+                crate::CharStyle { size, fill: Paint::None, stroke: Paint::None, stroke_width, ..Default::default() },
+            );
+            let bounds = Rect::new(0.0, -size, width, 0.0);
+            t.cached_bounds = Some(bounds);
+            let source = |bounds: Rect| {
+                let mut g = red_to_blue(GradientKind::Linear);
+                g.pin(bounds);
+                Box::new(gradient_fill(g))
+            };
+            t.runs[0].style.fill_plate_source = fill_source.then(|| source(bounds));
+            t.runs[0].style.stroke_plate_source = stroke_source.then(|| source(stroke_paint_bounds(bounds, stroke_width)));
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let fits = |source: Option<&Paint>, bounds: Rect| {
+            let Some(Paint::Gradient(g)) = source else { panic!("a gradient plate source") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+            assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+        };
+        // Both keys paint, only the front key paints, or the front key supplies only a fill.
+        for (both, stroke) in [(true, true), (false, true), (false, false)] {
+            let a = text(10.0, 20.0, 2.0, both, both && stroke);
+            let b = text(30.0, 60.0, 10.0, true, stroke);
+            let lerp = Lerp::new(&a, &b, (None, None));
+            for fraction in [0.25, 0.75] {
+                let step = lerp.at_eased(fraction, 1.0 - fraction);
+                let NodeKind::Text(t) = &step.kind else { panic!("type") };
+                let style = &t.runs[0].style;
+                let bounds = Rect::new(0.0, -lerp_f64(10.0, 30.0, fraction), lerp_f64(20.0, 60.0, fraction), 0.0);
+                fits(style.fill_plate_source.as_deref(), bounds);
+                if stroke {
+                    let width = if both { lerp_f64(2.0, 10.0, fraction) } else { 10.0 * fraction };
+                    fits(style.stroke_plate_source.as_deref(), stroke_paint_bounds(bounds, width));
+                } else {
+                    assert!(style.stroke_plate_source.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_gradient_grows_with_a_later_runs_size() {
+        let text = |tail: &str, size: f64, width: f64, gradient: bool| {
+            let mut t = crate::TextObject::point(Point::ZERO, "é", crate::CharStyle { size: 10.0, ..Default::default() });
+            t.runs.push(crate::TextRun::new(tail, crate::CharStyle { size, ..Default::default() }));
+            t.cached_bounds = Some(Rect::new(0.0, -8.0, width, 4.0));
+            if gradient {
+                let mut g = red_to_blue(GradientKind::Linear);
+                g.pin(t.local_bounds());
+                t.runs[0].style.fill = gradient_fill(g);
+            } else {
+                t.runs[0].style.fill = Paint::solid(Color::BLACK);
+            }
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let a = text("abc", 10.0, 100.0, true);
+        for (tail, width) in [("abc", 120.0), ("def", 137.5)] {
+            let b = text(tail, 30.0, 180.0, false);
+            let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+            let NodeKind::Text(t) = &step.kind else { panic!("type") };
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("a gradient run") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            // Three of the four characters grow from 10 to 15 points, so the estimate grows by 37.5%.
+            // Matching text instead follows the measured widths of the keys.
+            assert!((geom.length() - width).abs() < 1e-6, "{tail}: {geom:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_gradient_keeps_its_height_with_fixed_leading() {
+        let text = |size: f64, gradient: bool| {
+            let style = crate::CharStyle { size, leading: Some(40.0), ..Default::default() };
+            let mut t = crate::TextObject::point(Point::ZERO, if gradient { "Hi\nHi" } else { "Ho\nHo" }, style);
+            let mut g = GradientPaint { angle: 90.0, ..red_to_blue(GradientKind::Linear) };
+            g.pin(t.local_bounds());
+            t.runs[0].style.fill = if gradient { gradient_fill(g) } else { Paint::solid(Color::BLACK) };
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let step = Lerp::new(&text(10.0, true), &text(30.0, false), (None, None)).at(0.25);
+        let NodeKind::Text(t) = &step.kind else { panic!("type") };
+        let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("a gradient run") };
+        let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+        let bounds = t.local_bounds();
+        assert!((geom.length() - bounds.height()).abs() < 1e-6, "{geom:?}");
+        assert!(geom.start.distance(Point::new(bounds.center().x, bounds.y1)) < 1e-6, "{geom:?} in {bounds:?}");
+        assert!(geom.end.distance(Point::new(bounds.center().x, bounds.y0)) < 1e-6, "{geom:?} in {bounds:?}");
+    }
+
+    #[test]
+    fn a_type_path_gradient_moves_with_the_frame_of_its_step() {
+        let area = |x: f64| {
+            let mut t = crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default());
+            t.kind = crate::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+            t.xf = Affine::translate((x, 0.0));
+            t.type_path_paint = Some(Box::new(Appearance::basic(placed_at(x + 50.0, red_to_blue(GradientKind::Linear)), Paint::None, 0.0)));
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let step = Lerp::new(&area(0.0), &area(300.0), (None, None)).at(0.25);
+        let NodeKind::Text(t) = &step.kind else { panic!("type") };
+        let Some(Paint::Gradient(g)) = t.type_path_paint.as_deref().map(Appearance::fill_paint) else { panic!("a gradient frame") };
+        assert!(g.geom.is_some_and(|g| g.start.distance(Point::new(75.0, 50.0)) < 1e-6), "{g:?}");
     }
 
     #[test]
