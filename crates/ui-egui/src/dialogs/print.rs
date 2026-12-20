@@ -30,7 +30,7 @@ use craft::ui::dialog::{DialogId, StackDialog as _};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::empty_cell;
-use craft::ui::layout_components::Grid;
+use craft::ui::layout_components::{Grid, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, Param, ParamKind};
 use craft::ui::patterns::presets::{NamedPresetEvent, PresetError, PresetRow};
 use craft::ui::pickers::Select;
@@ -929,8 +929,9 @@ fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut cr
         _ => Map::new(),
     };
     let before = chosen.clone();
-    let response = ui
-        .scope(|ui| {
+    // A full-width custom row is drawn in the form's `Row` (left to right): a `Stack` puts the options one under another.
+    let response = Stack::new()
+        .show(ui, |ui, _| {
             let mut group = "";
             for option in &options {
                 let (Some(key), Some(label)) = (option["key"].as_str(), option["label"].as_str()) else { continue };
@@ -939,15 +940,14 @@ fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut cr
                     Text::new(g.to_string()).shade(Shade::Muted).show(ui);
                 }
                 group = g;
-                // The first entry, empty, leaves the option to the printer again (not sent with the job).
-                let entries: Vec<Entry<String>> = std::iter::once(Entry::new(String::new(), tl!("Printer Default").to_string()))
-                    .chain(
-                        option["choices"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string()))),
-                    )
+                let choices = option["choices"].as_array().map(Vec::as_slice).unwrap_or_default();
+                // The first entry, empty, leaves the option to the printer again (not sent with the job). An option
+                // with an empty choice of its own, such as macOS's Auto Select tray, already has it.
+                let own_default = choices.iter().any(|c| c["choice"].as_str() == Some(""));
+                let entries: Vec<Entry<String>> = (!own_default)
+                    .then(|| Entry::new(String::new(), tl!("Printer Default").to_string()))
+                    .into_iter()
+                    .chain(choices.iter().filter_map(|c| Some(Entry::new(c["choice"].as_str()?.to_string(), c["label"].as_str()?.to_string()))))
                     .collect();
                 let current = chosen.get(key).and_then(Value::as_str).or(option["default"].as_str()).unwrap_or_default().to_string();
                 let picked = Field::new(label.to_string())
@@ -966,7 +966,7 @@ fn printer_options_rows(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut cr
                 }
             }
         })
-        .response;
+        .output;
     if chosen != before {
         fields.set(PRINTER_OPTIONS, FieldValue::Json(Value::Object(chosen)));
     }

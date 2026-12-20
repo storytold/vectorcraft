@@ -2150,3 +2150,36 @@ fn print_past_max_pages_neither_prints_nor_saves() {
     assert!(app.run("file.print", json!({"maxPages": null})).is_err());
     assert_eq!(jobs.borrow().len(), 1, "nothing more is sent");
 }
+
+/// Every driver option shows, one under another, and the section is no wider than the others.
+#[test]
+fn every_printer_option_shows_one_under_another() {
+    let (mut app, _jobs) = driver_app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Office"));
+    let mut frame = |section: &str| {
+        set(&mut app, "section", json!(section));
+        pump(&mut app);
+        pump(&mut app);
+        let ctx = ctx(&app);
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let out = crate::testing::app_frame(&mut app, &ctx, Default::default());
+            nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+        }
+        let rect = |role: Role, name: &str| {
+            nodes.iter().find(|(_, n)| n.role() == role && n.label() == Some(name)).and_then(|(_, n)| n.bounds()).expect(name)
+        };
+        (
+            rect(Role::Dialog, "Print"),
+            (section == "Printer Options").then(|| (rect(Role::ComboBox, "Paper Source"), rect(Role::ComboBox, "Media Type"))),
+        )
+    };
+    let (advanced, _) = frame("Advanced");
+    let (dialog, rows) = frame("Printer Options");
+    let (tray, media) = rows.unwrap();
+    assert!(media.width() > 0.0 && media.y0 >= tray.y1 && media.x0 == tray.x0, "stacked: {tray:?} {media:?}");
+    assert!(media.x1 <= dialog.x1, "inside the dialog: {media:?} {dialog:?}");
+    assert!(dialog.width() <= advanced.width() + 1.0, "no wider than Advanced: {} > {}", dialog.width(), advanced.width());
+}
