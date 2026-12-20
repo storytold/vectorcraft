@@ -24,8 +24,8 @@ const MAX_SEGMENTS: usize = 1 << 20;
 const EXPANSION: usize = 16;
 /// How deep groups, symbols and live objects are followed. Deeper ones are measured by their box.
 const MAX_DEPTH: usize = 64;
-/// Most work of one command, for all its objects together. A step compares two pieces or looks at
-/// one placed object. It is above what the limits for one object add up to.
+/// Most work one command does to follow its objects and place them. A step compares two pieces or
+/// looks at one placed object. It is above what the limits for one object add up to.
 const MAX_WORK: usize = 1 << 30;
 /// How many steps one segment or member read for an outline counts as.
 const OUTLINE_STEPS: usize = 16;
@@ -48,8 +48,8 @@ impl Work {
         Self { left, unchecked: 0 }
     }
 
-    /// Takes `steps` from what is left. An error when there is not that much, or once the command
-    /// was canceled.
+    /// Takes `steps` from what is left. An error when there is not that much. Every [`CHECK_EVERY`]
+    /// steps it looks whether the command was canceled, which is an error too.
     fn spend(&mut self, steps: usize) -> Result<()> {
         let left = self.left.checked_sub(steps);
         self.left = left.ok_or_else(|| EngineError::Other("the selection takes too much work to push together; select fewer objects".into()))?;
@@ -146,12 +146,14 @@ fn farther(a: &[Piece], b: &[Piece]) -> Vec<Piece> {
 }
 
 /// The silhouette of `pieces`: the farthest of them at each position across the axis.
-fn silhouette(pieces: &[Piece]) -> Vec<Piece> {
+fn silhouette(pieces: &[Piece], work: &mut Work) -> Result<Vec<Piece>> {
     if pieces.len() < 2 {
-        return pieces.to_vec();
+        return Ok(pieces.to_vec());
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    farther(&silhouette(a), &silhouette(b))
+    let (a, b) = (silhouette(a, work)?, silhouette(b, work)?);
+    work.spend(a.len() + b.len())?;
+    Ok(farther(&a, &b))
 }
 
 /// The outline of one object along the axis: its span across the axis, its far silhouette, and its
@@ -171,7 +173,8 @@ pub(super) struct Outline {
 impl Outline {
     /// The outline of object `n` along x when `horiz`, else along y. With `preview` the geometry
     /// effects and the strokes count. `None` when nothing is drawn or no finite outline or box exists.
-    /// An error when `work` does not cover it, or once the command was canceled.
+    /// An error when `work` does not cover it, or when it sees that the command was canceled. The
+    /// limits for one object alone bound how far an outline can go past what is left of `work`.
     pub(super) fn of(doc: &Document, n: &Node, preview: bool, horiz: bool, work: &mut Work) -> Result<Option<Self>> {
         let symbols = doc.symbol_boxes();
         let shapes = || Shapes { doc, symbols: &symbols, preview, left: Some(MAX_SEGMENTS), uncharged: 0, limited: false, found: vec![] };
@@ -182,22 +185,24 @@ impl Outline {
         let mut flattened = 0;
         let outline = drawn.left.and_then(|_| pieces(&drawn.found, horiz, &mut limited, &mut flattened));
         let outline = match outline {
-            Some(pieces) if !pieces.is_empty() || !limited => Self::new(pieces),
+            Some(pieces) if !pieces.is_empty() || !limited => Some(pieces),
             _ => {
                 limited = true;
                 boxed.boxed(n);
-                pieces(&boxed.found, horiz, &mut limited, &mut flattened).and_then(Self::new)
+                pieces(&boxed.found, horiz, &mut limited, &mut flattened)
             }
         };
         let measured = usize::try_from(symbols.bounds_work_used()).unwrap_or(usize::MAX);
         let used = [boxed.used(), flattened, measured].into_iter().fold(drawn.used(), usize::saturating_add);
         work.spend(used.saturating_mul(OUTLINE_STEPS))?;
+        let outline = Self::new(outline.unwrap_or_default(), work)?;
         Ok(outline.map(|o| Self { limited: limited || symbols.bounds_work_limit_hit(), ..o }))
     }
 
-    fn new(pieces: Vec<Piece>) -> Option<Self> {
+    /// The outline `pieces` make. `None` without any.
+    fn new(pieces: Vec<Piece>, work: &mut Work) -> Result<Option<Self>> {
         let mut spans = pieces.iter();
-        let first = spans.next()?;
+        let Some(first) = spans.next() else { return Ok(None) };
         let ends = |p: &Piece| [p.line[0].1, p.line[1].1];
         let [a, b] = ends(first);
         let (mut lo, mut hi, mut near_edge, mut far_edge) = (first.lo, first.hi, a.min(b), a.max(b));
@@ -207,9 +212,9 @@ impl Outline {
                 (near_edge, far_edge) = (near_edge.min(u), far_edge.max(u));
             }
         }
-        let far = silhouette(&pieces);
-        let near = silhouette(&pieces.into_iter().map(Piece::flipped).collect::<Vec<_>>());
-        Some(Self { lo, hi, near_edge, far_edge, near, far, limited: false })
+        let far = silhouette(&pieces, work)?;
+        let near = silhouette(&pieces.into_iter().map(Piece::flipped).collect::<Vec<_>>(), work)?;
+        Ok(Some(Self { lo, hi, near_edge, far_edge, near, far, limited: false }))
     }
 
     /// The order of two outlines along the axis by where they start.
@@ -832,7 +837,11 @@ mod tests {
         path.move_to(points[0]);
         points[1..].iter().for_each(|p| path.line_to(*p));
         path.close_path();
-        Outline::new(pieces(&[(path, true)], true, &mut false).unwrap()).unwrap()
+        made(pieces(&[(path, true)], true, &mut false).unwrap())
+    }
+
+    fn made(pieces: Vec<Piece>) -> Outline {
+        Outline::new(pieces, &mut Work::new()).unwrap().unwrap()
     }
 
     fn square(x: f64, y: f64, size: f64) -> Outline {
@@ -878,7 +887,7 @@ mod tests {
     fn an_object_slides_through_a_gap_in_an_outline() {
         let upper = quad(Affine::IDENTITY, Rect::new(50.0, -20.0, 60.0, -10.0));
         let lower = quad(Affine::IDENTITY, Rect::new(50.0, 20.0, 60.0, 30.0));
-        let gap = Outline::new(pieces(&[(upper, true), (lower, true)], true, &mut false).unwrap()).unwrap();
+        let gap = made(pieces(&[(upper, true), (lower, true)], true, &mut false).unwrap());
         let row = [square(0.0, 0.0, 10.0), gap, square(100.0, 0.0, 10.0)];
         assert_eq!(shifts(&row, 0, 0.0), [0.0, 0.0, -90.0]);
         assert_eq!(shifts(&row, 2, 0.0), [90.0, 0.0, 0.0]);
@@ -959,7 +968,18 @@ mod tests {
     fn hidden_sides_do_not_split_the_silhouette() {
         let hidden = (0..200).filter_map(|i| Piece::new((f64::from(i), 1.0), (f64::from(i) + 1.0, 2.0)));
         let pieces: Vec<Piece> = hidden.chain(Piece::new((0.0, 10.0), (200.0, 20.0))).collect();
-        assert_eq!(silhouette(&pieces).len(), 1);
+        assert_eq!(silhouette(&pieces, &mut Work::new()).unwrap().len(), 1);
+    }
+
+    /// Every merge compares the pieces of both halves, and a canceled command stops between merges.
+    #[test]
+    fn a_silhouette_takes_work_for_its_merges() {
+        let row = |n: i32| (0..n).filter_map(|i| Piece::new((f64::from(i), 0.0), (f64::from(i) + 1.0, f64::from(i % 2 + 1)))).collect::<Vec<_>>();
+        // Eight pieces that all stay take part in three rounds of merges.
+        assert_eq!(work_of(|work| silhouette(&row(8), work)), 8 * 3);
+        let mut work = Work::new();
+        assert!(matches!(canceled(|| silhouette(&row(1 << 15), &mut work)), Err(EngineError::Cancelled)));
+        assert!(MAX_WORK - work.left < 2 * CHECK_EVERY);
     }
 
     #[test]
@@ -992,8 +1012,11 @@ mod tests {
         st.join = LineJoin::Round;
         let n = Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
         let doc = Document::new(100.0, 100.0);
-        let outline = Outline::of(&doc, &n, true, true, &mut Work::new()).unwrap().unwrap();
+        let mut work = Work::new();
+        let outline = Outline::of(&doc, &n, true, true, &mut work).unwrap().unwrap();
         assert!(outline.limited);
+        // The outline that was given up and the box each take their own work.
+        assert!(MAX_WORK - work.left > 2 * MAX_SEGMENTS * OUTLINE_STEPS);
         let b = effects::preview::visual_bounds(&doc.symbol_boxes(), &n).unwrap();
         assert_eq!((outline.near_edge, outline.far_edge), (b.x0, b.x1));
     }
@@ -1104,7 +1127,8 @@ mod tests {
         let mut work = Work::new();
         assert!(long.far.len() > 900);
         assert!(long.contact(&small, &mut work).unwrap().is_some());
-        assert!(MAX_WORK - work.left < 10);
+        // One side of the long outline and one of the small one.
+        assert_eq!(MAX_WORK - work.left, 2);
     }
 
     #[test]
@@ -1160,6 +1184,7 @@ mod tests {
         boxed.boxed(&row);
         // The group, and each square with its four sides.
         assert_eq!((area.uncharged, boxed.uncharged), (1 + 50 * 5, 1 + 50 * 5));
+        assert!(area.used() > area.uncharged && boxed.used() > boxed.uncharged);
         // Once nothing is left, no box is measured.
         let mut spent = Shapes { left: None, ..shapes() };
         spent.boxed(&row);

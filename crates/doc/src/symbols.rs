@@ -1682,6 +1682,7 @@ mod tests {
         symbols.geometric_work.set(Some(32));
         assert!(placed.geometric_bounds_with(&symbols).is_some());
         assert!(symbols.bounds_work_limit_hit(), "the path alone exceeds the allowance");
+        assert_eq!(symbols.bounds_work_used(), MAX_SYMBOL_NODES, "a limit that was hit counts in full");
         assert_eq!(symbols.measured_placements.borrow().values().filter(|b| b.is_some()).count(), 0);
 
         let exact = d.symbol_boxes().with_exact_geometry();
@@ -2384,6 +2385,7 @@ mod tests {
         let s = d.symbol_boxes().quick();
         assert!(masked.visual_bounds_with(&s).is_some());
         assert_eq!(s.sliced_placed.get(), 13);
+        assert!(s.bounds_work_used() >= 13);
     }
 
     #[test]
