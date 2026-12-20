@@ -3796,6 +3796,7 @@ mod tests {
         let result = s.execute(kind, &params).unwrap();
         let mut repeat = NodeId(result["id"].as_u64().unwrap());
         if nested {
+            s.execute("object.group", &json!({})).unwrap();
             let result = s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 180})).unwrap();
             repeat = NodeId(result["id"].as_u64().unwrap());
         }
@@ -3814,6 +3815,7 @@ mod tests {
                     inner.push(n.id.0);
                 }
             });
+            assert_eq!(inner.len(), 3, "the outer radial copy holds three independent grids");
             expected.execute("object.repeat.expand", &json!({"ids": inner})).unwrap();
         }
         let mut expected_ids = vec![];
