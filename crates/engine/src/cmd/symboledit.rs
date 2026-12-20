@@ -261,12 +261,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// [`Session::edit`] with a step that leaves symbol editing when `leaving`. The redo steps saved on
 /// entry go before the step is counted against the history's memory budget; a failed edit keeps them.
-pub(crate) fn edit_out<T>(
-    s: &mut Session,
-    leaving: bool,
-    label: &str,
-    f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
-) -> Result<T> {
+pub(crate) fn edit_out<T>(s: &mut Session, leaving: bool, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
     if !leaving {
         return s.edit(label, f);
     }

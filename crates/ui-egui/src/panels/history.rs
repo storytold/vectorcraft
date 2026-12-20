@@ -696,8 +696,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
 }
 
 /// Show Bookmarks Only: `on` when given, else the opposite of now; anything but true or false for
-/// `on` is an error and changes nothing.
+/// `on`, or params that are not an object, is an error and changes nothing.
 fn set_bookmarks_only(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    if !params.is_null() && !params.is_object() {
+        return Err("params must be an object or null".into());
+    }
     let on = match params.get("on") {
         None => !app.ui.history_ui.bookmarks_only,
         Some(v) => v.as_bool().ok_or("`on` must be true or false")?,
@@ -1401,7 +1404,9 @@ mod tests {
         app.run("history.editBookmark", json!({ "id": id, "name": "Two boxes", "note": "before color" })).unwrap();
         let mut h = history_harness(app);
         assert!(h.count_named("Rectangle") > 0, "the other rows show");
-        assert!(run(&mut h.app(), "ui.history.bookmarksOnly", &json!({ "on": "yes" })).unwrap().is_err());
+        for refused in [json!({ "on": "yes" }), json!([]), json!(true)] {
+            assert!(run(&mut h.app(), "ui.history.bookmarksOnly", &refused).unwrap().is_err(), "{refused}");
+        }
         assert!(!h.app().ui.history_ui.bookmarks_only);
         assert_eq!(run(&mut h.app(), "ui.history.bookmarksOnly", &json!({})).unwrap(), Ok(json!({ "on": true })));
         h.frame();
