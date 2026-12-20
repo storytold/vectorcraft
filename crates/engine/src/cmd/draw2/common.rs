@@ -265,7 +265,7 @@ fn flatten_spine(spine: &PathData, tol: f64) -> Vec<(f64, Point)> {
     let mut out: Vec<(f64, Point)> = Vec::new();
     let mut at = 0.0;
     let mut started = false;
-    kurbo::flatten(spine.to_bezpath(), tol, |el| match el {
+    craft_geom::flatten(spine.to_bezpath(), tol, |el| match el {
         kurbo::PathEl::MoveTo(p) => {
             if started {
                 return;
@@ -400,7 +400,9 @@ fn simplify_disks(disks: &[DiskStep], tol: f64) -> Vec<DiskStep> {
         let mut best_err = tol;
         for (i, d) in disks.iter().enumerate().take(hi).skip(lo + 1) {
             let u = if d2 > 1e-12 { ((d.pt - p0).dot(v) / d2).clamp(0.0, 1.0) } else { 0.0 };
-            let err = d.pt.distance(p0.lerp(p1, u)).max((d.r_max - (r0 + (r1 - r0) * u)).abs());
+            let center_err = d.pt.distance(p0.lerp(p1, u));
+            let radius_excess = (d.r_max - (r0 + (r1 - r0) * u)).max(0.0);
+            let err = center_err + radius_excess;
             if err > best_err {
                 best_err = err;
                 best_i = i;

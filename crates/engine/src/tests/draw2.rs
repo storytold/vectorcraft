@@ -1229,6 +1229,24 @@ fn blob_brush_pressure_transitions_contain_full_swept_disks() {
     .unwrap();
     let still_filled = paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(100.0, 100.0)));
     assert!(!still_filled, "tiny single-disk pressure eraser drag must still erase");
+    // Combined center displacement and radius excess exceeding SWEEP_TOL must keep the station.
+    let combined_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 100.0, 0.5], [150.0, 100.049, 0.549], [200.0, 100.0, 0.5]], "size": 10, "sizeMode": "pressure", "sizeVariation": 1, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    assert!(
+        craft_geom::hit::fill_contains(&path(&s, combined_id).to_bezpath(), FillRule::NonZero, Point::new(150.0, 105.09)),
+        "middle station with combined center+radius error 0.098 > 0.05 must be kept"
+    );
+    // Coordinates outside the input bound are rejected before pressure_region flattens the spine.
+    let before = paths(&s).len();
+    assert!(s.execute("path.blob", &json!({"points": [[1e10, 0.0], [1e10 + 10.0, 0.0]]})).is_err());
+    assert_eq!(paths(&s).len(), before);
 }
 
 /// Blob Brush Tool Options' Size set to Stylus Wheel: the brush is Size − Variation wide where an
