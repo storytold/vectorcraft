@@ -1088,9 +1088,13 @@ fn a_pending_paste_outlives_a_menu_opened_from_the_keyboard() {
 
 /// Clicks the Edit menu's title, which opens or closes the menu.
 fn click_edit_menu(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    click_menu(app, ctx, "Edit");
+}
+
+fn click_menu(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) {
     let out = step(app, ctx, vec![]);
     let nodes = out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
-    let title = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some("Edit"));
+    let title = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some(name));
     let at = title.and_then(|(_, n)| n.bounds()).map(|r| pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32)).unwrap();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
     for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![], vec![]] {
@@ -1487,6 +1491,10 @@ fn paste_fired_with_an_unrelated_layer_open_leaves_the_value_box_alone() {
         assert!(app.session.tool_value_box_open(), "{layer} leaves the box open");
         let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
         assert!(!paste_command(&mut app, &ctx, &fired), "{layer} owns the keys");
+        for command in ["select.all", "edit.copy", "edit.cut"] {
+            let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+            assert!(!edit_command(&mut app, &ctx, &fired), "{layer} owns {command}");
+        }
         assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3", "{layer}");
     }
 }
@@ -1526,6 +1534,10 @@ fn paste_fired_with_the_edit_menu_above_another_popup_leaves_the_box_alone() {
     assert_eq!(craft::ui::runtime::overlay::top(&ctx), Some(menu));
     let fired = Fired::new(craft::keymap::CommandRef::new("edit.paste"), FireSource::Menu, FirePhase::Press, 0.0);
     assert!(!paste_command(&mut app, &ctx, &fired));
+    for command in ["select.all", "edit.copy", "edit.cut"] {
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        assert!(!edit_command(&mut app, &ctx, &fired), "another popup owns {command}");
+    }
     assert_eq!(shown(&mut app).expect("the box is still open")[0].text, "3");
 }
 
@@ -1983,6 +1995,73 @@ fn the_menus_act_on_the_open_box() {
     assert!(off(&app, "edit.copy") && off(&app, "edit.cut"), "the box closed");
 }
 
+/// A delivered menu edit runs while the bar's popup still owns the last pass, but must edit the drawing value.
+#[test]
+fn edits_fired_with_the_menu_open_act_on_the_value_box() {
+    for (title, command) in [("Select", "select.all"), ("Edit", "edit.copy"), ("Edit", "edit.cut")] {
+        let (mut app, ctx) = typed_with_art_selected(&[(Key::Num3, "3"), (Key::Num2, "2")]);
+        let art = selected(&app);
+        let before = objects(&app);
+        let revision = app.session.active().unwrap().revision;
+        click_menu(&mut app, &ctx, title);
+        assert!(craft::ui::menu::bar::is_open(&ctx));
+        assert!(keys_on_canvas(&app, &ctx));
+        assert!(app.dialog_has_keys(), "the menu's popup remains in the last pass");
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+        assert_eq!(objects(&app), before, "{command} must not edit the artwork");
+        assert_eq!(selected(&app), art, "{command} must preserve the selection");
+        assert_eq!(app.session.active().unwrap().revision, revision, "{command} must not create an undo step");
+        let value = shown(&mut app).expect("the box is still open");
+        if command == "select.all" {
+            assert!(value[0].selected, "the typed 32 is selected");
+        } else {
+            assert_eq!(value[0].typed, command == "edit.copy");
+            assert_eq!(copied(&[step(&mut app, &ctx, vec![])]), ["32"]);
+        }
+    }
+}
+
+/// With no art selected, opening the Edit menu must keep Copy and Cut available for the value.
+#[test]
+fn the_open_menu_edit_rows_work_without_selected_art() {
+    for (command, name) in [("edit.copy", "Copy"), ("edit.cut", "Cut")] {
+        let (mut app, ctx) = with_clipboard("");
+        place_first_point(&mut app, &ctx);
+        step(&mut app, &ctx, key(Key::Num3, "3"));
+        assert!(selected(&app).is_empty());
+        let before = objects(&app);
+        click_edit_menu(&mut app, &ctx);
+        assert!(craft::ui::menu::bar::is_open(&ctx));
+        assert!(!had_keys(&ctx), "the menu, not the canvas, has the keyboard");
+        assert!(crate::menus::enabled(&app, command), "{name} can edit the shown value");
+        let out = step(&mut app, &ctx, vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let row = nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::MenuItem && node.label() == Some(name)).unwrap();
+        assert!(!row.1.is_disabled(), "{name} is enabled in the actual menu");
+        let fired = Fired::new(craft::keymap::CommandRef::new(command), FireSource::Menu, FirePhase::Press, 0.0);
+        crate::shortcuts::run_fired(&mut app, &ctx, &fired);
+        assert_eq!(copied(&[step(&mut app, &ctx, vec![])]), ["3"]);
+        assert_eq!(shown(&mut app).expect("the box is still open")[0].typed, command == "edit.copy");
+        assert_eq!(objects(&app), before);
+        assert!(selected(&app).is_empty());
+    }
+}
+/// Desktop automation invoking an edit from the open menu uses the same value-box ownership rule.
+#[test]
+fn automation_edits_with_the_menu_open_act_on_the_value_box() {
+    for (title, command) in [("Select", "select.all"), ("Edit", "edit.copy"), ("Edit", "edit.cut")] {
+        let (mut app, ctx) = typed_with_art_selected(&[(Key::Num3, "3"), (Key::Num2, "2")]);
+        let art = selected(&app);
+        let before = objects(&app);
+        click_menu(&mut app, &ctx, title);
+        assert!(craft::ui::menu::bar::is_open(&ctx));
+        let reply = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": command}));
+        assert_eq!(reply["result"]["handledBy"], "valueBox", "{command}: {reply}");
+        assert_eq!(objects(&app), before);
+        assert_eq!(selected(&app), art);
+    }
+}
 /// With measurement labels off and nothing typed the box shows no value, so Edit › Cut acts on the selected art; once a
 /// value is typed the box shows it and takes Cut, and the Cut after that, with the value emptied, cuts the art.
 #[test]

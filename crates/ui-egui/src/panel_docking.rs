@@ -1781,8 +1781,8 @@ impl Panels<'_> {
 /// or ends in this pass, a widget outside the canvas has the keyboard focus, or a popup or a modal layer is open. The
 /// columns then run in every pass, as a version holds through what their own replay does not follow (a scrub that ends
 /// a pass after its release, a list a column opened, the focus coming back to a control). A pointer over the dock with
-/// no press does not count: a move there reaches the column, which runs. Without a canvas laid out, the dock counts as
-/// engaged.
+/// no press does not count: a move there reaches the column, which runs. The focus of the Type tool's editor does not
+/// count either, also while the caret is outside the canvas view. Without a canvas laid out, the dock counts as engaged.
 fn dock_engaged(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     use craft::ui::runtime::overlay::{self, OpenFilter, Rank};
     /// What one pass found, kept for the passes after it.
@@ -1814,8 +1814,11 @@ fn dock_engaged(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
         };
         (press_outside, pointer.any_down() || pointer.any_pressed() || pointer.any_released())
     });
-    // A focused widget the last pass did not show has no rect to place it by, and counts.
-    let focused = ctx.memory(|memory| memory.focused()).is_some_and(|focused| ctx.read_response(focused).is_none_or(|r| outside(r.rect.center())));
+    // The Type tool's editor is at the caret, which can be outside the canvas view. A focused widget the last pass did
+    // not show has no rect to place it by, and counts.
+    let typing = app.canvas.type_editor.is_some_and(|editor| craft::ui::runtime::focus::has(ctx, editor));
+    let focused =
+        !typing && ctx.memory(|memory| memory.focused()).is_some_and(|focused| ctx.read_response(focused).is_none_or(|r| outside(r.rect.center())));
     let popup = overlay::top(ctx).and_then(|layer| overlay::entry(ctx, layer)).is_some_and(|entry| entry.rank == Rank::Popup)
         || overlay::any_open(ctx, OpenFilter::AnyModal);
     let now = canvas.is_none() || (pressing && press_outside) || focused || popup;

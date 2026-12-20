@@ -2908,6 +2908,140 @@ fn type_from_the_text_document_takes_the_copy_its_pdf_part_sets_it_in() {
     }
 }
 
+/// The notes of `loaded` on fonts: those not available as named and those that set other widths.
+fn font_notes(loaded: &Loaded) -> Vec<&str> {
+    let widths = "type in these fonts can be longer or shorter than on the file's page";
+    loaded.warnings.iter().map(String::as_str).filter(|w| vectorcraft_text::UnavailableFonts::is_note(w) || w.starts_with(widths)).collect()
+}
+
+/// The options a `.ai` made by [`type_in_copy_ai`] opens with and its page's width, for its layers
+/// alone, with its PDF part imported, and from the editing copy alone after the PDF part's import.
+fn editing_copy_paths() -> [(LoadOptions, f64); 3] {
+    let trim = LoadOptions { crop: vectorcraft_pdf::CropTo::Trim, ..Default::default() };
+    [(LoadOptions::default(), 200.0), (trim, 200.0), (LoadOptions::default(), 260.0)]
+}
+
+/// A `.ai` whose type names a style that its installed family lacks, or a family that isn't
+/// installed, opens with one note that names it, whichever way its editing data is read (#12937).
+#[test]
+fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Stylegap Sans", "Regular", "1.0", "StylegapSans-Regular")).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let cases = [
+        ("StylegapSans-CondensedBlack", Some((vectorcraft_text::MISSING_STYLES_NOTE, "Stylegap Sans Condensed Black"))),
+        ("StylegapNowhere-Bold", Some((vectorcraft_text::MISSING_FONTS_NOTE, "Stylegap Nowhere"))),
+        ("StylegapSans-Regular", None),
+    ];
+    let face = db.resolve("Stylegap Sans", "Regular").unwrap().0;
+    let width = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    for (name, named) in cases {
+        for (opts, page_width) in editing_copy_paths() {
+            // A page of type alone, where the page is wider than the artboard.
+            let loaded = load_with("style.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
+            let want: Vec<String> = named.iter().map(|(note, font)| format!("{note}: {font}")).collect();
+            assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
+        }
+    }
+}
+
+/// A `.ai` whose type is set in an installed font of the name its PDF part gives, with characters
+/// of other widths there, opens with a note that names the font; widths rounded to whole numbers
+/// give none.
+#[test]
+fn ai_type_in_an_installed_font_of_other_widths_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    let font = vectorcraft_text::test_fonts::named_copy(true, ("Widthgap Sans", "Regular", "1.0", "WidthgapSans-Regular")).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.resolve("Widthgap Sans", "Regular").unwrap().0;
+    let own = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let note = "type in these fonts can be longer or shorter than on the file's page, as the installed fonts set its characters at other widths: \
+                Widthgap Sans Regular";
+    for (opts, page_width) in editing_copy_paths() {
+        let open = |width: &dyn Fn(char) -> f64| {
+            let loaded = load_with("widths.ai", &type_in_copy_ai("WidthgapSans-Regular", page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "page {page_width}: {:?}", loaded.warnings);
+            loaded
+        };
+        assert_eq!(font_notes(&open(&|c| own(c) * 0.8)), [note], "page {page_width}, {:?}", opts.crop);
+        assert!(font_notes(&open(&|c| own(c).round())).is_empty(), "page {page_width}, {:?}", opts.crop);
+    }
+    // A page of type alone that states no art box is the notice of a file saved without its PDF part:
+    // its font isn't the art's. With other art on it, it is the art.
+    for (square, want) in [(false, vec![]), (true, vec![note])] {
+        let mut unboxed = type_in_copy_ai("WidthgapSans-Regular", square, 200.0, |c| own(c) * 0.8);
+        let at = unboxed.windows(7).position(|w| w == b"/ArtBox").unwrap();
+        unboxed[at..at + 7].copy_from_slice(b"/NoArea");
+        for (opts, _) in &editing_copy_paths()[..2] {
+            let before = vectorcraft_pdf::imports_of(&unboxed);
+            let loaded = load_with("unboxed.ai", &unboxed, opts).unwrap();
+            assert!(vectorcraft_pdf::imports_of(&unboxed) - before <= 1, "square {square}, {:?}", opts.crop);
+            assert!(loaded.editing_data, "{:?}: {:?}", opts.crop, loaded.warnings);
+            assert_eq!(font_notes(&loaded), want, "square {square}, {:?}", opts.crop);
+        }
+    }
+}
+
+/// The width note compares the total difference for each font, weighted by type size.
+#[test]
+fn page_widths_note_compares_only_type_in_its_own_glyphs() {
+    use vectorcraft_doc::{CharStyle, NodeId, TextObject};
+    use vectorcraft_eps::page_widths_note;
+
+    let db = vectorcraft_text::FontDb::global();
+    let family = "Widthnotetest Sans";
+    let name = "WidthnotetestSans-Regular";
+    let font = vectorcraft_text::test_fonts::named_copy(true, (family, "Regular", "1.0", name)).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.resolve(family, "Regular").unwrap().0;
+    let own = |c| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let style = CharStyle { font_family: family.into(), font_style: "Regular".into(), ..Default::default() };
+    let t = TextObject::point(craft_geom::Point::ZERO, "Ha", style);
+    let document = |t: TextObject| {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.layers.push(Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(t)))));
+        doc
+    };
+    let widths = |width: &dyn Fn(char) -> f64| vectorcraft_pdf::open_pdf(&type_in_copy_ai(name, true, 200.0, width), None).unwrap().page_widths();
+    let under = widths(&|c| own(c) / 1.009);
+    let over = widths(&|c| own(c) / 1.011);
+    assert!(own('H') - own('H') / 1.009 > 1.0);
+    assert!(own('a') - own('a') / 1.009 > 1.0);
+    let note = "type in these fonts can be longer or shorter than on the file's page, as the installed fonts set its characters at other widths: \
+                Widthnotetest Sans Regular";
+    assert_eq!(page_widths_note(&document(t.clone()), &under), None);
+    assert_eq!(page_widths_note(&document(t.clone()), &over).as_deref(), Some(note));
+
+    let mut vertical = t.clone();
+    vertical.vertical = true;
+    assert_eq!(page_widths_note(&document(vertical), &over), None);
+    let mut caps = t.clone();
+    caps.runs[0].style.all_caps = true;
+    assert_eq!(page_widths_note(&document(caps), &over), None);
+    let mut small_caps = t.clone();
+    small_caps.runs[0].style.small_caps = Some(75.0);
+    assert_eq!(page_widths_note(&document(small_caps), &over), None);
+    let mut feature = t.clone();
+    feature.runs[0].style.features.push("dlig".into());
+    assert_eq!(page_widths_note(&document(feature), &over), None);
+    let mut axes = t.clone();
+    axes.runs[0].style.font_axes.insert("wght".into(), 500.0);
+    assert_eq!(page_widths_note(&document(axes), &over), None);
+
+    // Small type at matching widths doesn't hide large type at other widths.
+    let mixed = widths(&|c| if c == 'a' { own(c).round() } else { own(c) * 0.8 });
+    assert_eq!(page_widths_note(&document(t.clone()), &mixed).as_deref(), Some(note));
+    let mut t = t;
+    t.runs[0].text = "H".into();
+    t.runs[0].style.size = 200.0;
+    let mut small = t.runs[0].clone();
+    small.text = "a".repeat(200);
+    small.style.size = 1.0;
+    t.runs.push(small);
+    assert_eq!(page_widths_note(&document(t), &mixed).as_deref(), Some(note));
+}
+
 /// Installs two copies of family `family` and PostScript name `name`: Inter as version 1.0, loaded
 /// first, and Source Sans 3 as 1.1, whose advances (thousandths of an em) the returned function gives.
 fn install_width_copies(family: &str, name: &str) -> impl Fn(char) -> f64 + use<> {
