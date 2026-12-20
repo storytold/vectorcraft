@@ -30,6 +30,9 @@ pub struct PaintDefaults {
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
+    /// The patterns taken out of these paints while the document in front lacks them
+    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
@@ -45,6 +48,7 @@ impl Default for PaintDefaults {
             style: None,
             style_doc: None,
             inherited: false,
+            patterns: Default::default(),
         }
     }
 }

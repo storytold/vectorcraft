@@ -1,3 +1,4 @@
+use super::contact::{self, Outline};
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, check_numbers, check_switches,
     effects, has_multi, ok, selected_roots, str_param,
@@ -828,4 +829,41 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let fixed = spacing.and_then(|_| spaced_key(s, p, &ids, items.iter().map(|i| i.0))).and_then(|k| deltas.get(k)).map_or(0.0, |k| k.1);
     let deltas: Vec<(Spaced, f64)> = deltas.into_iter().map(|(it, d)| (it, d - fixed)).collect();
     apply_spaced(s, "Distribute Spacing", p, &ids, horiz, &deltas)
+}
+
+/// Push Together needs two or more objects selected whole: anchor points have no outline.
+pub(super) fn can_push_together(s: &Session) -> std::result::Result<(), String> {
+    has_multi(s)?;
+    if s.active().is_some_and(has_selected_points) { Err("select whole objects, not anchor points".into()) } else { Ok(()) }
+}
+
+/// Slides the selected objects along an axis until their outlines touch, plus `spacing`. They keep
+/// the order their outlines start in along the axis. The key object (or the selected group it is
+/// in) stays where it is and the others come to it from both sides; without one, the first stays.
+pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.pushTogether";
+    check_switches(p, &["patterns"], C)?;
+    let horiz = choice(p, C, "axis", &["horizontal", "vertical"])? != Some("vertical");
+    let preview = measure(s, p, C)?.preview;
+    let gap = spacing(p, C)?.unwrap_or(0.0);
+    let ids = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    let mut items: Vec<(NodeId, Outline)> = ids.iter().filter_map(|id| Some((*id, Outline::of(d, d.node(*id)?, preview, horiz)?))).collect();
+    if items.len() < 2 {
+        return Err(EngineError::Other("select at least two objects".into()));
+    }
+    items.sort_by(|a, b| a.1.order(&b.1));
+    let kept = key_root(s, &ids).and_then(|key| items.iter().position(|i| i.0 == key)).unwrap_or(0);
+    let (order, outlines): (Vec<NodeId>, Vec<Outline>) = items.into_iter().unzip();
+    let shifts = contact::shifts(&outlines, kept, gap);
+    let moves: Vec<(NodeId, Vec2)> =
+        order.into_iter().zip(shifts).map(|(id, d)| (id, if horiz { Vec2::new(d, 0.0) } else { Vec2::new(0.0, d) })).collect();
+    if !moves.iter().all(|(_, d)| d.is_finite()) {
+        return Err(EngineError::Other("the objects are too far apart".into()));
+    }
+    let mut reply = apply_moves(s, "Push Together", p, &ids, &moves, &[])?;
+    if outlines.iter().any(|o| o.limited) {
+        reply["warning"] = serde_json::json!("Some objects are too complex to follow and were measured by their bounding box");
+    }
+    Ok(reply)
 }

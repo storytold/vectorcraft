@@ -20,11 +20,12 @@ fn pointer(s: &mut Session, kind: PointerKind, x: f64, y: f64) {
 }
 
 /// A new 400 × 400 pt document with Real-time Drawing `real_time`, holding one 20 × 20 pt rectangle
-/// (returned), nothing selected, and the Rectangle tool chosen.
+/// (returned), nothing selected, and the Rectangle tool chosen. Its creation date is fixed, so the documents of two
+/// sessions made in different seconds compare equal.
 fn session(real_time: bool) -> (Session, NodeId) {
     let mut s = Session::new();
     s.prefs.real_time_drawing = real_time;
-    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400, "created": 1_577_836_800})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     let other = s.doc().unwrap().selection.objects[0];
     s.execute("select.none", &json!({})).unwrap();
@@ -948,6 +949,25 @@ fn a_save_during_a_live_preview_writes_and_replays_without_the_preview() {
         assert_eq!(std::fs::read(&path).unwrap(), confirmed, "marked {marked}: the replay writes the same file");
         assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "marked {marked}");
     }
+}
+
+#[test]
+fn a_save_during_a_live_preview_keeps_the_previewed_pattern_in_new_art() {
+    let dir = vectorcraft_testkit::TempDir::new("live-preview-pattern-save");
+    let path = dir.join("drawing.vectorcraft");
+    let (mut s, _) = session(true);
+    s.begin_interaction("Pattern").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    s.preview("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+    let fill = s.paint.fill.clone();
+    assert!(matches!(&fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+
+    s.execute("file.saveAs", &json!({"path": path, "modified": null, "pdfCompatible": false, "preview": false})).unwrap();
+    assert!(s.in_interaction());
+    assert_eq!(s.paint.fill, fill);
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(written.pattern("Polka Dots").is_none());
 }
 
 /// Saving during an unmarked preview writes the confirmed art and keeps both tentative moves on show.
@@ -2534,6 +2554,34 @@ fn a_fill_chosen_during_a_bucket_drag_stays() {
         }
         s.pointer(&PointerEvent::new(PointerKind::Up, 170.0, 150.0).with_mods(cmd), view()).unwrap();
         assert_eq!(s.paint.fill, green, "{at}");
+    }
+}
+
+#[test]
+fn the_stand_in_fill_chosen_during_a_bucket_drag_stays_after_redo() {
+    for real_time in [true, false] {
+        let (mut s, _, _) = two_squares(real_time);
+        s.execute("select.none", &json!({})).unwrap();
+        s.select_tool("livePaintBucket", view()).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+        let white = s.paint.fill.clone();
+        s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+        assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.paint.fill, white);
+
+        let cmd = Mods { cmd: true, ..Mods::default() };
+        for (kind, x, y) in [(PointerKind::Down, 120.0, 120.0), (PointerKind::Drag, 140.0, 130.0)] {
+            s.pointer(&PointerEvent::new(kind, x, y).with_mods(cmd), view()).unwrap();
+        }
+        assert!(s.in_interaction());
+        assert_eq!(s.paint.fill, white);
+        s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": []})).unwrap();
+        s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 140.0, 130.0).with_mods(cmd), view()).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.pattern("Polka Dots").is_some());
+        assert_eq!(s.paint.fill, white, "real time {real_time}");
     }
 }
 

@@ -850,40 +850,54 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
     item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
 }
 
+/// The key that supplies a step's arrowhead, with that key's stroke's `end_arrow_subpath`.
+type HeadSource = (Side, Option<usize>);
+
+/// The keys that supply the arrowheads of a step's strokes.
+#[derive(Default)]
+struct HeadSources {
+    /// The start and the end head that place the step's contours, which all its strokes share.
+    start: Option<HeadSource>,
+    end: Option<HeadSource>,
+    /// The end head of each stroke that has one, drawn or not, with the stroke's index in the stack.
+    ends: Vec<(usize, HeadSource)>,
+}
+
 /// Find the key that supplies each drawn arrowhead end. When both keys supply the same end,
 /// use the key nearer in the color transition (`tc`) because all strokes share one contour order.
-fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> (Option<Side>, Option<Side>) {
+fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> HeadSources {
     let near = if tc < 0.5 { Side::A } else { Side::B };
-    let (mut start, mut end) = (None, None);
-    let mut add = |stroke: &StrokeLayer, side| {
-        if stroke.start_arrow.is_some() && (start.is_none() || side == near) {
-            start = Some(side);
+    let mut heads = HeadSources::default();
+    let mut add = |i: usize, item: &AppearanceItem, stroke: &StrokeLayer, side| {
+        let source = (side, stroke.end_arrow_subpath);
+        let drawn = draws_in_composite(item, stroke);
+        if drawn && stroke.start_arrow.is_some() && (heads.start.is_none() || side == near) {
+            heads.start = Some(source);
         }
-        if stroke.end_arrow.is_some() && (end.is_none() || side == near) {
-            end = Some(side);
+        if stroke.end_arrow.is_some() {
+            if drawn && (heads.end.is_none() || side == near) {
+                heads.end = Some(source);
+            }
+            heads.ends.push((i, source));
         }
     };
     if appearance_stacks_match(a, b) {
-        for ((item, x), y) in out.items.iter().zip(&a.items).zip(&b.items) {
-            if let (AppearanceItem::Stroke(stroke), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) = (item, x, y)
-                && draws_in_composite(item, stroke)
-            {
+        for (i, ((item, x), y)) in out.items.iter().zip(&a.items).zip(&b.items).enumerate() {
+            if let (AppearanceItem::Stroke(stroke), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) = (item, x, y) {
                 let side = painted_against_none(source_paint(x), source_paint(y), tc);
-                add(stroke, if side == Some(Side::B) { Side::B } else { near });
+                add(i, item, stroke, if side == Some(Side::B) { Side::B } else { near });
             }
         }
     } else {
         let side = painted_against_none(&top_stroke_source(a), &top_stroke_source(b), tc);
         let top = out.items.iter().rposition(|item| !item.is_fill());
         for (i, item) in out.items.iter().enumerate() {
-            if let AppearanceItem::Stroke(stroke) = item
-                && draws_in_composite(item, stroke)
-            {
-                add(stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near });
+            if let AppearanceItem::Stroke(stroke) = item {
+                add(i, item, stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near });
             }
         }
     }
-    (start, end)
+    heads
 }
 
 /// Interpolate appearance stacks: item by item when their structure matches, else the top fill
@@ -898,6 +912,16 @@ fn clear_profile_start(ap: &mut Appearance) {
     for it in &mut ap.items {
         if let AppearanceItem::Stroke(s) = it {
             s.profile_start = 0.0;
+        }
+    }
+}
+
+/// Forget the contours that `ap`'s strokes name for their end arrowheads: they count another
+/// path's contours.
+fn clear_end_arrow_subpath(ap: &mut Appearance) {
+    for it in &mut ap.items {
+        if let AppearanceItem::Stroke(s) = it {
+            s.end_arrow_subpath = None;
         }
     }
 }
@@ -1510,6 +1534,17 @@ fn exact_dashes_allow_turn(node: &Node, path: &PathData) -> bool {
     })
 }
 
+/// Whether `path`, drawn the other way, can keep `node`'s end arrowheads, which become start
+/// arrowheads: those go on the first contour, so all of them must be on one contour now.
+fn end_arrowheads_allow_turn(node: &Node, path: &PathData) -> bool {
+    let lines = path.subpaths.iter().filter(|sp| crate::arrow::has_line(sp)).count();
+    let mut ends = node.appearance.items.iter().filter_map(|item| match item {
+        AppearanceItem::Stroke(stroke) if stroke.end_arrow.is_some() => Some(stroke.end_arrow_index(lines)),
+        _ => None,
+    });
+    ends.next().is_none_or(|first| ends.all(|end| end == first))
+}
+
 /// Required dash offsets, using the same arithmetic for the guard and the stroke transform.
 fn dash_offsets(d: &Dash, o: Orient, lens: &[f64]) -> Vec<f64> {
     // Where along the key's own subpath the turned one starts (a closed one wraps round). A
@@ -1909,6 +1944,8 @@ pub struct PathPair {
     orient: (Orient, Orient),
     /// How many subpaths each path has of its own, before the shorter one is padded.
     counts: (usize, usize),
+    /// The subpaths of each path that its arrowheads are placed among ([`crate::arrow::has_line`]).
+    lines: (Box<[usize]>, Box<[usize]>),
 }
 
 impl PathPair {
@@ -2091,33 +2128,62 @@ impl PathPair {
             va.push(sa);
             vb.push(sb);
         }
-        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()) }
+        let lines = |p: &PathData| p.subpaths.iter().enumerate().filter(|(_, sp)| crate::arrow::has_line(sp)).map(|(i, _)| i).collect();
+        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()), lines: (lines(a), lines(b)) }
+    }
+
+    /// How many contours `side`'s key has, and whether its stroke runs along them the other way
+    /// (its arrowheads swapped, see [`reorient_strokes`]).
+    fn own_contours(&self, side: Side) -> (usize, bool) {
+        let (orient, count) = match side {
+            Side::A => (self.orient.0, self.counts.0),
+            Side::B => (self.orient.1, self.counts.1),
+        };
+        (count.min(self.len()), orient.reversed && !orient.closed && orient.fold.is_none())
+    }
+
+    /// The contour the start (`end == false`) or end arrowhead of the step is on: the one it is
+    /// drawn on in the key that supplies it.
+    fn head_contour(&self, (side, end_subpath): HeadSource, end: bool) -> Option<usize> {
+        let lines = if side == Side::A { &self.lines.0 } else { &self.lines.1 };
+        if end == self.own_contours(side).1 {
+            return lines.first().copied();
+        }
+        end_subpath.and_then(|i| lines.get(i)).or(lines.last()).copied()
+    }
+
+    /// Where the contour with the end arrowhead of `end` is among the lines of a step, its contours
+    /// listed in `order` and `drawn` telling which of them are lines: what its strokes'
+    /// `end_arrow_subpath` is, `None` for the last one.
+    fn end_arrow_subpath(&self, end: HeadSource, order: Option<&[usize]>, drawn: &[bool]) -> Option<usize> {
+        let contour = self.head_contour(end, true)?;
+        let is_line = |i: &usize| drawn.get(*i).copied().unwrap_or(false);
+        let listed: Vec<usize> = match order {
+            Some(order) => order.iter().copied().filter(is_line).collect(),
+            None => (0..drawn.len()).filter(is_line).collect(),
+        };
+        listed.iter().position(|&i| i == contour).filter(|i| i + 1 < listed.len())
     }
 
     /// Reorder the step's subpaths to put each arrowhead on its source key's contour.
-    /// When both ends need the same contour, the start takes priority.
-    fn step_order(&self, start: Option<Side>, end: Option<Side>) -> Option<Vec<usize>> {
+    /// When both ends need the same contour, the start takes priority: that contour goes first, and
+    /// the step's strokes name it for their end head ([`StrokeLayer::end_arrow_subpath`]).
+    fn step_order(&self, start: Option<HeadSource>, end: Option<HeadSource>) -> Option<Vec<usize>> {
         let source = start.or(end)?;
         let n = self.len();
-        let contours = |side| {
-            let (orient, count) = match side {
-                Side::A => (self.orient.0, self.counts.0),
-                Side::B => (self.orient.1, self.counts.1),
-            };
-            (count.min(n), orient.reversed && !orient.closed && orient.fold.is_none())
-        };
-        let (own, reversed) = contours(source);
+        let (own, reversed) = self.own_contours(source.0);
         let mut order: Vec<usize> = if reversed { (0..own).rev().collect() } else { (0..own).collect() };
         order.extend(own..n);
-        if let Some(end) = end {
-            let (count, reversed) = contours(end);
-            if let Some(last) = count.checked_sub(1).map(|last| if reversed { 0 } else { last })
-                && let Some(index) = order.iter().position(|&i| i == last)
-                && !(start.is_some() && index == 0)
-            {
-                order.remove(index);
-                order.push(last);
-            }
+        if let Some(first) = start.and_then(|s| self.head_contour(s, false))
+            && let Some(index) = order.iter().position(|&i| i == first)
+        {
+            order[..=index].rotate_right(1);
+        }
+        if let Some(last) = end.and_then(|e| self.head_contour(e, true))
+            && let Some(index) = order.iter().position(|&i| i == last)
+            && !(start.is_some() && index == 0)
+        {
+            order[index..].rotate_left(1);
         }
         order.iter().copied().ne(0..n).then_some(order)
     }
@@ -2610,11 +2676,15 @@ fn point_paint_pairs(point: &Appearance, shape: &Appearance) -> impl Iterator<It
 /// in stroked steps and none of them gains the point's fill. Where both keys paint fills (or
 /// strokes), the point's painted ones replace `shape`'s painted ones in order (its first painted
 /// stroke the first painted stroke of `shape`, and so on), so their colors and weights still
-/// interpolate.
+/// interpolate. A replaced stroke's end arrowhead goes on the subpath that `shape`'s stroke names,
+/// because the steps have `shape`'s contours.
 fn paint_like(point: &mut Appearance, shape: &Appearance) {
     let mut items = shape.items.clone();
     for (slot, index) in point_paint_pairs(point, shape) {
         items[slot] = point.items[index].clone();
+        if let (AppearanceItem::Stroke(own), AppearanceItem::Stroke(replaced)) = (&mut items[slot], &shape.items[slot]) {
+            own.end_arrow_subpath = replaced.end_arrow_subpath;
+        }
     }
     point.items = items;
 }
@@ -2729,7 +2799,9 @@ impl Lerp {
                         // endpoint pick sets its own key's direction, never the other's safety.
                         let allow = |turn: bool, node: &Node, path: &PathData, pick| {
                             turn && (picked_open_end(path, pick).is_some()
-                                || (compatible(node, path.subpaths.len()) && exact_dashes_allow_turn(node, path)))
+                                || (compatible(node, path.subpaths.len())
+                                    && end_arrowheads_allow_turn(node, path)
+                                    && exact_dashes_allow_turn(node, path)))
                         };
                         (allow(ta, a, &pa, la), allow(tb, b, &pb, lb))
                     });
@@ -2831,13 +2903,15 @@ impl Lerp {
             }
             Shape::Path { pair, rules, members } => {
                 let mut path = pair.at(t);
-                let (start, end) = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
-                let heads = (start.is_some(), end.is_some());
-                let order = pair.step_order(start.map(|side| self.heads_from.unwrap_or(side)), end.map(|side| self.heads_from.unwrap_or(side)));
+                let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
+                let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
+                let heads = (sources.start.is_some(), sources.end.is_some());
+                let from = |(side, sub): HeadSource| (self.heads_from.unwrap_or(side), sub);
+                let mut order = pair.step_order(sources.start.map(from), sources.end.map(from));
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
                 // A step of one subpath is a plain path, even between compound paths of one member.
-                match members {
-                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len(), order.as_deref(), heads),
+                let n = match members {
+                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len(), &mut order, heads),
                     _ => {
                         if let Some(order) = &order {
                             path.subpaths = reordered(std::mem::take(&mut path.subpaths), order);
@@ -2848,7 +2922,15 @@ impl Lerp {
                         }
                         n
                     }
+                };
+                // Each stroke names its end head's contour where the step could not list it last.
+                clear_end_arrow_subpath(&mut appearance);
+                for (i, source) in sources.ends {
+                    if let Some(AppearanceItem::Stroke(stroke)) = appearance.items.get_mut(i) {
+                        stroke.end_arrow_subpath = pair.end_arrow_subpath(from(source), order.as_deref(), &drawn);
+                    }
                 }
+                n
             }
             Shape::LiveRect(parts) => {
                 let (x, y) = &**parts;
@@ -2960,8 +3042,9 @@ fn reordered(subs: Vec<SubPath>, order: &[usize]) -> Vec<SubPath> {
 /// for a stroke with the start and end arrowheads `heads`), each member keeps its own subpaths,
 /// listed in that order, and the members are listed by the first of their subpaths in it, except
 /// that the member holding the first subpath of `order` goes first when there is a start head
-/// and the one holding its last goes last when there is an end head.
-fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, order: Option<&[usize]>, heads: (bool, bool)) -> Node {
+/// and the one holding its last goes last when there is an end head. `order` then lists the
+/// subpaths as the members do.
+fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, order: &mut Option<Vec<usize>>, heads: (bool, bool)) -> Node {
     let counts: Vec<usize> = if compound_counts_fit(counts, total) { counts.to_vec() } else { vec![1; total] };
     let mut subs = path.subpaths.into_iter();
     let mut members: Vec<Vec<SubPath>> = counts.iter().map(|&c| subs.by_ref().take(c).collect()).collect();
@@ -2974,7 +3057,9 @@ fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, orde
             }
         }
         let mut index = 0;
-        let mut ranked: Vec<((u8, usize), Vec<SubPath>)> = members
+        /// A member's subpaths, each with its place in `order`.
+        type Placed = Vec<(usize, SubPath)>;
+        let mut ranked: Vec<((u8, usize), Placed)> = members
             .into_iter()
             .map(|member| {
                 let mut own: Vec<(usize, SubPath)> = member
@@ -2997,11 +3082,12 @@ fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, orde
                 } else {
                     1
                 };
-                ((place, first), own.into_iter().map(|s| s.1).collect())
+                ((place, first), own)
             })
             .collect();
         ranked.sort_by_key(|m| m.0);
-        members = ranked.into_iter().map(|m| m.1).collect();
+        *order = ranked.iter().flat_map(|m| &m.1).filter_map(|s| order.get(s.0).copied()).collect();
+        members = ranked.into_iter().map(|m| m.1.into_iter().map(|s| s.1).collect()).collect();
     }
     let children = members.into_iter().map(|own| Arc::new(Node::path(NodeId(0), PathData::new(own), Appearance::default()))).collect();
     Node::new(NodeId(0), NodeKind::Compound { children, rule })
@@ -5117,6 +5203,115 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_one_contour_keeps_both_arrowheads_on_it_among_added_contours() {
+        let both = || arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+        let one = Node::path(NodeId(1), PathData::new(lines(100.0, 110.0, &[0.0])), both());
+        let three = Node::path(NodeId(2), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), arrowed(None, None));
+        let want = arrowheads(&one);
+        // In front, behind, and turned by a picked end.
+        for starts in [(None, None), (Some(0), Some(1))] {
+            assert_same_arrowheads(&arrowheads(&Lerp::new(&three, &one, starts).at(1.0)), &want);
+        }
+        assert_same_arrowheads(&arrowheads(&Lerp::new(&one, &three, (None, None)).at(0.0)), &want);
+        let heads = arrowheads(&Lerp::new(&one, &three, (None, None)).at(0.25));
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads.iter().all(|h| h.1.y.abs() < 1e-9), "both heads are on the line at y = 0: {heads:?}");
+    }
+
+    /// A key whose own stroke names the contour of its end arrowhead, as an expanded step's does,
+    /// keeps both heads there, drawn either way and with an open lone anchor in front.
+    #[test]
+    fn a_key_whose_stroke_names_its_end_arrowheads_contour_keeps_the_heads_on_it() {
+        let other = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0, 60.0])), arrowed(None, None));
+        let key = |x0: f64, x1: f64, dot: bool| {
+            let mut ap = arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+            ap.stroke_mut().unwrap().end_arrow_subpath = Some(0);
+            let mut subs = lines(x0, x1, &[0.0, 20.0, 40.0]);
+            if dot {
+                subs.insert(0, SubPath::new(vec![Anchor::corner(Point::new(x0, -20.0))], false));
+            }
+            Node::path(NodeId(2), PathData::new(subs), ap)
+        };
+        for (named, starts) in [
+            (key(100.0, 110.0, false), (None, None)),
+            (key(110.0, 100.0, false), (None, None)),
+            (key(100.0, 110.0, false), (Some(0), Some(1))),
+            (key(100.0, 110.0, true), (None, None)),
+        ] {
+            let want = arrowheads(&named);
+            assert!(want.len() == 2 && want.iter().all(|h| h.1.y == 0.0), "{want:?}");
+            assert_same_arrowheads(&arrowheads(&Lerp::new(&other, &named, starts).at(1.0)), &want);
+        }
+    }
+
+    /// A contour that the other key has without anchors is not in the steps, and their strokes do
+    /// not count it.
+    #[test]
+    fn a_contour_left_out_of_the_steps_does_not_move_a_named_end_arrowhead() {
+        let mut subs = lines(0.0, 10.0, &[0.0, 20.0, 40.0]);
+        subs[0].anchors.clear();
+        let a = Node::path(NodeId(1), PathData::new(subs), arrowed(None, None));
+        let mut ap = arrowed(None, Some(Arrowhead::Triangle));
+        // The step lists the contour of the front stroke's head last, and the other one names its own.
+        let mut over = ap.stroke().unwrap().clone();
+        over.end_arrow_subpath = Some(1);
+        ap.items.push(AppearanceItem::Stroke(over));
+        ap.items.push(AppearanceItem::Stroke(ap.stroke().unwrap().clone()));
+        ap.stroke_mut().unwrap().end_arrow_subpath = None;
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0, 40.0])), ap);
+        let step = Lerp::new(&a, &b, (None, None)).at(1.0);
+        let path = step.stroke_path().unwrap();
+        let tips: Vec<f64> = step.appearance.painted_strokes().flat_map(|s| crate::arrow::stroke_pieces(&path, s).heads).map(|h| h.tip.y).collect();
+        assert_eq!(tips, vec![40.0, 20.0, 40.0]);
+    }
+
+    /// Two strokes of a key whose end arrowheads are on different contours each keep theirs.
+    #[test]
+    fn strokes_with_end_arrowheads_on_different_contours_keep_each_on_its_own() {
+        let mut ap = arrowed(None, Some(Arrowhead::Triangle));
+        let mut over = ap.stroke().unwrap().clone();
+        (over.end_arrow, over.end_arrow_subpath) = (Some(Arrowhead::Diamond), Some(0));
+        ap.items.push(AppearanceItem::Stroke(over));
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), ap.clone());
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0])), ap);
+        let heads = |n: &Node| -> Vec<(Arrowhead, f64)> {
+            let path = n.stroke_path().unwrap();
+            n.appearance.painted_strokes().flat_map(|s| crate::arrow::stroke_pieces(&path, s).heads).map(|h| (h.kind, h.tip.y)).collect()
+        };
+        // Drawn the other way, a key would have both heads on its first contour, so it does not turn.
+        let mut back = b.clone();
+        for sp in back.path_data_mut().unwrap().subpaths.iter_mut() {
+            sp.anchors.reverse();
+        }
+        for (b, t, key) in [(&b, 0.0, &a), (&b, 1.0, &b), (&back, 1.0, &back)] {
+            let want = heads(key);
+            assert_eq!(want.len(), 2);
+            assert_eq!(heads(&Lerp::new(&a, b, (None, None)).at(t)), want, "at {t}");
+        }
+        // A hidden stroke keeps its contour for when it is shown.
+        let hide = |n: &Node, visible: bool| {
+            let mut n = n.clone();
+            n.appearance.stroke_mut().unwrap().visible = visible;
+            n
+        };
+        let step = Lerp::new(&hide(&a, false), &hide(&b, false), (None, None)).at(1.0);
+        assert_eq!(heads(&step).len(), 1);
+        assert_eq!(heads(&hide(&step, true)), heads(&b));
+    }
+
+    #[test]
+    fn a_compound_member_keeps_both_arrowheads_when_the_step_adds_a_member() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = compound_lines(100.0, 110.0, &[&[0.0, 20.0]], arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        assert_eq!(step.children().unwrap().len(), 2, "the members stay");
+        let mut heads = arrowheads(&step);
+        heads.sort_by(|x, y| x.1.y.total_cmp(&y.1.y));
+        let ends: Vec<(Arrowhead, f64)> = heads.into_iter().map(|h| (h.0, h.1.y)).collect();
+        assert_eq!(ends, vec![(Arrowhead::Diamond, 0.0), (Arrowhead::Triangle, 20.0)]);
+    }
+
+    #[test]
     fn a_point_key_draws_the_other_keys_end_arrowhead_on_that_keys_last_contour() {
         let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, Some(Arrowhead::Triangle)));
         let click = PathData::single(SubPath::polyline(&[Point::new(200.0, 10.0)], false));
@@ -5126,6 +5321,24 @@ mod tests {
         // The head stays on the line that starts at y 20, past halfway as before it.
         let subpaths = &step.path_data().unwrap().subpaths;
         assert!(subpaths.last().unwrap().anchors[0].p.y > subpaths[0].anchors[0].p.y, "{subpaths:?}");
+    }
+
+    /// The steps between a point and a key whose stroke names the contour of its end arrowhead keep
+    /// the head there on both sides of halfway, also where the point's own stroke is drawn.
+    #[test]
+    fn a_point_keys_stroke_draws_the_end_arrowhead_on_the_contour_the_other_key_names() {
+        let both = || arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+        let mut named = both();
+        named.stroke_mut().unwrap().end_arrow_subpath = Some(0);
+        let shape = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), named);
+        // The point is level with the named line, so that line stays at y = 0 on every step.
+        let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)), both());
+        for (a, b) in [(&shape, &point), (&point, &shape)] {
+            for t in [0.25, 0.75] {
+                let heads = arrowheads(&Lerp::new(a, b, (None, None)).at(t));
+                assert!(heads.len() == 2 && heads.iter().all(|h| h.1.y.abs() < 1e-9), "at {t}: {heads:?}");
+            }
+        }
     }
 
     #[test]
