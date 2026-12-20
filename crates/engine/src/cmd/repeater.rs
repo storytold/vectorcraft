@@ -416,7 +416,8 @@ fn outlined_by_plugin(node: &Node) -> bool {
     has_plugin_effect(node) || node.children().is_some_and(|children| children.iter().any(|child| outlined_by_plugin(child)))
 }
 
-/// Does `doc` hold a Repeater, in its layers or its stored art (opacity masks included)?
+/// Does `doc` hold a Repeater, in its layers, its stored art or its brushes (opacity masks
+/// included)?
 pub(crate) fn holds_repeater(doc: &Document) -> bool {
     fn holds(node: &Node) -> bool {
         matches!(&node.kind, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(_), .. }))
@@ -424,6 +425,7 @@ pub(crate) fn holds_repeater(doc: &Document) -> bool {
             || node.children().is_some_and(|children| children.iter().any(|child| holds(child)))
     }
     doc.layers.iter().chain(definition_roots(doc)).chain(stored_patterns(doc).flat_map(|tile| &tile.art)).any(|art| holds(art))
+        || vectorcraft_brush::library(doc).iter().any(|brush| brush.art().into_iter().any(holds))
 }
 
 #[cfg(test)]

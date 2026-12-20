@@ -299,6 +299,39 @@ fn a_brush_on_a_type_path_in_a_backdrop_is_followed() {
 }
 
 #[test]
+fn a_repeater_stored_only_in_a_brush_follows_the_plugins() {
+    const ID: &str = "test.engine.repeater.brush";
+    let mut s = session();
+    let r = sampled(&mut s, Some(ID));
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Stored Repeater", "ids": [r.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [r.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(r).is_none());
+    let width = |s: &Session| {
+        let brushes = vectorcraft_brush::library(&s.doc().unwrap().doc);
+        let mut width = None;
+        for art in brushes.iter().find(|brush| brush.name == "Stored Repeater").unwrap().art() {
+            art.walk(&mut |node| {
+                if let NodeKind::Repeat(spec) = &node.kind
+                    && let RepeatKind::Repeater(grid) = &spec.kind
+                {
+                    let (outline, _) = grid.boundary_distortion.as_ref().unwrap().outline.as_ref().unwrap();
+                    width = Some(outline.bounds().unwrap().width());
+                }
+            });
+        }
+        width.unwrap()
+    };
+    assert_eq!(width(&s), 100.0);
+    s.doc_mut().unwrap().mark_saved();
+    let steps = undo_steps(&s);
+    install(&mut s, ID);
+    assert_eq!(width(&s), 40.0, "the brush's copies fill what the plug-in draws");
+    remove(&mut s, ID);
+    assert_eq!(width(&s), 100.0);
+    assert_eq!((undo_steps(&s), s.doc().unwrap().is_dirty()), (steps, false));
+}
+
+#[test]
 fn only_a_plugin_change_visits_documents_and_only_those_with_a_repeater() {
     const ID: &str = "test.engine.repeater.cost";
     // Other tests' installs wait, so the visits counted are this test's.
