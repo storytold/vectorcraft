@@ -771,6 +771,76 @@ fn a_copy_only_recovery_prompt_can_skip_or_open_without_discard() {
     }
 }
 
+/// A store with an area that can't be listed, where document copies can't be written while `full`.
+struct Unlistable {
+    inner: Arc<MemoryStore>,
+    full: bool,
+}
+
+impl RecoveryStore for Unlistable {
+    fn list(&self) -> Result<Vec<String>, String> {
+        self.inner.list()
+    }
+    fn areas(&self) -> Result<Vec<String>, String> {
+        let mut areas = self.inner.areas()?;
+        areas.push("unreadable".into());
+        Ok(areas)
+    }
+    fn list_area(&self, area: &str) -> Result<Vec<String>, String> {
+        if area == "unreadable" { Err("the area is unreadable".into()) } else { self.inner.list_area(area) }
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.inner.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if self.full && name.ends_with(".vectorcraft") { Err("the store is full".into()) } else { self.inner.write(name, bytes) }
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.inner.remove(name)
+    }
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.inner.lock(area)
+    }
+    fn now(&self) -> Option<i64> {
+        self.inner.now()
+    }
+}
+
+/// The warning that some recovery data couldn't be checked stays in the status line's notes after a
+/// discard, which opens nothing, and after a restore that fails.
+#[test]
+fn a_discard_and_a_failed_restore_keep_the_startup_warning() {
+    const WARNING: &str = "Some recovery data could not be checked. Check access to the Data Recovery folder.";
+    for (choice, full) in [("discard", false), ("recover", true)] {
+        let inner = Arc::new(MemoryStore::default());
+        let mut crashed = app_with(&inner, Services::default());
+        crashed.run("file.recovery.save", json!({})).unwrap();
+        drop(crashed);
+        let store: Arc<dyn RecoveryStore> = Arc::new(Unlistable { inner: inner.clone(), full });
+        let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store), ..Default::default() });
+        app.adopt_context(&crate::testing::ui_context());
+        assert!(recovery::offer(&mut app));
+        frame(&mut app);
+        answer::<RecoveryDialog>(&mut app, Some(choice));
+        assert!(app.session.documents().is_empty());
+        let status = app.ui.status.clone();
+        let (shown, notes) = app.ui.status_notes.clone().expect("the warning is kept");
+        assert_eq!(shown, status);
+        if choice == "discard" {
+            assert_eq!(status, format!("Discarded 1 recovered document: {WARNING}"));
+            assert_eq!(notes, [WARNING]);
+            assert_eq!(copies(&inner), 0);
+        } else {
+            assert!(status.contains("the store is full"), "{status}");
+            assert_eq!(notes, [status.as_str(), WARNING]);
+            assert_eq!(copies(&inner), 1);
+        }
+    }
+}
+
 /// Even an error cleaning up a sibling must not silence the one startup offer. A committed
 /// destination still opens if the source cannot be unlinked, with the warning in the UI.
 #[cfg(unix)]

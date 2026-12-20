@@ -287,7 +287,12 @@ fn answered(app: &mut VectorcraftApp, answer: Action) {
     let id = if discard { "file.recovery.discard" } else { "file.recovery.restore" };
     match app.run(id, json!({ "file": copy["file"] })) {
         Ok(r) => {
-            app.recovery.warnings.extend(warnings(&r));
+            // Each reply repeats the warning about an area that can't be checked.
+            for warning in warnings(&r) {
+                if !app.recovery.warnings.contains(&warning) {
+                    app.recovery.warnings.push(warning);
+                }
+            }
             if discard {
                 app.recovery.discarded += 1;
             }
@@ -312,7 +317,9 @@ fn answered(app: &mut VectorcraftApp, answer: Action) {
 /// the copy left out, then its other warnings, each named with its document's title when more than one was
 /// restored. Hovering the message lists them all. The questions about the documents' linked files are asked one
 /// document at a time ([`ask_next`]). When a copy can't be restored, the status bar shows the error, and its hover
-/// lists the count and the notes of the documents that were restored.
+/// lists the count and the notes of the documents that were restored. After copies were only discarded, it shows how
+/// many were, followed by the first warning. The hover also lists the warnings from looking for the copies and
+/// cleaning up after them.
 fn finish(app: &mut VectorcraftApp) {
     let (opened, errors, discarded) =
         (std::mem::take(&mut app.recovery.restored), std::mem::take(&mut app.recovery.errors), std::mem::take(&mut app.recovery.discarded));
@@ -320,11 +327,11 @@ fn finish(app: &mut VectorcraftApp) {
     if opened.is_empty() && errors.is_empty() {
         if discarded > 0 {
             let summary = recovered_status(true, discarded);
-            if let Some(first) = warnings.first() {
-                crate::io::show_with_notes(app, crate::io::opened_after_notice(&summary, warnings.len(), first), warnings);
-            } else {
-                app.status(summary);
-            }
+            let status = match warnings.first() {
+                Some(first) => crate::i18n::fmt("{path}: {e}", &[("path", &summary), ("e", first)]),
+                None => summary,
+            };
+            crate::io::show_with_notes(app, status, warnings);
         } else if let Some(first) = warnings.first() {
             app.status(first.clone());
         }
@@ -350,7 +357,8 @@ fn finish(app: &mut VectorcraftApp) {
         if restored {
             crate::io::show_with_notes(app, e, std::iter::once(summary).chain(notes).collect());
         } else {
-            app.status(e);
+            let listed = std::iter::once(e.clone()).chain(notes).collect();
+            crate::io::show_with_notes(app, e, listed);
         }
     }
     ask_next(app);
