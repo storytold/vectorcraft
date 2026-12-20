@@ -1024,6 +1024,154 @@ fn printing_notes_a_damaged_unlinked_symbol_opacity_mask_in_a_placed_document_on
     }
 }
 
+/// A masked rectangle across all four tiles in a triangular clip group whose outline misses tile 1
+/// while its bounding box reaches it, with the damaged mask image on tile 4. Returns the session
+/// and the clip group.
+fn masked_rectangle_in_a_triangular_clip() -> (Session, u64) {
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let art = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 90, "height": 70})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = s.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 90, "height": 70})).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 8, 8);
+    let at = s.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 86.0 - at.x0, "dy": board.y0 + 66.0 - at.y0})).unwrap();
+    let mask = s.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    // The tiles meet at (60, 50). The sloped side passes 3 pt below that corner.
+    let d = format!("M{} {} L{} {} L{} {} Z", board.x0 + 95.0, board.y0 + 15.0, board.x0 + 95.0, board.y0 + 75.0, board.x0 + 40.0, board.y0 + 75.0);
+    let triangle = s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone();
+    let group = s.execute("object.clippingMask.make", &json!({"ids": [art, triangle]})).unwrap()["id"].as_u64().unwrap();
+    (s, group)
+}
+
+/// Print as Bitmap and the flattener warn on the tiles the clipping path shows masked art on, not
+/// on a tile that only its bounding box reaches.
+#[test]
+fn printing_ignores_a_damaged_opacity_mask_on_a_tile_its_clipping_path_misses() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let (mut s, _) = masked_rectangle_in_a_triangular_clip();
+    for advanced in [json!({"printAsBitmap": true}), json!({"flattenerPreset": "High Resolution"})] {
+        for (tile, count) in [("1", 0), ("2", 1), ("3", 1), ("4", 1)] {
+            let p = json!({"format": "pdf", "settings": {"advanced": advanced, "media": "custom", "width": 60, "height": 50,
+                "scaling": "tileFull", "tileRange": tile}});
+            let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), count, "{p}: {}", v["warnings"]);
+        }
+    }
+}
+
+/// The shadow of a clip group in a placed document paints outside the clipping path, so a tile that
+/// only the shadow reaches keeps the warning.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_where_the_shadow_of_its_clip_group_falls() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let (mut source, group) = masked_rectangle_in_a_triangular_clip();
+    source.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [group], "params": {"x": -20, "y": -20, "blur": 0}})).unwrap();
+    let dir = crate::tests_links::Folder::new("print-placed-shadowed-clip");
+    let path = dir.file("shadowed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
+
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("file.place", &json!({"path": path, "link": true, "at": [board.center().x, board.center().y]})).unwrap();
+    // At 3000 ppi the shadow is too large to draw whole, so the draw of tile 1 leaves the damaged
+    // image out of it.
+    let p = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 3000}, "media": "custom",
+        "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "1"}});
+    let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+}
+
+/// A masked rectangle outside a triangular clipping path casts a shadow inside it, in a placed
+/// document. The tile that shows the shadow keeps the warning.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_whose_shadow_falls_inside_the_clipping_path() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut source = session(1);
+    let board = source.doc().unwrap().doc.artboards[0].rect;
+    // The rectangle reaches tile 2, and the damaged image in its mask is on tile 1.
+    let rect = json!({"x": board.x0 + 20.0, "y": board.y0 + 16.0, "width": 50, "height": 8});
+    let art = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    source.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut source, 6, 6);
+    let at = source.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    source.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 21.0 - at.x0, "dy": board.y0 + 17.0 - at.y0})).unwrap();
+    let mask = source.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    source.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    // The second rectangle makes the group's shadow too large to draw whole at 2400 ppi, so the
+    // draw of tile 2 leaves the damaged image out of it.
+    let tall =
+        source.execute("shape.rectangle", &json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 10, "height": 70})).unwrap()["id"].clone();
+    let shadowed = source.execute("object.group", &json!({"ids": [tall, art]})).unwrap()["id"].clone();
+    source.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [shadowed], "params": {"x": 20, "y": 15, "blur": 0}})).unwrap();
+    let d = format!("M{} {} L{} {} L{} {} Z", board.x0 + 95.0, board.y0 + 15.0, board.x0 + 95.0, board.y0 + 75.0, board.x0 + 40.0, board.y0 + 75.0);
+    let triangle = source.execute("path.create", &json!({"d": d})).unwrap()["id"].clone();
+    source.execute("object.clippingMask.make", &json!({"ids": [shadowed, triangle]})).unwrap();
+    let dir = crate::tests_links::Folder::new("print-placed-shadow-in-clip");
+    let path = dir.file("shadowed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
+
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("file.place", &json!({"path": path, "link": true, "at": [board.center().x, board.center().y]})).unwrap();
+    let p = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 2400}, "media": "custom",
+        "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "2"}});
+    let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+}
+
+/// The damaged-image warnings of tile 1 for a masked rectangle on tiles 2 and 4 of a placed
+/// document, with a shadow at each of the offsets `shadows`.
+fn warnings_beside_a_shadowed_mask(shadows: &[(i32, i32)]) -> usize {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut source = session(1);
+    let board = source.doc().unwrap().doc.artboards[0].rect;
+    let rect = json!({"x": board.x0 + 63.0, "y": board.y0 + 5.0, "width": 34, "height": 70});
+    let art = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    source.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut source, 6, 6);
+    let at = source.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    source.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 90.0 - at.x0, "dy": board.y0 + 68.0 - at.y0})).unwrap();
+    let mask = source.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    source.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    let shadowed = source.execute("object.group", &json!({"ids": [art]})).unwrap()["id"].clone();
+    for (x, y) in shadows {
+        source.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [shadowed], "params": {"x": x, "y": y, "blur": 0}})).unwrap();
+    }
+    let dir = crate::tests_links::Folder::new("print-placed-shadow-alone");
+    let path = dir.file("shadowed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
+
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("file.place", &json!({"path": path, "link": true, "at": [board.center().x, board.center().y]})).unwrap();
+    // At 3200 ppi the shadow is too large to draw whole, so the draw of tile 1 leaves the damaged
+    // image out of it.
+    let p = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 3200}, "media": "custom",
+        "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "1"}});
+    let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    warnings(&v).iter().filter(|w| *w == NOTE).count()
+}
+
+/// Tile 1 gets the warning when it shows only the shadow of the masked art, and none when the
+/// shadow falls away from it.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of_its_art() {
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(-20, 0)]), 1);
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(20, 0)]), 0);
+}
+
+/// The second shadow is cast by the first one too, so the two together paint 4 pt to the left.
+/// Tile 1 ends 3 pt to the left of the masked art, where neither shadow of the art alone falls.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of_its_shadow() {
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(-2, 2), (-2, -2)]), 1);
+    assert_eq!(warnings_beside_a_shadowed_mask(&[(-1, 2), (-1, -2)]), 0);
+}
+
 /// With artboards ignored, the sheets follow the art: a damaged image the flattener or Print as
 /// Bitmap draws into an image gets the warning once.
 #[test]

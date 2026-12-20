@@ -710,6 +710,7 @@ fn encode_carrying_at(
         doc,
         written.as_ref().unwrap_or(doc),
         &regions,
+        if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
         || write_pages(cmd, doc, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {

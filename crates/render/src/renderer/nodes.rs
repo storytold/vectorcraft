@@ -763,7 +763,7 @@ impl Renderer {
         let separating = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
         // Separation settings describe the object's inks, never the mask's luminance. This
         // applies to colorized images, ordinary images and generated art inside the mask.
-        let symbols = f.unseparated;
+        let symbols = f.mask_source;
         let original = symbols.map(crate::SymbolBoxes::document);
         let opts = RenderOptions {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
@@ -780,6 +780,8 @@ impl Renderer {
             symbols: symbols.unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
+            bitmap_source: None,
+            mask_source: None,
             brush_plate: None,
             unseparated_art: None,
             neutral_editor_marks: false,

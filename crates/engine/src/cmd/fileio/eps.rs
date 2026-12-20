@@ -426,6 +426,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         source,
         source,
         &regions,
+        super::export::HiddenArtwork::Omitted,
         || flatten_expanded_noting_in(source, &set.flatten, &regions),
         |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
         |art| {

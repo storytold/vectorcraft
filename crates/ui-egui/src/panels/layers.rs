@@ -264,6 +264,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .filter_types([FilterBy::Objects])
         .row_look(LayerRowLook::ColorBar)
         .lock_column(true)
+        // No row lists its object's effects: the Appearance panel lists and edits them.
+        .effects_parts(false)
         .blend_rows(false)
         .deletable(true)
         .takes_drop::<cells::ArtDrag>(cells::accepts_art(&tree))

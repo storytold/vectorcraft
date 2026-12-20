@@ -5,8 +5,8 @@ use vectorcraft_doc::coverage;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    OutlineOutput, Scratch, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place, outlined_clipping_text,
-    outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, effects_source, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
+    outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -1587,10 +1587,74 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded_anywhere: bool,
 }
 
+/// The part of a page that the clipping around an object leaves visible.
+#[derive(Clone)]
+struct ClippedPage {
+    bounds: Rect,
+    /// The outline of that part within `bounds`; `None` when it fills them.
+    outline: Option<Arc<PathData>>,
+    /// A container around the object has effects ([`Self::under_effects`]), so only `bounds` count.
+    effects: bool,
+}
+
+impl ClippedPage {
+    fn new(bounds: Rect) -> Self {
+        Self { bounds, outline: None, effects: false }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bounds.area() <= 0.0
+    }
+
+    fn within(&self, bounds: Rect) -> Self {
+        Self { bounds: self.bounds.intersect(bounds), ..self.clone() }
+    }
+
+    /// `source` ([`effects_source`]), where art can lie that a container with effects paints on
+    /// this part of the page. Effects can paint outside the clipping paths inside the container
+    /// and carry its art into the clipping paths around it.
+    fn under_effects(source: Rect) -> Self {
+        Self { bounds: source, outline: None, effects: true }
+    }
+
+    /// Clipped by `path`: by its bounding box when effects can paint outside it, or when the
+    /// outlines can't be intersected.
+    fn clipped_by(&self, path: &PathData, rule: FillRule) -> Self {
+        let mut clip = self.within(path.bounds().unwrap_or(Rect::ZERO));
+        if self.effects || clip.is_empty() {
+            return clip;
+        }
+        let whole = shapes::rectangle(clip.bounds);
+        let visible = clip.outline.as_deref().unwrap_or(&whole);
+        let Ok(hit) = po::try_boolean(visible, FillRule::NonZero, path, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+            return clip;
+        };
+        let area = po::area(&hit, FillRule::NonZero);
+        if area <= 1e-6 {
+            clip.bounds = Rect::ZERO;
+        } else if clip.outline.is_some() || area < clip.bounds.area() - 1e-6 {
+            clip.outline = Some(Arc::new(hit));
+        }
+        clip
+    }
+
+    /// Whether part of `bounds` is visible.
+    fn shows(&self, bounds: Rect) -> bool {
+        let part = self.bounds.intersect(bounds);
+        part.area() > 0.0
+            && self.outline.as_deref().is_none_or(|outline| {
+                let part = shapes::rectangle(part);
+                po::try_boolean(outline, FillRule::NonZero, &part, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
+                    .map_or(true, |hit| po::area(&hit, FillRule::NonZero) > 1e-6)
+            })
+    }
+}
+
 /// Whether visible art on `page` has an active opacity mask with a decode failure.
-/// Ancestor clipping and the mask's own clipping determine whether the masked object reaches
-/// the page. The probe covers the mask art's painted bounds within the masked object's render
-/// bounds and the original raster, using the raster's horizontal and vertical scales.
+/// The outlines of the clipping paths around the masked object, its bounds and the mask's own
+/// clipping determine whether it reaches the page. The probe covers the mask art's painted
+/// bounds within the masked object's render bounds and the original raster, using the raster's
+/// horizontal and vertical scales.
 /// Image-bearing paints, brushes and effects can also cause a mask to fail.
 pub(crate) fn mask_drops_on<'a>(
     doc: &Document,
@@ -1604,33 +1668,36 @@ pub(crate) fn mask_drops_on<'a>(
 
     fn walk_visible<B>(
         n: &Node,
-        mut clip: Rect,
+        clip: &ClippedPage,
         (symbols, font_doc, placed_xf): (&vectorcraft_doc::SymbolBoxes, &Document, Affine),
         skip_templates: bool,
-        f: &mut impl FnMut(&Node, Rect, &Document) -> std::ops::ControlFlow<B>,
-        expand: &mut impl FnMut(&Node, Rect, Affine) -> std::ops::ControlFlow<B, Option<Node>>,
+        f: &mut impl FnMut(&Node, &ClippedPage, &Document) -> std::ops::ControlFlow<B>,
+        expand: &mut impl FnMut(&Node, &ClippedPage, Affine) -> std::ops::ControlFlow<B, Option<Node>>,
         (depth, placed_depth, inline_depth): (usize, usize, u32),
     ) -> std::ops::ControlFlow<B> {
-        use craft_geom::kurbo::Shape;
-
-        if !n.visible || (skip_templates && n.is_template()) || clip.area() <= 0.0 || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        if !n.visible || (skip_templates && n.is_template()) || clip.is_empty() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return Continue(());
         }
         f(n, clip, font_doc)?;
+        let mut clip = clip.clone();
         if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && m.clip && !m.invert)
             && let Some(bounds) = vectorcraft_render::painted_bounds_with(symbols, &mask.art).filter(finite)
         {
-            clip = clip.intersect(bounds);
+            clip = clip.within(bounds);
         }
-        if clip.area() <= 0.0 {
+        if clip.is_empty() {
             return Continue(());
+        }
+        if has_effects(n) {
+            let bounds = n.visual_bounds_with(symbols).filter(finite);
+            clip = ClippedPage::under_effects(bounds.map_or(clip.bounds, |bounds| effects_source(n, clip.bounds, bounds)));
         }
         let placed = matches!(n.kind, NodeKind::PlacedDocument(_));
         let inline = matches!(n.kind, NodeKind::Text(_));
         if (placed && placed_depth >= vectorcraft_doc::placed_document::MAX_DEPTH) || (inline && inline_depth >= vectorcraft_doc::MAX_INLINE_DEPTH) {
             return Continue(());
         }
-        if let Some(art) = expand(n, clip, placed_xf)? {
+        if let Some(art) = expand(n, &clip, placed_xf)? {
             let read = match &n.kind {
                 NodeKind::PlacedDocument(p) => p.art_read(Some(symbols.document())).0,
                 _ => None,
@@ -1644,7 +1711,7 @@ pub(crate) fn mask_drops_on<'a>(
                 _ => placed_xf,
             };
             let depths = (depth + 1, placed_depth + usize::from(placed), inline_depth + u32::from(inline));
-            return walk_visible(&art, clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, depths);
+            return walk_visible(&art, &clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, depths);
         }
         // A compound paints its combined path with the compound's own appearance and mask.
         if evaluates_children(n) || matches!(n.kind, NodeKind::Compound { .. }) {
@@ -1654,15 +1721,15 @@ pub(crate) fn mask_drops_on<'a>(
         if n.clips() {
             let Some(path) = children.next() else { return Continue(()) };
             // The clipping path can paint outside its own outline.
-            walk_visible(path, clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
-            let Some((outline, _)) = effects::clip_outline(path) else { return Continue(()) };
-            clip = clip.intersect(outline.bounding_box());
+            walk_visible(path, &clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
+            let Some((outline, rule)) = effects::clip_outline(path) else { return Continue(()) };
+            clip = clip.clipped_by(&PathData::from_bezpath(&outline), rule);
         }
-        if clip.area() <= 0.0 {
+        if clip.is_empty() {
             return Continue(());
         }
         for child in children {
-            walk_visible(child, clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
+            walk_visible(child, &clip, (symbols, font_doc, placed_xf), skip_templates, f, expand, (depth + 1, placed_depth, inline_depth))?;
         }
         Continue(())
     }
@@ -1818,9 +1885,9 @@ pub(crate) fn mask_drops_on<'a>(
     let symbols = doc.symbol_boxes();
     let mut image_masks = HashMap::new();
     let mut expanded_nodes = 0_u64;
-    let mut expand = |n: &Node, clip: Rect, placed_xf: Affine| -> std::ops::ControlFlow<Result<bool>, Option<Node>> {
+    let mut expand = |n: &Node, clip: &ClippedPage, placed_xf: Affine| -> std::ops::ControlFlow<Result<bool>, Option<Node>> {
         if let NodeKind::PlacedDocument(p) = &n.kind {
-            if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0) {
+            if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| clip.shows(b)) {
                 return Continue(None);
             }
             if let Err(e) = vectorcraft_doc::cancel::check() {
@@ -1876,7 +1943,7 @@ pub(crate) fn mask_drops_on<'a>(
             }
             if masked.is_empty()
                 || expanded_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES
-                || !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0)
+                || !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| clip.shows(b))
             {
                 return Continue(None);
             }
@@ -1919,7 +1986,7 @@ pub(crate) fn mask_drops_on<'a>(
                 Err(e) => return Break(Err(e)),
                 Ok(true) => {}
             }
-            if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0) {
+            if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| clip.shows(b)) {
                 return Continue(None);
             }
             if let Err(e) = vectorcraft_doc::cancel::check() {
@@ -1948,7 +2015,7 @@ pub(crate) fn mask_drops_on<'a>(
         if let Err(e) = vectorcraft_doc::cancel::check() {
             return Break(Err(e.into()));
         }
-        if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| b.intersect(clip).intersect(page).area() > 0.0) {
+        if !craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).is_some_and(|b| clip.shows(b)) {
             return Continue(None);
         }
         let Some(def) = symbols.symbol(symbol) else { return Continue(None) };
@@ -1990,13 +2057,13 @@ pub(crate) fn mask_drops_on<'a>(
         art.visible = true;
         Continue(Some(art))
     };
-    let mut check_mask = |n: &Node, clip: Rect, font_doc: &Document| {
+    let mut check_mask = |n: &Node, clip: &ClippedPage, font_doc: &Document| {
         let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && may_draw_image(&m.art)) else { return Continue(()) };
         let mask_bounds = vectorcraft_render::painted_bounds_with(&symbols, &mask.art).filter(finite);
-        let clip = if mask.clip && !mask.invert { mask_bounds.map_or(clip, |bounds| clip.intersect(bounds)) } else { clip };
-        let Some(node_bounds) =
-            craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).filter(|b| b.intersect(clip).intersect(page).area() > 0.0)
-        else {
+        let Some(node_bounds) = craft_geom::union_opt(reach(n), n.visual_bounds_with(&symbols)).filter(|b| {
+            let shown = mask_bounds.filter(|_| mask.clip && !mask.invert).map_or(*b, |bounds| b.intersect(bounds));
+            clip.shows(shown)
+        }) else {
             return Continue(());
         };
         if let Err(e) = vectorcraft_doc::cancel::check() {
@@ -2025,8 +2092,9 @@ pub(crate) fn mask_drops_on<'a>(
         }
         probe(mask_art, bounds, font_doc)
     };
+    let shown = ClippedPage::new(raster.intersect(page));
     for root in art {
-        let found = walk_visible(root, raster, (&symbols, doc, Affine::IDENTITY), opts.skip_templates, &mut check_mask, &mut expand, (0, 0, 0));
+        let found = walk_visible(root, &shown, (&symbols, doc, Affine::IDENTITY), opts.skip_templates, &mut check_mask, &mut expand, (0, 0, 0));
         if let Break(result) = found {
             return result;
         }
