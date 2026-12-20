@@ -17679,8 +17679,11 @@ profile, its length), on a mesh of the side's triangles; its end caps and cut si
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
-Library surfaces preserve their PBR maps and UV transforms in glTF. Exporting an asset with a library surface
-as USDA, USDZ or OBJ reports an error. Its material can also be exported separately with `material.export`.
+Library surfaces preserve their supported PBR maps and UV transforms in glTF. If both normal and height maps
+are present, glTF keeps the normal map and omits the height map, with a warning in the export result. Retain
+an original texture package to keep both maps. Exporting an asset with a library surface as USDA, USDZ or OBJ
+reports an error. `material.export` separately exports the current library entry by name. An edited entry
+can differ from an earlier applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
 `3D Assets.zip` when the document's title gives no file name.
 An object whose face has a hole that crosses the face's outline or another hole is refused, by `assets.add3D` and

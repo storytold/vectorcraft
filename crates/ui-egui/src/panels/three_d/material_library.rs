@@ -336,7 +336,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 super::finish(app);
                 run(app, "material.apply", json!({"name": name, "builtIn": builtin}));
             }
-            if clicked(&Button::new(tl!("Clear Material")).enabled(selected && super::target(app).is_some()).show(ui)) {
+            let can_clear =
+                app.session.active().is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).and_then(super::find).is_some()));
+            if clicked(&Button::new(tl!("Clear Material")).enabled(can_clear).show(ui)) {
                 super::finish(app);
                 run(app, "material.clear", json!({}));
             }

@@ -10,6 +10,9 @@ mod formats;
 pub(crate) mod gltf;
 mod package;
 
+/// Maximum encoded material file or texture-map size before base64 transport.
+pub const MAX_IMPORT_BYTES: usize = formats::MAX_BYTES;
+
 const C: &str = "material";
 const LIBRARY_SUFFIX: &str = ".vcmaterial.zip";
 
@@ -498,9 +501,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn library_list(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(dir) = &s.material_library_dir else { return Ok(json!({"available": false, "materials": []})) };
-    #[cfg(not(target_arch = "wasm32"))]
     match std::fs::metadata(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({"available": true, "materials": []})),
         Err(error) => return Err(bad(C, format!("Cannot read the Materials library: {error}"))),
@@ -522,6 +525,11 @@ fn library_list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"materials": materials, "available": true}))
 }
 
+#[cfg(target_arch = "wasm32")]
+fn library_list(_: &mut Session, _: &Value) -> Result<Value> {
+    Ok(json!({"available": false, "materials": []}))
+}
+
 fn library_path(s: &Session, id: &str) -> Result<String> {
     if !id.ends_with(LIBRARY_SUFFIX)
         || id.contains(['/', '\\', ':'])
@@ -538,6 +546,16 @@ fn library_save(s: &mut Session, p: &Value) -> Result<Value> {
     let preset = find(s, p)?;
     let package = package::package(&s.doc()?.doc, &preset).map_err(|e| bad(C, e))?;
     let id = super::swatchlib::library_file_name(&preset.name, "vcmaterial.zip");
+    // Bound the whole component for portable filesystems. A stable suffix distinguishes
+    // long names sharing the same prefix, and the package keeps the full preset name.
+    let id = if id.len() > 255 {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(preset.name.as_bytes());
+        let suffix = format!("~{digest:x}{LIBRARY_SUFFIX}");
+        format!("{}{suffix}", &id[..id.floor_char_boundary(255 - suffix.len())])
+    } else {
+        id
+    };
     let path = library_path(s, &id)?;
     let dir = s.material_library_dir.as_ref().ok_or_else(|| bad(C, "no user Materials library here"))?;
     crate::file_access::unconfined(|| {
