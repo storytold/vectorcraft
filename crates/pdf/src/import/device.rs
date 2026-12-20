@@ -21,8 +21,27 @@ fn nonuniform_stroke(transform: Affine, props: &craft::pdf::interpret::StrokePro
 /// that reaches the page. The path is in the stroke's own coordinate space, before the CTM.
 fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Affine, props: &craft::pdf::interpret::StrokeProps) -> Option<BezPath> {
     let off_page = |b: craft_geom::Rect| b.x1 < page.x0 || b.x0 > page.x1 || b.y1 < page.y0 || b.y0 > page.y1;
-    if page.area() <= 0.0 || !off_page(transform.transform_rect_bbox(path.bounding_box())) {
+    if page.area() <= 0.0 {
         return None;
+    }
+    if !off_page(transform.transform_rect_bbox(path.bounding_box())) {
+        use kurbo::{Line, ParamCurve};
+
+        let corners = [(page.x0, page.y0), (page.x1, page.y0), (page.x1, page.y1), (page.x0, page.y1)];
+        let edges = [
+            Line::new(corners[0], corners[1]),
+            Line::new(corners[1], corners[2]),
+            Line::new(corners[2], corners[3]),
+            Line::new(corners[3], corners[0]),
+        ];
+        // A path can wrap around a corner of the page without crossing it. Check each
+        // transformed segment, including curve intersections with the page boundary.
+        if path.segments().map(|segment| transform * segment).any(|segment| {
+            !off_page(craft_geom::path::segment_bounds(segment))
+                && (page.contains(segment.start()) || page.contains(segment.end()) || edges.iter().any(|edge| !segment.intersect_line(*edge).is_empty()))
+        }) {
+            return None;
+        }
     }
     let outline = stroke_outline(path, transform, props)?;
     (!off_page(outline.bounding_box())).then_some(outline)

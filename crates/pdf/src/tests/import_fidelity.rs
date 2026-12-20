@@ -1560,6 +1560,18 @@ fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
     assert_eq!(far.len(), 1);
     assert!(far[0].appearance.fill().is_none() && far[0].appearance.stroke().is_some());
 }
+/// The two legs miss the page even though their shared bounds overlap it.
+#[test]
+fn an_off_page_corner_keeps_its_stretched_stroke() {
+    let d = open(&one_page("0 G 10 w q 4 0 0 1 0 0 cm -3.75 50 m -3.75 -10 l 12.5 -10 l S Q", "", &[]));
+    let objs = objects(&d);
+    assert_eq!(objs.len(), 1);
+    let art = &objs[0];
+    assert!(art.appearance.fill().is_some() && art.appearance.stroke().is_none());
+    let path = art.path_data().expect("painted outline").to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(2.0, 75.0)));
+    assert!(!craft_geom::hit::fill_contains(&path, craft_geom::FillRule::NonZero, craft_geom::Point::new(8.0, 75.0)));
+}
 /// A stretched text glyph uses the PDF text matrix to place its outline and the CTM to stretch
 /// its character stroke. Keep the strip of the original stroke that reaches the page.
 #[test]
@@ -1581,7 +1593,7 @@ fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
     let imported = roundtrip(&d);
     assert!(
         objects(&imported).iter().any(|n| {
-            n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+            n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0) && n.path_data().is_some_and(|path| craft_geom::hit::fill_contains(&path.to_bezpath(), craft_geom::FillRule::NonZero, craft_geom::Point::new(1.0, 50.0)))
         }),
         "the visible character stroke is retained as painted art"
     );
