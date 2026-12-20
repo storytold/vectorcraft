@@ -14648,7 +14648,9 @@ returns `{changed}`, false when the next object would look the same.
 
 A linear or radial gradient on a stroke lies within it (placed on the page like a fill's gradient: the default), along
 it (from the start of each subpath to its end) or across it (from the stroke's left edge to its right edge, left of the
-path's direction; an inside or outside stroke spans the side it shows on). `paint.editGradient {stroke: true,
+path's direction; an inside or outside stroke spans the side it shows on). Across, the colors turn a corner as the
+stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
+start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
 as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
