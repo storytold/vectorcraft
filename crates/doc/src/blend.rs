@@ -1140,13 +1140,30 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
     item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
 }
 
+/// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way.
+fn depends_on_start(s: &StrokeLayer) -> bool {
+    s.dash.is_some()
+        || s.profile.is_some()
+        || s.brush.is_some()
+        || s.path_gradient().is_some()
+        || s.start_arrow.is_some()
+        || s.end_arrow.is_some()
+        || s.pressure.is_some()
+        || s.tilt.is_some()
+        || s.bearing.is_some()
+        || s.rotation.is_some()
+        || s.wheel.is_some()
+        || !s.effects.is_empty()
+}
+
 /// The key that supplies a step's arrowhead, with that key's stroke's `end_arrow_subpath`.
 type HeadSource = (Side, Option<usize>);
 
 /// The keys that supply a step's strokes and their arrowheads.
 #[derive(Default)]
 struct StrokeSources {
-    /// The key whose strokes the drawn ones mostly are: the nearer one, if it supplies any.
+    /// The key that supplies the drawn strokes that depend on where their contours start
+    /// ([`depends_on_start`]): the nearer one, if it supplies any.
     stroke: Option<Side>,
     /// The start and the end head that place the step's contours, which all its strokes share.
     start: Option<HeadSource>,
@@ -1161,11 +1178,20 @@ struct StrokeSources {
 fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> StrokeSources {
     let near = if tc < 0.5 { Side::A } else { Side::B };
     let mut heads = StrokeSources::default();
-    let mut add = |i: usize, item: &AppearanceItem, stroke: &StrokeLayer, side| {
+    // `both`: the strokes of the two keys that this one lies between, if it copies neither.
+    let mut add = |i: usize, item: &AppearanceItem, stroke: &StrokeLayer, side, both: Option<(&StrokeLayer, &StrokeLayer)>| {
         let source = (side, stroke.end_arrow_subpath);
         let drawn = draws_in_composite(item, stroke);
-        if drawn && (heads.stroke.is_none() || side == near) {
-            heads.stroke = Some(side);
+        if drawn && depends_on_start(stroke) {
+            // Dashes that open out of a solid stroke are the other key's.
+            let side = match both.map(|(x, y)| (depends_on_start(x), depends_on_start(y))) {
+                Some((true, false)) => Side::A,
+                Some((false, true)) => Side::B,
+                _ => side,
+            };
+            if heads.stroke.is_none() || side == near {
+                heads.stroke = Some(side);
+            }
         }
         if drawn && stroke.start_arrow.is_some() && (heads.start.is_none() || side == near) {
             heads.start = Some(source);
@@ -1181,7 +1207,7 @@ fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> 
         for (i, ((item, x), y)) in out.items.iter().zip(&a.items).zip(&b.items).enumerate() {
             if let (AppearanceItem::Stroke(stroke), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) = (item, x, y) {
                 let side = painted_against_none(source_paint(x), source_paint(y), tc);
-                add(i, item, stroke, if side == Some(Side::B) { Side::B } else { near });
+                add(i, item, stroke, if side == Some(Side::B) { Side::B } else { near }, side.is_none().then_some((x, y)));
             }
         }
     } else {
@@ -1189,7 +1215,8 @@ fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> 
         let top = out.items.iter().rposition(|item| !item.is_fill());
         for (i, item) in out.items.iter().enumerate() {
             if let AppearanceItem::Stroke(stroke) = item {
-                add(i, item, stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near });
+                let both = a.stroke().zip(b.stroke()).filter(|_| Some(i) == top && side.is_none());
+                add(i, item, stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near }, both);
             }
         }
     }
@@ -4012,27 +4039,11 @@ impl Lerp {
                 let mut appearance = self.appearance_on(t, tc, || path.bounds());
                 // The appearance is still interpolated at tc, including its prepared
                 // stroke direction. Path-dependent strokes need the start they were turned to.
-                let keep_seam = appearance.items.iter().any(|item| match item {
-                    AppearanceItem::Stroke(s) => {
-                        s.dash.is_some()
-                            || s.profile.is_some()
-                            || s.brush.is_some()
-                            || s.path_gradient().is_some()
-                            || s.start_arrow.is_some()
-                            || s.end_arrow.is_some()
-                            || s.pressure.is_some()
-                            || s.tilt.is_some()
-                            || s.bearing.is_some()
-                            || s.rotation.is_some()
-                            || s.wheel.is_some()
-                            || !s.effects.is_empty()
-                    }
-                    _ => false,
-                });
+                let keep_seam = appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if depends_on_start(s)));
                 let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
                 // The contours start and run as in the key the strokes come from, the one with the
                 // arrowheads if they have any.
-                if keep_seam && let Some(side) = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke) {
+                if let Some(side) = sources.start.or(sources.end).map(|head| head.0).or(sources.stroke) {
                     pair.start_as_drawn(&mut path, self.heads_from.unwrap_or(side));
                 }
                 if (t == 0.0 || t == 1.0)
@@ -8141,8 +8152,8 @@ mod tests {
     }
 
     /// The contours of a step start as in the key its stroke comes from: the nearer one in color,
-    /// or the only one with a stroke paint. Its arrowheads stay at that key's end of an open
-    /// contour picked to run the other way.
+    /// or the only one whose stroke is painted and depends on the start. Its arrowheads stay at
+    /// that key's end of an open contour picked to run the other way.
     #[test]
     fn contours_that_start_apart_follow_the_key_the_stroke_comes_from() {
         let rect = |x: f64, turn: usize| {
@@ -8168,6 +8179,20 @@ mod tests {
             let key = if from_b { &b } else { &a };
             assert_eq!(first(&Lerp::new(&a, &b, (None, None)).at_eased(t, tc)), first(key), "{name}");
         }
+        // A solid stroke that both keys have does not need a start, so it does not choose one.
+        let layered = |turns: [usize; 2], top: Paint| {
+            let mut n = dashed(vec![rect(0.0, turns[0]), rect(200.0, turns[1])], top);
+            n.appearance.items.insert(0, AppearanceItem::Stroke(StrokeLayer::new(black(), 6.0)));
+            n
+        };
+        let (a, b) = (layered([0, 0], Paint::None), layered([1, 2], black()));
+        assert_eq!(first(&Lerp::new(&a, &b, (None, None)).at(0.25)), first(&b), "a dashed stroke over a solid one");
+        // Dashes that open out of a solid stroke are the dashed key's all the way.
+        let mut solid = dashed(vec![rect(0.0, 0), rect(200.0, 0)], black());
+        solid.appearance.stroke_mut().unwrap().dash = None;
+        let b = dashed(vec![rect(0.0, 1), rect(200.0, 2)], black());
+        assert_eq!(first(&Lerp::new(&solid, &b, (None, None)).at(0.25)), first(&b), "a solid stroke to a dashed one");
+        assert_eq!(first(&Lerp::new(&b, &solid, (None, None)).at(0.75)), first(&b), "a dashed stroke to a solid one");
         // The line of `a` is picked at its far end, so it runs the other way to pair with `b`'s.
         let headed = || {
             let mut n = dashed(vec![rect(0.0, 0), line()], black());
