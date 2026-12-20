@@ -2579,6 +2579,12 @@ fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::colle
     }
 }
 
+/// How many levels of objects `n` is, itself and the art of opacity masks included.
+fn levels(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    1 + n.children().into_iter().flatten().chain(mask).map(|c| levels(c)).max().unwrap_or(0)
+}
+
 /// Gives the paint of each text object's frame, which its slot holds, to the type that takes the
 /// slot's place (`content`), as its type path's. Only type made from the text document has a type
 /// path, and made type can be in a taller frame than the file's, to show its lines. Elsewhere the
@@ -2586,7 +2592,8 @@ fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::colle
 /// wrap, visibility and lock, so it is one object still; the page's own drawing of that frame goes.
 /// Type that clips its group (`type_clips`) is its one clipping path, so it takes the paint in its
 /// taller frame too, and where it is the page's the paint is left out. Where the page's parts come with
-/// masks of their own, the frame is one of them, masked as they are. The frames, by their slot.
+/// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
+/// them past the depth limit, it is one of them with no group. The frames, by their slot.
 fn place_frame_paint(
     doc: &mut Document,
     infos: &[SlotInfo],
@@ -2627,6 +2634,13 @@ fn place_frame_paint(
             parts.retain(|p| !(matches!(p.kind, NodeKind::Path { .. }) && framed(p.geometric_bounds(), 0.5)));
         }
         frame.id = ids[1];
+        if let Content::Page(parts) = content
+            && at.len() < vectorcraft_doc::MAX_DEPTH
+            && parts.iter().any(|p| at.len() + levels(p) > vectorcraft_doc::MAX_DEPTH)
+        {
+            parts.insert(0, Arc::new(frame));
+            continue;
+        }
         let mut group = Node::group(ids[0], vec![]);
         if at.len() < vectorcraft_doc::MAX_DEPTH {
             (group.visible, group.locked) = (slot.visible, slot.locked);

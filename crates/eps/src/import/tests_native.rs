@@ -8314,7 +8314,7 @@ fn a_visibility_variable_and_an_asset_hold_a_framed_text_at_the_depth_limit() {
 #[test]
 fn a_masked_framed_text_object_masks_each_of_its_page_parts_once() {
     // GUARDS: the object's mask went on the group round the frame and the page's parts of its type,
-    // one of which has a mask of its own.
+    // one of which has a mask of its own; and that group took that part's mask past the depth limit.
     let (art, mut page) = masked_text_object_and_page();
     // The page draws the frame too, under the same mask.
     let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
@@ -8326,8 +8326,6 @@ fn a_masked_framed_text_object_masks_each_of_its_page_parts_once() {
     let framed = framed_object(0, 0, [57.0, 25.0, 98.0, 75.0], RED_FILL, "f");
     let art = art.replace(&text_object(0), &framed);
     assert!(art.contains("/ConfiningPath"));
-    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
-    assert!(read, "{w:?}");
     fn masks(n: &Node, round: usize, out: &mut Vec<(&'static str, usize)>) {
         let here = round + usize::from(n.extras().mask.is_some());
         match &n.kind {
@@ -8336,9 +8334,16 @@ fn a_masked_framed_text_object_masks_each_of_its_page_parts_once() {
             _ => n.children().into_iter().flatten().for_each(|c| masks(c, here, out)),
         }
     }
-    let mut out = vec![];
-    d.layers.iter().for_each(|l| masks(l, 0, &mut out));
-    assert_eq!(out, [("path", 1), ("text", 1), ("text", 1), ("text", 1)], "{w:?}");
+    // In a layer alone, and as deep as an object can be and keep its mask.
+    for groups in [0, vectorcraft_doc::MAX_DEPTH - 3] {
+        let end = "(AI9_Mask) ,\n%_;\n";
+        let art = art.replace(&framed, &format!("{}{framed}", "u\n".repeat(groups))).replace(end, &format!("{end}{}", "U\n".repeat(groups)));
+        let (d, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{groups}: {w:?}");
+        let mut out = vec![];
+        d.layers.iter().for_each(|l| masks(l, 0, &mut out));
+        assert_eq!(out, [("path", 1), ("text", 1), ("text", 1), ("text", 1)], "{groups}: {w:?}");
+    }
 }
 
 /// A copy of flipped type on a path takes its own `/Art` path, and that path is the one that flips.
