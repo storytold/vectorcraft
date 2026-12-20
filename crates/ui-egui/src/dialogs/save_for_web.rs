@@ -662,6 +662,11 @@ fn shown_colors(app: &mut VectorcraftApp, options: &SaveForWebOptions) -> Result
     Ok(encoded(app, &settings)?.colors.iter().map(|c| c.source).collect())
 }
 
+/// Whether `key` is the color table's of the open dialog `parent`, Save for Web.
+pub(super) fn is_palette(host: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> bool {
+    key == PALETTE_COLOR_KEY && host.with(|h| h.get_by_id::<HostedSaveForWeb>(parent).is_some())
+}
+
 /// The Color Picker's OK for the colour table cell `key` of the open dialog `parent`: the cell's colour `from`
 /// is shifted to `to` in the table at once, so Done or Save in the dialog's next pass keeps the shift. A colour
 /// the palette no longer shows is not shifted, and a refused shift shows in the status line. `false` when

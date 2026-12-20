@@ -283,6 +283,16 @@ pub(crate) fn printable_color(cmyk: bool, c: Color) -> Color {
     })
 }
 
+/// [`printable_color`] for a color that is already in display sRGB. It goes through as Lab, as a [`Color::Rgb`] would be
+/// read in the working RGB profile.
+pub(crate) fn printable_display(cmyk: bool, shown: Srgba) -> Srgba {
+    if !cmyk {
+        return shown;
+    }
+    let lab = cms::lab::srgb_to_lab([shown.r, shown.g, shown.b]);
+    srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)))
+}
+
 /// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
 fn map_to_gamut(c: Color) -> Color {
     #[cfg(test)]
@@ -899,9 +909,10 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     };
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    // The panel marks the chip of the edited color by comparing the two, so a chip gives its stored color, not its
-    // printable one.
+    // The panel marks the chip of the edited color by comparing the two and sets a chip's color, so a chip gives its
+    // stored color and draws its printable one.
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
+    let chips_drawn: Vec<Srgba> = stored.iter().map(|color| srgba(&indicator_color(app, *color))).collect();
     // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
     // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
     let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
@@ -917,6 +928,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .edited(edited)
         .shown(rows)
         .recent(&chips)
+        .recent_drawn(&chips_drawn)
         .recent_models(&recent_models)
         .recent_labels(&recent_labels)
         .recent_room(vectorcraft_engine::Session::RECENT_MAX)

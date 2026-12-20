@@ -2343,6 +2343,78 @@ fn unchanged_picker_ok_tracks_script_swatch_history() {
     }
 }
 
+/// A blue outside the CMYK gamut that no library has.
+const VIVID: Color = Color::Rgb { r: 3.0 / 255.0, g: 7.0 / 255.0, b: 250.0 / 255.0 };
+
+/// The picker `open` opens, showing its Color Swatches view over a document in `mode` that holds [`VIVID`] as the swatch
+/// "Vivid".
+fn swatch_view_panel(mode: &str, open: impl FnOnce(&mut VectorcraftApp)) -> crate::tests::panel_harness::Panel {
+    let (mut app, _) = app();
+    app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid", "color": VIVID.to_hex(), "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        if let Some(dialogs) = app.dialogs() {
+            dialogs.with(|host| host.run(ui));
+        }
+        pump(app, ui.ctx());
+    });
+    panel.room(egui::vec2(900.0, 700.0));
+    open(&mut panel.app());
+    let (picker, ctx) = (id(&panel.app()), panel.ctx().clone());
+    panel.app().dialogs().unwrap().with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+    panel.frame();
+    panel.frame();
+    panel
+}
+
+/// Clicks the swatch "Vivid" and gives the color the picker then holds.
+fn pick_vivid(panel: &mut crate::tests::panel_harness::Panel) -> Srgba {
+    panel.click("Vivid");
+    let picker = id(&panel.app());
+    let picked = panel.app().dialogs().unwrap().with(|h| h.get_by_id::<ColorPickerDialog>(picker).and_then(ColorPickerDialog::current));
+    picked.expect("the picker holds a color").color
+}
+
+/// Over a CMYK document the Color Swatches view draws an out-of-gamut swatch as its nearest CMYK color, and a pick takes
+/// the swatch's own color; over an RGB document the view draws the swatch's own color.
+#[test]
+fn a_cmyk_documents_swatch_view_draws_printable_colors_and_picks_stored_ones() {
+    use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+
+    let open_fill = |app: &mut VectorcraftApp| drop(app.run("ui.colorPicker", json!({})).unwrap());
+    let mut panel = swatch_view_panel("cmyk", open_fill);
+    let printable = assert_shown_printable(&mut panel, VIVID, 1);
+    // The picker keeps the display colors it opened with, also once the working RGB profile changes.
+    let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
+    cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        assert_ne!(crate::panels::color::printable_color(true, VIVID).to_hex(), printable.to_hex(), "the profile reads the color differently");
+        assert_eq!(previews_of(&mut panel, printable), 1, "the swatch draws the color a pick takes");
+    });
+    assert_eq!(pick_vivid(&mut panel), srgba(&VIVID), "the pick is the swatch's own color");
+
+    let mut panel = swatch_view_panel("rgb", open_fill);
+    assert_eq!(previews_of(&mut panel, VIVID), 1, "an RGB document's view shows the swatch itself");
+}
+
+/// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
+/// is in front.
+#[test]
+fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
+    use crate::tests::panel_harness::previews_of;
+
+    let profiles = (None, Some(cms::FOGRA52_CMYK.to_string()));
+    let shown = |color: Srgba| Color::from_hex(&color.to_hex()).unwrap();
+    let own = shown(gamut_of(script_inks(&profiles)).nearest(srgba(&VIVID)).expect("outside the script's gamut"));
+    let front = shown(printable_display(true, srgba(&VIVID)));
+    assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
+
+    let mut panel = swatch_view_panel("rgb", |app| open_for_script(app, Color::WHITE, true, profiles.clone()));
+    let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));
+    assert_eq!(previews, [1, 0, 0], "previews through the script's profile, the front one and as stored");
+    assert_eq!(pick_vivid(&mut panel), srgba(&VIVID));
+}
+
 fn import_unrelated_palette(app: &mut VectorcraftApp, count: usize) -> Value {
     let mut data = String::from("GIMP Palette\nName: Unrelated\n");
     for i in 0..count {
