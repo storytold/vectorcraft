@@ -302,8 +302,8 @@ fn lerp_degrees(a: f64, b: f64, t: f64) -> f64 {
 
 /// Interpolate two gradients: their colors at `tc` and, with `boxes`, their placement at the
 /// step's shape position. `None` when they don't interpolate: they differ in kind and neither is
-/// freeform, one is a contour gradient, one is freeform and the other runs along or across its
-/// stroke, or their freeform points differ in number when either key has its own points. With
+/// freeform, exactly one is a contour gradient, one is freeform and the other runs along or across
+/// its stroke, or their freeform points differ in number when either key has its own points. With
 /// `boxes`, two freeform gradients without points interpolate their automatic key points if the
 /// counts agree and no stop has a swatch link or plates; otherwise the colors interpolate and the
 /// points fit each step automatically.
@@ -3398,7 +3398,10 @@ fn text_step_box(near: &TextObject, x: &TextObject, y: &TextObject, t: f64) -> R
 
 fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64) {
     let painted = |s: &crate::text::CharStyle| {
-        needs_boxes(&s.fill) || needs_boxes(&s.stroke) || s.stroke_plate_source.as_deref().is_some_and(needs_boxes)
+        needs_boxes(&s.fill)
+            || needs_boxes(&s.stroke)
+            || s.fill_plate_source.as_deref().is_some_and(needs_boxes)
+            || s.stroke_plate_source.as_deref().is_some_and(needs_boxes)
     };
     let boxes = x
         .runs
@@ -3422,6 +3425,7 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
         ap.refit_gradients(from, to);
     }
     let tf = tc as f32;
+    let near = if t < 0.5 { Side::A } else { Side::B };
     let mut resized = false;
     let middles = run_middles(&o.runs);
     for (r, u) in o.runs.iter_mut().zip(middles) {
@@ -3435,10 +3439,18 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.fill = from.fill.clone();
                 move_paint(&mut r.style.fill, boxes.as_ref(), side);
                 r.style.fill_plate_source = from.fill_plate_source.clone();
+                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
+                    move_paint(source, boxes.as_ref(), side);
+                }
                 r.style.overprint_fill = from.overprint_fill;
                 r.style.fill_source_inks = from.fill_source_inks.clone();
             }
-            None => r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref()),
+            None => {
+                r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
+                if let Some(source) = r.style.fill_plate_source.as_deref_mut() {
+                    move_paint(source, boxes.as_ref(), near);
+                }
+            }
         }
         match painted_against_none(
             sx.stroke_plate_source.as_deref().unwrap_or(&sx.stroke),
@@ -3471,6 +3483,9 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
                 r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
+                if let Some(source) = r.style.stroke_plate_source.as_deref_mut() {
+                    move_paint(source, boxes.as_ref(), near);
+                }
             }
         }
         let size = lerp_f64(sx.size, sy.size, t);
@@ -8796,6 +8811,52 @@ mod tests {
             let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
             assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?}");
             assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?}");
+        }
+    }
+
+    #[test]
+    fn run_plate_source_gradients_fit_the_step() {
+        let text = |size: f64, width: f64, stroke_width: f64, fill_source: bool, stroke_source: bool| {
+            let mut t = crate::TextObject::point(
+                Point::ZERO,
+                "Hi",
+                crate::CharStyle { size, fill: Paint::None, stroke: Paint::None, stroke_width, ..Default::default() },
+            );
+            let bounds = Rect::new(0.0, -size, width, 0.0);
+            t.cached_bounds = Some(bounds);
+            let source = |bounds: Rect| {
+                let mut g = red_to_blue(GradientKind::Linear);
+                g.pin(bounds);
+                Box::new(gradient_fill(g))
+            };
+            t.runs[0].style.fill_plate_source = fill_source.then(|| source(bounds));
+            t.runs[0].style.stroke_plate_source = stroke_source.then(|| source(stroke_paint_bounds(bounds, stroke_width)));
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let fits = |source: Option<&Paint>, bounds: Rect| {
+            let Some(Paint::Gradient(g)) = source else { panic!("a gradient plate source") };
+            let geom = g.geom.unwrap_or_else(|| panic!("a placed gradient"));
+            assert!(geom.start.distance(Point::new(bounds.x0, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+            assert!(geom.end.distance(Point::new(bounds.x1, bounds.center().y)) < 1e-6, "{geom:?} in {bounds:?}");
+        };
+        // Both keys paint, only the front key paints, or the front key supplies only a fill.
+        for (both, stroke) in [(true, true), (false, true), (false, false)] {
+            let a = text(10.0, 20.0, 2.0, both, both && stroke);
+            let b = text(30.0, 60.0, 10.0, true, stroke);
+            let lerp = Lerp::new(&a, &b, (None, None));
+            for fraction in [0.25, 0.75] {
+                let step = lerp.at_eased(fraction, 1.0 - fraction);
+                let NodeKind::Text(t) = &step.kind else { panic!("type") };
+                let style = &t.runs[0].style;
+                let bounds = Rect::new(0.0, -lerp_f64(10.0, 30.0, fraction), lerp_f64(20.0, 60.0, fraction), 0.0);
+                fits(style.fill_plate_source.as_deref(), bounds);
+                if stroke {
+                    let width = if both { lerp_f64(2.0, 10.0, fraction) } else { 10.0 * fraction };
+                    fits(style.stroke_plate_source.as_deref(), stroke_paint_bounds(bounds, width));
+                } else {
+                    assert!(style.stroke_plate_source.is_none());
+                }
+            }
         }
     }
 
