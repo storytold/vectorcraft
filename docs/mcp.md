@@ -11129,7 +11129,7 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.locate {id?, layersOnly?}` (highlights the selected object's row, or with several selected the row of the
   one frontmost in the stacking order, whatever order they were selected in; an `id` locates that object instead;
   Locate Object in the panel menu and in the menu of a layer, object, ruler guide or blend spine row sends no `id`,
-  so it finds the selection whichever row was right-clicked, and is off with nothing selected;
+  so it finds the selection whichever row was right-clicked, and is off with nothing selected, as is the footer button;
   the panel opens the rows around it;
   it scrolls to the row on every call when the row is in the list, also when the row was already highlighted;
   Show Layers Only, a search, the filter, or editing an opacity mask on another layer can leave the row out, and then
@@ -11137,7 +11137,8 @@ and `layerRows`, the rows highlighted in the panel.
   `layersOnly: true`, which the panel sends while Show Layers Only is on, as Locate Layer, highlights the innermost
   layer or sublayer holding the object instead, or a layer `id` itself, and returns `{id, objectId, ancestry}`; with a
   group or object isolated, the panel's Locate Layer is off)
-  and `layer.clippingMask.toggle`.
+  and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
+  and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
   stacking order), `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted,
   templates stay), `layer.collectInNew {ids?}`, `layer.releaseToLayers {id?, build?}` and

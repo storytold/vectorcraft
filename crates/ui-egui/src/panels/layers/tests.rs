@@ -870,6 +870,27 @@ fn the_footer_counts_the_layers() {
     assert!(panel.shows("2 Layers") && !panel.shows("1 Layer"));
 }
 
+#[test]
+fn footer_disables_unavailable_actions_and_enables_valid_targets() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(!panel.enabled("Locate Object"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
+    assert!(!panel.enabled("Delete Selection"));
+
+    panel.app().session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Locate Object"));
+    assert!(panel.enabled("Make/Release Clipping Mask"));
+
+    panel.app().session.execute("layer.new", &json!({})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Delete Selection"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
+}
+
 /// Names object `id` `name`, so its target circle is "Target {name}".
 fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
