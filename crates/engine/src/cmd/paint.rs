@@ -1111,27 +1111,27 @@ pub(crate) fn new_color(s: &Session, p: &Value, c: Color) -> Color {
 
 /// The swatch `p` names, or `None` when it leaves `swatch` out or gives null. Any other value, such
 /// as `5`, is an error: "`swatch` must be a string".
-pub(crate) fn swatch_name(p: &Value) -> std::result::Result<Option<&str>, String> {
+pub(crate) fn swatch_name<'a>(p: &'a Value, cmd: &str) -> Result<Option<&'a str>> {
     match p.get("swatch") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => Ok(Some(name)),
-        Some(_) => Err("`swatch` must be a string".into()),
+        Some(_) => Err(bad(cmd, "`swatch` must be a string")),
     }
 }
 
-/// Whether `p` names a swatch: null names none, as [`swatch_name`] reads it.
+/// Whether `p`, whose `swatch` passed [`swatch_name`], names a swatch: null names none.
 pub(crate) fn names_swatch(p: &Value) -> bool {
     p.get("swatch").is_some_and(|v| !v.is_null())
 }
 
-/// Parse a paint from params (color / none / swatch / gradient). None = no paint keys given. A
-/// color or gradient (its stops and freeform points) given in RGB takes the document's color
-/// model ([`new_color_model`]), converted through the color settings. A `none` or `keepModel`
-/// other than true or false is an error, and so is a `swatch` that is not a string ([`swatch_name`]),
-/// also next to another paint.
+/// Parse a paint from params (color / none / swatch / gradient). None = no paint given: none of
+/// those keys, `none` as false, or `swatch` as null. A color or gradient (its stops and freeform
+/// points) given in RGB takes the document's color model ([`new_color_model`]), converted through
+/// the color settings. A `none` or `keepModel` other than true or false is an error, and so is a
+/// `swatch` that is neither a string nor null ([`swatch_name`]), also next to another paint.
 pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
     check_keep_model(p, "paint")?;
-    let swatch = swatch_name(p).map_err(|e| bad("paint", e))?;
+    let swatch = swatch_name(p, "paint")?;
     let model = new_color_model(s, p);
     let new_color = |c: Color| stored_color(model.as_ref(), c);
     if switch_or(p, "none", false, "paint")? {

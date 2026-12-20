@@ -284,6 +284,9 @@ fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
     let a = rect_filled(&mut s, json!({"color": "#000000"}));
     let live = run(&mut s, "livePaint.make", json!({"ids": [a.0]}))["id"].clone();
     let plain = rect_filled(&mut s, json!({"color": "#123456"}));
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
     rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
     let calls = [
         ("paint.setFill", json!({"swatch": 5, "color": "#ff0000"})),
@@ -294,11 +297,16 @@ fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
         ("livePaint.fill", json!({"group": live, "point": [5, 5], "swatch": 5})),
         ("livePaint.strokeEdge", json!({"group": live, "point": [5, 0], "swatch": 5, "width": 3})),
         ("swatch.new", json!({"name": "New", "swatch": 5})),
+        ("swatch.new", json!({"colors": ["#ff0000"], "swatch": 5})),
+        ("swatch.new", json!({"name": "New", "pattern": dots, "swatch": 5})),
         ("swatch.edit", json!({"name": "Plain", "paint": {"swatch": 5, "color": "#ff0000"}})),
+        ("swatch.edit", json!({"name": dots, "paint": {"swatch": 5, "pattern": dots}})),
+        ("shapeBuilder.merge", json!({"ids": [plain.0, b.0], "points": [[2, 5], [8, 5]], "fill": {"swatch": 5, "color": "#ff0000"}})),
         ("library.add", json!({"kind": "fillColor", "swatch": 5, "color": "#ff0000"})),
         ("library.add", json!({"kind": "fillColor", "ids": [plain.0], "swatch": 5})),
         ("library.add", json!({"kind": "graphic", "ids": [plain.0], "swatch": 5})),
         ("library.add", json!({"kind": "fillGradient", "swatch": 5})),
+        ("library.add", json!({"kind": "fillPattern", "ids": [tiled.0], "swatch": 5})),
     ]
     .map(|(cmd, p)| (cmd.to_string(), p, "`swatch` must be a string".to_string()));
     let before = s.paint.clone();
@@ -315,10 +323,15 @@ fn a_null_swatch_reads_as_one_left_out() {
     let mut s = session();
     run(&mut s, "swatch.edit", json!({"name": "Teal", "global": true}));
     let a = rect_filled(&mut s, json!({"color": "#000000"}));
-    for params in [json!({"gradient": {"start": [2, 3], "end": [8, 4]}}), json!({"gradient": {}, "span": "selection"})] {
+    let points = json!([{"at": [2, 3], "color": "#ff0000"}, {"at": [8, 4], "color": "#0000ff"}]);
+    for params in [
+        json!({"gradient": {"start": [2, 3], "end": [8, 4]}}),
+        json!({"gradient": {}, "span": "selection"}),
+        json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}}),
+    ] {
         run(&mut s, "paint.setFill", params.clone());
         let want = fill(&s, a);
-        assert!(matches!(&want, Paint::Gradient(g) if g.geom.is_some()), "{params} places the gradient");
+        assert!(matches!(&want, Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some()), "{params} places the gradient");
         run(&mut s, "edit.undo", json!({}));
         let mut with_null = params;
         with_null["swatch"] = Value::Null;
@@ -328,6 +341,10 @@ fn a_null_swatch_reads_as_one_left_out() {
     let before = (doc(&s).clone(), undo_len(&s));
     assert!(s.execute("paint.setFill", &json!({"swatch": null, "tint": 50, "color": "#ff0000"})).is_err(), "a tint without a swatch");
     assert!(s.execute("swatch.new", &json!({"swatch": null, "tint": 50})).is_err(), "a tint of a gradient fill");
+    let shape = json!({"ids": [a.0], "points": [[2, 5]], "fill": {"swatch": null}});
+    assert!(s.execute("shapeBuilder.merge", &shape).is_err(), "a fill that gives no paint");
+    let span = s.execute("paint.setFill", &json!({"swatch": "Sunset", "span": "selection"}));
+    assert!(span.is_err_and(|e| e.to_string().contains("not a swatch")), "a gradient swatch has no span");
     assert_eq!((doc(&s).clone(), undo_len(&s)), before);
     run(&mut s, "paint.setFill", json!({"swatch": "Teal"}));
     let name = run(&mut s, "swatch.new", json!({"swatch": null, "tint": 50}))["name"].as_str().unwrap().to_string();

@@ -914,7 +914,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     // Read what is added before a library is made for it, so a failure makes none. A `swatch` that is
     // neither a string nor null is an error for every kind.
-    let swatch = super::paint::swatch_name(p).map_err(|e| bad(C, e))?;
+    let swatch = super::paint::swatch_name(p, C)?;
     let item = match kind {
         Kind::Graphic => Item::Graphic(graphic_of(s, p, C)?),
         Kind::FillColor | Kind::StrokeColor => Item::Color(color_of(s, p, swatch, kind.stroke(), C)?),

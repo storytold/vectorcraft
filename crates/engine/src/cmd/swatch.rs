@@ -152,6 +152,8 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = str_param(p, "mode");
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["spot", "global"], C)?;
+    // Checked here too: `colors` and `pattern` are used without reading `swatch`.
+    super::paint::swatch_name(p, C)?;
     let paints = match (p.get("colors").and_then(Value::as_array), str_param(p, "pattern")) {
         (Some(cs), _) => {
             let stored = |c: Color| if mode.is_some() { c } else { super::paint::new_color(s, p, c) };
@@ -971,6 +973,8 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     super::paint::check_keep_model(p, C)?;
     if let Some(v) = p.get("paint") {
         super::paint::check_keep_model(v, C)?;
+        // A `pattern` is used without reading `swatch`.
+        super::paint::swatch_name(v, C)?;
     }
     // A replacement paint of the swatch's kind (a dropped colour or edited gradient).
     let paint = match p.get("paint").filter(|v| !v.is_null()) {

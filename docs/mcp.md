@@ -1940,9 +1940,8 @@ An `appearance.setActiveItem` call made outside a drag's preview keeps its selec
 or without a new paint, as one undo step. An opacity that no target takes is an error and also leaves the paint
 undone. A `swatch` that is not a string, such as `5`, is an error (`` `swatch` must be a string ``), also next to a
 `none`, a `color`, a `gradient` or an `opacity`; null names no swatch. `appearance.setItem`, `livePaint.fill`,
-`livePaint.strokeEdge`, `swatch.new` without `colors` or a `pattern`, `swatch.edit`'s `paint` without a `pattern`, and
-`library.add` refuse such a `swatch` too. A color for a grayscale or 1-bit image's drawing color creates no fill row,
-so an opacity given with it goes to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
+`livePaint.strokeEdge`, `swatch.new`, `swatch.edit`'s `paint` and `library.add` refuse such a `swatch` too. A color
+for a grayscale or 1-bit image's drawing color creates no fill row, so an opacity given with it goes to a fill row the image has. With New Art Has Basic Appearance off, the next shape copies the first selected object's
 appearance after any command, its opacity included (the compound's, when that object is in a compound path or
 compound shape). Objects in a compound take and show paint the same way: the paint commands and `stroke.set` change the fill and stroke
 of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
