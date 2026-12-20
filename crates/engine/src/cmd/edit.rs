@@ -506,29 +506,12 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
     let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
-    // As a PNG export: linked images and placed documents drawn from their files, not the
-    // previews saved for them.
-    let (full, linked) = super::place::document::full_documents(doc);
-    let _reads = full.use_prepared_placed_reads();
-    let failed = vectorcraft_render::decode_failures();
-    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let rendered = vectorcraft_render::Renderer::new().render(&full, iw, ih, view, &opts);
+    // As a PNG export draws it (linked images and placed documents from their files, not the
+    // previews saved for them), with the notes it gives.
+    let (rendered, warnings) =
+        super::rasterfx::with_png_export_warnings(doc, region, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
-    // As a PNG export says, in its order: type on the artboard that doesn't fit its frame, an image
-    // the renderer couldn't decode (missing from the render), type in a missing font or style (drawn
-    // in another one), and linked files drawn from their previews.
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
-    if let Some(w) = super::rasterfx::undecoded_warning(failed) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::rasterfx::rasterize_band_warning(band_fallbacks) {
-        warnings.push(w.into());
-    }
-    if let Some(w) = super::fonts::substitution_warning(&full) {
-        warnings.push(w);
-    }
-    warnings.extend(linked);
     let rendered = rendered.to_straight();
     let flat = |px: &[u8; 4]| {
         let a = u32::from(px[3]);
