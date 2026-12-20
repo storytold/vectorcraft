@@ -2880,6 +2880,10 @@ fn a_new_swatch_refuses_a_paint_it_cannot_save() {
         (json!({"paint": {"none": true}}), "a swatch needs a colour"),
         (json!({"paint": {"color": "nope"}}), "bad color"),
         (json!({"paint": {"color": "#ff0000", "tint": 40}}), "`tint` needs"),
+        (json!({"paint": {"color": "#ff0000", "tint": 40, "swatch": null}}), "`tint` needs"),
+        (json!({"paint": {"color": "#ff0000", "tint": 40, "swatch": 5}}), "`swatch` must be a string"),
+        (json!({"paint": {"pattern": "Nope", "swatch": 5}}), "`swatch` must be a string"),
+        (json!({"paint": {"swatch": "Red", "tint": 40}}), "process colour"),
         (json!({"paint": {"pattern": "Nope"}}), "no pattern `Nope`"),
         (json!({"paint": {"pattern": 5}}), "`pattern` must be a string"),
         (json!({"paint": {"color": "#ff0000", "keepModel": "yes"}}), "`keepModel` must be true or false"),
@@ -2899,22 +2903,41 @@ fn a_new_swatch_refuses_a_paint_it_cannot_save() {
         assert!(e.contains(message), "{p}: {e}");
         assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
     }
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let before = (doc(&s).clone(), undo_len(&s));
+    let e = s.execute("swatch.new", &json!({"name": "Empty"})).unwrap_err().to_string();
+    assert!(e.contains("a swatch needs a colour"), "a current fill of None: {e}");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
 }
 
-/// `swatch.edit` refuses a `paint` next to a `color`, and a `tint` in a `paint` that names no
-/// swatch, as `swatch.new` does, and leaves the swatch and the undo history as they were.
+/// `swatch.edit` refuses a `paint` next to another param that names a paint, and a `tint` in a
+/// `paint` that names no swatch, as `swatch.new` does, and leaves the swatch and the undo history
+/// as they were. A null param and a `none` of false name no paint.
 #[test]
 fn a_swatch_edit_refuses_a_paint_it_would_use_in_part() {
     let mut s = session();
     let before = (doc(&s).clone(), undo_len(&s));
+    let blue = json!({"color": "#0000ff"});
     for (p, message) in [
-        (json!({"name": "Red", "color": "#00ff00", "paint": {"color": "#0000ff"}}), "give `paint` or `color`, not both"),
-        (json!({"name": "Red", "paint": {"color": "#0000ff", "tint": 40}}), "`tint` needs"),
+        (json!({"paint": blue, "color": "#00ff00"}), "give `paint` or `color`, not both"),
+        (json!({"paint": blue, "colors": ["#00ff00"]}), "give `paint` or `colors`, not both"),
+        (json!({"paint": blue, "swatch": "Teal"}), "give `paint` or `swatch`, not both"),
+        (json!({"paint": blue, "tint": 40}), "give `paint` or `tint`, not both"),
+        (json!({"paint": blue, "gradient": radial_gradient(json!({}))}), "give `paint` or `gradient`, not both"),
+        (json!({"paint": blue, "pattern": "Nope"}), "give `paint` or `pattern`, not both"),
+        (json!({"paint": blue, "none": true}), "give `paint` or `none`, not both"),
+        (json!({"paint": {"color": "#0000ff", "tint": 40}}), "`tint` needs"),
+        (json!({"paint": {"color": "#0000ff", "tint": 40, "swatch": null}}), "`tint` needs"),
+        (json!({"paint": {"color": "#0000ff", "tint": 40, "swatch": 5}}), "`swatch` must be a string"),
     ] {
-        let e = s.execute("swatch.edit", &p).unwrap_err().to_string();
+        let mut p = p;
+        p["name"] = json!("Red");
+        let e = s.execute("swatch.edit", &p).expect_err(&p.to_string()).to_string();
         assert!(e.contains(message), "{p}: {e}");
         assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{p}");
     }
+    run(&mut s, "swatch.edit", json!({"name": "Red", "paint": blue, "color": null, "swatch": null, "none": false}));
+    assert_eq!(doc(&s).swatch("Red").unwrap().paint, Paint::solid(Color::from_hex("#0000ff").unwrap()));
 }
 
 /// A gradient that replaces a gradient swatch in a CMYK document keeps its RGB stops with the

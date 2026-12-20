@@ -2225,9 +2225,10 @@ or pattern (a gradient swatch keeps the gradient's aspect, with or without `star
 the swatch its gradient came from, and a pattern swatch holds the pattern untransformed). It takes the paint from its
 own `color`, `colors`, `swatch` (with `tint`), `gradient` or `pattern`, or from a `paint` like the one `swatch.edit`
 takes; giving both is an error, as is a `paint` that gives no paint, and with neither it saves the current fill (at
-`tint`, when that fill links to a global or spot swatch). `paint: {swatch, tint}` below 100% saves a tint swatch in
-`swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`, which refuses `paint`
-next to `color`. Both refuse a `tint` in a `paint` that names no swatch. In both
+`tint`, when that fill links to a global or spot swatch). A current fill of None is an error. `paint: {swatch, tint}`,
+where `swatch` names a global or spot swatch (a process color takes no tint), saves a tint swatch below 100% in
+`swatch.new` (without `mode`, `global` and `spot`), and gives its color alone in `swatch.edit`. Both refuse `paint`
+next to another param that names a paint, and a `tint` in a `paint` that names no swatch. In both
 commands a `keepModel` inside `paint` goes before the command's own; `swatch.newGroup {fromArtwork: true, toGlobal?, includeTints?}` makes a colour group of the selected
 art's colours (by default as global swatches the art links to).
 `swatch.move {names, to?, group?}` reorders swatches or moves them into or out of a colour group (as dragging

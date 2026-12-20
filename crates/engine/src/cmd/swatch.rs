@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Swatch",
             ["Window", "Swatches"],
             None,
-            "{name?, color? | colors?: [colour | {swatch, tint?}] (one swatch each, in one undo step; #rrggbbaa and #rgba are refused; `{swatch, tint}` is the paint paint.setFill gives, so a tint of a global or spot color becomes a tint swatch) | swatch? | gradient? | pattern?: name (default: the current fill), tint?: 0..100 (% of the global or spot `swatch`, or of the one the current fill links to), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour; lab: CIE L*a*b*, how spot colours are usually defined), global?, spot? (a spot colour, always global), group?: colour group name (solid colours only; default: ungrouped), none?: true (the None paint), paint?: {color | swatch, tint? | gradient} as paint.setFill takes them, or {pattern: name} (instead of color, colors, swatch, tint, gradient, pattern and none: giving both is an error, as is a `paint` that gives none of them), keepModel?: bool (as paint.setFill; `paint` may hold its own, which goes before this one)} save a colour, gradient or pattern as a swatch. A tint of a global or spot colour (below 100%, without mode, global or spot) becomes a tint swatch, \"Name 40%\", linked to its base: it follows edits to the base and applies as that tint of it. A gradient swatch keeps the gradient's aspect (with or without start/end) and holds no link to the swatch its gradient came from, and a pattern swatch holds the pattern untransformed. Names are unique (\"Sky 2\"); a colour's default name is its values (\"C=10 M=20 Y=30 K=0\", \"R=255 G=128 B=0\", \"Gray K=40\", \"L=55 a=60 b=40\") → {name, names: [every new swatch]}",
+            "{name?, color? | colors?: [colour | {swatch, tint?}] (one swatch each, in one undo step; #rrggbbaa and #rgba are refused; `{swatch, tint}` is the paint paint.setFill gives, so a tint of a global or spot color becomes a tint swatch) | swatch? | gradient? | pattern?: name (default: the current fill, an error when it is None), tint?: 0..100 (% of the global or spot `swatch`, or of the one the current fill links to), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour; lab: CIE L*a*b*, how spot colours are usually defined), global?, spot? (a spot colour, always global), group?: colour group name (solid colours only; default: ungrouped), none?: true (the None paint), paint?: {color | swatch, tint? | gradient} as paint.setFill takes them, or {pattern: name} (instead of color, colors, swatch, tint, gradient, pattern and none: giving both is an error, as is a `paint` that gives none of them), keepModel?: bool (as paint.setFill; `paint` may hold its own, which goes before this one)} save a colour, gradient or pattern as a swatch. A tint of a global or spot colour (below 100%, without mode, global or spot) becomes a tint swatch, \"Name 40%\", linked to its base: it follows edits to the base and applies as that tint of it. A gradient swatch keeps the gradient's aspect (with or without start/end) and holds no link to the swatch its gradient came from, and a pattern swatch holds the pattern untransformed. Names are unique (\"Sky 2\"); a colour's default name is its values (\"C=10 M=20 Y=30 K=0\", \"R=255 G=128 B=0\", \"Gray K=40\", \"L=55 a=60 b=40\") → {name, names: [every new swatch]}",
             has_doc,
             swatch_new
         ),
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: giving both is an error); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -155,14 +155,8 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked here too: `colors` is used without reading `swatch`.
     super::paint::swatch_name(p, C)?;
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    check_paint_alone(p, C)?;
     let nested = given("paint");
-    if nested.is_some() {
-        let beside = ["colors", "color", "swatch", "gradient", "pattern", "tint"].into_iter().find(|k| given(k).is_some());
-        let beside = beside.or(switch_or(p, "none", false, C)?.then_some("none"));
-        if let Some(k) = beside {
-            return Err(bad(C, format!("give `paint` or `{k}`, not both")));
-        }
-    }
     // The params that name the paint: those of `paint`, or the command's own.
     let source = nested.unwrap_or(p);
     super::paint::check_keep_model(source, C)?;
@@ -253,6 +247,20 @@ fn swatch_entry(s: &Session, v: &Value, cmd: &str) -> Result<Option<Paint>> {
     let name = name.as_str().ok_or_else(|| bad(cmd, format!("`swatch` in `colors` must be a swatch name, not {name}")))?;
     let tint = super::paint::tint_param(v, cmd)?;
     super::paint::swatch_solid(&s.doc()?.doc, name, tint).map(Some).map_err(|e| bad(cmd, e))
+}
+
+/// Refuse a `paint` in the params `p` of `swatch.new` or `swatch.edit` next to another param that
+/// names a paint (one that is not null, or a `none` of true), which would be dropped.
+fn check_paint_alone(p: &Value, cmd: &str) -> Result<()> {
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if !given("paint") {
+        return Ok(());
+    }
+    let beside = ["colors", "color", "swatch", "gradient", "pattern", "tint"].into_iter().find(|k| given(k));
+    match beside.or(switch_or(p, "none", false, cmd)?.then_some("none")) {
+        Some(k) => Err(bad(cmd, format!("give `paint` or `{k}`, not both"))),
+        None => Ok(()),
+    }
 }
 
 /// The paint that `source` gives a swatch: the params `p` of `swatch.new` or `swatch.edit`, or
@@ -1004,9 +1012,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(C, format!("`{name}` is a tint of `{base}`: edit `{base}` (a tint swatch only takes a new name)")));
     }
-    if given("paint") && given("color") {
-        return Err(bad(C, "give `paint` or `color`, not both"));
-    }
+    check_paint_alone(p, C)?;
     super::paint::check_keep_model(p, C)?;
     if let Some(v) = p.get("paint") {
         super::paint::check_keep_model(v, C)?;
