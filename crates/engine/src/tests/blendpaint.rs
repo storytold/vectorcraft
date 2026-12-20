@@ -208,8 +208,7 @@ fn edit_colors_blend_grades_the_keys_of_a_blend() {
     let fills = keys.map(|k| node(&s, k).appearance.fill_paint());
     assert_eq!([&fills[0], &fills[2]], [&Paint::solid(Color::rgb8(0, 0, 0)), &Paint::solid(Color::rgb8(255, 255, 255))], "the ends stay");
     let Paint::Solid { color, .. } = &fills[1] else { panic!("{fills:?}") };
-    let [r, g, b, ..] = color.to_rgb();
-    assert!(r == g && g == b && r > 0.0 && r < 1.0, "the middle key is a gray between them: {color:?}");
+    assert_eq!(color.to_rgb().map(|c| (c * 100.0).round()), [50.0; 3], "the middle key is halfway between them: {color:?}");
 }
 
 /// Invert changes the keys' strokes and a stroke of the blend's own, as it does for a group.

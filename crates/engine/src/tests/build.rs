@@ -4906,7 +4906,9 @@ fn edit_colors_blend_leaves_live_paint_sources_alone() {
         assert_eq!(sources_looks(&s, g), sources, "in {containers:?}");
         let fills: Vec<Paint> = part_looks(&s, g).0.iter().map(|f| f.fill_paint()).collect();
         assert_eq!((&fills[0], &fills[2]), (&Paint::solid(Color::BLACK), &Paint::solid(Color::WHITE)), "the end faces stay");
-        assert_ne!(fills[1], Paint::solid(Color::rgb8(255, 0, 0)), "the middle face is graded");
+        let Paint::Solid { color, .. } = &fills[1] else { panic!("{fills:?}") };
+        let percent = color.to_rgb().map(|c| (c * 100.0).round());
+        assert_eq!(percent, [50.0; 3], "the middle face is halfway between the ends in {containers:?}");
     }
 }
 
