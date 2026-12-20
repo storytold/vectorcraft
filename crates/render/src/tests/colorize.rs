@@ -2216,13 +2216,17 @@ fn a_flattened_stencil_with_partial_coverage_still_smooths() {
     let ink = Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
     let gray_alpha = |alpha| {
         let mut bytes = vec![];
-        image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, alpha]).unwrap().write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
         bytes
     };
     let opts = RenderOptions { overprint_preview: true, ..Default::default() };
     let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
     let draw = |doc: &Document, opts: &RenderOptions| Renderer::new().render(doc, 40, 20, Affine::IDENTITY, opts).pixels;
-    for (label, bytes) in [("gray", gray_png_of(2, 1, vec![64, 255])), ("partial paper alpha", gray_alpha(96)), ("clear paper alpha", gray_alpha(0))] {
+    for (label, bytes) in [("gray", gray_png_of(2, 1, vec![64, 255])), ("partial paper alpha", gray_alpha(96)), ("clear paper alpha", gray_alpha(0))]
+    {
         let mut d = doc(ImageBlob::new("image/png", bytes), ink.clone());
         let id = d.layers[0].children().unwrap()[1].id;
         d.node_mut(id).unwrap().extras_mut().colorize_overprint = true;

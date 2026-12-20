@@ -676,7 +676,8 @@ fn a_flattened_overprinting_stencil_writes_hard_binary_ink_samples() {
     let mut d = doc(ColorMode::Cmyk, Some(ink));
     let id = d.layers[0].children().unwrap()[0].id;
     d.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
-    let written = |d: &Document| [pdf(d), crate::print::print(d, &PrintOptions { created: Some(1_700_000_000), ..Default::default() }).unwrap().bytes];
+    let written =
+        |d: &Document| [pdf(d), crate::print::print(d, &PrintOptions { created: Some(1_700_000_000), ..Default::default() }).unwrap().bytes];
     let originals = written(&d);
     {
         let mut e = d.node_mut(id).unwrap().extras_mut();
@@ -710,7 +711,10 @@ fn a_flattened_overprinting_stencil_writes_hard_binary_ink_samples() {
 fn a_flattened_stencil_with_nonbinary_or_translucent_samples_writes_interpolation() {
     let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
     let mut alpha = vec![];
-    image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, 96]).unwrap().write_to(&mut std::io::Cursor::new(&mut alpha), image::ImageFormat::Png).unwrap();
+    image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, 96])
+        .unwrap()
+        .write_to(&mut std::io::Cursor::new(&mut alpha), image::ImageFormat::Png)
+        .unwrap();
     for bytes in [gray_png(2, 1, vec![0, 128]), alpha] {
         let mut d = doc(ColorMode::Cmyk, Some(ink.clone()));
         d.images.insert("pic".into(), ImageBlob::png(bytes));
