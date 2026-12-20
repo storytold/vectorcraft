@@ -540,9 +540,16 @@ fn convert_new_art_colors(s: &mut Session, mode: ColorMode, intent: Option<Inten
     let bases = global_bases(d);
     let conv = mode_converter(mode, intent, grays);
     let mut f = |col: &Color, link: proof::Link| mode_color(col, link, &bases, &conv);
-    map_paint_colors(&mut s.paint.fill, &mut f);
-    map_paint_colors(&mut s.paint.stroke, &mut f);
-    if let Some(a) = s.paint.appearance.as_mut() {
+    for (fill, paint) in [(true, &mut s.paint.fill), (false, &mut s.paint.stroke)] {
+        let before = paint.clone();
+        map_paint_colors(paint, &mut f);
+        if *paint != before {
+            for kept in s.paint.patterns.kept_paints_mut(fill) {
+                map_paint_colors(kept, &mut f);
+            }
+        }
+    }
+    let mut convert_template = |a: &mut vectorcraft_doc::Appearance| {
         for it in &mut a.items {
             let paint = match it {
                 vectorcraft_doc::AppearanceItem::Fill(l) => &mut l.paint,
@@ -551,6 +558,15 @@ fn convert_new_art_colors(s: &mut Session, mode: ColorMode, intent: Option<Inten
             map_paint_colors(paint, &mut f);
         }
         map_effect_colors(a, &mut f);
+    };
+    if let Some(a) = &mut s.paint.appearance {
+        let before = a.clone();
+        convert_template(a);
+        if *a != before {
+            for kept in s.paint.patterns.kept_templates_mut() {
+                convert_template(kept);
+            }
+        }
     }
     Ok(())
 }
