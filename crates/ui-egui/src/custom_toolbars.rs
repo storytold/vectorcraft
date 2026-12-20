@@ -301,7 +301,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         b.name = b.name.trim().to_string();
         let mut seen = BTreeSet::new();
         for s in &mut b.slots {
-            s.retain(|id| tool_info(id).is_some() && seen.insert(id.clone()));
+            s.retain(|id| vectorcraft_tools::plugin_tool::kept_in_toolbars(id) && seen.insert(id.clone()));
         }
         b.slots.retain(|s| !s.is_empty());
         for id in &mut b.commands {
@@ -1062,7 +1062,7 @@ pub(crate) fn add_menu(app: &mut VectorcraftApp, ui: &mut egui::Ui, id: u32, col
             }
             Divider::horizontal().show(ui);
         }
-        for (cat, tools) in crate::edit_toolbar::sections() {
+        for (cat, tools) in &crate::edit_toolbar::sections() {
             MenuItem::heading(crate::i18n::colon(tl!(cat))).show(ui);
             for tool in tools {
                 MenuItem::command(command("toolbar.addTool", tool.id)).label(tool.label).enabled(!held.contains(&tool.id)).show(ui);

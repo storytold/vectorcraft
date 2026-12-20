@@ -526,7 +526,8 @@ impl Plugin {
     }
 
     /// Takes `manifest`, parsed from JSON `text`, as the plug-in's: checks that it allows each host
-    /// import of `imports`, and gives a heavy filter its larger budget. A WebAssembly module's
+    /// import of `imports`, and gives a heavy filter its larger budget and a tool its smaller one
+    /// ([`crate::tool::limits`]). A WebAssembly module's
     /// manifest must leave `runtime` out.
     fn take(&mut self, manifest: Manifest, text: Vec<u8>, imports: &[&Import]) -> Result<()> {
         if manifest.runtime != Runtime::Wasm {
@@ -535,6 +536,9 @@ impl Plugin {
         self.manifest = manifest;
         host::check_granted(&self.manifest, imports)?;
         self.heavy_limits();
+        if self.manifest.kind == crate::Kind::Tool {
+            self.limits = crate::tool::limits(&self.limits);
+        }
         self.manifest_text = text;
         Ok(())
     }

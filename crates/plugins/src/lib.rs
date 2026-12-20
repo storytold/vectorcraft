@@ -29,8 +29,9 @@
 //! its own into a new document, and at `api` 4 may also return type, embedded images, layers and
 //! artboards ([`OutputKind`]); a **generator** ([`generate`]) draws art from its parameters alone,
 //! which the document keeps with them so the art can be drawn again; a **panel** ([`panel`]) has a
-//! panel of its own, whose events it answers with new contents and host commands to run. The
-//! process-wide [`registry`] holds the installed
+//! panel of its own, whose events it answers with new contents and host commands to run; a **tool**
+//! ([`tool`]) is a tool in the toolbar, which answers the presses and drags made with it on the
+//! canvas with guides and with new or changed paths. The process-wide [`registry`] holds the installed
 //! plug-ins; in [`safe_mode`] none of them loads or runs. A plug-in's parameters ([`manifest`]) come with what the host's dialogs need to show
 //! them well: labels, units, groups, help and conditions ([`dialog`]). What a plug-in may do is
 //! the set of [`permissions`] its manifest lists, which the user approves when it is installed. A
@@ -68,6 +69,7 @@ pub mod safe_mode;
 #[cfg(any(test, feature = "test-steady"))]
 pub mod steady;
 pub mod storage;
+pub mod tool;
 pub mod translations;
 pub mod wat;
 pub mod worker;

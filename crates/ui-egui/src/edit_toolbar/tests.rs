@@ -110,11 +110,11 @@ fn held(app: &VectorcraftApp, name: &str) -> Vec<Vec<String>> {
 /// tool once, the Pencil's group (led by the Shaper) under Draw.
 #[test]
 fn the_drawer_frames_every_flyout_group_once() {
-    let listed: Vec<&str> = groups().iter().flat_map(|(_, gs)| gs.iter().flat_map(|g| g.iter().map(|t| t.id))).collect();
+    let listed: Vec<&str> = built_in_groups().iter().flat_map(|(_, gs)| gs.iter().flat_map(|g| g.iter().map(|t| t.id))).collect();
     let all: Vec<&str> = vectorcraft_tools::catalog::all_tools().map(|t| t.id).collect();
     assert_eq!(listed.len(), all.len());
     assert!(all.iter().all(|id| listed.contains(id)));
-    let under = |id: &str| groups().iter().find(|(_, gs)| gs.iter().any(|g| g.iter().any(|t| t.id == id))).map(|(c, _)| *c);
+    let under = |id: &str| built_in_groups().iter().find(|(_, gs)| gs.iter().any(|g| g.iter().any(|t| t.id == id))).map(|(c, _)| *c);
     assert_eq!(under("pencil"), Some("Draw"));
     assert_eq!(under("shaper"), Some("Draw"), "framed with the Pencil");
     assert_eq!(under("rectangle"), Some("Shapes"));
@@ -201,7 +201,7 @@ fn home_refuses_to_open_the_drawer_of_a_hidden_floating_tools_palette() {
 /// Every tool is listed once, under a heading; the Basic toolbar's groups come first, in its order.
 #[test]
 fn every_tool_is_listed_once_under_a_heading() {
-    let s = sections();
+    let s = built_in_sections();
     let listed: Vec<&str> = s.iter().flat_map(|(_, tools)| tools.iter().map(|t| t.id)).collect();
     let all: Vec<&str> = vectorcraft_tools::catalog::all_tools().map(|t| t.id).collect();
     assert_eq!(listed.len(), all.len());

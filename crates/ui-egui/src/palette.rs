@@ -224,7 +224,7 @@ fn drafts() -> Vec<Draft> {
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
         out.push(Draft::new(&path, c.1, c.0.to_string()));
     }
-    for tool in vectorcraft_tools::catalog::all_tools() {
+    for tool in vectorcraft_tools::catalog::tools() {
         out.push(Draft::new("", tool.label, format!("tool:{}", tool.id)));
     }
     // A panel's result shows the panel, as `window.panel` does without `toggle`, under Window ›
@@ -568,7 +568,7 @@ fn tool_home(app: &VectorcraftApp, tool: &str) -> String {
 
 /// The home of each tool result, in the order [`drafts`] lists the tools.
 fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
-    vectorcraft_tools::catalog::all_tools().map(|t| tool_home(app, t.id)).collect()
+    vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
 /// Whether `e` is a tool's result.

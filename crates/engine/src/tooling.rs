@@ -7,7 +7,7 @@ use vectorcraft_render::effects::stroke::trim_key;
 use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
-use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, settings};
+use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, plugin_tool, settings};
 
 use crate::{EngineError, Prefs, Result, Session};
 
@@ -2494,6 +2494,7 @@ impl Session {
                                 log::warn!("preview {cmd}: {e}");
                                 failed = true;
                                 self.cancel_interaction()?;
+                                self.tell_plugin_tool_refused(&cmd, &e, &mut ui);
                                 continue;
                             }
                         }
@@ -2604,8 +2605,24 @@ impl Session {
             }
             Err(e) => {
                 log::warn!("preview {cmd}: {e}");
+                // The gesture of a plug-in's tool ends when what the plug-in returned can't be applied.
+                if cmd == plugin_tool::COMMAND {
+                    if let Err(e) = self.cancel_interaction() {
+                        log::warn!("cancel {cmd}: {e}");
+                    }
+                    self.tell_plugin_tool_refused(cmd, &e, ui);
+                }
                 false
             }
+        }
+    }
+
+    /// When `cmd` applies what a plug-in's tool returned, shows why it failed and tells the tool,
+    /// which drops its gesture ([`plugin_tool::REFUSED`]).
+    fn tell_plugin_tool_refused(&mut self, cmd: &str, e: &EngineError, ui: &mut Vec<UiRequest>) {
+        if cmd == plugin_tool::COMMAND {
+            ui.push(UiRequest::Status(e.to_string()));
+            self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, plugin_tool::REFUSED));
         }
     }
 

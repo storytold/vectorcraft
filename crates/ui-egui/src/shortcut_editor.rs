@@ -189,6 +189,7 @@ fn build_snapshot(revision: u64, lang: &'static str) -> Arc<Snapshot> {
     let mut entries: Vec<Entry> = head
         .iter()
         .cloned()
+        .chain(vectorcraft_tools::catalog::plugin_tools().into_iter().map(tool_entry))
         .chain(effects.iter().map(|e| Entry {
             key: format!("effect:{}", e.effect),
             label: e.label.clone(),
@@ -257,21 +258,17 @@ pub fn entries() -> Arc<[Entry]> {
     snapshot().entries.clone()
 }
 
-/// The entries no plug-in changes: (tools, commands and panels; UI commands). The Effect menu's
-/// items, Object › Plug-ins' filters and the plug-in commands go between them.
+/// The entry of tool `t`.
+fn tool_entry(t: &vectorcraft_tools::ToolInfo) -> Entry {
+    Entry { key: format!("tool:{}", t.id), label: t.label.to_string(), group: "Tools".into(), is_tool: true, shows_key: false, english: None }
+}
+
+/// The entries no plug-in changes: (tools, commands and panels; UI commands). The plug-ins' tools,
+/// the Effect menu's items, Object › Plug-ins' filters and the plug-in commands go between them.
 fn fixed_entries() -> &'static (Vec<Entry>, Vec<Entry>) {
     static E: OnceLock<(Vec<Entry>, Vec<Entry>)> = OnceLock::new();
     E.get_or_init(|| {
-        let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools()
-            .map(|t| Entry {
-                key: format!("tool:{}", t.id),
-                label: t.label.to_string(),
-                group: "Tools".into(),
-                is_tool: true,
-                shows_key: false,
-                english: None,
-            })
-            .collect();
+        let mut v: Vec<Entry> = vectorcraft_tools::catalog::all_tools().map(tool_entry).collect();
         let mut seen = HashSet::new();
         // The commands listed only because an item of the menu bar runs them as a key press would
         // (Set Corners…).

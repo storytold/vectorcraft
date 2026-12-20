@@ -21158,7 +21158,12 @@ including a transition to no document. Both automatic events share the quarter-s
 for interactions and text editing to finish. Older hosts refuse unknown event names in `panelEvents`.
 Before any manual event, a pending edit (a Shape Builder merge, an edit in progress) is
 finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
-panel needs a person's approval of the permissions it lists, `ui.panel` among them. A failing plug-in of another kind
+panel needs a person's approval of the permissions it lists, `ui.panel` among them. A tool plug-in
+([plug-ins](plugins.md#tools)) adds the tool its `plugin.list` entry names in `tool`, `plugin.<id>`, which
+`ui.tool.list` lists in its last group: `select_tool` chooses it, `tool.setOption {key: "params", value: {…}}` sets its
+parameters, keeping the ones not named, and `pointer_gesture` draws with it. What a gesture draws is one undo step
+named after the plug-in. A gesture whose plug-in fails leaves the document as it was, and the status bar says why
+(headless, a `status` in the reply's `requests` does). A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
 no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`

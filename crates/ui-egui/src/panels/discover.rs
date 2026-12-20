@@ -115,7 +115,7 @@ fn refresh(app: &mut VectorcraftApp) {
 fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
     let lang = crate::i18n::current();
     let chord = menus::command_shortcuts(app);
-    vectorcraft_tools::catalog::all_tools()
+    vectorcraft_tools::catalog::tools()
         .map(|tool| {
             let label: String = crate::i18n::tr(lang, tool.label).into();
             let entry = HelpEntry::new(CommandRef::with_params("learn.locateTool", json!({"tool": tool.id})), label.clone())

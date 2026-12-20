@@ -447,6 +447,8 @@ pub(crate) enum Opened {
     /// An importer's parameters, with Open With's own parameters (`path`, `importer`, `picked`) kept for Open;
     /// `bytes` holds the file the web's picker answered (`open` then names it with `name`).
     Import { plugin: String, open: Value, bytes: Option<Arc<[u8]>>, params: Arc<[Param]> },
+    /// The parameters of the plug-in's tool, whose id is `tool`.
+    Tool { plugin: String, tool: String, params: Arc<[Param]> },
 }
 
 impl PluginDialog {
@@ -471,13 +473,21 @@ impl PluginDialog {
 impl Opened {
     fn plugin(&self) -> &str {
         match self {
-            Opened::Filter { plugin, .. } | Opened::Generate { plugin, .. } | Opened::Export { plugin, .. } | Opened::Import { plugin, .. } => plugin,
+            Opened::Filter { plugin, .. }
+            | Opened::Generate { plugin, .. }
+            | Opened::Export { plugin, .. }
+            | Opened::Import { plugin, .. }
+            | Opened::Tool { plugin, .. } => plugin,
         }
     }
 
     fn params(&self) -> &Arc<[Param]> {
         match self {
-            Opened::Filter { params, .. } | Opened::Generate { params, .. } | Opened::Export { params, .. } | Opened::Import { params, .. } => params,
+            Opened::Filter { params, .. }
+            | Opened::Generate { params, .. }
+            | Opened::Export { params, .. }
+            | Opened::Import { params, .. }
+            | Opened::Tool { params, .. } => params,
         }
     }
 
@@ -691,6 +701,13 @@ pub(crate) fn before_command() -> u64 {
 /// noted ([`record`]), so the last one is the filter that ran last.
 pub(crate) fn after_command(app: &mut VectorcraftApp, id: &str, params: &Value, r: &Result<Value, String>, before: u64) {
     let Ok(reply) = r else { return };
+    // A strip torn off a group whose first tool was the plug-in's has no tools left to show.
+    if id == "plugin.remove" {
+        let bars = app.ui.custom_toolbars.iter().map(|bar| crate::toolbar::Owner::Toolbar(bar.id));
+        for owner in bars.chain([crate::toolbar::Owner::Tools]).collect::<Vec<_>>() {
+            crate::toolbar::close_gone_strips(app, &owner);
+        }
+    }
     // Action Batch returns success even when files or data sets fail, and runs every step on each
     // one that doesn't.
     let played = |v: &Value| v.get("count").and_then(Value::as_u64).unwrap_or(0) > v.get("failed").and_then(Value::as_u64).unwrap_or(0);
@@ -825,6 +842,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         Kind::Exporter => return Err(format!("{} is an exporter (File › Export › Export As…)", m.name)),
         Kind::Importer => return Err(format!("{} is an importer (File › Open With)", m.name)),
         Kind::Panel => return Err(format!("{} is a panel (Window › Plug-ins)", m.name)),
+        Kind::Tool => return Err(format!("{} is a tool (the Tools panel's All Tools drawer)", m.name)),
     }
     let given = p.get("params").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
     if m.params.is_empty() || given.is_some() {
@@ -985,6 +1003,30 @@ fn open_generate(app: &mut VectorcraftApp, plugin: &Plugin, edit: Option<EditTar
     let (id, params) = open_hosted(app, GENERATE_KIND, plugin.id(), m.clone(), rows, look)?;
     app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Generate { plugin: plugin.id().to_string(), edit, params } });
     Ok(())
+}
+
+/// The dialog key of a tool's parameters.
+pub const TOOL_KIND: &str = "pluginTool";
+
+/// Opens the dialog of `tool`, a plug-in's tool, with the parameters it has now. OK keeps them for
+/// its next gesture and for when it is chosen again.
+pub(crate) fn open_tool(app: &mut VectorcraftApp, tool: &str) -> Result<Value, String> {
+    use vectorcraft_tools::plugin_tool::{PARAMS, plugin_id};
+    let plugin = vectorcraft_plugins::tool::named(plugin_id(tool).unwrap_or_default()).map_err(|e| e.to_string())?;
+    let m = plugin.manifest();
+    let look = Look {
+        plugin: plugin.id().to_string(),
+        command: None,
+        title: m.name.trim_end_matches('…').to_string(),
+        description: m.description.clone(),
+        previews: false,
+        note: false,
+        ok: None,
+    };
+    let values = app.session.tool_options_of(tool).get(PARAMS).and_then(Value::as_object).cloned().unwrap_or_else(|| m.defaults());
+    let (id, params) = open_hosted(app, TOOL_KIND, plugin.id(), m.clone(), values, look)?;
+    app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Tool { plugin: plugin.id().to_string(), tool: tool.to_string(), params } });
+    Ok(json!({ "dialog": TOOL_KIND }))
 }
 
 /// `ui.editGeneratedArt {id?}`: opens the dialog of generated art object `id` (else the one
@@ -1242,6 +1284,10 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
         Opened::Generate { plugin, edit, .. } => generate_with(app, plugin, edit, values),
         Opened::Export { export, document, .. } => export_with(app, export, document, values),
         Opened::Import { open, bytes, .. } => import_with(app, open, bytes, values),
+        Opened::Tool { tool, .. } => {
+            let values = Map::from_iter([(vectorcraft_tools::plugin_tool::PARAMS.to_string(), Value::Object(values))]);
+            super::tool_options::set_options(app, &tool, values).map(|()| Value::Null)
+        }
     };
     if let Err(e) = done {
         app.status(e);
