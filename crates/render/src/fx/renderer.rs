@@ -457,9 +457,12 @@ impl Renderer {
             || super::predicates::has_object_fx(a)
             || !a.appearance.effects.is_empty()
             || !a.appearance.items.iter().all(|item| {
-                matches!(item, AppearanceItem::Fill(_))
-                    && matches!(item.paint(), Paint::Solid { .. } | Paint::None)
-                    && item.effects().iter().all(|fx| matches!(fx.id.as_str(), "path.offsetPath" | "distort.transform"))
+                // Effect-free rows that don't paint (including the default no-paint stroke)
+                // contribute no additional geometry or external inputs.
+                (item.effects().is_empty() && (!item.visible() || item.paint().is_none()))
+                    || (matches!(item, AppearanceItem::Fill(_))
+                        && matches!(item.paint(), Paint::Solid { .. } | Paint::None)
+                        && item.effects().iter().all(|fx| matches!(fx.id.as_str(), "path.offsetPath" | "distort.transform")))
             })
         {
             return None;

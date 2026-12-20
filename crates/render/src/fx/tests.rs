@@ -870,6 +870,9 @@ fn measured_fill_geometry_is_reused_when_drawing_the_same_moved_path() {
     let area = renderer.changed(&doc, &moved, &opts);
     assert_ne!(area, crate::Changed::Nothing);
     assert_eq!(super::bounds::geometry_evaluations() - before, 1, "the new fill geometry is measured");
+    let moved_node = &moved.layers[0].children().unwrap()[0];
+    assert!(renderer.measured_fx_geom.contains_key(&(Arc::as_ptr(moved_node) as usize)), "the measured node owns the retained geometry");
+    assert!(renderer.measured_bytes() > 0);
     let measured = super::bounds::geometry_evaluations();
     let rendered = renderer.render(&moved, 160, 160, Affine::IDENTITY, &opts);
     assert_eq!(super::bounds::geometry_evaluations(), measured, "drawing the measured node must not evaluate it again");
