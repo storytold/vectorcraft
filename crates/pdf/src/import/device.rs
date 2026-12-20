@@ -34,13 +34,13 @@ fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Af
             Line::new(corners[2], corners[3]),
             Line::new(corners[3], corners[0]),
         ];
+        // Include all four page edges so a path touching the page stays editable.
+        let touches = |point: kurbo::Point| !off_page(craft_geom::Rect::from_points(point, point));
         // A path can wrap around a corner of the page without crossing it. Check each
         // transformed segment, including curve intersections with the page boundary.
         if path.segments().map(|segment| transform * segment).any(|segment| {
             !off_page(craft_geom::path::segment_bounds(segment))
-                && (page.contains(segment.start())
-                    || page.contains(segment.end())
-                    || edges.iter().any(|edge| !segment.intersect_line(*edge).is_empty()))
+                && (touches(segment.start()) || touches(segment.end()) || edges.iter().any(|edge| !segment.intersect_line(*edge).is_empty()))
         }) {
             return None;
         }

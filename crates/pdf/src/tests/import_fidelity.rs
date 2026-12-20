@@ -1560,6 +1560,16 @@ fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
     assert_eq!(far.len(), 1);
     assert!(far[0].appearance.fill().is_none() && far[0].appearance.stroke().is_some());
 }
+/// A stroke touching any page edge remains editable, including the right and bottom edges.
+#[test]
+fn a_stretched_stroke_touching_each_page_edge_stays_editable() {
+    for segment in ["0 20 m 0 50 l", "50 20 m 50 50 l", "10 0 m 30 0 l", "10 100 m 30 100 l"] {
+        let d = open(&one_page(&format!("0 G 8 w q 2 0 0 1 0 0 cm {segment} S Q"), "", &[]));
+        let objs = objects(&d);
+        assert_eq!(objs.len(), 1, "{segment}");
+        assert!(objs[0].appearance.stroke().is_some() && objs[0].appearance.fill().is_none(), "{segment}");
+    }
+}
 /// The two legs miss the page even though their shared bounds overlap it.
 #[test]
 fn an_off_page_corner_keeps_its_stretched_stroke() {
