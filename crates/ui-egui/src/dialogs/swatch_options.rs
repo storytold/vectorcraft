@@ -472,7 +472,11 @@ impl GradientSwatchColor {
 
 /// A draft may carry links from the opening palette, including an imported missing link. A link
 /// that was renamed, replaced, recolored or deleted while the dialog was open must not be restored.
-fn validate_gradient_links(opening: &vectorcraft_doc::Document, current: &vectorcraft_doc::Document, draft: &GradientPaint) -> Result<(), String> {
+/// Point positions must also fit the current canvas, which may have changed since opening.
+fn validate_gradient_context(opening: &vectorcraft_doc::Document, current: &vectorcraft_doc::Document, draft: &GradientPaint) -> Result<(), String> {
+    if draft.freeform.as_ref().is_some_and(|freeform| freeform.points.iter().any(|point| !current.within_limit(point.at))) {
+        return Err(tl!("A color point is outside the drawing's coordinate limit. Reopen this dialog to continue.").into());
+    }
     let names: HashSet<_> = draft.gradient.stops.iter().filter_map(|stop| stop.swatch.as_deref()).collect();
     if names.is_empty() {
         return Ok(());
@@ -746,7 +750,7 @@ fn launch(
         let edited = open.swatch.clone();
         let gradient = gradient_draft(&answer.fields)?;
         if let (Some(owner), Some(draft)) = (&open.gradient_owner, &gradient) {
-            validate_gradient_links(owner, gradient_owner_document(app).ok_or("no drawing")?, draft)?;
+            validate_gradient_context(owner, gradient_owner_document(app).ok_or("no drawing")?, draft)?;
         }
         // A canvas gesture that took the preview off finishes before the swatch changes.
         if app.session.dialog_preview_suspended() {
@@ -857,7 +861,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         }
         if let Some(owner) = &gradient_owner
             && let Err(error) = gradient_draft(&fields).and_then(|draft| match draft {
-                Some(draft) => validate_gradient_links(owner, gradient_owner_document(app).ok_or("no drawing")?, &draft),
+                Some(draft) => validate_gradient_context(owner, gradient_owner_document(app).ok_or("no drawing")?, &draft),
                 None => Ok(()),
             })
         {
@@ -1224,6 +1228,36 @@ mod tests {
         assert_eq!(current(&app), visible, "cancelling retains the external rename");
     }
 
+    #[test]
+    fn a_gradient_draft_refuses_positions_past_a_changed_canvas_limit() {
+        let (ctx, mut app) = setup();
+        app.run("document.setup", json!({"canvas": "infinite"})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {
+                "kind": "freeform", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}],
+                "freeform": {"points": [{"at": [10, 20], "color": "#ff0000"}, {"at": [80, 70], "color": "#0000ff"}]}
+            }}),
+        )
+        .unwrap();
+        let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
+        let Paint::Gradient(mut draft) = original.clone() else { panic!("gradient swatch") };
+        let mut freeform = draft.freeform.clone().unwrap();
+        freeform.points[0].at = kurbo::Point::new(5_000_000.0, -5_000_000.0);
+        draft.set_freeform(freeform);
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("preview", json!(false)), ("gradient", json!(draft))]);
+        app.run("document.setup", json!({"canvas": "standard"})).unwrap();
+        set(&app, &ctx, &[("preview", json!(true))]);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original, "the out-of-range draft cannot preview");
+        let id = dialog_id(KIND);
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert!(with_dialog(&app, id, |_| ()).is_some(), "the out-of-range draft cannot confirm");
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+        assert_eq!(app.session.active().unwrap().doc.coord_limit(), vectorcraft_doc::MAX_COORD);
+    }
     #[test]
     fn a_gradient_draft_refuses_a_renamed_link_but_accepts_unrelated_palette_edits() {
         let (ctx, mut app) = setup();
