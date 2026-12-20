@@ -485,13 +485,23 @@ fn outlining_warped_bitmap_glyphs_in_perspective_keeps_their_pixels() {
 /// options moves the fill as the canvas draws it, and Offset Path stays live on the projected path.
 #[test]
 fn outlining_type_in_perspective_keeps_the_effects_of_its_own_fills_as_drawn() {
-    let transform = json!({"moveH": 40, "random": true, "patterns": true});
-    for (effect, params, live) in [("distort.transform", transform, false), ("path.offsetPath", json!({"offset": 3}), true)] {
+    for (effect, params, live) in [
+        ("distort.transform", json!({"moveH": 40, "random": true, "patterns": true}), false),
+        ("distort.transform", json!({"moveH": 40, "random": 1, "patterns": true}), false),
+        ("path.offsetPath", json!({"offset": 3}), true),
+    ] {
         let (mut s, _) = persp_session();
         let id = persp_text(&mut s);
         s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
         let item = node(&s, id).appearance.items.len() - 1;
-        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": item})).unwrap();
+        if params["random"].is_number() {
+            // Stored effects can use numeric flags, as accepted by the evaluator.
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let effects = doc.node_mut(id).unwrap().appearance.items[item].effects_mut();
+            effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        } else {
+            s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": item})).unwrap();
+        }
         assert!(vectorcraft_render::effects::has_geometry(node(&s, id).appearance.items[item].effects()), "the fill has {effect}");
         let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
         let mut stays = false;
@@ -579,6 +589,26 @@ fn outlining_type_in_perspective_roughens_copied_letters_with_inline_graphics_as
         out.walk(&mut |c| instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
         assert_eq!(instances, 2, "graphic at {at}");
     }
+}
+
+/// Expand keeps the inline graphic of warped type on the plane beside its reshaped letters.
+#[test]
+fn expanding_warped_type_in_perspective_keeps_its_inline_graphic() {
+    let (mut s, rect) = persp_session();
+    s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+    let id = persp_text(&mut s);
+    s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Box", "shift": 80})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    let h = node(&s, id).projection().unwrap();
+    let out = outlined_as_drawn(&mut s, id, "object.expand");
+    let mut instances = 0;
+    out.walk(&mut |c| {
+        if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Box") {
+            assert_eq!(c.projection(), Some(h));
+            instances += 1;
+        }
+    });
+    assert_eq!(instances, 1);
 }
 
 /// Type in perspective that holds only an inline graphic turns it with its Transform effect.

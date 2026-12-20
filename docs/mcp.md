@@ -18654,8 +18654,9 @@ hidden state and stay live on the group; none of them is copied onto the glyph p
 glyph. Type on a perspective plane is outlined as it is drawn on the plane, also while Edit Text shows it flat, and the
 group is attached to the same plane. The visible geometry effects of such type are applied to the paths before the
 projection instead of staying live on the group, with one path for the glyphs of each run of characters instead of one
-per glyph, and its hidden ones are left out. Create Outlines and Expand refuse if the geometry effects cannot be
-applied in full, leaving the type editable. A fill or stroke of such type with a random Transform effect has its
+per glyph, and its hidden ones are left out. Create Outlines and Expand refuse if the type object's geometry effects
+are too complex to apply in full or their plug-in fails, is missing or is turned off, leaving the type editable.
+A fill or stroke of such type with a random Transform effect has its
 geometry effects applied too. Its inline graphics become symbol instances drawn on the plane: a Transform effect moves
 them with the letters, and the other geometry effects do not bend them. In the clipping path of a group or layer, such
 type becomes its flat outlines, which are what it clips by. Type with a visible 3D effect is drawn from its flat

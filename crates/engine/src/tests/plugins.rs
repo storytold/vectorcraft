@@ -742,12 +742,21 @@ fn outlining_projected_type_refuses_failed_object_plugins() {
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         doc.node_mut(t).unwrap().appearance.effects =
             vec![vectorcraft_doc::Effect { id: format!("plugin.{plugin}"), params: json!({}), visible: true }];
-        let before = node(&s, t);
+        let before = s.doc().unwrap().doc.clone();
         let undo = s.doc().unwrap().history.undo.len();
-        let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
-        assert!(matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")), "{plugin}");
-        assert_eq!(node(&s, t), before);
-        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        let redo = s.doc().unwrap().history.redo.len();
+        let selection = s.doc().unwrap().selection.objects.clone();
+        for command in ["type.createOutlines", "object.expand"] {
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(
+                matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+                "{command}: {plugin}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+            assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+            assert_eq!(s.doc().unwrap().selection.objects, selection);
+        }
     }
     run(&mut s, "plugin.remove", json!({"id": painted}));
     run(&mut s, "plugin.remove", json!({"id": plain}));

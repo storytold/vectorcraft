@@ -2287,7 +2287,11 @@ fn reshape_leaves_checked(
     // ([`crate::raster::contents_step`], [`follow_art`]).
     let held = listed.iter().any(|e| crate::raster::holds_back(e));
     for e in fx {
-        let letter_bounds = if letters_box {
+        let mut has_instances = false;
+        if letters_box {
+            art.walk(&mut |n| has_instances |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        }
+        let letter_bounds = if has_instances {
             let mut letters = art.clone();
             without_instances(&mut letters);
             warped.bounds(&letters)

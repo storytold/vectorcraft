@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (in a clipping path: its flat outlines, by which it clips; with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when those effects are too complex to apply in full; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs, and perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (in a clipping path: its flat outlines, by which it clips; with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -752,53 +752,6 @@ fn outline_on_plane(d: &Document, n: &mut Node) -> bool {
         && !vectorcraft_render::effects::has_revolve(n)
 }
 
-/// Reshape the run outlines of projected type, then place its inline graphics using the letters'
-/// reference box. Refuse incomplete geometry in either pass.
-fn reshape_plane_runs(d: &Document, n: &Node, mut runs: Node, instances: Vec<Arc<Node>>) -> Result<Node> {
-    use vectorcraft_render::effects;
-
-    let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
-    let mut letters = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-    if !instances.is_empty() {
-        let children = runs.children_mut().ok_or_else(incomplete)?;
-        // The upper appearance rows paint over the inline graphics.
-        let upper = !n.appearance.split_contents().1.is_empty() && children.last().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. }));
-        let at = children.len() - usize::from(upper);
-        children.splice(at..at, instances);
-        let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
-        take_instances(&mut letters, &placed);
-    }
-    Ok(letters)
-}
-
-/// Expand Appearance runs before Create Outlines in Expand. Check projected type before that
-/// step can discard its live geometry effects, with the same run outlines and inline instances
-/// as Create Outlines.
-pub(super) fn require_complete_plane_outlines(d: &Document, roots: &[NodeId]) -> Result<()> {
-    use vectorcraft_render::effects;
-
-    for id in text_ids(d, roots) {
-        let Some(mut n) = d.node(id).cloned() else { continue };
-        if !effects::has_geometry(&n.appearance.effects) || !outline_on_plane(d, &mut n) {
-            continue;
-        }
-        let NodeKind::Text(t) = &n.kind else { continue };
-        let Some(runs) = effects::outline_text(&n) else { continue };
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let instances = layout
-            .inlines
-            .iter()
-            .filter_map(|ig| {
-                let art = t.runs.get(ig.run)?.inline.as_ref()?;
-                let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
-                Some(Arc::new(Node::new(n.id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })))
-            })
-            .collect();
-        reshape_plane_runs(d, &n, runs, instances)?;
-    }
-    Ok(())
-}
-
 /// `outlines`, the flat outlines of type `n`, reshaped on its perspective plane
 /// ([`vectorcraft_render::effects::reshape_type_checked`]). The group keeps the type's name,
 /// transparency, opacity mask, raster effects and plane attachment. Returns an error when
@@ -807,16 +760,28 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
     use vectorcraft_render::effects;
 
     let runs = effects::has_geometry(&n.appearance.effects).then(|| effects::outline_text(n)).flatten();
-    let mut g = if let Some(runs) = runs {
-        let instances = outlines.children().into_iter().flatten().filter(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).cloned().collect();
-        reshape_plane_runs(d, n, runs, instances)?
+    let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
+    let mut g = if let Some(mut runs) = runs {
+        let mut letters = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
+        let instances: Vec<_> =
+            outlines.children().into_iter().flatten().filter(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).cloned().collect();
+        if !instances.is_empty() {
+            let children = runs.children_mut().ok_or_else(incomplete)?;
+            // The upper appearance rows paint over the inline graphics.
+            let upper = !n.appearance.split_contents().1.is_empty() && children.last().is_some_and(|c| matches!(c.kind, NodeKind::Path { .. }));
+            let at = children.len() - usize::from(upper);
+            children.splice(at..at, instances);
+            let placed = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
+            take_instances(&mut letters, &placed);
+        }
+        letters
     } else {
-        effects::reshape_type_checked(Some(d), n, outlines).ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?
+        effects::reshape_type_checked(Some(d), n, outlines).ok_or_else(incomplete)?
     };
     g.extras_mut().type_outlines = true;
     // Every piece has the id of the type, which seeds a random Transform effect left on its fills
     // and strokes.
-    bake_random_transforms(d, &mut g);
+    bake_random_transforms(d, &mut g)?;
     effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
     let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
     g.extras_mut().perspective = plane.map(|a| Box::new(PerspectiveAttachment::new(&a.plane, a.depth)));
@@ -847,19 +812,17 @@ fn take_instances(letters: &mut Node, placed: &Node) {
 
 /// Apply the geometry effects of each path in `n` whose fills or strokes have a visible random
 /// Transform effect, which draws the path by its id.
-fn bake_random_transforms(d: &mut Document, n: &mut Node) {
+fn bake_random_transforms(d: &mut Document, n: &mut Node) -> Result<()> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
-        let random = |e: &vectorcraft_doc::Effect| e.visible && e.id == "distort.transform" && e.params["random"].as_bool() == Some(true);
-        if n.appearance.items.iter().any(|i| i.effects().iter().any(random))
-            && let Some(baked) = vectorcraft_render::effects::bake_art(d, n)
-        {
-            *n = baked;
+        if n.appearance.items.iter().any(|i| i.effects().iter().any(super::expand::seeded)) {
+            *n = vectorcraft_render::effects::bake_art(d, n).ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
         }
-        return;
+        return Ok(());
     }
     for c in n.children_mut().into_iter().flatten() {
-        bake_random_transforms(d, Arc::make_mut(c));
+        bake_random_transforms(d, Arc::make_mut(c))?;
     }
+    Ok(())
 }
 
 fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
@@ -869,8 +832,33 @@ fn create_outlines(s: &mut Session, p: &Value) -> Result<Value> {
 /// Outline the selected type and any glyph strokes that require filled paths.
 fn create_text_outlines(s: &mut Session) -> Result<Value> {
     let roots = selected_roots(s)?;
+    let texts = outline_texts(&s.doc()?.doc, &roots)?;
+    outline_selected_texts(s, roots, texts)
+}
+
+/// Outline projected type with visible object geometry effects before Expand Appearance can bake it.
+pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
+    let roots = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    let texts: Vec<_> = text_ids(d, &roots)
+        .into_iter()
+        .filter(|id| {
+            let Some(n) = d.node(*id) else { return false };
+            matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_none())
+                && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+                && outline_on_plane(d, &mut n.clone())
+        })
+        .collect();
+    if texts.is_empty() {
+        return Ok(json!({"ids": []}));
+    }
+    outline_selected_texts(s, roots, texts)
+}
+
+/// Outline `texts`, type among the selected `roots` and what they hold, in one undo step. The other
+/// roots stay selected, with the outlines in place of the type.
+fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
     let ids = s.edit("Create Outlines", |d, sel| {
-        let texts = outline_texts(d, &roots)?;
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
