@@ -4,7 +4,11 @@ use super::{AdvanceVariations, Letters, Plan, WIDTH, normalized_weight, shear};
 use craft_font_cff2::{AxisRegion, CubicCommand, Glyph, GlyphVariation};
 use craft_geom::{Affine, BezPath, PathEl, Rect, Shape};
 use std::collections::BTreeMap;
-use write_fonts::{FontBuilder, tables::variations::RegionAxisCoordinates, types::{F2Dot14, Tag}};
+use write_fonts::{
+    FontBuilder,
+    tables::variations::RegionAxisCoordinates,
+    types::{F2Dot14, Tag},
+};
 
 const WIDTH_AXIS: u8 = 1;
 const SLANT_AXIS: u8 = 2;
@@ -26,14 +30,17 @@ struct Design {
 impl Design {
     fn commands(&self) -> Result<Vec<CubicCommand>, String> {
         let mut points = self.points.iter().map(|&value| i16::try_from(value).map_err(|_| "A CFF2 coordinate is out of range.".to_owned()));
-        self.verbs.iter().map(|verb| {
-            let mut next = || points.next().ok_or("Missing CFF2 outline point.")?;
-            Ok(match verb {
-                Verb::Move => CubicCommand::Move([next()?, next()?]),
-                Verb::Line => CubicCommand::Line([next()?, next()?]),
-                Verb::Curve => CubicCommand::Curve([next()?, next()?, next()?, next()?, next()?, next()?]),
+        self.verbs
+            .iter()
+            .map(|verb| {
+                let mut next = || points.next().ok_or("Missing CFF2 outline point.")?;
+                Ok(match verb {
+                    Verb::Move => CubicCommand::Move([next()?, next()?]),
+                    Verb::Line => CubicCommand::Line([next()?, next()?]),
+                    Verb::Curve => CubicCommand::Curve([next()?, next()?, next()?, next()?, next()?, next()?]),
+                })
             })
-        }).collect()
+            .collect()
     }
 
     fn combine(terms: &[(&Self, i32)]) -> Result<Self, String> {
@@ -69,8 +76,14 @@ fn design(path: &BezPath, advance: u16, combination: u8) -> Result<Design, Strin
     for element in outline.iter() {
         let mut point = |p: craft_geom::Point| points.extend([p.x as i32, p.y as i32]);
         match element {
-            PathEl::MoveTo(p) => { verbs.push(Verb::Move); point(p); }
-            PathEl::LineTo(p) => { verbs.push(Verb::Line); point(p); }
+            PathEl::MoveTo(p) => {
+                verbs.push(Verb::Move);
+                point(p);
+            }
+            PathEl::LineTo(p) => {
+                verbs.push(Verb::Line);
+                point(p);
+            }
             PathEl::CurveTo(a, b, p) => {
                 verbs.push(Verb::Curve);
                 point(a);
@@ -217,14 +230,23 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         }
         if plan.ligature_carets.contains_key(&character) {
             let slant_axis = plan.slant_axis.then_some(usize::from(!plan.masters.is_empty()) + usize::from(plan.width_axis));
-            let advances = glyph.variations.iter().filter_map(|variation| {
-                let axes = &regions.axes[usize::from(variation.region)];
-                if slant_axis.is_some_and(|axis| axes[axis].peak != 0) { return None; }
-                let region = axes.iter().map(|axis| RegionAxisCoordinates::new(
-                    F2Dot14::from_bits(axis.start), F2Dot14::from_bits(axis.peak), F2Dot14::from_bits(axis.end),
-                )).collect();
-                Some((region, variation.advance_delta))
-            }).collect();
+            let advances = glyph
+                .variations
+                .iter()
+                .filter_map(|variation| {
+                    let axes = &regions.axes[usize::from(variation.region)];
+                    if slant_axis.is_some_and(|axis| axes[axis].peak != 0) {
+                        return None;
+                    }
+                    let region = axes
+                        .iter()
+                        .map(|axis| {
+                            RegionAxisCoordinates::new(F2Dot14::from_bits(axis.start), F2Dot14::from_bits(axis.peak), F2Dot14::from_bits(axis.end))
+                        })
+                        .collect();
+                    Some((region, variation.advance_delta))
+                })
+                .collect();
             caret_variations.insert(character, advances);
         }
         glyphs.push(glyph);
