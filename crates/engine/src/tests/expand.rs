@@ -2076,3 +2076,56 @@ fn the_art_of_a_clip_group_that_clips_keeps_its_effects() {
     assert_eq!(node(&s, inner_art).appearance.effects.len(), 1);
     assert!(node(&s, t).appearance.effects.is_empty());
 }
+
+/// Outlining whitespace used as a clipping path keeps both clipped objects hidden.
+#[test]
+fn outlining_empty_clipping_type_keeps_the_art_hidden() {
+    for command in ["object.expand", "type.createOutlines"] {
+        let mut s = session();
+        let (art, other, t) = (backdrop(&mut s), small_square(&mut s, 70.0), type_at(&mut s, 120.0, " "));
+        let g = clip(&mut s, t, art);
+        s.edit("Add clipped art", |d, _| {
+            d.move_node(other, Some(g), 2)?;
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "select.set", json!({"ids": [g.0]}));
+        run(&mut s, command, json!({}));
+        let n = node(&s, g);
+        let children = n.children().unwrap();
+        assert!(n.clips());
+        assert!(children[0].path_data().is_some_and(|p| p.is_empty()));
+        assert_eq!((children[1].id, children[2].id), (art, other));
+        assert_eq!(differing(&before, &render(&s), 0), 0);
+    }
+}
+
+/// Object Expand counts a fill effect on a compound clipping path and keeps its region.
+#[test]
+fn object_expand_bakes_a_compound_clipping_fill_effect() {
+    let mut s = session();
+    let (art, a, b) = (backdrop(&mut s), square(&mut s), small_square(&mut s, 70.0));
+    let appearance = node(&s, a).appearance;
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let mask = NodeId(run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    let g = clip(&mut s, mask, art);
+    s.edit("Add clipping fill effect", |d, _| {
+        let n = d.node_mut(mask).unwrap();
+        n.appearance = appearance;
+        n.appearance.items.retain(|item| item.is_fill());
+        for item in &mut n.appearance.items {
+            item.effects_mut().push(vectorcraft_render::effects::new_effect(OFFSET, &json!({"offset": 3})).unwrap());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let want = region(&node(&s, g));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(info["object"], json!(true));
+    assert_eq!(info["appearance"], json!(true));
+    run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+    let n = node(&s, g);
+    assert_same_region("fill effect", region(&n), want);
+    assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]));
+}

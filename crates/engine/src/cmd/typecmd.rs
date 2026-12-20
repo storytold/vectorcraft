@@ -843,8 +843,19 @@ fn create_text_outlines(s: &mut Session) -> Result<Value> {
                 children.insert(0, Arc::new(path));
             }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
+            let clips = idx == 0 && par.and_then(|id| d.node(id)).is_some_and(Node::clips);
             d.remove(tid)?;
             if children.is_empty() {
+                if clips {
+                    let mut empty = Node::path(tid, PathData::default(), Appearance::default());
+                    empty.set_clipping_path(true);
+                    (empty.name, empty.visible) = (n.name.clone(), n.visible);
+                    d.insert(par, idx, empty)?;
+                    out.push(tid);
+                    if roots.contains(&tid) {
+                        new_sel.push(tid);
+                    }
+                }
                 continue;
             }
             // The group takes the object's name, transparency, opacity mask and effects, which

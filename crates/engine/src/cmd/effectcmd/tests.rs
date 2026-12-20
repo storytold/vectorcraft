@@ -1622,3 +1622,81 @@ fn review6_seed_guard_reads_nested_frame_paint() {
     assert!(!super::has_seeded_frame(&masked));
     assert!(!super::has_seeded_frame(&Node::group(NodeId(3), vec![])));
 }
+
+/// A failed raster piece leaves its clipping path intact while other art can expand.
+#[test]
+fn clipping_paint_over_budget_stays_live() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    for (clip_fails, alone, painted) in [(true, false, true), (true, true, true), (false, false, true), (false, false, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 50.0));
+        let mut mask = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        let mut art = Node::path(d.alloc_id(), shape, Appearance::default_art());
+        mask.appearance.items.retain(|item| painted && item.is_fill());
+        for (n, fails) in [(&mut mask, clip_fails), (&mut art, !clip_fails)] {
+            let effect = if fails { "stylize.dropShadow" } else { "path.offsetPath" };
+            n.appearance.effects.push(effects::new_effect(effect, &json!({})).unwrap());
+        }
+        let group = d.alloc_id();
+        Arc::make_mut(&mut d.layers[0])
+            .children_mut()
+            .unwrap()
+            .push(Arc::new(Node::new(group, NodeKind::Group { children: vec![Arc::new(mask.clone()), Arc::new(art.clone())], clip: true })));
+        let before = d.node(group).unwrap().clone();
+        let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
+        let mut out = vec![];
+        super::expand_node(&mut d, if alone { mask.id } else { group }, &[], &mut out, &mut raster);
+        assert_eq!(raster.left, 1);
+        if clip_fails {
+            assert_eq!(d.node(mask.id), Some(&mask));
+            if alone {
+                assert_eq!(d.node(group), Some(&before));
+                assert!(out.is_empty());
+            } else {
+                assert!(d.node(art.id).unwrap().appearance.effects.is_empty());
+                assert!(out.contains(&art.id));
+            }
+        } else {
+            assert_eq!(d.node(art.id), Some(&art));
+            assert!(d.node(mask.id).unwrap().appearance.effects.is_empty());
+            assert!(out.contains(&mask.id));
+        }
+        assert!(d.images.is_empty());
+    }
+}
+
+/// Each clipping path of nested clip groups that can't expand is left, and counted, once.
+#[test]
+fn nested_clipping_paint_over_budget_stays_live() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 50.0));
+    let mut art = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+    art.appearance.effects.push(effects::new_effect("path.offsetPath", &json!({})).unwrap());
+    let art_id = art.id;
+    let mut masks = vec![];
+    for _ in 0..8 {
+        let mut mask = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        mask.appearance.items.retain(|item| item.is_fill());
+        mask.appearance.effects.push(effects::new_effect("stylize.dropShadow", &json!({})).unwrap());
+        masks.push(mask.clone());
+        art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    }
+    let root = art.id;
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(art));
+    let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
+    let mut out = vec![];
+    super::expand_node(&mut d, root, &[], &mut out, &mut raster);
+    assert_eq!(raster.left, masks.len());
+    for mask in &masks {
+        assert_eq!(d.node(mask.id), Some(mask));
+        assert!(!out.contains(&mask.id));
+    }
+    assert!(d.node(art_id).unwrap().appearance.effects.is_empty());
+    assert!(out.contains(&art_id));
+    assert!(d.images.is_empty());
+}

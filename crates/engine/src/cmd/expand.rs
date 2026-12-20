@@ -206,7 +206,11 @@ impl Expandable {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));
             e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. }) || c.extras().flare.is_some() || c.extras().generated.is_some();
-            e.effects |= !c.appearance.effects.is_empty();
+            e.effects |= !c.appearance.effects.is_empty()
+                || c.children()
+                    .filter(|_| c.clips())
+                    .and_then(|ch| ch.first())
+                    .is_some_and(|clip| vectorcraft_render::effects::clip_has_effects(clip));
             e.envelope |= matches!(c.kind, NodeKind::Envelope { .. });
             e.blends |= matches!(c.kind, NodeKind::Blend { .. });
             e.placed |= matches!(c.kind, NodeKind::PlacedDocument(_));

@@ -1530,11 +1530,13 @@ impl RasterBudget {
 
 /// Keep protected artwork through appearance expansion and remember the final ID
 /// candidates for linked sampled symbols, including copies that are renumbered again.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AppearanceSkip {
     other: HashSet<NodeId>,
     sampled: HashSet<NodeId>,
     sampled_copies: Vec<NodeId>,
+    /// Is this a trial of a clipping path's paint alone, which is undone?
+    clip_trial: bool,
 }
 
 impl AppearanceSkip {
@@ -1939,13 +1941,48 @@ fn expanded_node(
     }
     if let Some((group, clip)) = raster.try_complete(|_| separate_expandable_parts(&n, skip))? {
         let before = out.len();
-        let images = has_seeded_frame(&group).then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
+        let painted = clip.is_some() && n.children()?.first().is_some_and(|c| effects::clip_paints(c));
+        let images = (painted || has_seeded_frame(&group)).then(|| d.images.keys().cloned().collect::<HashSet<_>>());
         let budget = (raster.images, raster.pixels);
         let left = raster.left_counts();
-        let mut group = match expanded_node(d, group.clone(), brushes, skip, out, raster) {
+        let restore = |d: &mut Document, out: &mut Vec<Listed>, raster: &mut RasterBudget| {
+            out.truncate(before);
+            if let Some(keys) = &images {
+                d.images.retain(|key, _| keys.contains(key));
+            }
+            (raster.images, raster.pixels) = budget;
+        };
+        if let Some(clip) = clip
+            && painted
+            && !skip.clip_trial
+        {
+            // Check clipping paint before expanding any of the clipped members.
+            let saved = skip.clone();
+            skip.clip_trial = true;
+            skip.other.extend(n.children()?.iter().skip(1).map(|c| c.id));
+            let mut trial = group.clone();
+            trial.appearance = Default::default();
+            if !trial.clips()
+                && let Some(inner) = trial.children_mut().into_iter().flatten().find(|c| c.id == id && c.clips())
+            {
+                Arc::make_mut(inner).appearance = Default::default();
+            }
+            let _ = expanded_node(d, trial, brushes, skip, out, raster);
+            restore(d, out, raster);
+            *skip = saved;
+            if raster.left_counts() != left {
+                raster.leave_parent(left);
+                skip.other.insert(clip);
+                let result = expanded_node(d, n, brushes, skip, out, raster);
+                skip.other.remove(&clip);
+                return result;
+            }
+        }
+        let expanded = expanded_node(d, group.clone(), brushes, skip, out, raster);
+        let mut group = match expanded {
             Some(group) => group,
-            // Nothing else in it expands: only its clipping path changed.
-            None if clip.is_some() && raster.left_counts() == left => group,
+            // Keep the baked clipping region even when only the clipped art failed.
+            None if clip.is_some() && (raster.left_counts() == left || n.appearance.items.is_empty() && n.appearance.effects.is_empty()) => group,
             None => return None,
         };
         // The clipping path is listed with the art made of what it paints.
@@ -1964,11 +2001,7 @@ fn expanded_node(
         }
         // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
         if raster.left_counts() != left && has_seeded_frame(&group) {
-            out.truncate(before);
-            if let Some(keys) = images {
-                d.images.retain(|key, _| keys.contains(key));
-            }
-            (raster.images, raster.pixels) = budget;
+            restore(d, out, raster);
             raster.leave_parent(left);
             return None;
         }
