@@ -18,7 +18,7 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Background, ColorMode, Unit};
+use vectorcraft_doc::{Background, CanvasKind, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
@@ -46,7 +46,7 @@ use super::host::open_held;
 use crate::VectorcraftApp;
 
 /// The fields `file.new` takes.
-const PARAMS: [&str; 14] = [
+const PARAMS: [&str; 15] = [
     "preset",
     "name",
     "width",
@@ -57,6 +57,7 @@ const PARAMS: [&str; 14] = [
     "bleed",
     "backgroundContents",
     "colorMode",
+    "canvas",
     "rasterEffectsPpi",
     "previewMode",
     "alignNewObjectsToPixelGrid",
@@ -210,8 +211,8 @@ pub(crate) struct Memory {
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
-    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces: None
-    /// before the first frame, when the settings are still in the units of the entry they were filled from.
+    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces.
+    /// Opening seeds the actual initial units before either a registered edit or the first frame.
     units: Option<Unit>,
 }
 
@@ -236,7 +237,7 @@ impl DocumentSettings for VcNewDocument {
     /// A3 are two documents (#2860).
     fn same_document(&self, other: &Self) -> bool {
         let (a, b) = (&self.settings, &other.settings);
-        (a.width, a.height, a.units, a.color_mode, a.background) == (b.width, b.height, b.units, b.color_mode, b.background)
+        (a.width, a.height, a.units, a.color_mode, a.background, a.canvas) == (b.width, b.height, b.units, b.color_mode, b.background, b.canvas)
     }
 
     fn fits(&self) -> bool {
@@ -279,12 +280,14 @@ impl DocumentSettings for VcNewDocument {
             .map(|recent| {
                 let s = &recent.settings;
                 // The entry the fields were filled from shows the units chosen in Preset Details, which
-                // the new document will have (#2078); the others keep their own. Two entries of one size
-                // differ in their units, so only the one in the units the fields came from is that entry.
+                // the new document will have (#2078); the others keep their own. Entries of one size
+                // can differ in their original units or canvas kind.
                 let from = cx.values.entry_units.unwrap_or(now.units);
-                let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
+                let chosen = (s.name.as_str(), s.width, s.height, s.units, s.canvas) == (now.name.as_str(), now.width, now.height, from, now.canvas);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
+                let name = card_name(&s.name);
+                let title = if s.canvas.is_infinite() { text(&format!("{} · {name}", tl!("Infinite"))) } else { text(name) };
+                DocumentCard::new(title, card_line(&shown), recent.clone(), CardSource::Recent)
             })
             .collect()
     }
@@ -603,8 +606,8 @@ fn size_field(ui: &mut egui::Ui, name: &Label, points: &mut f64, lengths: Length
     }
 }
 
-/// The rows of Advanced Options: Color Mode, Raster Effects, Preview Mode and Align New Objects to
-/// Pixel Grid.
+/// The rows of Advanced Options: Color Mode, Canvas, Raster Effects, Preview Mode and Align New
+/// Objects to Pixel Grid.
 fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     let modes: Vec<Entry<ColorMode>> = COLOR_MODES.iter().map(|(m, name)| Entry::new(*m, text(tl!(name)))).collect();
     let ppi: Vec<Entry<u32>> = RASTER_PPI.iter().map(|(v, name)| Entry::new(*v as u32, text(tl!(name)))).collect();
@@ -625,6 +628,7 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
             s.color_mode = m;
         }
     });
+    canvas_field(ui, &mut s.canvas);
     Field::new(effects.clone()).show(ui, |ui, _| {
         // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
         let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
@@ -644,6 +648,18 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     if let Some(on) = align.events.committed().copied() {
         s.align_new_objects_to_pixel_grid = on;
     }
+}
+
+/// The Canvas choice of Advanced Options: a standard canvas, or an infinite one that holds art much
+/// farther from the origin and zooms further.
+fn canvas_field(ui: &mut egui::Ui, canvas: &mut CanvasKind) {
+    let entries = [Entry::new(CanvasKind::Standard, text(tl!("Standard"))), Entry::new(CanvasKind::Infinite, text(tl!("Infinite")))];
+    let name = text(tl!("Canvas"));
+    Field::new(name.clone()).show(ui, |ui, _| {
+        if let Some(c) = Select::new(name.clone(), Bind::given(*canvas), &entries).show(ui).events.committed().copied() {
+            *canvas = c;
+        }
+    });
 }
 
 /// More Settings' pop-up: the artboard layout, spacing and columns. All three are off with one
@@ -805,6 +821,7 @@ pub fn open(app: &mut VectorcraftApp) {
         return;
     };
     let first = offered(app);
+    let memory = Memory { units: Some(first.settings.units), ..Memory::default() };
     let categories: Vec<PresetCategory<DocSettings>> = newdoc::category_names()
         .skip(2)
         .filter_map(|name| Some(PresetCategory::new(name, text(tl!(name)), newdoc::category(&app.session, name)?)))
@@ -819,6 +836,7 @@ pub fn open(app: &mut VectorcraftApp) {
     let mut dialog = HostedNewDocument::<VcNewDocument>::new(&ctx, first, move |options| {
         NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone()).saved_after_recent(true).recent_items(true)
     })
+    .memory(memory)
     .saved(saved)
     .recent(recent);
     if app.session.prefs.recent_new_docs.is_empty() {
@@ -1039,6 +1057,7 @@ mod tests {
         let doc = &app.session.active().unwrap().doc;
         assert_eq!(doc.units, expected.settings.units);
         assert_eq!(doc.color_mode, expected.settings.color_mode);
+        assert_eq!(doc.canvas, expected.settings.canvas);
         assert_eq!(doc.artboards.len(), expected.settings.artboards as usize);
         assert_eq!(doc.artboards[0].rect.width(), expected.settings.width);
         assert_eq!(doc.artboards[0].rect.height(), expected.settings.height);
@@ -1179,6 +1198,7 @@ mod tests {
             ("Units", "units"),
             ("Background Contents", "backgroundContents"),
             ("Color Mode", "colorMode"),
+            ("Canvas", "canvas"),
             ("Raster Effects", "rasterEffectsPpi"),
             ("Preview Mode", "previewMode"),
         ] {
@@ -1189,8 +1209,10 @@ mod tests {
             assert_ne!(fields(&panel.app())[key], before, "Enter commits {label}");
         }
         assert_eq!(fields(&panel.app())["basedOn"], CUSTOM);
+        assert_eq!(fields(&panel.app())["canvas"], "infinite");
         let expected = fields(&panel.app());
         actual_create(&mut panel, &expected);
+        assert!(panel.app().session.active().unwrap().doc.canvas.is_infinite(), "the Canvas choice reaches the document");
     }
 
     /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,
@@ -1950,6 +1972,43 @@ mod tests {
         }
     }
 
+    /// Actual initial units, not a Recent entry's identity, govern every registered unit edit before the first draw.
+    #[test]
+    fn first_frame_unit_edits_use_the_actual_pixel_grid_units() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        for rendered_first in [true, false] {
+            let mut app = app();
+            app.run("file.new", json!({"units": "Points", "alignNewObjectsToPixelGrid": true})).unwrap();
+            general_units(&mut app, "Pixels");
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1440.0, 1000.0));
+            open(&mut panel.app());
+            let initial = fields(&panel.app());
+            assert_eq!(initial["units"], "Pixels", "the actual initial units come from General");
+            assert_eq!(initial["basedOnUnits"], "Points", "the Recent entry retains its identity units");
+            assert_eq!(initial[KEY], json!(true), "the fixture starts with pixel alignment enabled");
+            if rendered_first {
+                panel.frame();
+            }
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            assert_eq!(
+                fields(&panel.app())[KEY],
+                json!(false),
+                "leaving the actual Pixels units clears pixel alignment, even before a frame (rendered_first={rendered_first})"
+            );
+            set(&panel.app(), KEY, json!(true)).unwrap();
+            set(&panel.app(), "units", json!("Millimeters")).unwrap();
+            assert_eq!(fields(&panel.app())[KEY], json!(true), "a later non-pixel transition preserves an explicit grid choice");
+            set(&panel.app(), "units", json!("Pixels")).unwrap();
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            assert_eq!(fields(&panel.app())[KEY], json!(false), "a second departure from Pixels uses the most recent units");
+            create(&mut panel.app());
+            let app = panel.app();
+            let doc = &app.session.active().expect("Create opens the new document").doc;
+            assert_eq!((doc.units, doc.setup.align_new_objects_to_pixel_grid), (Unit::Inches, false), "Create keeps the corrected grid state");
+        }
+    }
+
     /// A Recent entry that is a saved preset in the units it was saved in opens in those units, so
     /// Create keeps the preset's name in Recent; the General unit is millimeters.
     #[test]
@@ -2054,6 +2113,30 @@ mod tests {
         }
         let panel = opened(Unit::Pixels, Unit::Millimeters);
         assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
+    }
+
+    #[test]
+    fn recent_entries_of_one_size_distinguish_canvas_kinds() {
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let standard = DocSettings { units: Unit::Points, ..newdoc::find(&app.session, "Letter").unwrap() };
+        let infinite = DocSettings { canvas: CanvasKind::Infinite, ..standard.clone() };
+        app.session.prefs.recent_new_docs = vec![infinite, standard.clone()];
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+
+        assert_eq!(panel.painted("Infinite · Letter").len(), 1, "the infinite card names its canvas: {:?}", panel.texts());
+        assert_eq!(panel.painted("Letter").len(), 1, "the standard card shows the preset name: {:?}", panel.texts());
+
+        set(&panel.app(), "units", json!("Inches")).unwrap();
+        panel.frame();
+        let points = card_line(&standard);
+        let inches = card_line(&DocSettings { units: Unit::Inches, ..standard });
+        assert_eq!(panel.painted(&points).len(), 1, "the standard card keeps its units: {:?}", panel.texts());
+        assert_eq!(panel.painted(&inches).len(), 1, "the infinite card shows the chosen units: {:?}", panel.texts());
     }
 
     /// A size line longer than a Recent card shows drops decimals until it fits, so the card draws it whole instead of

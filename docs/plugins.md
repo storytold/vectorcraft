@@ -1651,7 +1651,8 @@ error names the kind. An importer that lists no kinds is read as before, and the
 - An output whose `objects` is empty opens as a blank document when it has `layers` or `artboards`.
 - To place (`_context.mode` `"place"`), the objects of the visible layers are placed in one group with their type and
   images, the objects of hidden layers are left out, and `artboards` are left out. Without layers, all objects are
-  placed. Transformed art beyond ±4,000,000 pt on either axis is rejected before the edit, including template placement.
+  placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
+  canvas, ±1,000,000,000 pt on an infinite canvas) is rejected before the edit, including template placement.
 - Imported paths require `path` geometry and cannot include an `id`, at every plug-in API level.
 
 #### Opacity, blending and effects on pieces
