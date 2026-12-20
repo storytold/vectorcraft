@@ -11,6 +11,7 @@ use craft::ui::shell::embed;
 /// gets the fonts alone.
 pub(crate) fn install(ctx: &egui::Context) {
     let fonts = crate::ui_fonts();
+    crate::VectorcraftApp::install_failed_copy_pastes(ctx);
     if embed::install(ctx, craft::ui::testing::install_spec(), &fonts).is_err() {
         fonts.install(ctx);
     }
@@ -87,6 +88,19 @@ pub(crate) fn app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, ra
     part_frame(app, ctx, raw, |app, ui| {
         app.tick(ui.ctx());
         app.ui(ui);
+    })
+}
+
+/// [`app_frame`], failing the test when the app panicked in it. The app catches a panic in its work or its UI (the
+/// replay audit's report of a difference among them) and shows it in the status bar. The status is read right after
+/// each of the two, before a command the frame fired can write another one.
+pub(crate) fn sound_app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, raw: egui::RawInput) -> egui::FullOutput {
+    let unpanicked = |app: &crate::VectorcraftApp| assert!(!app.ui.status.starts_with("Internal error:"), "{}", app.ui.status);
+    part_frame(app, ctx, raw, |app, ui| {
+        app.tick(ui.ctx());
+        unpanicked(app);
+        app.ui(ui);
+        unpanicked(app);
     })
 }
 

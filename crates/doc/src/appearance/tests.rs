@@ -216,6 +216,24 @@ fn strokes_without_pressure_round_trip_unchanged() {
     assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation, st.wheel), (None, None, None, None, None));
 }
 
+/// The subpath of a stroke's end arrowhead is saved only when it is named, and stays behind when
+/// the stroke moves to other art. An index past the path's subpaths means the last one.
+#[test]
+fn a_strokes_end_arrow_subpath_round_trips_and_stays_with_its_path() {
+    let plain = StrokeLayer::new(Paint::None, 2.0);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("end_arrow_subpath").is_none(), "{json}");
+    assert_eq!(serde_json::from_value::<StrokeLayer>(json).unwrap(), plain);
+    let named = StrokeLayer { end_arrow_subpath: Some(1), ..plain.clone() };
+    let back: StrokeLayer = serde_json::from_value(serde_json::to_value(&named).unwrap()).unwrap();
+    assert_eq!(back, named);
+    assert_eq!([0, 1, 2, 3].map(|n| named.end_arrow_index(n)), [0, 0, 1, 1]);
+    assert_eq!([0, 1, 3].map(|n| plain.end_arrow_index(n)), [0, 0, 2]);
+    let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
+    *ap.stroke_mut().unwrap() = named;
+    assert_eq!(ap.without_pressure().stroke().unwrap().end_arrow_subpath, None);
+}
+
 /// The Lens profile's widths at its middle, a quarter of the way along and past its end.
 #[test]
 fn profile_interp() {

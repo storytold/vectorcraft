@@ -1017,7 +1017,7 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
+pub(crate) use edit::{Unrecorded, artboard_tool_picks, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
@@ -1076,6 +1076,9 @@ pub use compoundshape::selected_member_modes;
 
 /// Make Compound Shape's warning when a member is an open path that encloses no area.
 pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
+
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+pub use patterncmds::selected_repeats;
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};

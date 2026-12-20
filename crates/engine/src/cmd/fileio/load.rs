@@ -423,15 +423,11 @@ pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: 
     let mut texts = Vec::new();
     doc.walk(|n| {
         if matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)) {
-            texts.push(n.clone());
+            texts.push(n.id);
         }
     });
     for t in texts {
-        let Some(o) = crate::cmd::flatten::outlined_text_in_place(&doc, &t) else { continue };
-        let o = Node { visible: t.visible, locked: t.locked, ..doc.reid(&o) };
-        if let Some(slot) = doc.node_mut(t.id) {
-            *slot = o;
-        }
+        crate::cmd::flatten::outline_text_in_place(&mut doc, t, &|_| {});
     }
     crate::cmd::threads::leave_threads(&mut doc, &threaded);
     (doc, warnings)
@@ -889,10 +885,19 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|e| (e.intact, Some(e.data)))
                 .or_else(|| fallback_to_pages.then_some((true, None)))
                 .map(|(intact, data)| (intact, move || data));
-            let imported = || match &opened {
-                Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
-                Err(e) => Err(err(e)),
+            let imported_placeholder = std::cell::Cell::new(None);
+            let imported = || {
+                let result = match &opened {
+                    Ok(o) => super::pdfimport::import(bytes, o, opts, format.id != "pdf"),
+                    Err(e) => Err(err(e)),
+                };
+                imported_placeholder.set(Some(result.as_ref().is_err_and(is_placeholder)));
+                result
             };
+            // The widths the PDF part gives the characters of its fonts, which tell installed
+            // copies of a font apart: read once, when the editing copy is.
+            let page_widths = std::cell::OnceCell::new();
+            let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
             let mut read = restore_or_import(editing, || {
                 // If native restoration failed, its companion editing copy describes the
                 // same saved artwork. Use the PDF page content for this fallback.
@@ -903,10 +908,6 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 } else {
                     (opts, recovery_opts)
                 };
-                // The widths the PDF part gives the characters of its fonts, which tell installed
-                // copies of a font apart: read once, when the editing copy is.
-                let page_widths = std::cell::OnceCell::new();
-                let widths = || page_widths.get_or_init(|| opened.as_ref().map(vectorcraft_pdf::Opened::page_widths).unwrap_or_default()).clone();
                 // Read the layers alone when the editing copy supplies all the art. Import the
                 // PDF part if its resources name an embedded font the type needs. If the layers
                 // alone are incomplete, keep what was read for reading them with the PDF part.
@@ -1014,6 +1015,21 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }),
                 }
             })?;
+            // The type read from the editing copy names its own fonts, which can differ from those the
+            // PDF part's import noted.
+            if editing_data {
+                read.0.limit_depth_noting(&mut read.1);
+                read.1.retain(|w| !vectorcraft_text::UnavailableFonts::is_note(w));
+                read.1.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&read.0).notes());
+                // A placeholder page's fonts aren't the art's. A page that states where its art is isn't
+                // one; for other pages, reuse the import's answer or import when there is a note to give.
+                let placeholder = || {
+                    !opened.as_ref().is_ok_and(vectorcraft_pdf::Opened::states_art)
+                        && imported_placeholder.get().unwrap_or_else(|| imported().is_err_and(|e| is_placeholder(&e)))
+                };
+                read.1.extend(vectorcraft_eps::page_widths_note(&read.0, &widths()).filter(|_| !placeholder()));
+                vectorcraft_doc::cancel::check()?;
+            }
             // The File Info of a file read from its pages or its editing copy.
             if !read.2 {
                 file_info = opened.as_ref().ok().map(|o| o.file_info());
@@ -1267,12 +1283,19 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
-/// Import reads linked placeholders before resolving their files. Keep the notice only while
-/// a picture still shows such a placeholder, after the linked files have been read.
-fn clear_resolved_placeholder_warning(loaded: &mut Loaded) {
-    if loaded.warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PLACEHOLDERS) && !crate::cmd::links::shows_linked_placeholder(&loaded.doc) {
-        loaded.warnings.retain(|w| w != vectorcraft_eps::LINKED_PLACEHOLDERS);
+/// Import reads linked previews and placeholders before resolving their files. Keep each notice
+/// only while some linked artwork still shows that kind of preview, after the files have been read.
+fn clear_resolved_link_warnings(loaded: &mut Loaded) {
+    use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
+    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+        return;
     }
+    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
+    loaded.warnings.retain(|w| match w.as_str() {
+        LINKED_PLACEHOLDERS => shows_placeholder,
+        LINKED_PREVIEWS => shows_preview,
+        _ => true,
+    });
 }
 
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
@@ -1455,7 +1478,7 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
-        clear_resolved_placeholder_warning(&mut self.loaded);
+        clear_resolved_link_warnings(&mut self.loaded);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1582,7 +1605,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
-    clear_resolved_placeholder_warning(&mut loaded);
+    clear_resolved_link_warnings(&mut loaded);
     open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 

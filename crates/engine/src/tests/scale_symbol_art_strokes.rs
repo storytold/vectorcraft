@@ -283,3 +283,43 @@ fn a_native_file_and_an_svg_export_keep_the_scaled_strokes() {
     };
     assert_eq!(widths(&linked), widths(&broken), "{linked}\n{broken}");
 }
+
+/// A character stroke stretches with the text in its symbol, even when Scale Strokes is off.
+/// A click on that stroke beyond the glyph's box selects the instance in Preview.
+#[test]
+fn a_stretched_symbol_character_stroke_past_its_box_is_selectable() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+
+    let mut s = session();
+    let text = id_of(&run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "I", "size": 12})));
+    run(&mut s, "text.setStyle", json!({"ids": [text.0], "stroke": "#000000", "strokeWidth": 4, "fill": "#000000"}));
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+    run(&mut s, "type.createOutlines", json!({}));
+    let glyph = run(&mut s, "document.inspect", json!({}))["selectionBounds"].clone();
+    let mid_y = glyph["y"].as_f64().unwrap() + glyph["height"].as_f64().unwrap() / 2.0;
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.set", json!({"ids": [text.0]}));
+    let id = id_of(&run(&mut s, "symbol.new", json!({"name": "Stroked type"})));
+    let bounds = node(&s, id).geometric_bounds_with(&s.doc().unwrap().doc.symbol_boxes()).unwrap();
+    run(
+        &mut s,
+        "object.transform",
+        json!({"ids": [id.0], "matrix": [10, 0, 0, 10, 100.0 - 10.0 * bounds.x1, 50.0 - 10.0 * mid_y], "strokes": false}),
+    );
+    let doc = &s.doc().unwrap().doc;
+    let opt = HitOptions { tol: 0.25, ..HitOptions::default() };
+    let at = |x, options| hit_test(doc, Point::new(x, 50.0), options).map(|hit| hit.leaf);
+    assert_eq!(at(95.0, opt), Some(id), "in the instance's box");
+    assert_eq!(at(105.0, opt), Some(id), "on the visible character stroke past the box");
+    assert_eq!(at(130.0, opt), None, "past the stroke");
+    assert_eq!(at(105.0, HitOptions { outline: true, ..opt }), None, "Outline view");
+
+    // A nonuniformly placed character stroke becomes a filled outline. Path Only
+    // selection still treats the interior of that outline as a stroke.
+    run(&mut s, "object.transform", json!({"ids": [id.0], "matrix": [1, 0, 0, 0.6, 0, 20], "strokes": false}));
+    let doc = &s.doc().unwrap().doc;
+    let only = HitOptions { path_only: true, ..opt };
+    assert_eq!(hit_test(doc, Point::new(105.0, 50.0), only).map(|hit| hit.leaf), Some(id), "nonuniform stroke with Path Only");
+    assert_eq!(hit_test(doc, Point::new(130.0, 50.0), only).map(|hit| hit.leaf), None, "outside nonuniform stroke");
+}

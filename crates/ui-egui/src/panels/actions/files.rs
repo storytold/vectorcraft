@@ -19,7 +19,7 @@
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
-use craft::automation::actions::{Action, ActionColor, ActionStep, ActionsFile};
+use craft::automation::actions::{Action, ActionColor, ActionList, ActionStep, ActionsFile};
 use craft::host::{PickKind, PickRequest, Picked}; // PLAN: assumed path of the host's picker types in the app's `craft` facade
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -632,11 +632,13 @@ fn read_file(
     }))
 }
 
-/// The file `name` with `actions` as an [`ActionsFile`]: the actions go in the set, which is kept
-/// by name when it has none.
-fn file_of(name: &str, actions: Vec<Action>) -> ActionsFile {
+/// The file `name` with `actions` as an [`ActionsFile`] to add to `list`: the actions go in the set,
+/// which is kept by name when it has none, under names no action of `list` has
+/// ([`model::give_free_action_names`]).
+fn file_of(list: &ActionList, name: &str, actions: Vec<Action>) -> ActionsFile {
     let sets = if actions.is_empty() { vec![name.to_string()] } else { vec![] };
-    let actions = actions.into_iter().map(|a| Action { set: Some(name.to_string()), ..a }).collect();
+    let mut actions: Vec<Action> = actions.into_iter().map(|a| Action { set: Some(name.to_string()), ..a }).collect();
+    model::give_free_action_names(list, &mut actions);
     ActionsFile::new(actions, sets)
 }
 
@@ -705,7 +707,8 @@ pub fn load_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         // `.aia` file can save larger than the file read.
         model::edit_keeps_set_loadable(app, &name, &[], &read.actions)?;
         let answer = loaded(app, &name, &read.actions, app.ui.actions.sets().len(), read.aia);
-        app.ui.actions.merge_file(file_of(&name, read.actions), false, |_, _| {});
+        let file = file_of(&app.ui.actions, &name, read.actions);
+        app.ui.actions.merge_file(file, false, |_, _| {});
         Ok(answer)
     })
 }
@@ -744,7 +747,7 @@ pub fn replace_set(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
         model::edit_keeps_set_loadable(app, &read.name, &[], &read.actions)?;
         let mut answer = loaded(app, &read.name, &read.actions, 0, read.aia);
         let before = (app.ui.actions.actions().to_vec(), app.ui.actions.sets().into_iter().map(str::to_string).collect::<Vec<_>>());
-        app.ui.actions.replace_all(file_of(&read.name, read.actions), |_, _| {});
+        app.ui.actions.replace_all(file_of(&ActionList::new(), &read.name, read.actions), |_, _| {});
         let after = (app.ui.actions.actions().to_vec(), app.ui.actions.sets().into_iter().map(str::to_string).collect::<Vec<_>>());
         let changed = before != after;
         if changed {

@@ -12,6 +12,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod bitmap;
+mod by_run;
 mod colr;
 mod composer;
 mod context_alternates;
@@ -39,6 +40,7 @@ pub mod test_fonts;
 pub mod thread;
 
 pub use bitmap::GlyphImage;
+pub use by_run::ByRun;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
@@ -48,12 +50,12 @@ pub use features::{
 };
 pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, MAX_MERGED_NAMES, build_file_font, build_merged_file_font};
 pub use fontdb::{
-    CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES,
-    GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts,
-    MAX_FILE_FACES, OutlineFormat, PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution,
-    SubstitutionKind, UnloadedFile, WantedFont, WantedFonts, app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir,
-    set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs,
-    user_font_dirs,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,
+    FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
+    JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OutlineFormat, PlatformFontFiles,
+    RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, Settled, StylisticSet, Substitution, SubstitutionKind, UnavailableFonts, UnloadedFile, WantedFont,
+    WantedFonts, app_font_dir, for_each_text, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files,
+    set_platform_font_files_complete, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};

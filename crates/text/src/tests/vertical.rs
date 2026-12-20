@@ -1903,6 +1903,21 @@ fn proportional_metrics_kern_the_glyphs_they_respace() {
 }
 
 #[test]
+fn vertical_manual_kerning_on_the_last_two_letters_turns_off_their_pair() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let positions = |manual: std::ops::Range<usize>| {
+        let mut t = vertical_styled("HAV", CharStyle { font_family: PAIR_KERNING_FAMILY.into(), size: 100.0, ..CharStyle::default() });
+        edit::style_range(&mut t.runs, manual.start, manual.end, |s| s.kerning = Some(0.0));
+        layout(&db, &t).glyphs.iter().map(|g| (g.advance, g.origin, g.xf.as_coeffs()[4], g.xf.as_coeffs()[5])).collect::<Vec<_>>()
+    };
+    let unkerned = positions(0..3);
+    assert_ne!(positions(0..0), unkerned, "the font kerns A-V");
+    assert_eq!(positions(1..3), unkerned, "manual kerning after the H turns off the A-V pair");
+}
+
+#[test]
 fn vertical_optical_to_auto_keeps_the_fonts_pair() {
     use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
     let db = FontDb::with_font_dirs(vec![]);

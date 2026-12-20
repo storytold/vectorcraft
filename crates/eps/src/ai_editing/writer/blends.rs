@@ -26,14 +26,14 @@ use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::blend::{blend_spine, blend_steps, blend_steps_settled, pin_spine};
+use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_steps_settled, pin_spine};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
 
 use super::{MAX_NEST, Writer, Xy, hide};
 use crate::import::{BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, blend_reads};
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift or start points of their own, blends with effects, an appearance or an opacity mask of their own, blends of objects other than paths, compound paths and groups, of clipping groups, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift or start points of their own, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than paths, compound paths and groups, of clipping groups, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -112,6 +112,8 @@ impl Writer<'_> {
             }
             Some(_) => BlendSpec { spine: Some(blend_spine(keys, spec)?.0), ..spec.clone() },
         };
+        // The reader keeps no matches of its own.
+        let written = BlendSpec { matches: vec![], ..written };
         // The record holds Specified Distance as a 32-bit float, which the reader reads back as its
         // shortest decimal (10 mm comes back as 28.346457 pt): the blend is compared with that
         // distance, and kept live only when it lays out as many steps with it.
@@ -152,6 +154,11 @@ impl Writer<'_> {
         let mut budget = self.blend_budget;
         let read = blend_reads(keys, &ids, part.as_ref(), &record, &drawn, &mut budget)?;
         if read != written {
+            return None;
+        }
+        // The reader matches the contours anew, so a blend that keeps other matches is written
+        // as its steps.
+        if !spec.matches.is_empty() && !keeps_fresh_matches(keys, spec) {
             return None;
         }
         self.blend_budget = budget;
@@ -294,6 +301,12 @@ pub(in crate::ai_editing) fn unbaked_blends(doc: &Document) -> HashSet<NodeId> {
     let mut out = HashSet::new();
     walk(&doc.layers, &mut out);
     out
+}
+
+/// Whether blend `spec` of `keys` matches its closed contours as a blend without stored matches
+/// would ([`BlendSpec::matches`]).
+fn keeps_fresh_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
+    blend_matches(keys, spec) == blend_matches(keys, &BlendSpec { matches: vec![], ..spec.clone() })
 }
 
 /// Does the reader read stroke `s`'s dashes back as they are (`read/ops.rs`' `d`): at most 64
