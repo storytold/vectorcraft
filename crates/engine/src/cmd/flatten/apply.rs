@@ -420,7 +420,16 @@ struct At {
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
     fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
-        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], outline_repeats: vec![], overprinted: vec![], opaque: vec![] };
+        let mut k = Kept {
+            id: root,
+            changes: false,
+            shown_text: vec![],
+            shown_strokes: vec![],
+            steps: vec![],
+            outline_repeats: vec![],
+            overprinted: vec![],
+            opaque: vec![],
+        };
         if let Some(n) = d.node(root) {
             k.visit(n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false });
         }
@@ -430,7 +439,12 @@ impl Kept {
     /// Place geometry-dependent repetitions before outlining their source type. Nested repeats
     /// receive new IDs when the outer copies are placed, so find the affected IDs again, using
     /// the same bounded expansion for the whole edit.
-    fn place_outline_repeats(mut self, d: &mut Document, o: &FlattenOptions, expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>) -> Result<Self> {
+    fn place_outline_repeats(
+        mut self,
+        d: &mut Document,
+        o: &FlattenOptions,
+        expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+    ) -> Result<Self> {
         while !self.outline_repeats.is_empty() {
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
@@ -2294,7 +2308,13 @@ fn sanitize_container_transparency(n: &mut Node) {
 
 // ---------- apply ----------
 
-pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan: Plan, o: &FlattenOptions, placed: &mut HashSet<NodeId>) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
+pub(super) fn apply(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    plan: Plan,
+    o: &FlattenOptions,
+    placed: &mut HashSet<NodeId>,
+) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -3728,9 +3748,7 @@ mod tests {
         let (mut expected, expected_ordinary, expected_mask) = mixed();
         expected.execute("select.set", &json!({"ids": [expected_ordinary.0]})).unwrap();
         expected.execute("object.repeat.expand", &json!({})).unwrap();
-        expected
-            .execute("object.flattenTransparency", &json!({"ids": [expected_ordinary.0, expected_mask.0], "textToOutlines": true}))
-            .unwrap();
+        expected.execute("object.flattenTransparency", &json!({"ids": [expected_ordinary.0, expected_mask.0], "textToOutlines": true})).unwrap();
         let result = actual.execute("object.flattenTransparency", &json!({"ids": [ordinary.0, mask.0], "textToOutlines": true})).unwrap();
         let doc = &actual.doc().unwrap().doc;
         assert_eq!(result["ids"], json!([ordinary.0, mask.0]));
@@ -3803,7 +3821,9 @@ mod tests {
         let (mut expected, expected_id) = repeated_text_session("object.repeat.grid", false);
         expected.execute("object.repeat.expand", &json!({"ids": [expected_id.0]})).unwrap();
         for (session, id) in [(&mut actual, id), (&mut expected, expected_id)] {
-            session.execute("effect.apply", &json!({"ids":[id.0], "item": null, "effect":"distort.transform", "params":{"moveH":40,"moveV":25}})).unwrap();
+            session
+                .execute("effect.apply", &json!({"ids":[id.0], "item": null, "effect":"distort.transform", "params":{"moveH":40,"moveV":25}}))
+                .unwrap();
             session.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
         }
         let doc = &actual.doc().unwrap().doc;

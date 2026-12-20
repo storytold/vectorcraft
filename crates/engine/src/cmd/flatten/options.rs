@@ -330,7 +330,8 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let plan = plan(&src, &roots, &o, true, None)?;
-    let mut warnings: Vec<_> = [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().map(str::to_owned).collect();
+    let mut warnings: Vec<_> =
+        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().map(str::to_owned).collect();
     let options = serde_json::to_value(&o).unwrap_or_default();
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
