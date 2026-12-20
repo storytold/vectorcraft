@@ -284,3 +284,116 @@ fn failed_object_expand_preview_puts_back_a_lifted_dimension() {
     assert_eq!(node(&s, a), first, "a blend that fit before the refusal is restored");
     assert_eq!(node(&s, b), second, "the other blend stays live");
 }
+
+pub(crate) fn stretched_blend(d: &mut vectorcraft_doc::Document) -> Node {
+    use craft_geom::{Affine, PathData, SubPath};
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let mut children: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+        .into_iter()
+        .map(|points| {
+            let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+            Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art()))
+        })
+        .collect();
+    let mut spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
+    for child in &mut children {
+        Arc::make_mut(child).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+    }
+    let mut fresh = spec.clone();
+    fresh.matches.clear();
+    assert_ne!(
+        vectorcraft_doc::blend::blend_expand(&children, &spec)[1].path_data(),
+        vectorcraft_doc::blend::blend_expand(&children, &fresh)[1].path_data()
+    );
+    Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) })
+}
+
+pub(crate) fn blend_middle(node: &Node) -> craft_geom::PathData {
+    let NodeKind::Blend { children, spec } = &node.kind else { panic!("expected a live blend") };
+    vectorcraft_doc::blend::blend_expand(children, spec)[1].path_data().unwrap().clone()
+}
+
+#[test]
+fn expanding_a_pattern_keeps_the_tiles_blend_middle_step() {
+    let mut s = session();
+    let blend = s
+        .edit("Make stretched blend", |d, _| {
+            let blend = stretched_blend(d);
+            Ok(d.insert(d.default_layer(), 0, blend)?)
+        })
+        .unwrap();
+    let expected = blend_middle(&node(&s, blend));
+    s.execute("object.pattern.make", &json!({"ids": [blend.0], "name": "Blend tile", "width": 20, "height": 20, "edit": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [blend.0]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    s.execute("paint.setFill", &json!({"swatch": "Blend tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.expand", &json!({})).unwrap();
+
+    let state = s.doc().unwrap();
+    let expanded = state.doc.node(state.selection.objects[0]).unwrap();
+    let mut found = false;
+    expanded.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Blend { .. }) {
+            found = true;
+            let actual = blend_middle(n);
+            // Tiles translate the blend. Compare the anchor offsets within the step.
+            let a = &actual.subpaths[0].anchors;
+            let b = &expected.subpaths[0].anchors;
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(b).map(|(x, y)| (x.p - a[0].p, y.p - b[0].p)) {
+                assert!((a - b).hypot() < 1e-8);
+            }
+        }
+    });
+    assert!(found, "the expanded tiles contain live blends");
+}
+
+#[test]
+fn expanding_an_outer_blend_keeps_the_generated_inner_blend_middle_step() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let mut s = session();
+    let outer = s
+        .edit("Make nested blends", |d, _| {
+            let a = stretched_blend(d);
+            let mut b = d.reid(&a);
+            b.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
+            let children = vec![Arc::new(Node::group(d.alloc_id(), vec![Arc::new(a)])), Arc::new(Node::group(d.alloc_id(), vec![Arc::new(b)]))];
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            let outer = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+            Ok(d.insert(d.default_layer(), 0, outer)?)
+        })
+        .unwrap();
+    let drawn = steps(&s, outer);
+    let generated = &drawn[1].children().unwrap()[0];
+    let expected = blend_middle(generated);
+    let mut fresh = (**generated).clone();
+    let NodeKind::Blend { spec, .. } = &mut fresh.kind else { panic!("expected an inner blend") };
+    spec.matches.clear();
+    assert_ne!(blend_middle(&fresh), expected);
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    let expanded = node(&s, outer);
+    let inner = &expanded.children().unwrap()[1].children().unwrap()[0];
+    assert_eq!(blend_middle(inner), expected);
+}
+
+#[test]
+fn numbering_effect_copies_keeps_blend_middle_steps() {
+    use std::sync::Arc;
+
+    let mut d = vectorcraft_doc::Document::new(100.0, 100.0);
+    let blend = Arc::new(stretched_blend(&mut d));
+    let expected = blend_middle(&blend);
+    let mut group = Node::group(d.alloc_id(), vec![blend.clone(), blend]);
+    vectorcraft_render::effects::fresh_ids(&mut d, &mut group, &mut Default::default());
+    let children = group.children().unwrap();
+    assert_ne!(children[0].id, children[1].id);
+    assert_eq!(blend_middle(&children[1]), expected);
+}

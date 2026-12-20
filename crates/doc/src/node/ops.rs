@@ -792,6 +792,23 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
+    /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
+    fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling) {
+        for c in children.iter_mut() {
+            Arc::make_mut(c).transform_scaled(a, sc);
+        }
+        if let Some(s) = &mut spec.spine {
+            s.transform(a);
+        }
+        if a.determinant() < 0.0 {
+            // A reflection changes both drawn windings without moving their starts.
+            for contour in spec.matches.iter_mut().flat_map(|pair| &mut pair.contours) {
+                // Keep malformed signs invalid, including i8::MIN.
+                contour.winding = contour.winding.map(|signs| signs.map(i8::wrapping_neg));
+            }
+        }
+    }
+
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         self.transform_port_frame(a);
@@ -866,14 +883,7 @@ impl Node {
             NodeKind::Image(im) => im.xf = a * im.xf,
             NodeKind::PlacedDocument(p) => p.xf = a * p.xf,
             NodeKind::SymbolInstance { xf, .. } => *xf = a * *xf,
-            NodeKind::Blend { children, spec } => {
-                for c in children.iter_mut() {
-                    Arc::make_mut(c).transform_scaled(a, sc);
-                }
-                if let Some(s) = &mut spec.spine {
-                    s.transform(a);
-                }
-            }
+            NodeKind::Blend { children, spec } => Self::transform_blend(children, spec, a, sc),
             NodeKind::Envelope { content, kind, frame, .. } => {
                 for c in content.iter_mut() {
                     Arc::make_mut(c).transform_scaled(a, sc);
