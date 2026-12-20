@@ -11,7 +11,6 @@ use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, i
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::oncanvas::{holding, stored_offset};
-use super::super::switch_or;
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
