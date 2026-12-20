@@ -3285,7 +3285,7 @@ mod tests {
         ]});
         session.execute("document.setFontSettings", &json!({"family":"Variation Test", "features":features}))?;
         assert_eq!(session.doc()?.doc.unknown[KEY]["features"]["variationSequences"], features["variationSequences"]);
-        let saved = session.doc()?.doc.clone();
+        let saved = (*session.doc()?.doc).clone();
         let mut reopened = crate::Session::new();
         reopened.add_document(saved, None);
         let result = reopened.execute("document.exportFont", &json!({"format":"ttf"}))?;
