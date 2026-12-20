@@ -1,7 +1,10 @@
 use std::io::Cursor;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, NodeId};
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_doc::MaterialAlpha;
+use vectorcraft_doc::MaterialMapRole as Role;
+use vectorcraft_doc::{Document, NodeId};
 
 use crate::Session;
 
@@ -16,6 +19,7 @@ fn png() -> Vec<u8> {
     bytes.into_inner()
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 fn texture_zip() -> Vec<u8> {
     let mut zip = craft_zip::Writer::new();
     zip.add("Sample_BaseColor.png", &png(), craft_zip::Compression::Stored).unwrap();
@@ -29,7 +33,11 @@ fn set_up() -> Session {
 }
 
 fn import(s: &mut Session) -> String {
-    command(s, "material.import", json!({"name": "Sample.zip", "dataBase64": vectorcraft_format::base64_encode(&texture_zip())}))["name"]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+    let (name, bytes) = ("Sample.zip", texture_zip());
+    #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+    let (name, bytes) = ("Sample.png", png());
+    command(s, "material.import", json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}))["name"]
         .as_str()
         .unwrap()
         .to_string()
@@ -49,6 +57,7 @@ fn painted(doc: &Document) -> ([u8; 4], [u8; 4]) {
     (pixel(25, 50), pixel(75, 50))
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 #[test]
 fn imported_material_names_reserve_space_for_the_collision_suffix() {
     let mut s = set_up();
@@ -197,6 +206,7 @@ fn gltf_height_conversion_respects_each_surface_wrap_axis() {
 
 /// The open-format package keeps mapping parameters and original map bytes. Its MaterialX
 /// document is valid XML, and the glTF formats can re-import their editable base-color map.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 #[test]
 fn material_package_and_gltf_exchange_keep_the_surface() {
     let mut s = set_up();
@@ -230,17 +240,21 @@ fn invalid_material_input_is_transactional() {
     let mut s = set_up();
     let original = s.doc().unwrap().doc.clone();
     let undo = s.doc().unwrap().history.undo.len();
-    let mut zip = craft_zip::Writer::new();
-    zip.add("Sample_BaseColor.png", b"invalid image", craft_zip::Compression::Stored).unwrap();
-    assert!(
-        s.execute(
-            "material.import",
-            &json!({
-                "name":"bad.zip","dataBase64":vectorcraft_format::base64_encode(&zip.finish().unwrap())
-            })
-        )
-        .is_err()
-    );
+    #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+    {
+        let mut zip = craft_zip::Writer::new();
+        zip.add("Sample_BaseColor.png", b"invalid image", craft_zip::Compression::Stored).unwrap();
+        assert!(
+            s.execute(
+                "material.import",
+                &json!({
+                    "name":"bad.zip","dataBase64":vectorcraft_format::base64_encode(&zip.finish().unwrap())
+                })
+            )
+            .is_err()
+        );
+    }
+    assert!(s.execute("material.import", &json!({"name":"bad.png","dataBase64":vectorcraft_format::base64_encode(b"invalid image")})).is_err());
     assert!(s.execute("material.new", &json!({"name":"Missing","surface":{"maps":{"baseColor":{"key":"missing"}}}})).is_err());
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
     assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original));
@@ -371,6 +385,7 @@ fn standalone_materialx_reopens_with_editable_texture_factors() {
 
 /// A standalone MaterialX color3 input cannot carry base-color image alpha. Export it as
 /// a separate opacity map, multiplying it by any explicit opacity image exactly once.
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 #[test]
 fn standalone_materialx_preserves_base_color_alpha_and_opacity() {
     let mut s = set_up();
@@ -525,4 +540,26 @@ fn material_gltf_opens_adjacent_texture_images_but_refuses_traversal() {
         assert!(s.execute("material.import", &json!({"path": file})).is_err());
         assert_eq!(s.doc().unwrap().doc.materials.len(), before);
     }
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+#[test]
+fn bare_wasm_materials_keep_glb_exchange_without_zip_archives() {
+    let mut s = set_up();
+    let original = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let data = vectorcraft_format::base64_encode(&png());
+    let error = s.execute("material.import", &json!({"name":"Sample.zip","dataBase64":data})).unwrap_err();
+    assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &original));
+    let imported = command(&mut s, "material.import", json!({"name":"Sample.png","dataBase64":data}));
+    let name = imported["name"].as_str().unwrap();
+    let error = s.execute("material.export", &json!({"name":name,"format":"zip"})).unwrap_err();
+    assert!(error.to_string().contains(super::ARCHIVES_UNAVAILABLE));
+    let exported = command(&mut s, "material.export", json!({"name":name,"format":"glb"}));
+    let imported = command(&mut s, "material.import", json!({"name":"Copy.glb","dataBase64":exported["dataBase64"]}));
+    let doc = &s.doc().unwrap().doc;
+    let copied = doc.material(imported["name"].as_str().unwrap()).unwrap();
+    assert!(copied.surface.maps.contains_key(&Role::BaseColor));
 }

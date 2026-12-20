@@ -4,8 +4,8 @@ use craft_mesh::{AlphaMode, Scene, TextureRef, UvTransform, Wrap};
 use image::{DynamicImage, RgbaImage};
 use vectorcraft_doc::{Document, MaterialAlpha, MaterialMapRole as Role, MaterialPreset, MaterialWrap, SurfaceMaterial};
 
+use super::Exported;
 use super::formats::{MAX_BYTES, ReadResult};
-use super::package::Exported;
 
 fn failure(err: impl std::fmt::Display) -> String {
     err.to_string()

@@ -1,3 +1,4 @@
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -8,7 +9,26 @@ use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, fileio,
 
 mod formats;
 pub(crate) mod gltf;
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 mod package;
+
+struct Exported {
+    bytes: Vec<u8>,
+    warnings: Vec<String>,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
+fn export_package(doc: &Document, preset: &MaterialPreset) -> formats::ReadResult<Exported> {
+    package::package(doc, preset)
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+const ARCHIVES_UNAVAILABLE: &str = "Material archives require the material-archives feature on this target";
+
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+fn export_package(_: &Document, _: &MaterialPreset) -> formats::ReadResult<Exported> {
+    Err(ARCHIVES_UNAVAILABLE.into())
+}
 
 /// Maximum encoded material file or texture-map size before base64 transport.
 pub const MAX_IMPORT_BYTES: usize = formats::MAX_BYTES;
@@ -489,7 +509,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let preset = find(s, p)?;
     let doc = &s.doc()?.doc;
     let exported = match text_param(p, "format", C)?.unwrap_or("zip") {
-        "zip" | "mtlx" => package::package(doc, &preset),
+        "zip" | "mtlx" => export_package(doc, &preset),
         "gltf" => gltf::export(doc, &preset, true),
         "glb" => gltf::export(doc, &preset, false),
         _ => return Err(bad(C, "unknown material export format")),
@@ -534,6 +554,7 @@ fn library_list(_: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"available": false, "materials": []}))
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
 fn library_path(s: &Session, id: &str) -> Result<String> {
     if !id.ends_with(LIBRARY_SUFFIX)
         || id.contains(['/', '\\', ':'])
@@ -546,9 +567,14 @@ fn library_path(s: &Session, id: &str) -> Result<String> {
     Ok(Path::new(dir).join(id).to_string_lossy().into_owned())
 }
 
+#[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
+fn library_path(_: &Session, _: &str) -> Result<String> {
+    Err(bad(C, "no user Materials library here"))
+}
+
 fn library_save(s: &mut Session, p: &Value) -> Result<Value> {
     let preset = find(s, p)?;
-    let package = package::package(&s.doc()?.doc, &preset).map_err(|e| bad(C, e))?;
+    let package = export_package(&s.doc()?.doc, &preset).map_err(|e| bad(C, e))?;
     let id = super::swatchlib::library_file_name(&preset.name, "vcmaterial.zip");
     // Bound the whole component for portable filesystems. A stable suffix distinguishes
     // long names sharing the same prefix, and the package keeps the full preset name.
