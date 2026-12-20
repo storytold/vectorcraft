@@ -10548,7 +10548,9 @@ fitted step inside the edges.
 the cell at the boundary's center. With `fixedTileCount` on, each row and column keeps its count of cells and a shift
 moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
 cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
-segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole. A center on
+a left or top edge, in the grid's own axes, counts as inside and one on a right or bottom edge as outside. Both tests
+allow for rounding, so turning or mirroring a Repeater keeps the copies on the edge.
 With `scaling: "backdropContent"`, each copy samples the boundary artwork at its center; a center on the edge of the
 sampled area reads the artwork at that edge, and a center outside it reads white. White gives
 `scaleMin` (default 20 percent) and black gives `scaleMax` (default 100 percent), with intermediate
