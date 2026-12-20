@@ -667,8 +667,9 @@ and no custom metrics in the family, each of those drawings exports its own
 combined fill instead of its drawn contours.
 Initial metrics for a glyph in such a family measure the contours export uses
 once those metrics are saved. Unpaired glyphs stay
-fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
-ligatures, alternates and color. SVG and UFOZ require empty feature rules.
+fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
+CFF2 cubic outlines and requires matching cubic commands in its weight masters.
+All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
 to the colors from the layer rules. Select a palette and use the color controls to replace the

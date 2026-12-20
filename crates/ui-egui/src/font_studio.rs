@@ -2146,8 +2146,8 @@ mod tests {
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
-        studio.perform_action(&mut app, "otf");
-        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable fonts.");
+        studio.perform_action(&mut app, "svg");
+        assert_eq!(studio.error, "Use a binary font format to preserve OpenType features.");
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
 

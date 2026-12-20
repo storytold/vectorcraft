@@ -8,7 +8,6 @@ impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         self.plan.anchors.validate_export()?;
         match format {
-            "otf" if self.plan.is_variable() => Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into()),
             "svg" | "ufoz" if self.plan.anchors.positions_marks() => Err("Use a binary font format to preserve mark positioning.".into()),
             "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
@@ -38,7 +37,7 @@ pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format
         "ttf" => compile(letters, family, pairs),
         "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
         "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
-        "otf" if letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
+        "otf" if !letters.plan.is_variable() && letters.len() > 64609 => Err("Use at most 64,609 mapped glyphs for OTF export.".into()),
         "otf" => crate::font_design::compile_otf(letters, family, pairs),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
@@ -220,10 +219,16 @@ pub(crate) fn position_outline(path: &BezPath, offset: i32) -> Result<std::borro
 }
 
 pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox, Vec<u8>), String> {
+    let (positioned, bounds) = positioned_cubic_outline(path, offset)?;
+    Ok((bounds, charstring(&positioned, width)?))
+}
+
+pub(crate) fn positioned_cubic_outline(path: &BezPath, offset: i32) -> Result<(BezPath, Bbox), String> {
     // Quantize before translating so crossing the origin preserves the glyph's width.
     let rounded = rounded_cubic(path)?;
-    let positioned = position_outline(&rounded, offset)?;
-    Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
+    let positioned = if offset == 0 { rounded } else { position_outline(&rounded, offset)?.into_owned() };
+    let bounds = measured_cubic_bounds(&positioned)?;
+    Ok((positioned, bounds))
 }
 
 pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4], letters: &Letters) -> Result<Vec<u8>, String> {

@@ -7,6 +7,8 @@ use write_fonts::{
     tables::{glyf::SimpleGlyph, name::Name},
 };
 
+mod cff2;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Features {
@@ -2369,9 +2371,6 @@ fn add_variations(
     cff: bool,
 ) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
     let plan = &letters.plan;
-    if cff {
-        return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
-    }
     let definitions = [
         (!plan.masters.is_empty(), b"wght", "Weight", 400, 400, 900),
         (plan.width_axis, b"wdth", "Width", 75, 100, 100),
@@ -2426,6 +2425,9 @@ fn add_variations(
         |axis: usize, edge: f32| (0..count).map(|i| Tent::new(F2Dot14::from_f32(if i == axis { edge } else { 0. }), None)).collect::<Vec<_>>();
     font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
     font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
+    if cff {
+        return cff2::add(font, letters, count as u16);
+    }
     let has_weight = !plan.masters.is_empty();
     let slant_axis = plan.slant_axis.then_some(usize::from(has_weight) + usize::from(plan.width_axis));
     let space =
@@ -2597,6 +2599,40 @@ mod tests {
     fn sample() -> Letters {
         let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
+    }
+
+    #[test]
+    fn variable_otf_preserves_cubic_weight_masters_and_combined_axes() -> Result<(), String> {
+        let mut glyphs = sample();
+        glyphs.glyphs.get_mut(&'B').unwrap().1 = 800;
+        glyphs.glyphs.get_mut(&'C').unwrap().1 = 700;
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Cubic Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        assert!(face.tables().cff2.is_some());
+        assert!(face.tables().hvar.is_some());
+        assert!(face.tables().gvar.is_none(), "CFF2 uses CharString variation data");
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        assert_eq!(face.variation_axes().len(), 3);
+        for (weight, right, advance) in [(400., 300, 600), (650., 450, 700), (900., 500, 800)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(right));
+            assert_eq!(face.glyph_hor_advance(id), Some(advance));
+        }
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(375));
+        assert_eq!(face.glyph_hor_advance(id), Some(600));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert!(face.glyph_bounding_box(id).is_some_and(|r| r.x_max > 500));
+        assert_eq!(face.glyph_hor_advance(id), Some(600));
+        Ok(())
     }
 
     #[derive(Default)]
