@@ -57,7 +57,7 @@ use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, sc
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{PointSnap, RotationEdges, Targets, distance_guides, hold_on_path};
+use crate::guides::{ArtWithoutGuides, PointSnap, RotationEdges, ShownTargets, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -347,12 +347,12 @@ pub(crate) struct MoveSnap {
     /// The selection's geometric bounds, which Smart Guides line up with the other art's geometric
     /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436).
     edges: Option<Rect>,
-    targets: Option<Targets>,
-    points: Option<Targets>,
+    targets: Option<ShownTargets>,
+    points: Option<ShownTargets>,
     /// The targets and points for a copy, gathered with the others before the previews move the
     /// original.
-    copy_targets: Option<Targets>,
-    copy_points: Option<Targets>,
+    copy_targets: Option<ShownTargets>,
+    copy_points: Option<ShownTargets>,
     /// With Smart Guides on, the ruler guides View › Snap to Point still pulls the grabbed point
     /// onto (#1534), and lines the bounds up with (#5746), within the Snapping Tolerance as drawing
     /// does; `points` holds them with Smart Guides off.
@@ -382,13 +382,13 @@ impl MoveSnap {
 
     fn gather(cx: &ToolContext, for_move: fn(&ToolContext, &[NodeId]) -> Targets) -> Self {
         let guides = cx.smart_guides && !cx.snap_to_grid;
-        let points = |exclude: &[NodeId]| if cx.snap_to_grid { None } else { Targets::snap_to_point(cx, exclude) };
+        let points = |exclude: &[NodeId]| if cx.snap_to_grid { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| cx.doc.bounds_of(&cx.selection.objects, false)).flatten(),
-            targets: guides.then(|| for_move(cx, &cx.selection.objects)),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| for_move(cx, &[])),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             by_edge: false,
@@ -401,26 +401,14 @@ impl MoveSnap {
         Self { bounds, edges: None, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, by_edge: false }
     }
 
-    /// The ruler guides stopped showing since the move began (View › Hide Guides, or Trim View,
-    /// #8363): the move no longer snaps to them, for the rest of it, while its other targets stay.
-    /// They were gathered when it began, and nothing pulls toward a guide the canvas does not draw.
-    fn forget_hidden_rulers(&mut self, cx: &ToolContext) {
-        if cx.guides {
-            return;
-        }
-        self.rulers = None;
-        for t in [&mut self.points, &mut self.copy_points].into_iter().flatten() {
-            t.forget_rulers();
-        }
-    }
-
     /// The move (`copy`: the copy) by `d` of the selection grabbed at `start`, snapped, and its
     /// guides. With Smart Guides › Snap to Last Location, a move within Snapping Tolerance of where
     /// it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
-        self.forget_hidden_rulers(cx);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        if let Some(ov) = targets.as_ref().and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
+        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
+        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
@@ -449,9 +437,9 @@ impl MoveSnap {
                 guides = ov;
                 taken = [true; 2];
             } else if let Some((q, ov)) = if self.by_edge {
-                t.snap_held_onto_path(start + d, b + d, cx.snap_tol(), self.rulers.as_ref())
+                t.snap_held_onto_path(start + d, b + d, cx.snap_tol(), rulers)
             } else {
-                t.snap_onto_path(start + d, cx.snap_tol(), self.rulers.as_ref())
+                t.snap_onto_path(start + d, cx.snap_tol(), rulers)
             } {
                 // Grabbed by an anchor ([`Self::by_anchor`]), it lands on a path near it, or where
                 // the path crosses another or a ruler guide, instead of lining the bounds up. Held
@@ -470,7 +458,7 @@ impl MoveSnap {
         // A ruler guide within reach of the grabbed point wins over lining the bounds up; on an
         // axis without one that Smart Guides left free, the bounds line up with the ruler guides
         // (#5746), alongside the Smart Guides.
-        if let Some(t) = self.rulers.as_ref().filter(|_| !on_path) {
+        if let Some(t) = rulers.filter(|_| !on_path) {
             let (adj, ov, held) = t.snap_moved_to_rulers(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
             if adj != Vec2::ZERO {
                 d += adj;
@@ -502,7 +490,6 @@ impl MoveSnap {
     /// length does not snap, and Snap to Last Location goes back to where the move began first, as
     /// in [`Self::snap`].
     pub(crate) fn snap_along(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
-        self.forget_hidden_rulers(cx);
         let len = d.hypot();
         if !len.is_finite() || len <= 1e-9 {
             return (d, vec![]);
@@ -510,7 +497,9 @@ impl MoveSnap {
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        if let Some(ov) = targets.as_ref().and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
+        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
+        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
@@ -535,7 +524,7 @@ impl MoveSnap {
                 guides = ov;
             }
         }
-        if let Some(t) = &self.rulers {
+        if let Some(t) = rulers {
             let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
             if q != start + d {
                 d = q - start;
@@ -1125,12 +1114,14 @@ fn with_object_bounds<R>(cx: &ToolContext, walk: impl FnOnce(&mut dyn FnMut(Node
 pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId> {
     let symbols = cx.doc.symbol_boxes();
     let within = |b: Rect| r.min_x() <= b.min_x() && b.max_x() <= r.max_x() && r.min_y() <= b.min_y() && b.max_y() <= r.max_y();
-    // Locked or hidden guides, which the marquee leaves out, don't count toward a group's box (#8538).
-    let measure = |n: &vectorcraft_doc::Node| match n.without_guides().filter(|_| !cx.guides) {
+    // Locked or hidden guides, which the marquee leaves out, don't count toward the box of the object
+    // that holds them (#8538).
+    let mut without_guides = (!cx.guides).then(|| ArtWithoutGuides::new(cx.doc));
+    let mut measure = |n: &vectorcraft_doc::Node| match without_guides.as_mut().and_then(|art| art.of(n)) {
         Some(art) => art.geometric_bounds_with(&symbols),
         None => n.geometric_bounds_with(&symbols),
     };
-    ids.into_iter().filter(|id| cx.doc.node(*id).and_then(measure).is_some_and(within)).collect()
+    ids.into_iter().filter(|id| cx.doc.node(*id).and_then(&mut measure).is_some_and(within)).collect()
 }
 
 /// What of the bounding box is under the pointer.

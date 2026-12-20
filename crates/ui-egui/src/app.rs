@@ -555,6 +555,7 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        self.check_text_pastes(ctx, raw);
     }
 
     /// Saves the input that reached the Windows router's output, before the runtime filters it.

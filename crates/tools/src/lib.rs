@@ -576,6 +576,22 @@ pub(crate) mod testutil {
         (d, id)
     }
 
+    /// Adds `path` to `d`'s first layer, on top, as a guide object (a path made into a guide).
+    pub fn add_guide_object(d: &mut Document, path: craft_geom::PathData) -> NodeId {
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut n = Node::path(id, path, Appearance::default_art());
+        if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut n.kind {
+            *guide = true;
+        }
+        d.insert(Some(l), usize::MAX, n).unwrap();
+        id
+    }
+
+    /// `c` with the guides hidden (View → Hide Guides).
+    pub fn guides_hidden<'a>(c: &ToolContext<'a>) -> ToolContext<'a> {
+        ToolContext { guides: false, guides_visible: false, ..*c }
+    }
+
     /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
     /// spine that leaves the first key to the right and comes down to `key`, which turns `key` a
     /// quarter turn about its center. Returns the transform from where the key is stored to where
