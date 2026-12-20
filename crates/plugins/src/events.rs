@@ -41,11 +41,13 @@ pub enum Event {
     DocumentSaved,
     /// The current layer changed, or a layer was added, deleted, moved or given other options.
     LayerChanged,
+    /// The settled persistent content of a document changed.
+    DocumentChanged,
 }
 
 impl Event {
     /// Every event, in the order the docs list them.
-    pub const ALL: [Event; 4] = [Event::SelectionChanged, Event::DocumentOpened, Event::DocumentSaved, Event::LayerChanged];
+    pub const ALL: [Event; 5] = [Event::SelectionChanged, Event::DocumentOpened, Event::DocumentSaved, Event::LayerChanged, Event::DocumentChanged];
 
     /// Its name in a manifest's `events`, which is also the event's `type`.
     pub fn name(self) -> &'static str {
@@ -54,6 +56,7 @@ impl Event {
             Event::DocumentOpened => "document.opened",
             Event::DocumentSaved => "document.saved",
             Event::LayerChanged => "layer.changed",
+            Event::DocumentChanged => "document.changed",
         }
     }
 
@@ -63,7 +66,7 @@ impl Event {
     }
 
     /// Whether the event is still delivered when its document has closed before the delivery:
-    /// an open or a save is, a selection or layer change is not.
+    /// an open or a save is, a selection, layer or content change is not.
     pub fn outlives_document(self) -> bool {
         matches!(self, Event::DocumentOpened | Event::DocumentSaved)
     }

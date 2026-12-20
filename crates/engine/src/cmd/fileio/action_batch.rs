@@ -286,7 +286,7 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
-/// Export Selection, Export Font, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
+/// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
@@ -338,8 +338,19 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
 fn redirects_export_file(id: &str) -> bool {
     matches!(
         id,
-        "document.export" | "document.exportSelection" | "document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND
+        "document.export"
+            | "document.exportSelection"
+            | "document.exportFont"
+            | "document.exportFontFeatures"
+            | "document.exportFontCollection"
+            | crate::font_specimen::COMMAND
     )
+}
+
+/// Is `id` a font export, which refuses an open drawing's file as its destination?
+#[cfg(not(target_arch = "wasm32"))]
+fn exports_font_file(id: &str) -> bool {
+    matches!(id, "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND)
 }
 
 /// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
@@ -1712,12 +1723,11 @@ fn rewrite_paths<'a>(
         let reserved: Vec<_> = destination_output(run, doc, saved, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open: Vec<_> =
-            if matches!(step["command"].as_str(), Some("document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND)) {
-                sources.filter_map(|source| open_font_source(source, folder)).collect()
-            } else {
-                Vec::new()
-            };
+        let open: Vec<_> = if step["command"].as_str().is_some_and(exports_font_file) {
+            sources.filter_map(|source| open_font_source(source, folder)).collect()
+        } else {
+            Vec::new()
+        };
         // Skip an existing file Batch may write in the destination folder that an earlier
         // step wrote, also through a link or under another spelling of its name.
         let leads_to_written = |path: &Path| {
@@ -1777,6 +1787,7 @@ fn step_extension(id: &str, format: Option<&str>, default_ext: &str) -> Option<S
     match id {
         crate::font_specimen::COMMAND => Some("pdf".into()),
         "document.exportFontFeatures" => Some("fea".into()),
+        "document.exportFontCollection" => format.filter(|f| matches!(*f, "ttc" | "otc")).map(str::to_owned),
         // A web font package is one ZIP archive.
         "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(|f| if f == "web" { "zip" } else { f }.to_owned()),
         _ => match format {
@@ -2007,6 +2018,80 @@ mod tests {
         assert_eq!(result["failed"], 0, "{result}");
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.svg"))), "{result}");
         assert!(dest.join("Alpha-2.svg").is_file());
+    }
+
+    /// A session whose active drawing has data sets `Alpha` and `Beta` and the Regular face of the
+    /// `Proof` family, beside a second open drawing with its Bold face.
+    fn font_family_with_data_sets() -> Session {
+        let mut s = with_data_sets(&["Alpha", "Beta"]);
+        for style in ["regular", "bold"] {
+            if style != "regular" {
+                s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+            }
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+            s.execute("document.setFontSettings", &json!({"family": "Proof", "sequence": "A", "features": {"style": style}})).unwrap();
+        }
+        assert!(s.set_active(0));
+        s
+    }
+
+    /// Override Export points a font collection step at the destination folder, so each data set
+    /// writes its own collection instead of replacing the recorded file.
+    #[test]
+    fn batch_redirects_font_collection_exports_for_each_data_set() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-collection");
+        let elsewhere = vectorcraft_testkit::TempDir::new("batch-font-collection-recorded");
+        let recorded = elsewhere.join("Recorded.ttc");
+        let mut s = font_family_with_data_sets();
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [
+                        {"command": "document.exportFontCollection", "params": {"format": "ttc", "path": (recorded.to_string_lossy())}},
+                        {"command": "document.exportFontCollection", "params": {"format": "ttc", "path": (recorded.to_string_lossy())}},
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        for (index, name) in ["Alpha", "Beta"].into_iter().enumerate() {
+            let results = &result["processed"][index]["result"]["results"];
+            assert_eq!(results[0]["path"], json!((dest.join(format!("{name}.ttc")))), "{name} collection: {result}");
+            assert_eq!(results[1]["path"], json!((dest.join(format!("{name}-2.ttc")))), "{name} second collection: {result}");
+            assert!(dest.join(format!("{name}.ttc")).is_file(), "{name}.ttc written");
+        }
+        assert!(!recorded.exists(), "the recorded collection path is not written");
+    }
+
+    /// A redirected font collection is numbered past the file of an open drawing in the
+    /// destination folder, which the collection refuses as its destination.
+    #[test]
+    fn batch_numbers_font_collection_exports_past_an_open_drawings_file() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-collection-open-drawing");
+        let mut s = font_family_with_data_sets();
+        s.docs[1].path = Some(dest.join("Alpha.otc").to_string_lossy().into_owned());
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFontCollection", "params": {"format": "otc"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.otc"))), "{result}");
+        assert!(dest.join("Alpha-2.otc").is_file());
     }
 
     /// A Save As step that moves the document elsewhere does not free its input file's name.
@@ -4369,6 +4454,7 @@ mod tests {
         for (id, format, ext) in [(crate::font_specimen::COMMAND, None, "pdf"), ("document.exportFontFeatures", None, "fea")]
             .into_iter()
             .chain(["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"].map(|ext| ("document.exportFont", Some(ext), ext)))
+            .chain(["ttc", "otc"].map(|ext| ("document.exportFontCollection", Some(ext), ext)))
         {
             let recorded = format!("original/Recorded.{ext}");
             let mut params = json!({"path": recorded, "family": "Proof"});
@@ -5538,6 +5624,8 @@ mod tests {
         for (id, step) in [
             (crate::font_specimen::COMMAND, json!({"path": "/x/example.pdf"})),
             ("document.exportFont", json!({"path": "/x/example.woff2", "format": "woff2"})),
+            ("document.exportFontFeatures", json!({"path": "/x/example.fea"})),
+            ("document.exportFontCollection", json!({"path": "/x/example.ttc", "format": "ttc"})),
         ] {
             let mut params = json!({
                 "source": "datasets", "destination": "folder", "destinationFolder": "/out", "overrideExport": false,
@@ -5877,6 +5965,11 @@ mod tests {
             ),
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "}), "Specify a nonempty path."),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": ""}), "Specify a nonempty path."),
+            ("document.exportFontCollection", json!({}), "Specify a font collection format."),
+            ("document.exportFontCollection", json!({"format": "ttf"}), "Choose TTC or OTC for a font collection."),
+            ("document.exportFontCollection", json!({"format": "ttc", "acknowledgeLoss": "true"}), "acknowledgeLoss must be a boolean."),
+            ("document.exportFontCollection", json!({"format": "otc", "documents": [0, 0]}), "List each drawing once."),
+            ("document.exportFontCollection", json!({"format": "ttc", "path": " "}), "Specify a nonempty path."),
         ] {
             let mut batch = Session::new();
             let result = batch.execute(
@@ -5903,6 +5996,7 @@ mod tests {
         for (command, params) in [
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "})),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": " "})),
+            ("document.exportFontCollection", json!({"format": "ttc", "path": " "})),
         ] {
             let step = json!({"command": command, "params": params});
             let batch = |extra: Value| {

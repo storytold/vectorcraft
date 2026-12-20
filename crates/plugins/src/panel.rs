@@ -48,12 +48,14 @@ pub enum Event {
     /// and its answer runs no commands (the host refuses them): commands that select would send it
     /// again.
     Selection,
+    /// The active document or its settled persistent content changed. Its answer runs no commands.
+    Document,
 }
 
 impl Event {
     /// The event `v` describes: `{"type": "open"}`, `{"type": "click", "target"}`,
     /// `{"type": "change", "target", "value"}`, `{"type": "file", "target", "name", "dataBase64"}`
-    /// or `{"type": "selection"}`.
+    /// or `{"type": "selection"}` or `{"type": "document"}`.
     pub fn parse(v: &Value) -> std::result::Result<Event, String> {
         let target = || match v.get("target").and_then(Value::as_str) {
             Some(t) if !t.is_empty() && t.len() <= MAX_TARGET => Ok(t.to_string()),
@@ -78,7 +80,8 @@ impl Event {
                 Ok(Event::File { target, name, data_base64 })
             }
             Some("selection") => Ok(Event::Selection),
-            _ => Err("`event.type` must be \"open\", \"click\", \"change\", \"file\" or \"selection\"".into()),
+            Some("document") => Ok(Event::Document),
+            _ => Err("`event.type` must be \"open\", \"click\", \"change\", \"file\", \"selection\" or \"document\"".into()),
         }
     }
 
@@ -90,6 +93,7 @@ impl Event {
             Event::Change { target, value } => json!({"type": "change", "target": target, "value": value}),
             Event::File { target, name, data_base64 } => json!({"type": "file", "target": target, "name": name, "dataBase64": data_base64}),
             Event::Selection => json!({"type": "selection"}),
+            Event::Document => json!({"type": "document"}),
         }
     }
 }

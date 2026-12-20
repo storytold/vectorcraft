@@ -2210,6 +2210,13 @@ pub(crate) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     size_field(app, ui, tl!("Font Size"));
 }
 
+/// What [`size_field`] shows and edits, besides the language and Font Preview: the size, the type unit, whether numbers
+/// without units are points, and the edit target.
+pub(crate) fn size_inputs(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 'static + use<> {
+    let bare_points = app.session.prefs.numbers_without_units_are_points;
+    (shared_effective(app, |s| s.size), app.session.type_unit(), bare_points, character_target(app, false))
+}
+
 /// The position kind (`normal`, `superscript` or `subscript`) that every character a Superscript
 /// or Subscript toggle changes has, else `""`: at a Type tool caret with no characters selected
 /// every character of the text (of each frame of a threaded story), as the toggle changes all of

@@ -1415,6 +1415,11 @@ pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, f
     }
 }
 
+/// Whether the palette of a Contextual Task Bar chip is open.
+pub(crate) fn task_bar_paint_popover_open(app: &VectorcraftApp) -> bool {
+    app.ui.paint_popover.is_some_and(|p| matches!(p.host, PaintPopoverHost::TaskBar { .. }))
+}
+
 /// The panel a Fill/Stroke chip popover shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChipView {

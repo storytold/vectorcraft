@@ -516,3 +516,143 @@ fn one_offset_moves_mesh_points_of_keys_placed_in_different_ways() {
     }
     assert_eq!(undo_steps(&s), steps + 1);
 }
+
+/// Align to a key anchor of a turned key puts the other points where the canvas marks that anchor.
+/// A point of the key that is drawn level with it stays exactly as it is stored.
+#[test]
+fn align_takes_points_to_where_the_key_anchor_of_a_turned_key_is_drawn() {
+    for (params, picked, to) in [
+        (json!({"horizontal": "left"}), &[1][..], Point::new(260.0, 320.0)),
+        (json!({"vertical": "top"}), &[1, 2], Point::new(520.0, 280.0)),
+        (json!({"horizontal": "center", "vertical": "center", "to": "auto"}), &[1], Point::new(260.0, 280.0)),
+    ] {
+        let mut s = session();
+        let bar = quarter_turned_bar(&mut s);
+        let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+        let mut want = drawn(&s, plain);
+        want[2] = to;
+        pick(&mut s, &[(bar, picked), (plain, &[2])]);
+        s.execute("select.key", &json!({"id": bar.0, "anchor": [0, 1]})).unwrap();
+        let (before, steps) = (stored(&s, bar), undo_steps(&s));
+        s.execute("object.align", &params).unwrap();
+        assert_at(&drawn(&s, plain), &want, &format!("{params}"));
+        assert_eq!((stored(&s, bar), undo_steps(&s)), (before, steps + 1), "{params}");
+    }
+}
+
+/// Points of a turned key align to a key anchor outside the blend, to each other and to the
+/// artboard by where they are drawn, and the rest of the key stays in place.
+#[test]
+fn align_moves_the_points_of_a_turned_key_on_the_canvas() {
+    for (params, y) in [
+        (json!({"vertical": "top"}), 320.0),
+        (json!({"vertical": "bottom", "to": "selection"}), 320.0),
+        (json!({"vertical": "bottom", "to": "artboard", "artboard": 0}), 600.0),
+    ] {
+        let mut s = session();
+        let bar = quarter_turned_bar(&mut s);
+        let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+        let at = drawn(&s, bar);
+        pick(&mut s, &[(bar, &[1, 2]), (plain, &[2])]);
+        s.execute("select.key", &json!({"id": plain.0, "anchor": [0, 2]})).unwrap();
+        let (before, steps) = (stored(&s, bar), undo_steps(&s));
+        s.execute("object.align", &params).unwrap();
+        assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, y - 280.0)), &format!("{params}"));
+        assert_eq!(undo_steps(&s), steps + 1, "{params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(stored(&s, bar), before, "one undo step");
+    }
+}
+
+/// Both Distribute commands space the points of a turned key and of a path outside the blend by
+/// where they are drawn, evenly or from the key anchor.
+#[test]
+fn distribute_spaces_the_points_of_a_turned_key_on_the_canvas() {
+    for (command, params, key, [bar_y, plain_y]) in [
+        ("object.distribute", json!({"vertical": "top"}), false, [270.0, 320.0]),
+        ("object.distributeSpacing", json!({"axis": "vertical"}), false, [270.0, 320.0]),
+        ("object.distribute", json!({"vertical": "top", "spacing": 30}), true, [250.0, 280.0]),
+        ("object.distributeSpacing", json!({"axis": "vertical", "spacing": 30}), true, [250.0, 280.0]),
+    ] {
+        let mut s = session();
+        let bar = quarter_turned_bar(&mut s);
+        let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+        let (mut bar_at, mut plain_at) = (drawn(&s, bar), drawn(&s, plain));
+        assert_at(&bar_at[..2], &[Point::new(260.0, 220.0), Point::new(260.0, 280.0)], "the drawn right edge");
+        (bar_at[1].y, plain_at[2].y) = (bar_y, plain_y);
+        pick(&mut s, &[(bar, &[0, 1]), (plain, &[2])]);
+        if key {
+            s.execute("select.key", &json!({"id": bar.0, "anchor": [0, 0]})).unwrap();
+        }
+        let steps = undo_steps(&s);
+        s.execute(command, &params).unwrap();
+        assert_at(&drawn(&s, bar), &bar_at, &format!("{command} {params}: the turned key"));
+        assert_at(&drawn(&s, plain), &plain_at, &format!("{command} {params}: the other path"));
+        assert_eq!(undo_steps(&s), steps + 1, "{command} {params}");
+    }
+}
+
+/// Distribute from a key anchor outside the blend moves an edge of a turned key, whose other edge
+/// stays in place. One undo step takes it back.
+#[test]
+fn distribute_leaves_the_rest_of_a_turned_key_in_place() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    let mut want = drawn(&s, bar);
+    (want[1].y, want[2].y) = (300.0, 310.0);
+    pick(&mut s, &[(bar, &[1, 2]), (plain, &[2])]);
+    s.execute("select.key", &json!({"id": plain.0, "anchor": [0, 2]})).unwrap();
+    let before = stored(&s, bar);
+    s.execute("object.distribute", &json!({"vertical": "top", "spacing": 10})).unwrap();
+    assert_at(&drawn(&s, bar), &want, "10 pt apart above the key anchor at 320");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stored(&s, bar), before, "one undo step");
+}
+
+/// With a turned key as the key object, points align to its drawn edges and are spaced from them.
+#[test]
+fn points_align_to_a_key_object_where_its_blend_draws_it() {
+    for (command, params, to) in [
+        ("object.align", json!({"horizontal": "left", "bounds": "geometric"}), Point::new(240.0, 320.0)),
+        ("object.align", json!({"vertical": "bottom", "bounds": "geometric"}), Point::new(520.0, 280.0)),
+        ("object.distributeSpacing", json!({"axis": "vertical", "spacing": 10, "bounds": "geometric"}), Point::new(520.0, 290.0)),
+    ] {
+        let mut s = session();
+        let bar = quarter_turned_bar(&mut s);
+        let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+        let mut want = drawn(&s, plain);
+        want[2] = to;
+        pick(&mut s, &[(plain, &[2])]);
+        s.execute("select.add", &json!({"ids": [bar.0]})).unwrap();
+        s.execute("select.key", &json!({"id": bar.0})).unwrap();
+        let before = stored(&s, bar);
+        s.execute(command, &params).unwrap();
+        assert_at(&drawn(&s, plain), &want, &format!("{command} {params}"));
+        assert_eq!(stored(&s, bar), before, "{command} {params}");
+    }
+}
+
+/// Align to Artboard without a named one takes the artboard under the place an object inside a
+/// turned key is drawn at.
+#[test]
+fn points_of_a_turned_key_align_to_the_artboard_they_are_drawn_on() {
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let large = rect(&mut s, (250.0, 250.0), (100.0, 100.0));
+    let small = rect(&mut s, (270.0, 250.0), (10.0, 10.0));
+    let key = id_of(&s.execute("object.group", &json!({"ids": [large.0, small.0]})).unwrap());
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (key, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut below = doc.artboards[0].clone();
+    doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 800.0, 260.0);
+    below.rect = craft_geom::Rect::new(0.0, 260.0, 800.0, 600.0);
+    doc.artboards.push(below);
+    // Stored around (270, 250), drawn around (250, 270).
+    let mut want = drawn(&s, small);
+    assert_at(&want[..2], &[Point::new(255.0, 265.0), Point::new(255.0, 275.0)], "the drawn right edge");
+    want[..2].iter_mut().for_each(|p| p.y = 260.0);
+    pick(&mut s, &[(small, &[0, 1])]);
+    s.execute("object.align", &json!({"vertical": "top", "to": "artboard"})).unwrap();
+    assert_at(&drawn(&s, small), &want, "the top of the second artboard");
+}

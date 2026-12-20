@@ -11,8 +11,8 @@
 //! time since it opened, the panel asks the plug-in what it shows (an `open` event); a button
 //! clicked, a checkbox or dropdown changed, a field's text or number committed and a file picked
 //! with a file field ([`pick_file`]) are events too, sent with the values of all the panel's fields,
-//! and the answer is drawn from then on. A plug-in that asks for selection events (`panelEvents`)
-//! is also sent one when the selection changed while its panel shows ([`selection_event`]). A
+//! and the answer is drawn from then on. A plug-in that asks for automatic events (`panelEvents`)
+//! is also sent them when the selection or document content changes while its panel shows ([`automatic_event`]). A
 //! failed event leaves the panel as it was and says why under it. Plug-in text is shown as it is,
 //! never translated.
 
@@ -57,7 +57,7 @@ const MAX_ITEMS: usize = 500;
 /// How deep rows and groups nest.
 const MAX_DEPTH: usize = 6;
 
-/// The shortest time between two selection events to one panel, in seconds.
+/// The shortest time between automatic events to one panel, in seconds.
 const SELECTION_INTERVAL: f64 = 0.25;
 
 /// What a plug-in's panel shows.
@@ -72,9 +72,13 @@ pub struct PluginPanel {
     pub groups: BTreeMap<String, bool>,
     /// Why the last event failed.
     pub error: Option<String>,
-    /// The selection the plug-in was given with its last event ([`selection_key`]).
+    /// The selection the plug-in was given with its last manual or selection event ([`selection_key`]).
     pub seen: Option<u64>,
-    /// When it was last sent a selection event (egui's input time, in seconds).
+    /// The active document at the last manual or document event, for subscribed panels.
+    pub content: Option<(u64, Arc<vectorcraft_doc::Document>)>,
+    /// The last automatic event, to alternate when both subscriptions are pending.
+    pub last_auto: Option<PanelEvent>,
+    /// When it was last sent an automatic event (egui's input time, in seconds).
     pub selection_at: Option<f64>,
     /// The installation of the plug-in that answered ([`Plugin::serial`]).
     pub serial: u64,
@@ -190,11 +194,25 @@ pub(super) fn tidy_with(app: &mut VectorcraftApp, loading: bool) {
 fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
     let values = app.ui.plugin_panels.get(id).map_or_else(|| json!({}), |p| Value::Object(p.values.clone()));
     let seen = selection_key(app);
-    let serial = installed(id).map_or(0, |p| p.serial());
+    let plugin = installed(id);
+    let serial = plugin.as_ref().map_or(0, |p| p.serial());
+    let kind = event.get("type").and_then(Value::as_str);
+    let update_selection = kind != Some("document");
+    let update_content = kind != Some("selection");
+    let content = plugin
+        .as_ref()
+        .filter(|p| p.manifest().panel_events.contains(&PanelEvent::Document))
+        .and_then(|_| app.session.active().map(|d| (d.uid, d.doc.clone())));
     let r = app.run("plugin.panelEvent", json!({ "id": id, "event": event, "values": values }));
     let view = app.ui.plugin_panels.entry(id.to_string()).or_default();
-    // Also when it failed: the same selection isn't sent again and again.
-    view.seen = Some(seen);
+    // Also when it failed: the same change is not sent again and again.
+    // An automatic event consumes only its own subscription; another may still be pending.
+    if update_selection {
+        view.seen = Some(seen);
+    }
+    if update_content {
+        view.content = content;
+    }
     view.serial = serial;
     match r {
         Ok(v) => {
@@ -231,20 +249,28 @@ fn selection_key(app: &VectorcraftApp) -> u64 {
     h.finish()
 }
 
-/// Panel plug-in `id`, which asks for selection events, while its panel shows: sent one when the
-/// selection changed since its last event ([`selection_key`]). Not while a drag or typing goes on
-/// (once it ends), and at most every [`SELECTION_INTERVAL`] seconds: a change within that is sent
-/// once it has passed, a frame being asked for then.
-fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
-    // Typing in a field, the panel's own included: its answer could replace the field before the
-    // edit commits.
+/// Sends one pending automatic event, sharing the refresh interval between subscriptions.
+fn automatic_event(app: &mut VectorcraftApp, ctx: &egui::Context, plugin: &Plugin) {
     if app.session.in_interaction() || ctx.text_edit_focused() {
         return;
     }
+    let id = plugin.id();
     let Some(view) = app.ui.plugin_panels.get(id) else { return };
-    if view.seen == Some(selection_key(app)) {
-        return;
-    }
+    let subscriptions = &plugin.manifest().panel_events;
+    let selection = subscriptions.contains(&PanelEvent::Selection) && view.seen != Some(selection_key(app));
+    let document = subscriptions.contains(&PanelEvent::Document)
+        && match (&view.content, app.session.active()) {
+            (Some((uid, doc)), Some(active)) => *uid != active.uid || !active.same_content(doc),
+            (None, None) => false,
+            _ => true,
+        };
+    let event = match (selection, document) {
+        (false, false) => return,
+        (true, false) => PanelEvent::Selection,
+        (false, true) => PanelEvent::Document,
+        (true, true) if view.last_auto == Some(PanelEvent::Selection) => PanelEvent::Document,
+        (true, true) => PanelEvent::Selection,
+    };
     let now = ctx.input(|i| i.time);
     if let Some(wait) = view.selection_at.map(|at| at + SELECTION_INTERVAL - now).filter(|w| *w > 0.0) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
@@ -252,8 +278,13 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
     }
     if let Some(v) = app.ui.plugin_panels.get_mut(id) {
         v.selection_at = Some(now);
+        v.last_auto = Some(event);
     }
-    send(app, id, json!({ "type": "selection" }));
+    let kind = match event {
+        PanelEvent::Selection => "selection",
+        PanelEvent::Document => "document",
+    };
+    send(app, id, json!({ "type": kind }));
     // The panel was drawn before the answer came: drawn again, it shows it.
     ctx.request_repaint();
 }
@@ -434,8 +465,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     if let Some((target, extensions)) = pick {
         pick_file(app, &id, target, extensions);
     }
-    if plugin.manifest().panel_events.contains(&PanelEvent::Selection) {
-        selection_event(app, ui.ctx(), &id);
+    if !plugin.manifest().panel_events.is_empty() {
+        automatic_event(app, ui.ctx(), &plugin);
     }
 }
 
