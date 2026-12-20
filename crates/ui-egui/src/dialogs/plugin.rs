@@ -571,7 +571,12 @@ fn build(
         // Native rows enforce their conditions; filtering by parameter names here would
         // discard the section headers and lose a hidden field's paired position.
         rows.extend(shared);
-        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows)).tabs(tabs).previews(look.previews).values(Bind::bound(fields));
+        // These tabs contain form fields, so the outer dialog owns their scrolling.
+        let mut dialog = ParamDialog::new(key, look.heading(), Cow::Owned(rows))
+            .tabs(tabs)
+            .collection_body(false)
+            .previews(look.previews)
+            .values(Bind::bound(fields));
         if let Some(canvas) = canvas.filter(|_| look.previews) {
             dialog = dialog.canvas(canvas);
         }

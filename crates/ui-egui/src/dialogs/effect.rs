@@ -417,7 +417,8 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         } else {
             (effect_params(&cx, f), Vec::new())
         };
-        let dialog = ParamDialog::new("effect", title.clone(), rows).tabs(tabs).values(Bind::bound(f)).previews(true);
+        // These tabs contain form fields, so the outer dialog owns their scrolling.
+        let dialog = ParamDialog::new("effect", title.clone(), rows).tabs(tabs).collection_body(false).values(Bind::bound(f)).previews(true);
         let dialog = match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
