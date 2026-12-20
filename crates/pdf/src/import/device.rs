@@ -145,7 +145,8 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             PathDrawMode::Stroke(props) => {
                 // Preserve a visible strip even if the average-width editable stroke would miss it.
-                if band.is_none() && let Some(outline) = visible_off_page
+                if band.is_none()
+                    && let Some(outline) = visible_off_page
                 {
                     self.last_fill = None;
                     let mut fill = FillLayer::new(paint);
