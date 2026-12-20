@@ -648,6 +648,8 @@ impl Session {
         if std::mem::take(&mut self.checking_before_edit) {
             return Err(EngineError::Cancelled);
         }
+        // Taken before the typing settles, whose own edit would use them up.
+        let held_keys = self.held_keys.take();
         // An edit made while typing (the Transform panel) is a step of its own: inside the typing
         // session, the next keystroke's preview would start again from before it (#1881).
         if !self.previewing && cmd::typing_in_progress(self) {
@@ -658,7 +660,6 @@ impl Session {
         let previewing = self.previewing;
         let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
-        let held_keys = self.held_keys.take();
         let st = self.doc_mut()?;
         let uid = st.uid;
         let mut swatch_edits = vec![];
