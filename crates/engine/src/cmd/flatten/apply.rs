@@ -537,77 +537,55 @@ fn source_repeat(d: &Document, id: NodeId) -> Option<NodeId> {
     })
 }
 
-/// Place a Repeat holding selected source roots before editing its type. All selected roots in
-/// the same Repeat follow their corresponding placed copies, including roots that do not need
-/// type outlines. Unselected siblings stay unchanged. Repeat the operation for nested Repeats,
-/// with the existing single generation budget for the whole Flatten Transparency edit.
-fn place_selected_repeat_sources(
+/// Whether selected source type must be placed before planning Flatten Transparency.
+pub(super) fn needs_selected_repeat_placement(d: &Document, roots: &[NodeId], o: &FlattenOptions) -> bool {
+    o.text_to_outlines && roots.iter().any(|id| source_repeat(d, *id).is_some() && source_text_changes_repeat(d, *id, o))
+}
+
+fn source_text_changes_repeat(d: &Document, id: NodeId, o: &FlattenOptions) -> bool {
+    !super::in_clipping_path(d, id) && Kept::of(d, id, o).outlines_unclipped_text
+}
+
+/// Place Repeats holding selected source roots before planning any geometry changes. Selected
+/// roots follow their corresponding copies, including roots that do not need type outlines.
+/// Unselected siblings stay editable. Nested placements use the same generation budget as
+/// the rest of Flatten Transparency.
+pub(super) fn place_selected_repeat_sources(
     d: &mut Document,
-    mut work: Vec<Kept>,
-    ids: &mut Vec<NodeId>,
+    mut roots: Vec<NodeId>,
     o: &FlattenOptions,
     expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
-) -> Result<Vec<Kept>> {
-    while work.iter().any(|k| k.outlines_unclipped_text) {
-        let ancestors: Vec<_> = work.iter().map(|k| source_repeat(d, k.id)).collect();
-        let repeats: HashSet<_> = work
+) -> Result<Vec<NodeId>> {
+    loop {
+        let ancestors: Vec<_> = roots.iter().map(|id| source_repeat(d, *id)).collect();
+        let repeats: HashSet<_> = roots
             .iter()
             .zip(&ancestors)
-            .filter(|(k, ancestor)| ancestor.is_some() && k.outlines_unclipped_text && !super::in_clipping_path(d, k.id))
+            .filter(|(id, ancestor)| ancestor.is_some() && source_text_changes_repeat(d, **id, o))
             .filter_map(|(_, id)| *id)
             .collect();
         if repeats.is_empty() {
-            break;
+            roots.sort_by_key(|id| d.index_path(*id));
+            return Ok(roots);
         }
-        let mut by_repeat = std::collections::BTreeMap::<NodeId, Vec<Kept>>::new();
+        let mut by_repeat = std::collections::BTreeMap::<NodeId, Vec<NodeId>>::new();
         let mut remaining = vec![];
-        for (k, ancestor) in work.into_iter().zip(ancestors) {
+        for (id, ancestor) in roots.into_iter().zip(ancestors) {
             if let Some(repeat) = ancestor.filter(|repeat| repeats.contains(repeat)) {
-                by_repeat.entry(repeat).or_default().push(k);
+                by_repeat.entry(repeat).or_default().push(id);
             } else {
-                remaining.push(k);
+                remaining.push(id);
             }
         }
-        // A selected translucent sibling may already have been replaced by flat art. Its
-        // replacement must follow the copies too, so it remains in the resulting selection.
-        let mut flat_by_repeat = std::collections::BTreeMap::<NodeId, Vec<NodeId>>::new();
-        ids.retain(|id| {
-            if let Some(repeat) = source_repeat(d, *id).filter(|repeat| repeats.contains(repeat)) {
-                flat_by_repeat.entry(repeat).or_default().push(*id);
-                false
-            } else {
-                true
-            }
-        });
         for (repeat, group) in by_repeat {
-            let flat = flat_by_repeat.remove(&repeat).unwrap_or_default();
-            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group
-                .iter()
-                .flat_map(|k| std::iter::once(k.id).chain(k.opaque.iter().copied()))
-                .chain(flat.iter().copied())
-                .map(|id| (id, vec![]))
-                .collect();
+            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
-            ids.extend(flat.iter().flat_map(|id| tracked[id].iter().copied()));
-            let opaque: HashSet<_> = group.iter().flat_map(|k| k.opaque.iter()).flat_map(|id| tracked[id].iter().copied()).collect();
-            for k in group {
-                for id in &tracked[&k.id] {
-                    let mut copy = Kept::of(d, *id, o);
-                    copy.opaque.clear();
-                    if !opaque.is_empty() && let Some(node) = d.node(*id) {
-                        node.walk(&mut |n| {
-                            if opaque.contains(&n.id) {
-                                copy.opaque.push(n.id);
-                            }
-                        });
-                    }
-                    remaining.push(copy);
-                }
+            for id in group {
+                remaining.extend(tracked.remove(&id).unwrap_or_default());
             }
         }
-        work = remaining;
+        roots = remaining;
     }
-    Ok(work)
 }
 
 /// `roots` of `src` (`plain`: as plain art; `reaches`: where each can paint, clipped) in the
@@ -2407,6 +2385,18 @@ pub(super) fn apply(
     o: &FlattenOptions,
     placed: &mut HashSet<NodeId>,
 ) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
+    let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
+    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion)?;
+    Ok((ids, vector, rasterized, expansion.into_linked()))
+}
+
+pub(super) fn apply_with_repeat_placement(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    plan: Plan,
+    o: &FlattenOptions,
+    expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+) -> Result<(Vec<NodeId>, usize, usize)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -2485,17 +2475,15 @@ pub(super) fn apply(
     // Grid, Radial and Repeater place copies using their source geometry. Outlining their
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
-    let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    for k in place_selected_repeat_sources(d, plan.work, &mut ids, o, &mut expansion)? {
-        let k = k.place_outline_repeats(d, o, &mut expansion)?;
+    for k in plan.work {
+        let k = k.place_outline_repeats(d, o, expansion)?;
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
-    let linked = expansion.into_linked();
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
-    Ok((ids, vector, rasterized, linked))
+    Ok((ids, vector, rasterized))
 }
 
 /// Resolve dependencies before comparing definitions with the destination. An explicit work
@@ -3887,7 +3875,7 @@ mod tests {
     #[test]
     fn flatten_selected_repeat_type_and_translucent_sibling_keeps_both_selections() {
         let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-        let fixture = || {
+        let fixture = |opacity| {
             let (mut s, repeat, selected) = repeat_source_selection(false, false);
             let mut sibling = None;
             s.doc().unwrap().doc.node(repeat).unwrap().walk(&mut |node| {
@@ -3897,13 +3885,14 @@ mod tests {
             });
             let sibling = sibling.unwrap();
             s.edit("Translucent source", |d, _| {
-                d.node_mut(sibling).unwrap().opacity = 0.5;
+                d.node_mut(sibling).unwrap().opacity = opacity;
                 Ok(())
             }).unwrap();
             (s, repeat, selected[0], sibling)
         };
-        let (mut actual, repeat, text, sibling) = fixture();
-        let (mut expected, expected_repeat, _, _) = fixture();
+        for opacity in [0.5, 0.] {
+        let (mut actual, repeat, text, sibling) = fixture(opacity);
+        let (mut expected, expected_repeat, _, _) = fixture(opacity);
         expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
         let mut ids = vec![];
         expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |node| {
@@ -3911,19 +3900,20 @@ mod tests {
                 ids.push(node.id.0);
             }
         });
-        expected.execute("object.flattenTransparency", &json!({"ids": ids, "textToOutlines": true})).unwrap();
+        let expected_result = expected.execute("object.flattenTransparency", &json!({"ids": ids, "textToOutlines": true})).unwrap();
         let result = actual.execute("object.flattenTransparency", &json!({"ids": [text.0, sibling.0], "textToOutlines": true})).unwrap();
         let doc = &actual.doc().unwrap().doc;
         assert!(!matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
         let selected = result["ids"].as_array().unwrap();
-        assert_eq!(selected.len(), 8);
+        assert_eq!(selected.len(), expected_result["ids"].as_array().unwrap().len());
         assert!(selected.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()));
         let region = Rect::new(0., 0., 700., 700.);
         let mut renderer = vectorcraft_render::Renderer::new();
         let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
         let got = renderer.render_region(doc, region, 1.0, false);
         let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
-        assert_eq!(diff, 0);
+        assert_eq!(diff, 0, "sibling opacity {opacity}");
+        }
     }
 
     #[test]

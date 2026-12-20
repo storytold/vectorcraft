@@ -1190,7 +1190,11 @@ impl<'a> RepeatExpansion<'a> {
     pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
         let Some(n) = d.node(id).cloned() else { return Ok(()) };
         let mut art = self.copies(d, &n, tracked)?;
-        self.finish_copies(d, &mut art, nested, 0)?;
+        let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
+        self.finish_copies(d, &mut art, nested, 0, &mut final_ids)?;
+        for id in tracked.values_mut().flatten() {
+            *id = final_ids[id];
+        }
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         d.remove(id)?;
         d.insert(parent, index, art)?;
@@ -1215,14 +1219,18 @@ impl<'a> RepeatExpansion<'a> {
 
     // Lay out live Repeats before touching their sources. Repeat Expand leaves a
     // nested Repeat live, including the sampled paint on its source instances.
-    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize) -> Result<()> {
+    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize, final_ids: &mut HashMap<NodeId, NodeId>) -> Result<()> {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::TOO_DEEP.into()));
         }
+        let original_id = art.id;
         let placed_depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
         if placed_depth != depth {
             // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
             mark_materialized_samples(art, self.placed);
+            if let Some(id) = final_ids.get_mut(&original_id) {
+                *id = art.id;
+            }
         }
         if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
             self.linked_sampled_symbols.push(art.id);
@@ -1244,7 +1252,7 @@ impl<'a> RepeatExpansion<'a> {
             *art = self.copies(d, art, &mut HashMap::new())?;
         }
         for child in art.children_mut().into_iter().flatten() {
-            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1)?;
+            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1, final_ids)?;
         }
         Ok(())
     }
@@ -1394,13 +1402,25 @@ mod expansion_tests {
     }
 
     #[test]
+    fn a_tracked_sampled_instance_follows_its_materialized_root() {
+        let mut doc = Document::new(100., 100.);
+        let mut inst = sampled_instance(&mut doc);
+        let original = inst.id;
+        let mut tracked = HashMap::from([(original, original)]);
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut tracked).unwrap();
+        assert!(matches!(inst.kind, NodeKind::Path { .. }));
+        assert_ne!(inst.id, original);
+        assert_eq!(tracked[&original], inst.id);
+    }
+
+    #[test]
     fn sampled_symbol_isolation_survives_repeat_expansion() {
         let mut doc = Document::new(100.0, 100.0);
         let base = sampled_instance(&mut doc);
         for isolate in [true, false] {
             let mut inst = base.clone();
             inst.isolate = isolate;
-            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0).unwrap();
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
             assert_eq!(inst.isolate, isolate);
             assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
         }
@@ -1716,11 +1736,11 @@ mod expansion_tests {
         let projection = projected.projection().unwrap();
         for nested in [false, true] {
             let mut art = projected.clone();
-            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0).unwrap();
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0, &mut HashMap::new()).unwrap();
             assert_eq!(art.projection(), Some(projection));
             assert_eq!(art.extras().repeater_color, projected.extras().repeater_color);
         }
-        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0).unwrap();
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
         assert!(matches!(inst.kind, NodeKind::Path { .. }));
     }
 
@@ -1745,7 +1765,7 @@ mod expansion_tests {
         instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
 
         let mut placed = HashSet::new();
-        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0).unwrap();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0, &mut HashMap::new()).unwrap();
         let child = instance.children().unwrap()[0].id;
         let mask = instance.extras().mask.as_ref().unwrap().art.id;
         assert!(!original.contains(&child) && !original.contains(&mask));
