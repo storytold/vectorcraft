@@ -74,8 +74,8 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    REPEATER_UNDISTORTED, StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance,
-    expand_art, expand_leaf, fresh_ids, fresh_ids_with, holds_distorted_repeater, needs_bake, try_bake_appearance,
+    REPEATER_UNDISTORTED, StrokeArt, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols,
+    bake_type_appearance, expand_art, expand_leaf, fresh_ids, fresh_ids_with, holds_distorted_repeater, needs_bake, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_outline, clip_outline_for_output, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline,

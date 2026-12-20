@@ -677,7 +677,7 @@ impl Placing {
         let left = self.budget - used as i128;
         self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
-        self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, false);
+        self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
         g.appearance.effects = n.appearance.effects.clone();
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.budget = left;

@@ -276,22 +276,43 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
         wrong.push(format!("the EPS writer: {got:?}, not (0, 1)"));
     }
     // Baking leaves the art of a placed document as it is, so its Repeater stays live in every file.
+    // As the art of an opacity mask or a pattern tile, it counts in the files that hold those.
+    let (mut masked, mut tiled) = (Document::clone(&doc), Document::clone(&doc));
+    let layer = doc.default_layer().unwrap();
+    let repeater = doc.node(layer).unwrap().children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Repeat(_))).unwrap().clone();
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut square = Node::path(Document::clone(&doc).alloc_id(), path, vectorcraft_doc::Appearance::default_art());
+    square.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    tiled.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![repeater.clone()]));
+    tiled.remove(repeater.id).unwrap();
+    tiled.insert(Some(layer), 0, square.clone()).unwrap();
+    square.appearance.set_fill(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+    square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*repeater).clone(), true)));
+    masked.remove(repeater.id).unwrap();
+    masked.insert(Some(layer), 0, square).unwrap();
     let path = std::env::temp_dir().join(format!("vectorcraft-placed-repeater-{}.vectorcraft", std::process::id()));
-    std::fs::write(&path, vectorcraft_format::save_file(&doc)).unwrap();
-    let mut s = session();
-    s.execute("file.place", &json!({ "path": path.to_string_lossy() })).unwrap();
-    let mut placed = 0;
-    s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
-    assert_eq!(placed, 1, "the document is placed as one object");
-    for format in ["svg", "pdf", "ai", "eps", "dxf", "emf", "wmf", "pict", "hpgl"] {
-        // In an EPS file, the art and the editing data both lose the distortion: one warning.
-        let out = s.execute("document.export", &json!({ "format": format, "editableEps": format == "eps" })).unwrap();
-        let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
-        if warned != 1 {
-            wrong.push(format!("{format}, in a placed document: {warned}, not 1"));
+    for (what, doc, without) in [
+        ("a placed document", &*doc, &[][..]),
+        ("a mask in a placed document", &masked, &["dxf", "emf", "wmf", "pict", "hpgl"][..]),
+        ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
+    ] {
+        std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
+        let mut s = session();
+        s.execute("file.place", &json!({ "path": path.to_string_lossy() })).unwrap();
+        let mut placed = 0;
+        s.doc().unwrap().doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1, "the document is placed as one object");
+        for format in ["svg", "pdf", "ai", "eps", "dxf", "emf", "wmf", "pict", "hpgl"] {
+            // In an EPS file, the art and the editing data both lose the distortion: one warning.
+            let out = s.execute("document.export", &json!({ "format": format, "editableEps": format == "eps" })).unwrap();
+            let warned = out["warnings"].as_array().into_iter().flatten().filter(|w| *w == REPEATER_UNDISTORTED).count();
+            let expected = usize::from(!without.contains(&format));
+            if warned != expected {
+                wrong.push(format!("{format}, in {what}: {warned}, not {expected}"));
+            }
         }
+        std::fs::remove_file(&path).unwrap();
     }
-    std::fs::remove_file(&path).unwrap();
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

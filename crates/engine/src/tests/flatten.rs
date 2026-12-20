@@ -1402,7 +1402,8 @@ fn flattening_for_eps_keeps_the_distortion_of_a_repeater_that_stays_live() {
     let o = crate::cmd::flatten::FlattenOptions { preserve_alpha: false, ..Default::default() };
     let flat = || crate::cmd::flatten::flatten_expanded_noting_in(&doc, &o, &[page]).unwrap().0;
     let flat = vectorcraft_render::effects::with_repeater_allowance(0, flat).unwrap_or_else(|| panic!("the Repeater is flattened"));
-    assert!(!flat.layers.iter().any(|l| vectorcraft_render::effects::holds_distorted_repeater(&flat, l, false)), "no Repeater stays live");
+    let live = |l| vectorcraft_render::effects::holds_distorted_repeater(&flat, l, Default::default());
+    assert!(!flat.layers.iter().any(|l| live(l)), "no Repeater stays live");
     let drawn = Renderer::new().render_region(&flat, page, 1.0, true);
     let live = picture(&s);
     let past_boundary = (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).any(|(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]);
