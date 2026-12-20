@@ -517,7 +517,7 @@ fn edit_gradient(
         .vertical(|ui| {
             let response = gradient_picture(ui, &draft, profiles);
             if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
-                edit_freeform_swatch(ui, &mut draft, state, response)
+                edit_freeform_swatch(ui, &mut draft, owner.coord_limit(), state, response)
             } else {
                 edit_ramp_swatch(ui, &mut draft, owner, colors, state, response)
             }
@@ -531,7 +531,13 @@ fn edit_gradient(
     response
 }
 
-fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, state: &mut GradientDraftUi, mut response: egui::Response) -> egui::Response {
+fn edit_freeform_swatch(
+    ui: &mut egui::Ui,
+    draft: &mut GradientPaint,
+    coord_limit: f64,
+    state: &mut GradientDraftUi,
+    mut response: egui::Response,
+) -> egui::Response {
     if let Some(mut freeform) = draft.freeform.clone() {
         let mut selected = state.point.min(freeform.points.len() - 1);
         let entries: Vec<_> = (0..freeform.points.len()).map(|index| Entry::new(index, format!("{} {}", tl!("Color point"), index + 1))).collect();
@@ -555,10 +561,10 @@ fn edit_freeform_swatch(ui: &mut egui::Ui, draft: &mut GradientPaint, state: &mu
             if let Some(value) = gradient_number(ui, tl!("Spread"), f64::from(point.spread) * 100.0, 0.0..=100.0, "%") {
                 point.spread = (value / 100.0) as f32;
             }
-            if let Some(value) = gradient_number(ui, tl!("X"), point.at.x, -vectorcraft_doc::MAX_COORD..=vectorcraft_doc::MAX_COORD, "pt") {
+            if let Some(value) = gradient_number(ui, tl!("X"), point.at.x, -coord_limit..=coord_limit, "pt") {
                 point.at.x = value;
             }
-            if let Some(value) = gradient_number(ui, tl!("Y"), point.at.y, -vectorcraft_doc::MAX_COORD..=vectorcraft_doc::MAX_COORD, "pt") {
+            if let Some(value) = gradient_number(ui, tl!("Y"), point.at.y, -coord_limit..=coord_limit, "pt") {
                 point.at.y = value;
             }
         });
@@ -1288,6 +1294,7 @@ mod tests {
     #[test]
     fn registration_is_available_as_a_gradient_stop_and_keeps_its_tint() {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
@@ -1309,7 +1316,7 @@ mod tests {
         assert!(fixture.by_label("[Registration]").is_some(), "registration is a real choice");
         fixture.key(egui::Key::Escape, egui::Modifiers::NONE).idle(2);
         let tint = fixture.by_label("Tint").expect("registration has a tint");
-        fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Enter, egui::Modifiers::NONE).idle(2);
+        fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Tab, egui::Modifiers::NONE).idle(2);
         let id = dialog_id(KIND);
         let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().unwrap();
         assert_eq!((draft.gradient.stops[0].swatch.as_deref(), draft.gradient.stops[0].tint), (Some("[Registration]"), 0.6));
@@ -1379,6 +1386,7 @@ mod tests {
     #[test]
     fn a_ramp_keyboard_edit_drafts_a_new_stop_without_mutating_the_swatch() {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
@@ -1391,6 +1399,8 @@ mod tests {
             ]}}),
         )
         .unwrap();
+        // Keep the palette small so the spot choice is visible without scrolling in this fixture.
+        Arc::make_mut(&mut app.session.active_mut().unwrap().doc).swatches.retain(|swatch| matches!(swatch.name.as_str(), "Ink" | "Ramp"));
         let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
         open(&mut app, "Ramp").unwrap();
         set(&app, &ctx, &[("preview", json!(false))]);
@@ -1417,6 +1427,7 @@ mod tests {
     #[test]
     fn a_mixed_ink_tint_edit_keeps_the_independent_process_plates() {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
@@ -1439,7 +1450,7 @@ mod tests {
         let first = fixture.by_label("Color stop 1 of 2").unwrap();
         fixture.click(&first).idle(2);
         let tint = fixture.by_label("Tint").expect("the linked ink's tint is editable");
-        fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Enter, egui::Modifiers::NONE).idle(2);
+        fixture.click(&tint).key(egui::Key::A, egui::Modifiers::CTRL).type_text("60").key(egui::Key::Tab, egui::Modifiers::NONE).idle(2);
         let id = dialog_id(KIND);
         let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap().expect("the tint edits the local draft");
         let stop = &draft.gradient.stops[0];
@@ -1453,6 +1464,7 @@ mod tests {
     #[test]
     fn a_missing_swatch_link_can_be_detached_without_changing_the_stop_color() {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
@@ -1492,8 +1504,46 @@ mod tests {
     }
 
     #[test]
+    fn freeform_swatch_positions_respect_the_owning_canvas_coordinate_limit() {
+        for canvas in ["standard", "infinite"] {
+            let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+            fixture.room(egui::vec2(1000.0, 900.0));
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            let ctx = fixture.ctx().clone();
+            app.ui_ctx = Some(ctx.clone());
+            app.run("file.new", json!({"width": 100, "height": 100, "canvas": canvas})).unwrap();
+            app.run(
+                "swatch.new",
+                json!({"name": "Ramp", "gradient": {
+                    "kind": "freeform", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}],
+                    "freeform": {"points": [{"at": [10, 20], "color": "#ff0000"}, {"at": [80, 70], "color": "#0000ff"}]}
+                }}),
+            )
+            .unwrap();
+            let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
+            open(&mut app, "Ramp").unwrap();
+            set(&app, &ctx, &[("preview", json!(false))]);
+            fixture.settle();
+            for (label, value) in [("X", "5000000"), ("Y", "-5000000")] {
+                let field = fixture.by_label(label).expect("the point position is editable");
+                fixture.click(&field).key(egui::Key::A, egui::Modifiers::CTRL).type_text(value).key(egui::Key::Tab, egui::Modifiers::NONE).idle(2);
+            }
+            let id = dialog_id(KIND);
+            let draft = with_dialog(&app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap();
+            if canvas == "infinite" {
+                let point = draft.expect("the infinite canvas accepts positions beyond the standard limit").freeform.unwrap().points[0].at;
+                assert_eq!(point, kurbo::Point::new(5_000_000.0, -5_000_000.0));
+            } else if let Some(draft) = draft {
+                let point = draft.freeform.unwrap().points[0].at;
+                assert!(point.x.abs() <= vectorcraft_doc::MAX_COORD && point.y.abs() <= vectorcraft_doc::MAX_COORD);
+            }
+            assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+        }
+    }
+    #[test]
     fn duplicating_a_freeform_point_changes_only_the_local_draft_until_ok() {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
@@ -1528,6 +1578,7 @@ mod tests {
     /// vertices of the preview.
     fn gradient_preview(gradient: Value) -> (Fixture, Vec<egui::epaint::Vertex>) {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.ui_ctx = Some(fixture.ctx().clone());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
