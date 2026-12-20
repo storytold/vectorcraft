@@ -436,6 +436,59 @@ mod tests {
     }
 
     #[test]
+    fn radial_repeats_score_phase_near_the_focal_edge_of_an_ellipse() -> Result<(), String> {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientStop};
+        let radius = 100.7080078125;
+        let geom = GradientGeom { start: Point::ORIGIN, end: Point::new(radius, 0.), aspect: 0.2, focal: Some(Point::new(radius * 0.989, 0.)) };
+        let period = geom.period(GradientKind::Radial, 100);
+        let frame = period.unit_frame().ok_or("Expected radial frame")?;
+        let mut gradient =
+            Gradient::new(GradientKind::Radial, vec![GradientStop::new(0., Color::rgb8(255, 0, 0)), GradientStop::new(1., Color::rgb8(0, 0, 255))]);
+        gradient.repeats = 100;
+        let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
+        let levels = |matrix: Affine, focal: [i16; 2], span: u16| {
+            let encoded = GradientGeom {
+                start: Point::ORIGIN,
+                end: Point::new(f64::from(span), 0.),
+                aspect: 1.,
+                focal: Some(Point::new(f64::from(focal[0]), f64::from(focal[1]))),
+            };
+            let inverse = matrix.inverse();
+            let focus = geom.focal_point();
+            let phase_at = |p| encoded.param_at(GradientKind::Radial, inverse * p);
+            let mut worst = 0.0f64;
+            for level in [1., 100.] {
+                for direction in 0..8 {
+                    let angle = f64::from(direction) * std::f64::consts::FRAC_PI_4;
+                    let boundary = frame * Point::new(angle.cos(), angle.sin());
+                    let commanded = focus + (boundary - focus) * level;
+                    worst = worst.max((phase_at(commanded) - level).abs());
+                }
+            }
+            (phase_at(geom.end), worst)
+        };
+        // The old position-only score selected radius 400. Its focal rounding makes the
+        // authored positive boundary nearly ten periods too far into the exported gradient.
+        let previous = Affine::new(fixed_transform(frame * Affine::scale(1. / 400.))?.map(|v| f64::from(v) / 65536.));
+        let old_focal = frame.inverse() * period.focal_point();
+        let old_focal = [(old_focal.x * 400.).round() as i16, (old_focal.y * 400.).round() as i16];
+        let (old_positive, old_worst) = levels(previous, old_focal, 400);
+        assert!(old_positive > 109. && old_worst > 9., "{old_positive}, {old_worst}");
+        for spread in [GradientSpread::Repeat, GradientSpread::Reflect] {
+            gradient.spread = spread;
+            let mut paint = GradientPaint::new(gradient.clone());
+            paint.geom = Some(geom);
+            let result = layer(&paint, 1, &indices)?;
+            let craft_font_color::Fill::Radial { centers, radii, .. } = result.fill else { return Err("Expected radial gradient".into()) };
+            let matrix = Affine::new(result.transform.ok_or("Expected gradient transform")?.map(|v| f64::from(v) / 65536.));
+            let (positive, worst) = levels(matrix, centers[0], radii[1]);
+            assert!((positive - 100.).abs() < 0.05, "{spread:?}: positive boundary {positive}");
+            assert!(worst < old_worst, "{spread:?}: sampled phase error {worst} vs {old_worst}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn conic_gradient_repeats_do_not_accumulate_rounded_turn_offsets() -> Result<(), String> {
         use vectorcraft_color::{Gradient, GradientStop};
         let mut gradient =
