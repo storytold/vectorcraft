@@ -23177,9 +23177,9 @@ The ranges are VectorCraft's own:
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
 A shape that is moved, turned, scaled, skewed or mirrored keeps its settings, and `configure` draws it where it is then.
 An edit that changes a shape's anchors, handles or segments in another way makes it a plain path, which `configure`
-leaves as it is. A snap to the pixel grid is not such an edit. A shape drawn as a single straight line keeps its settings
-only through a move: when it is turned, scaled, skewed or mirrored it becomes a plain path, since the line does not show
-the shape's size across it. These rules are VectorCraft's own.
+leaves as it is; reversing the path is such an edit, and a snap to the pixel grid is not. A shape drawn as a single
+straight line keeps its settings only through a move: when it is turned, scaled, skewed or mirrored it becomes a plain
+path, since the line does not show the shape's size across it. These rules are VectorCraft's own.
 `isStar: false` without `spokeRatio` makes a star a polygon that keeps the star's ratio, and `isStar: true` without
 `spokeRatio` gives it that ratio back (0.5 for a polygon that was never a star, or whose stored ratio is outside 0 to 1).
 On a polygon or star, `spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with
