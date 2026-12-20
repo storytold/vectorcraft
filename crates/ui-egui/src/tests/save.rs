@@ -50,6 +50,51 @@ fn poll(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn saving_the_covered_document_keeps_home_open() {
+    let folder = vectorcraft_testkit::TempDir::new("save-under-home");
+    let path = folder.join("covered.vectorcraft");
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("app.home", json!({})).unwrap();
+    assert!(menus::enabled(&app, "file.save"));
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let modified = 1_234_567_890;
+
+    app.run("file.save", json!({"path": path, "modified": modified})).unwrap();
+    crate::background::wait_all(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+
+    let st = app.session.active().unwrap();
+    assert!(path.is_file(), "Save wrote the file without a dialog");
+    assert_eq!(st.doc.metadata.modified, Some(modified));
+    assert_ne!(before.metadata.modified, st.doc.metadata.modified);
+    assert!(!std::sync::Arc::ptr_eq(&before, &st.doc));
+    assert_eq!(st.history.undo.len(), undo);
+    assert!(!st.is_dirty());
+    assert!(app.ui.home.is_some(), "the date stamp leaves Home up");
+}
+
+#[test]
+fn revert_shows_warnings_from_the_reloaded_file() {
+    let folder = vectorcraft_testkit::TempDir::new("revert-warnings");
+    let path = folder.join("damaged.pdf");
+    let pdf = vectorcraft_testkit::ai::pdf(b"%AI12_CompressedData not zlib", "0 g 150 20 100 60 re f");
+    std::fs::write(&path, pdf).unwrap();
+    let mut app = app();
+    io::open_path(&mut app, path.to_str().unwrap()).unwrap();
+    rect(&mut app);
+    app.status("Before Revert");
+
+    let reply = app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let warnings = io::notes_of(&reply);
+    assert!(warnings.iter().any(|note| note.contains("layers weren't read")), "{reply}");
+    assert!(warnings.iter().all(|note| app.ui.status.contains(note)), "{}", app.ui.status);
+}
+
+#[test]
 fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     let d = dir("revert");
     let path = d.join("a.vectorcraft").to_string_lossy().to_string();
@@ -923,6 +968,86 @@ fn only_a_comparisons_thread_counts_as_its_wake() {
     assert_eq!(io::save::wake_from(&app, "craft-file-watch"), start, "a watcher thread's wake is not a comparison's");
     assert_eq!(io::save::wake_from(&app, "test"), start, "another thread's wake is not a comparison's");
     assert_eq!(io::save::wake_from(&app, io::save::COMPARE_THREAD), start + 1, "a comparison's thread wake counts");
+}
+
+/// The message of the panic `failed` caught, or an empty string when it did not panic with text.
+fn panic_text(failed: std::thread::Result<()>) -> String {
+    let Err(payload) = failed else { return String::new() };
+    payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_default()
+}
+
+fn held_save_failure(app: &mut VectorcraftApp) -> String {
+    panic_text(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = app.run("file.save", json!({}));
+        io::save::wait_for_checks(app);
+    })))
+}
+
+/// A wait for a comparison's wake that no comparison owes fails at once instead of waiting.
+#[test]
+fn a_wait_for_a_wake_no_comparison_owes_fails_at_once() {
+    let app = app();
+    let start = io::save::wake_from(&app, "test");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| io::save::wait_for_compare_wakes(&app, start + 1)));
+    let text = panic_text(failed);
+    assert!(text.contains("no thread is left to give the rest"), "the wait fails at once: {text:?}");
+}
+
+/// A test that says a save compares its file on a thread, while the file keeps the stamp the app
+/// recorded, fails at the save: the save answers at once, so no comparison's wake would come.
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_when_the_file_kept_its_stamp() {
+    let d = dir("thread-without-change");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    let baseline = io::save::wait_for_contents(&app);
+    rect(&mut app);
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = true;
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(baseline, Some(()), "the saved file's baseline is recorded");
+    assert!(text.contains("held_from_thread is set"), "the save fails at once: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_when_the_length_changed() {
+    let (d, path, mut app) = opened_then_put_back("compare-length-changed", true);
+    let mut other = std::fs::read(&path).unwrap();
+    other.push(0);
+    put_back(&path, &other);
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "the different length answers without a worker: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_without_a_baseline_digest() {
+    let (d, path, mut app) = opened_then_put_back("compare-no-digest", true);
+    assert_eq!(io::save::record_stamp_only(&mut app, std::path::Path::new(&path)), Some(()));
+    assert_eq!(io::save::wait_for_contents(&app), None, "the watcher now has only the file stamp");
+    put_back(&path, &std::fs::read(&path).unwrap());
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "the missing digest leaves no worker: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_after_an_inline_comparison() {
+    let (d, path, mut app) = opened_then_put_back("compare-inline", true);
+    io::save::use_inline_watch(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.saves.known_now(uid, std::path::Path::new(&path));
+    assert_eq!(io::save::wait_for_contents(&app), Some(()), "the watcher recorded a digest");
+    let mut other = std::fs::read(&path).unwrap();
+    *other.last_mut().unwrap() ^= 0xff;
+    put_back(&path, &other);
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "a synchronous changed answer has no worker wake: {text:?}");
 }
 
 /// A comparison that answers after the document took another file does not ask about the old one.

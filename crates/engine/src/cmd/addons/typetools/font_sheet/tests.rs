@@ -97,6 +97,45 @@ fn a_full_artboard_continues_on_new_artboards_to_the_right() {
 }
 
 #[test]
+fn a_size_ladder_labels_each_point_size_and_prints_on_the_added_artboards() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 360, "height": 120})).unwrap();
+    let undo = steps(&s);
+    let r = s
+        .execute(COMMAND, &json!({"families": ["Inter"], "text": "AVATAR office", "size": 0, "sizes": [12, 36, 24], "columns": 1, "margin": 12}))
+        .unwrap();
+    assert_eq!(r["count"], 3);
+    assert_eq!(r["artboards"], json!([1, 2]));
+    assert_eq!(steps(&s), undo + 1);
+    let doc = &s.doc().unwrap().doc;
+    let sheet = group(&s, &r);
+    for (((name, text), size), board) in entries(&sheet).iter().zip([12.0, 36.0, 24.0]).zip(&doc.artboards) {
+        assert_eq!(name, &format!("Inter · {size} pt"));
+        assert_eq!(text.plain_text(), format!("{name}\nAVATAR office"));
+        assert!((text.runs[1].style.size - size).abs() < 1e-9);
+        let (x, y) = origin(text);
+        let ink = text.cached_ink.unwrap().1.unwrap() + craft_geom::Vec2::new(x, y);
+        assert!(board.rect.contains_rect(ink), "{ink:?} outside {:?}", board.rect);
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1);
+    assert!(s.doc().unwrap().doc.node(sheet.id).is_none());
+}
+
+#[test]
+fn invalid_font_sheet_sizes_do_not_change_the_document() {
+    let mut s = session();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = steps(&s);
+    for sizes in [json!([]), json!(12), json!(["24"]), json!([12, 12.0]), json!([0]), json!([1297]), json!([1, 2, 3, 4, 5, 6, 7, 8, 9])] {
+        let error = s.execute(COMMAND, &json!({"families": ["Inter"], "sizes": sizes})).unwrap_err().to_string();
+        assert!(error.contains("sizes"), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(steps(&s), undo);
+    }
+}
+
+#[test]
 fn a_filter_picks_families_and_all_styles_lists_each_style() {
     let mut s = session();
     let r = s.execute(COMMAND, &json!({"filter": "  sOURCE s ", "labels": false})).unwrap();
@@ -263,8 +302,8 @@ fn coverage_checks_the_capitals_all_caps_draws() {
     let e = entries(&group(&s, &r));
     assert!(e[0].1.runs[0].style.all_caps);
     assert_eq!(e[0].1.plain_text(), text, "the sample keeps its own case");
-    // Layout picks the font for the character as typed, so one the font lacks still falls back
-    // when the font has its capitals.
+    // Layout picks the font for the capitals drawn, so a font that has them draws a character it
+    // lacks as typed.
     let uncased = (0x80..0x3000u32)
         .filter_map(char::from_u32)
         .find(|&c| {
@@ -272,8 +311,16 @@ fn coverage_checks_the_capitals_all_caps_draws() {
             !face.covers(c) && up != c.to_string() && up.chars().all(|u| face.covers(u))
         })
         .unwrap_or_else(|| panic!("Inter has every character whose capitals it has"));
-    let r = s.execute(COMMAND, &json!({"families": ["Inter"], "labels": false, "text": uncased.to_string()})).unwrap();
-    assert_eq!(r["fallback"], json!(["Inter"]), "{uncased:?}: {r}");
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
+    let e = entries(&group(&s, &r));
+    let drawn = vectorcraft_text::layout(FontDb::global(), &e[0].1);
+    assert!(!drawn.glyphs.is_empty() && drawn.glyphs.iter().all(|g| g.font_id == face.id() && g.gid != 0), "{uncased:?}");
+    // Without All Caps the same sample falls back.
+    s.execute("charStyle.edit", &json!({"name": "[Normal Character Style]", "to": "[Normal Character Style]", "attrs": {"all_caps": false}}))
+        .unwrap();
+    let r = s.execute(COMMAND, &json!({"families": ["Inter", "CF Sheet Caps"], "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!(r["fallback"], json!(["Inter", "CF Sheet Caps"]), "{uncased:?}: {r}");
 }
 
 /// Small Caps in the normal character style draws lowercase letters as capitals too, so a font with
@@ -302,6 +349,13 @@ fn coverage_checks_the_capitals_small_caps_draws() {
     assert_eq!(e.len(), 2);
     assert!(e[0].1.runs[0].style.small_caps.is_some());
     assert_eq!(r["fallback"], families, "{lower:?}: {r}");
+    // A font that has the capitals draws a lowercase letter it lacks as typed.
+    let uncased = (0x80..0x3000u32)
+        .filter_map(char::from_u32)
+        .find(|&c| c.is_lowercase() && !face.covers(c) && c.to_uppercase().all(|u| u != c && face.covers(u)))
+        .unwrap_or_else(|| panic!("Inter has every lowercase letter whose capitals it has"));
+    let r = s.execute(COMMAND, &json!({"families": families, "labels": false, "text": uncased.to_string()})).unwrap();
+    assert_eq!((&r["fallback"], r.get("warning")), (&json!([]), None), "{uncased:?}: {r}");
 }
 
 #[test]

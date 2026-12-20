@@ -216,6 +216,24 @@ fn strokes_without_pressure_round_trip_unchanged() {
     assert_eq!((st.pressure, st.tilt, st.bearing, st.rotation, st.wheel), (None, None, None, None, None));
 }
 
+/// The subpath of a stroke's end arrowhead is saved only when it is named, and stays behind when
+/// the stroke moves to other art. An index past the path's subpaths means the last one.
+#[test]
+fn a_strokes_end_arrow_subpath_round_trips_and_stays_with_its_path() {
+    let plain = StrokeLayer::new(Paint::None, 2.0);
+    let json = serde_json::to_value(&plain).unwrap();
+    assert!(json.get("end_arrow_subpath").is_none(), "{json}");
+    assert_eq!(serde_json::from_value::<StrokeLayer>(json).unwrap(), plain);
+    let named = StrokeLayer { end_arrow_subpath: Some(1), ..plain.clone() };
+    let back: StrokeLayer = serde_json::from_value(serde_json::to_value(&named).unwrap()).unwrap();
+    assert_eq!(back, named);
+    assert_eq!([0, 1, 2, 3].map(|n| named.end_arrow_index(n)), [0, 0, 1, 1]);
+    assert_eq!([0, 1, 3].map(|n| plain.end_arrow_index(n)), [0, 0, 2]);
+    let mut ap = Appearance::basic(Paint::None, Paint::None, 1.0);
+    *ap.stroke_mut().unwrap() = named;
+    assert_eq!(ap.without_pressure().stroke().unwrap().end_arrow_subpath, None);
+}
+
 /// The Lens profile's widths at its middle, a quarter of the way along and past its end.
 #[test]
 fn profile_interp() {
@@ -567,4 +585,21 @@ fn aligned_rows_never_cross() {
     assert_eq!(align(&[1, 2], &[2, 1], |a, b| a == b).iter().filter(|m| m.is_some()).count(), 1);
     assert_eq!(align(&[1, 2, 3], &[9, 1, 3], |a, b| a == b), vec![Some(1), None, Some(2)]);
     assert_eq!(align::<i32>(&[], &[1], |a, b| a == b), Vec::<Option<usize>>::new());
+}
+
+#[test]
+fn profile_start_normalizes_on_deserialize_and_omits_default_on_save() {
+    for (raw, want, omit) in [(None, 0.0, true), (Some(1.0), 0.0, true), (Some(1.25), 0.25, false), (Some(-0.25), 0.75, false)] {
+        let mut val = serde_json::to_value(StrokeLayer::new(Paint::None, 2.0)).unwrap();
+        if let Some(v) = raw {
+            val["profile_start"] = serde_json::json!(v);
+        }
+        let st: StrokeLayer = serde_json::from_value(val).unwrap();
+        assert!((st.profile_start - want).abs() < 1e-12, "raw={raw:?}: got {}", st.profile_start);
+        let saved = serde_json::to_value(&st).unwrap();
+        assert_eq!(saved.get("profile_start").is_none(), omit, "saved={saved}");
+        if !omit {
+            assert!((saved["profile_start"].as_f64().unwrap() - want).abs() < 1e-12);
+        }
+    }
 }

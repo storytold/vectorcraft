@@ -496,6 +496,40 @@ fn opening_an_svg_links_its_images_from_its_folder() {
 }
 
 #[test]
+fn finish_read_retries_links_and_text_layout_after_cancellation() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    use vectorcraft_doc::cancel::{self, CancelToken};
+
+    let dir = Folder::new("retry-finish-read");
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <image href="img/photo.png" width="150" height="100"/>
+        <text x="10" y="130">Hello</text>
+        </svg>"#;
+    let settings = ColorSettings { ask_missing_open: true, ..Default::default() };
+    let mut file = cms::with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        read_for_open_asking("art.svg", svg, Some(dir.file("art.svg")), &json!({}), true, false, true).unwrap()
+    });
+    assert!(file.read_left());
+    std::fs::write(dir.file("img/photo.png"), png(300, 200)).unwrap();
+    let state = |file: &ReadFile| {
+        let (mut linked, mut laid_out) = (false, false);
+        file.document().walk(|n| match &n.kind {
+            NodeKind::Image(im) => linked |= im.link.as_ref().is_some_and(|l| l.hash.is_some()),
+            NodeKind::Text(t) => laid_out |= t.cached_bounds.is_some(),
+            _ => {}
+        });
+        (linked, laid_out)
+    };
+    let token = CancelToken::new();
+    token.cancel();
+    assert!(matches!(cancel::scope(&token, None, || file.finish_read()), Err(crate::EngineError::Cancelled)));
+    assert_eq!(state(&file), (false, false));
+    file.finish_read().unwrap();
+    assert_eq!(state(&file), (true, true));
+    assert!(!file.read_left());
+}
+
+#[test]
 fn placing_an_svg_reads_its_linked_images() {
     let dir = Folder::new("place");
     let path = write_svg(&dir);

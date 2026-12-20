@@ -19,6 +19,8 @@ struct SelectionKey {
     xml_names: bool,
     measure: Measure,
     plugin_revision: Option<u64>,
+    /// The stroke trimming key when measuring preview bounds.
+    trim: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,6 +110,7 @@ pub(super) fn describe_canvas(app: &mut VectorcraftApp, window: doc_windows::Win
         xml_names: app.session.prefs.identify_objects_by == "xmlId",
         measure,
         plugin_revision: measure.preview.then(vectorcraft_effects::plugin_revision),
+        trim: measure.preview.then(vectorcraft_render::effects::stroke::trim_key),
     };
     let selection = &st.selection.objects;
     // Only the displayed artwork's scope matters here, not which individual points are selected.

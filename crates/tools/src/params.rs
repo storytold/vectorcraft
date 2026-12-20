@@ -109,14 +109,23 @@ pub fn gradient_params(g: &GradientPaint) -> Value {
     if let Some(f) = &g.freeform {
         v["freeform"] = freeform_json(f);
     }
+    if let Some(contour) = g.contour()
+        && let Some(fields) = v.as_object_mut()
+    {
+        for key in ["angle", "start", "end", "aspect", "focal"] {
+            fields.remove(key);
+        }
+        fields.insert("contour".into(), json!(contour));
+    }
     if g.gradient.dither {
         v["dither"] = json!(true);
     }
     if !g.gradient.method.is_classic() {
         v["method"] = json!(g.gradient.method.id());
     }
-    // A freeform gradient has no ends to spread past (`paint.setFill` refuses a spread for one).
-    if !g.gradient.spread.is_pad() && g.gradient.kind != vectorcraft_color::GradientKind::Freeform {
+    // Freeform and contour gradients don't use the ramp's vector spread.
+    if !g.gradient.spread.is_pad() && !matches!(g.gradient.kind, vectorcraft_color::GradientKind::Freeform | vectorcraft_color::GradientKind::Contour)
+    {
         v["spread"] = json!(g.gradient.spread.label().to_lowercase());
     }
     // A gradient that pads keeps its count for later.

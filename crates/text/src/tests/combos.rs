@@ -339,7 +339,7 @@ fn composer_x_mixed_sizes() {
     let below = PathData::from_bezpath(&Rect::new(0.0, 180.0, 20.0, 190.0).to_path(0.1));
     for x in [&wide, &big] {
         let mut t = area(runs(x.clone()), Rect::new(0.0, 0.0, w, 200.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: below.clone(), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: below.clone(), wrap: Default::default() }];
         t.para.composer = Composer::EveryLine;
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "wrap, {}", x.size);
     }
@@ -416,7 +416,11 @@ fn composer_x_mixed_sizes_around_text_wrap() {
         // A no-break space keeps the 36 pt word on the line of the 12 pt word before it.
         runs[0] = run("Destroy all creatures with toughness\u{a0}", sans(12.0));
         let mut t = area(runs, Rect::new(0.0, 0.0, w, 300.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape {
+            member_ends: Vec::new(),
+            path: PathData::from_bezpath(&object.to_path(0.1)),
+            wrap: Default::default(),
+        }];
         t.para.composer = composer;
         let l = layout(db(), &t);
         (line_texts(&t, &l), l, t)
@@ -456,7 +460,11 @@ fn composer_x_taller_line_in_a_further_span() {
         let mut runs = vec![run(&format!("{RAG} Then draw a card for each creature destroyed this way. "), sans(12.0))];
         runs.extend(with_x(sans(36.0)));
         let mut t = area(runs, Rect::new(0.0, 0.0, 2.0 * w + 40.0, 300.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape {
+            member_ends: Vec::new(),
+            path: PathData::from_bezpath(&object.to_path(0.1)),
+            wrap: Default::default(),
+        }];
         t.para.composer = composer;
         let l = layout(db(), &t);
         assert!(!l.overflow, "{composer:?}: {:?}", l.lines);
@@ -511,7 +519,8 @@ fn single_line_composer_measures_a_line_across_its_tallest_glyph() {
     let runs = vec![run("Destroy all creatures ", sans(12.0)), run("X", sans(36.0)), run(" or less. Then draw a card.", sans(12.0))];
     let object = Rect::new(narrow + 6.0, 26.0, w + 10.0, 300.0);
     let mut beside = area(runs.clone(), Rect::new(0.0, 0.0, w, 300.0));
-    beside.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+    beside.wrap =
+        vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
     let mut shaped = stepped(w, narrow, 20.0, 300.0);
     shaped.runs = runs;
     for (name, mut t) in [("stepped frame", shaped), ("text wrap", beside)] {
@@ -577,7 +586,11 @@ fn composer_x_mixed_sizes_overflow_around_text_wrap() {
         let mut runs = with_x(sans(36.0));
         runs[0] = run("Destroy all creatures with toughness\u{a0}", sans(12.0));
         let mut t = area(runs, Rect::new(0.0, 0.0, w, 80.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape {
+            member_ends: Vec::new(),
+            path: PathData::from_bezpath(&object.to_path(0.1)),
+            wrap: Default::default(),
+        }];
         t.para.composer = composer;
         let l = layout(db(), &t);
         (line_texts(&t, &l), l, t)

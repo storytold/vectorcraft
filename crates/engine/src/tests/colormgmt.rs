@@ -1284,7 +1284,10 @@ fn a_saved_proof_setup_loads_back() {
 /// that is too large, not a proof setup, newer, or whose device is a profile that is not loaded,
 /// and the proof view stays as it was.
 #[test]
-fn proof_setup_files_refuse_what_they_cannot_use() {
+pub(crate) fn proof_setup_files_refuse_what_they_cannot_use() {
+    if !super::in_own_process("tests::colormgmt::proof_setup_files_refuse_what_they_cannot_use") {
+        return;
+    }
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let _v = DefaultView::new();
     let dir = vectorcraft_testkit::TempDir::new("proof-setup-refused");

@@ -15,6 +15,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::SelectableText;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trim_key, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::export_host::{self, After, Export, Open};
 use super::form::{fields_of, json_of};
@@ -68,6 +69,8 @@ const UI_KEYS: [&str; 5] = ["mode", "path", "showCode", "allArtboards", "range"]
 pub(crate) struct SvgCodeKey {
     uid: u64,
     revision: u64,
+    /// The stroke trimming setting used to encode the text.
+    trim: u64,
     options: String,
     roots: Option<String>,
     path: Option<String>,
@@ -96,6 +99,10 @@ pub fn open(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>) {
 /// [`open`] for Export Selection when `selection`: the dialog has no artboards to choose, and the
 /// code and the browser preview show the selection's crop.
 pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>, selection: bool) {
+    open_with_suggestion(app, mode, path, selection, None);
+}
+
+pub(crate) fn open_with_suggestion(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>, selection: bool, suggested_from: Option<String>) {
     let mut fields = first_use();
     // Fonts start from Document Setup → Type → Export.
     if app.session.active().is_some_and(|st| st.doc.setup.export_text == vectorcraft_doc::ExportText::Appearance) {
@@ -160,7 +167,7 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, mode: Mode, path: Option<&str>
             .values(Bind::bound(fields))
             .extra_buttons(vec![(BROWSER_ACTION.into(), browser)])
     });
-    export_host::open(app, Export::Svg { mode }, selection, dialog);
+    export_host::open(app, Export::Svg { mode, suggested_from }, selection, dialog);
 }
 
 /// A choice row over `(value, label)` pairs.
@@ -259,7 +266,8 @@ fn options(mode: Mode, f: &DialogFields) -> Value {
 }
 
 pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFields) -> Result<After, String> {
-    let Export::Svg { mode } = open.kind else { return Err("not the SVG options".into()) };
+    let Export::Svg { mode, suggested_from } = &open.kind else { return Err("not the SVG options".into()) };
+    let mode = *mode;
     let selection = open.selection;
     let opts = options(mode, fields);
     if mode == Mode::Export && fields.bool("useArtboards").unwrap_or(false) && !selection {
@@ -291,7 +299,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         Mode::SaveCopy => "file.saveCopy",
     };
     // The command runs in OK, so a refusal keeps the dialog open; nothing follows its closing.
-    app.run(id, params).map(|_| None)
+    match suggested_from {
+        Some(base) => io::save_under_host_suggestion(app, fileio::SaveMode::SaveAs, &params, base),
+        None => app.run(id, params),
+    }
+    .map(|_| None)
 }
 
 /// The SVG options the dialog's OK writes with: [`options`], with hidden layers kept (not
@@ -317,16 +329,19 @@ pub(super) fn preview_params(app: &VectorcraftApp, mode: Mode, selection: bool, 
     Ok(super::export_as::exported(selection, json!({ "svg": written_options(&app.session, mode, f)? })))
 }
 
+type SelectionCrop = fn(&vectorcraft_engine::DocState, &str, bool) -> vectorcraft_engine::Result<(vectorcraft_doc::Document, craft_geom::Rect)>;
+
 /// The SVG file that the SVG options `svg` write for one page of the document `st`, and the
 /// document it is drawn from. With `selection` (Export Selection) the page is the selection alone,
 /// cropped to it. Otherwise it is the first artboard the options choose, checked against the
 /// document's artboards as OK checks them, or what the options write without artboards (also for
 /// a document that has none). Linked scripts and images are checked against the read roots in
 /// force first.
-fn encode_page<'a>(
+pub(crate) fn encode_page<'a>(
     st: &'a vectorcraft_engine::DocState,
     svg: &Value,
     selection: bool,
+    crop: SelectionCrop,
 ) -> Result<(Cow<'a, vectorcraft_doc::Document>, fileio::Encoded), String> {
     let mut opts = svg.clone();
     if let Some(o) = opts.as_object_mut() {
@@ -351,13 +366,17 @@ fn encode_page<'a>(
     }
     let params = json!({ "svg": opts });
     fileio::check_linked_scripts("document.export", "svg", st, &params).map_err(|e| e.to_string())?;
-    let doc = if selection {
-        Cow::Owned(fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?.0)
+    let (doc, crop_fallback) = if selection {
+        let (cropped, fallback) = with_lobe_fallback(|| crop(st, "document.exportSelection", false));
+        (Cow::Owned(cropped.map_err(|e| e.to_string())?.0), fallback)
     } else {
-        Cow::Borrowed(&*st.doc)
+        (Cow::Borrowed(&*st.doc), false)
     };
     fileio::check_linked_images("document.export", "svg", st, &doc, &params).map_err(|e| e.to_string())?;
-    let enc = fileio::encode_all(&doc, "svg", &params).map_err(|e| e.to_string())?;
+    let mut enc = fileio::encode_all(&doc, "svg", &params).map_err(|e| e.to_string())?;
+    if crop_fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     Ok((doc, enc))
 }
 
@@ -379,7 +398,7 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
     let (path, warnings) = {
         let st = app.session.active().ok_or("no document")?;
         let stem = fileio::file_stem(&st.doc.title);
-        let (doc, enc) = encode_page(st, &svg, selection)?;
+        let (doc, enc) = encode_page(st, &svg, selection, fileio::selection_doc)?;
         let dir = super::preview_folders::temp_folder_under(PREVIEW_ROOT)?;
         let target = format!("{dir}/{}.svg", super::preview_folders::preview_name(&stem));
         let named = enc.named(&doc, &target);
@@ -408,6 +427,7 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
     let key = SvgCodeKey {
         uid: st.uid,
         revision: st.revision,
+        trim: trim_key(),
         options: opts.to_string(),
         roots: vectorcraft_engine::file_access::current().map(|r| r.describe()),
         path: st.path.clone(),
@@ -418,7 +438,7 @@ fn code_text(app: &mut VectorcraftApp, mode: Mode, selection: bool, fields: &Dia
     {
         return Some(text.clone());
     }
-    let mut text = match encode_page(st, &opts, selection) {
+    let mut text = match with_trim_inner_lobes(key.trim & 1 != 0, || encode_page(st, &opts, selection, fileio::selection_doc)) {
         // Shown as text whatever the file's encoding.
         Ok((_, enc)) => enc
             .files
@@ -800,6 +820,36 @@ mod tests {
         }
     }
 
+    /// A pixel document saved at a physical size: a plain save reopens in the root's units, and
+    /// with Preserve Editing the preview and the file both keep the document's pixels for an
+    /// import as plain art.
+    #[test]
+    fn pixel_document_at_a_physical_size_keeps_its_units_only_with_preserve_editing() {
+        for mode in [Mode::Save, Mode::SaveCopy] {
+            for preserve in [false, true] {
+                let (mut app, written) = app();
+                app.run("file.new", json!({"width": 144, "height": 72})).unwrap();
+                app.run("document.setUnits", json!({"units": "pixels"})).unwrap();
+                start(&mut app, mode, "/tmp/pixel-physical.svg", false);
+                set(&mut app, "responsive", json!(false));
+                set(&mut app, "units", json!("in"));
+                set(&mut app, "preserveEditing", json!(preserve));
+                set(&mut app, "showCode", json!(true));
+                let preview = code(&mut app, None);
+                confirm(&mut app);
+                let saved = text(&written, 0);
+                for svg in [&preview, &saved] {
+                    assert!(svg.contains("width=\"2in\""), "{mode:?}: {svg}");
+                    assert_eq!(svg.contains("<vectorcraft:settings"), preserve, "{mode:?}, preserve {preserve}: {svg}");
+                    let back = vectorcraft_svg::import(svg).unwrap();
+                    let units = if preserve { vectorcraft_doc::Unit::Pixels } else { vectorcraft_doc::Unit::Inches };
+                    assert_eq!(back.units, units, "{mode:?}, preserve {preserve}");
+                    assert!((back.artboards[0].rect.width() - 144.0).abs() < 1e-6, "{mode:?}: {svg}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn restored_standard_svg_save_dialog_keeps_root_units_after_an_export() {
         for physical in [false, true] {
@@ -976,6 +1026,34 @@ mod tests {
         fields(app).text("__code").unwrap_or_default().to_string()
     }
 
+    /// Show Code rewrites a tight arc's wide stroke when trimming changes without a document edit.
+    #[test]
+    fn show_code_refreshes_when_stroke_trimming_changes() {
+        let (mut app, _) = app();
+        let k = 10.0 * 0.552_284_749_8;
+        app.run(
+            "path.create",
+            json!({"anchors": [
+                {"x": 80, "y": 40, "out": [80, 40.0 + k]},
+                {"x": 70, "y": 50, "in": [70.0 + k, 50], "out": [70.0 - k, 50]},
+                {"x": 60, "y": 40, "in": [60, 40.0 + k], "out": [60, 40.0 - k]},
+                {"x": 70, "y": 30, "in": [70.0 - k, 30]}
+            ]}),
+        )
+        .unwrap();
+        app.run("paint.setFill", json!({"none": true})).unwrap();
+        app.run("stroke.set", json!({"weight": 50, "cap": "butt"})).unwrap();
+        start(&mut app, Mode::Export, "/tmp/code.svg", false);
+        set(&mut app, "styling", json!("presentation"));
+        set(&mut app, "showCode", json!(true));
+        let revision = app.session.active().unwrap().revision;
+        let full = with_trim_inner_lobes(false, || code(&mut app, None));
+        let trimmed = with_trim_inner_lobes(true, || code(&mut app, None));
+        assert!(full.contains("stroke-width=\"50\""), "{full}");
+        assert!(trimmed.contains("<svg ") && !trimmed.contains("stroke-width=\"50\""), "{trimmed}");
+        assert_eq!(app.session.active().unwrap().revision, revision);
+    }
+
     /// Show Code under read roots draws no SVG of a document that links a JavaScript file outside
     /// them: it shows the error, which names no file or folder. Without roots it shows the link.
     #[test]
@@ -1101,6 +1179,41 @@ mod tests {
         // A native Save As needs no options.
         app.run("file.saveAs", json!({"path": "/tmp/doc.vectorcraft"})).unwrap();
         assert!(vectorcraft_format::sniff(&written.borrow()[3].1));
+    }
+
+    /// #4646: Save As SVG through the dialog keeps the units and a ruler guide only with Preserve
+    /// Editing, in Show Code and in the file alike; Export As, even after that save, writes a plain
+    /// SVG.
+    #[test]
+    fn save_as_svg_keeps_units_and_guides_only_with_preserve_editing() {
+        let (mut app, written) = app();
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        app.run("guide.add", json!({"vertical": true, "pos": 50})).unwrap();
+        for (i, preserve) in [false, true].into_iter().enumerate() {
+            app.run("file.saveAs", json!({"path": "/tmp/doc.svg"})).unwrap();
+            frame(&mut app);
+            set(&mut app, "preserveEditing", json!(preserve));
+            set(&mut app, "showCode", json!(true));
+            let preview = code(&mut app, None);
+            confirm(&mut app);
+            let saved = text(&written, i);
+            for svg in [&preview, &saved] {
+                let kept = svg.contains("units=\"millimeters\"") && svg.contains("<vectorcraft:guide orientation=\"vertical\"");
+                assert_eq!(kept, preserve, "preserve {preserve}: {svg}");
+                assert_eq!(svg.contains("vectorcraft:settings"), preserve, "preserve {preserve}: {svg}");
+                let back = vectorcraft_svg::import(svg).unwrap();
+                let guides = back.ruler_guides();
+                assert_eq!(guides.len(), usize::from(preserve));
+                if preserve {
+                    assert!(guides[0].vertical && (guides[0].pos - 50.0).abs() < 0.05, "{guides:?}");
+                }
+            }
+        }
+        start(&mut app, Mode::Export, "/tmp/export.svg", false);
+        frame(&mut app);
+        confirm(&mut app);
+        let exported = written.borrow().iter().skip(2).map(|(_, b)| String::from_utf8(b.clone()).unwrap()).collect::<Vec<_>>();
+        assert!(!exported.is_empty() && exported.iter().all(|e| !e.contains("vectorcraft:settings")));
     }
 
     #[test]

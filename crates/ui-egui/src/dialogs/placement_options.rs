@@ -13,7 +13,7 @@ use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
-use crate::dialogs::tool_options::reference_param;
+use crate::dialogs::tool_options::exact_reference_param;
 
 const KEY: &str = "placementOptions";
 const OPENING: &str = "__opening";
@@ -37,7 +37,7 @@ fn params() -> Vec<Param> {
     let options = PRESERVE.iter().map(|(value, label)| ((*value).to_owned(), Label::from(tl!(label).to_owned()))).collect();
     vec![
         Param::new("preserve", tl!("Preserve:"), ParamKind::choice(options, Some("transforms".into()))),
-        reference_param("align", tl!("Alignment:")).enabled_when_in("preserve", FREE),
+        exact_reference_param("align", tl!("Alignment:")).enabled_when_in("preserve", FREE),
         Param::new("clip", tl!("Clip to Bounding Box"), ParamKind::bool(false)).enabled_when_in("preserve", FREE),
     ]
 }
@@ -77,8 +77,15 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         if Some(active.history_restores) != opening["historyRestores"].as_u64() {
             return Err(tl!("Reopen Placement Options after Undo, Redo or a canceled edit.").to_owned());
         }
-        let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i).copied()).unwrap_or(ALIGN[CENTRE]);
-        let params = json!({ "ids": opening["ids"], "preserve": f.text("preserve"), "align": align, "clip": f.bool("clip").unwrap_or(false) });
+        let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i).copied());
+        // Bounds has nothing to align: with it, OK leaves out an alignment that is not an index.
+        if align.is_none() && f.text("preserve").is_none_or(|preserve| FREE.contains(&preserve)) {
+            return Err(tl!("Pick an alignment point.").to_owned());
+        }
+        let mut params = json!({ "ids": opening["ids"], "preserve": f.text("preserve"), "clip": f.bool("clip").unwrap_or(false) });
+        if let Some(align) = align {
+            params["align"] = json!(align);
+        }
         app.run(CMD, params).map(|_| ())
     })
     .ok_or("no window")?;
@@ -247,5 +254,76 @@ mod tests {
         }
         let placement = app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
         assert_eq!(placement, json!({"preserve": "fit", "align": "bottomRight", "clip": true}), "`align` 8 is the bottom right");
+    }
+
+    /// OK refuses an `align` that is not an index from 0 to 8 instead of applying the center, and the dialog stays
+    /// open. With Bounds, which has nothing to align, OK leaves such an `align` out and keeps the alignment.
+    #[test]
+    fn placement_options_refuse_an_alignment_that_is_not_an_index() {
+        let dir = vectorcraft_testkit::TempDir::new("placement-options-align");
+        let path = dir.join("linked.png");
+        let image = Image::from_raw(2, 2, ChannelLayout::Rgba, SampleType::U8, vec![255; 16]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let link = app.run("file.place", json!({"path": path, "at": [100, 100], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+        let placement = |app: &mut VectorcraftApp| app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
+        app.run(CMD, json!({"ids": [link], "align": "bottomRight"})).unwrap();
+        let original = placement(&mut app);
+        let undo = app.session.active().unwrap().history.undo.len();
+        app.run("ui.placementOptionsDialog", json!({"ids": [link]})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "preserve", "value": "fit"}));
+        assert_eq!(r["ok"], true, "{r}");
+        for value in [json!("topLeft"), json!(9), json!(-1)] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "align", "value": value}));
+            assert_eq!(r["ok"], true, "{r}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+            assert_eq!(r["ok"], false, "OK takes `align` {value}: {r}");
+            assert_eq!(placement(&mut app), original, "`align` {value} changes nothing");
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "`align` {value} records no undo step");
+        }
+        for (method, params) in [("ui.dialog.set", json!({"field": "preserve", "value": "bounds"})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        let want = json!({"preserve": "bounds", "align": original["align"], "clip": false});
+        assert_eq!(placement(&mut app), want, "Bounds keeps the alignment it had");
+    }
+
+    /// An `align` that is not an index shows no point picked, and clicking a point replaces it, so OK applies that point.
+    #[test]
+    fn a_picked_point_replaces_an_alignment_that_is_not_an_index() {
+        use craft::ui::testing::{Fixture, Room};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = vectorcraft_testkit::TempDir::new("placement-options-align-pick");
+        let path = dir.join("linked.png");
+        let image = Image::from_raw(2, 2, ChannelLayout::Rgba, SampleType::U8, vec![255; 16]).unwrap();
+        std::fs::write(&path, craft_image_codecs::encode(&image, Format::Png, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let link = app.run("file.place", json!({"path": path, "at": [100, 100], "link": true})).unwrap()["ids"][0].as_u64().unwrap();
+        let app = Rc::new(RefCell::new(app));
+        let shown = Rc::clone(&app);
+        let mut fixture = Fixture::new(move |ui| crate::tests::picks::dialogs(&mut shown.borrow_mut(), ui));
+        fixture.in_room(Room::Window);
+        {
+            let mut app = app.borrow_mut();
+            app.ui_ctx = Some(fixture.ctx().clone());
+            app.run("ui.placementOptionsDialog", json!({"ids": [link]})).unwrap();
+            for (field, value) in [("preserve", json!("fit")), ("align", json!("topLeft"))] {
+                let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+                assert_eq!(r["ok"], true, "{r}");
+            }
+        }
+        fixture.settle();
+        let point = fixture.by_label("Top left").expect("the top left point");
+        fixture.click(&point).settle();
+        let mut app = app.borrow_mut();
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(r["ok"], true, "OK takes the picked point: {r}");
+        let placement = app.run(CMD, json!({"ids": [link]})).unwrap()["placement"].clone();
+        assert_eq!(placement["align"], "topLeft", "{placement}");
     }
 }

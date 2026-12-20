@@ -1,0 +1,1 @@
+Align by Optical Center is available in General Preferences and the Align panel menu. The setting is off by default. When enabled, center alignment and center distribution use the area centroid of supported closed shapes and glyph outlines. Unsupported artwork uses its alignment bounds.

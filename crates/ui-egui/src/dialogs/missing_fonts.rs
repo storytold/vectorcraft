@@ -15,7 +15,7 @@
 //! folder), `discard` (set it and confirm for Find Fonts; confirming without either adds the
 //! chosen files) and `pdfOutlines` (read only: the document is a PDF whose text opened as type, and
 //! a line says that it can open with its text as outlines, which keep the shapes of the fonts it
-//! embeds, and where the PDF Text preference is).
+//! embeds, and where the Import PDF Text As preference is).
 //!
 //! The dialog has no app, so what needs one (a search, Find Font, adding the files) is the answer
 //! it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
@@ -239,7 +239,7 @@ impl StackDialog for MissingFontsDialog {
                     Text::new(tl!("These fonts aren't available. Their text shows in another font.")).shade(Shade::Muted).show(ui);
                     if *pdf_outlines {
                         Text::new(tl!(
-                            "This PDF can also open with its text as outlines, which keep the shapes of the fonts it embeds (Preferences › File Handling › PDF Text)."
+                            "This PDF can also open with its text as outlines, which keep the shapes of the fonts it embeds (Preferences › File Handling › Import PDF Text As)."
                         ))
                         .shade(Shade::Muted)
                         .show(ui);
