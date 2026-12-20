@@ -2796,8 +2796,9 @@ fn pair_weight(x: &MemberMeasure, y: &MemberMeasure) -> usize {
 }
 
 /// An estimate of what one step between keys `a` and `b`, paired as `pairs` says, weighs
-/// ([`weight`]): both members of each pair, a path standing in for a group once for each pair it
-/// makes there ([`fan_out`]), repeated text styles ([`pair_weight`]), and a member with no counterpart once.
+/// ([`weight`]): the fills and strokes of both keys' groups, both members of each pair, a path
+/// standing in for a group once for each pair it makes there ([`fan_out`]), repeated text styles
+/// ([`pair_weight`]), and a member with no counterpart once.
 fn step_weight(a: &Node, b: &Node, pairs: &MemberPairs) -> usize {
     // Each member is measured once, however many pairs it is in.
     let measure = |n: &Node| -> Vec<MemberMeasure> {
@@ -2814,6 +2815,7 @@ fn step_weight(a: &Node, b: &Node, pairs: &MemberPairs) -> usize {
             .collect()
     };
     let (ma, mb) = (measure(a), measure(b));
+    let rows = |n: &Node| appearance_weight(group_appearance(n));
     pairs
         .iter()
         .map(|&(i, j)| match (i.and_then(|i| Some((member_node(a, i)?, ma.get(i)?))), j.and_then(|j| Some((member_node(b, j)?, mb.get(j)?)))) {
@@ -2829,7 +2831,7 @@ fn step_weight(a: &Node, b: &Node, pairs: &MemberPairs) -> usize {
             (Some((_, m)), None) | (None, Some((_, m))) => m.weight,
             (None, None) => 0,
         })
-        .fold(0, usize::saturating_add)
+        .fold(1usize.saturating_add(rows(a)).saturating_add(rows(b)), usize::saturating_add)
 }
 
 /// The pairs of member indexes that steps between keys of `counts` members interpolate, in the
@@ -2876,10 +2878,11 @@ fn supplies_point_paint(shape: &Node) -> bool {
 /// A copied group's own strokes can paint around a member's already stroked visual box. When both
 /// objects are points, the box grows by the inherited reach plus the reach of the strokes their
 /// steps draw, or the pair contributes nothing when that reach is zero. When neither object is a
-/// point, the pair counts only when its interpolated strokes can reach past both objects' own, as
-/// a narrow stroke against a wide one with a thin width profile does halfway.
+/// point, the pair counts only when its interpolated strokes, or those of an enclosing group, can
+/// reach past both keys' own, as a narrow stroke against a wide one with a thin width profile does
+/// halfway.
 pub(crate) fn point_pair_reach(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).0
+    point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).0
 }
 
 /// How far a stroke interpolated between `x` and `y` by [`lerp_stroke`] can paint from its path,
@@ -2960,7 +2963,7 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 /// amount by which [`point_pair_reach`] grows a box. Content whose reach misses the clipping masks'
 /// bounds contributes no padding. 0 when there is no such pair.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    point_pair_reach_with(a, b, symbols, 0.0, &Node::geometric_bounds).1
+    point_pair_reach_with(a, b, symbols, (0.0, false), &Node::geometric_bounds).1
 }
 
 /// Combine measured keys, interpolated point strokes, and a spine in the same measuring frame.
@@ -2973,7 +2976,7 @@ pub(crate) fn visual_bounds(
 ) -> Option<Rect> {
     let mut outset = crate::live::max_outset(keys, symbols);
     let bounds = keys.windows(2).fold(bounds, |acc, pair| {
-        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, 0.0, &measure);
+        let (reach, pad) = point_pair_reach_with(&pair[0], &pair[1], symbols, (0.0, false), &measure);
         outset = outset.max(pad);
         craft_geom::union_opt(acc, reach)
     });
@@ -2981,17 +2984,22 @@ pub(crate) fn visual_bounds(
 }
 
 /// For a pair whose enclosing paired groups' strokes reach `extra`, return the step bounds and the
-/// largest amount it grows a box by ([`point_pair_pad`]).
+/// largest amount it grows a box by ([`point_pair_pad`]). `outgrown` says whether the strokes of
+/// one of those groups reach past both its keys' own.
 fn point_pair_reach_with(
     a: &Arc<Node>,
     b: &Arc<Node>,
     symbols: Option<&crate::SymbolBoxes>,
-    extra: f64,
+    (extra, outgrown): (f64, bool),
     measure: &impl Fn(&Node) -> Option<Rect>,
 ) -> (Option<Rect>, f64) {
+    // Whether the strokes of steps between `x` and `y`, which reach `step`, reach past both their own.
+    let outgrows = |step: f64, x: &Appearance, y: &Appearance| step > painted_stroke_reach(x).max(painted_stroke_reach(y));
     match member_pairing(a, b) {
         Some((clip, pairs)) => {
-            let extra = extra + step_stroke_reach(group_appearance(a), group_appearance(b));
+            let (ga, gb) = (group_appearance(a), group_appearance(b));
+            let step = step_stroke_reach(ga, gb);
+            let extra = (extra + step, outgrown || outgrows(step, ga, gb));
             let reach = |skip: usize| {
                 pairs.iter().skip(skip).fold((None, 0.0f64), |(acc, pad), pair| {
                     let (Some(x), Some(y)) = (pair.0.and_then(|i| member_of(a, i)), pair.1.and_then(|i| member_of(b, i))) else {
@@ -3039,7 +3047,7 @@ fn point_pair_reach_with(
                 }
                 (false, false) => {
                     let step = step_stroke_reach(&a.appearance, &b.appearance);
-                    if step <= painted_stroke_reach(&a.appearance).max(painted_stroke_reach(&b.appearance)) {
+                    if !outgrown && !outgrows(step, &a.appearance, &b.appearance) {
                         return (None, 0.0);
                     }
                     let paths = supplies_point_paint(a) && supplies_point_paint(b);
@@ -9940,6 +9948,21 @@ mod tests {
         };
         let (small, none) = (arrow(Some(Arrowhead::Triangle), (100.0, 1000.0)), arrow(None, (1000.0, 1000.0)));
         assert_steps_within(&small, &none, point_pair_reach(&small, &none, None).expect("the arrowhead outgrows its key"));
+        // A group's own stroke paints around members that have none, at any depth of the group.
+        let outlined = |members: Vec<Node>, stroke| {
+            let mut g = group_of(members);
+            g.appearance = Appearance { items: vec![stroke], ..Appearance::default() }.into();
+            g
+        };
+        let small = || filled_square(50.0, 10.0, 100.0);
+        let two = outlined(vec![small(), filled_square(0.0, 0.0, 200.0)], round_stroke(Paint::solid(Color::BLACK), 8.0, None));
+        let one = outlined(vec![small()], round_stroke(Paint::solid(Color::BLACK), 64.0, Some(0.125)));
+        for (a, b) in [(two.clone(), one.clone()), (one.clone(), two.clone()), (group_of(vec![two]), group_of(vec![one]))] {
+            let (a, b) = (Arc::new(a), Arc::new(b));
+            let reach = point_pair_reach(&a, &b, None).expect("the group's stroke outgrows the keys");
+            assert_steps_within(&a, &b, reach);
+            assert!(point_pair_pad(&a, &b, None) > 8.0);
+        }
         // Strokes that only change weight stay inside the keys' own reach.
         let plain = |w| Arc::new(group_of(vec![line(0.0, w, None)]));
         assert_eq!(point_pair_reach(&plain(8.0), &plain(64.0), None), None);
@@ -9962,7 +9985,11 @@ mod tests {
         group.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
         let target = filled_square(100.0, 0.0, 10.0);
         let profile = |n: &Node| n.appearance.stroke().and_then(|s| s.profile.as_ref()).map_or(0, |p| p.points.len());
-        assert_eq!(profile(&Lerp::new(&group, &target, (None, None)).at(0.25)), 8192, "an early step keeps the group's row");
+        let step = Lerp::new(&group, &target, (None, None)).at(0.25);
+        assert_eq!(profile(&step), 8192, "an early step keeps the group's row");
+        // The weight that decides whether members are shared counts that row too.
+        let (_, pairs) = member_pairing(&group, &target).expect("the member pairs");
+        assert!(weight(&step) <= step_weight(&group, &target, &pairs));
         let each = 1 + profile_tuple_weight(8192);
         let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
         for keys in [[group.clone(), target.clone()], [target, group]] {
