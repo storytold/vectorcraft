@@ -75,7 +75,7 @@ pub(super) fn refresh_repeater_dependents(
     before: &Document,
     placed_backdrops: &HashSet<NodeId>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
-    fonts_changed: bool,
+    inputs: Option<cmd::repeater::RenderInputs>,
 ) -> Result<()> {
     let same_symbol_editor = doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
     let mut previous = None;
@@ -85,7 +85,7 @@ pub(super) fn refresh_repeater_dependents(
         let baseline = previous.as_deref().unwrap_or(before);
         // Sampling needs the earlier artwork to detect invalidation. Layout has already
         // caught up and only needs to follow changes made by this pass.
-        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, fonts_changed)? {
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, inputs)? {
             Some(doc) => doc,
             None if previous.is_some() => doc.clone(),
             None => return Ok(()),
@@ -422,7 +422,7 @@ fn refresh_after_edit(
     }
     synced_art?;
     let before_samples = doc.clone();
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, false)?;
+    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
@@ -1243,6 +1243,9 @@ impl Session {
         });
         if previewed {
             self.sync_front_profiles();
+            if let Some(held) = self.held_interaction.as_mut() {
+                held.paint.clone_from(&self.paint);
+            }
         }
         let r = f(self);
         if let Some(held) = self.held_interaction.as_mut().filter(|_| r.is_err()) {
@@ -1250,6 +1253,15 @@ impl Session {
         }
         self.put_back_interaction();
         r
+    }
+
+    /// A live preview's document is on show again: follow its profiles and, when it is in front
+    /// (`active`), give new art back the pattern that only that document has.
+    fn sync_shown_preview(&mut self, active: bool) {
+        if active {
+            self.settle_new_art_patterns(true);
+        }
+        self.sync_front_profiles();
     }
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
@@ -1306,8 +1318,10 @@ impl Session {
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
         // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
         // took its new-art paints over from take the change as well.
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited } = &self.paint;
+        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
+            &self.paint;
         for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
+            start.patterns.take(patterns, &paint.patterns, *fill != paint.fill, *stroke != paint.stroke, *appearance != paint.appearance);
             if *fill != paint.fill {
                 start.fill.clone_from(fill);
             }
@@ -1379,7 +1393,7 @@ impl Session {
                 self.journal_in_undo_groups(Some(uid), &grouped, from);
             }
             if previewed {
-                self.sync_front_profiles();
+                self.sync_shown_preview(active);
             }
             return;
         }
@@ -1639,6 +1653,11 @@ impl Session {
     pub fn keep_typing(&mut self) -> Result<Vec<String>> {
         let (r, settled) = self.collect_settled_warnings(|s| if cmd::typing_in_progress(s) { cmd::settle_interaction(s) } else { Ok(()) });
         r.map(|()| settled)
+    }
+
+    /// Whether the active document has typing in progress that [`Session::keep_typing`] keeps.
+    pub fn typing_in_progress(&self) -> bool {
+        cmd::typing_in_progress(self)
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
@@ -2028,6 +2047,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
@@ -2291,7 +2311,8 @@ fn take_changed_paints(
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
 ) {
-    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited } = now;
+    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
+    target.patterns.take(patterns, &left.patterns, left.fill != *fill, left.stroke != *stroke, left.appearance != *appearance);
     if left.fill != *fill {
         target.fill.clone_from(fill);
     }

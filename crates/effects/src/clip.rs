@@ -13,7 +13,12 @@ use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 /// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
 /// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
-    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
+    reshaped_clip_outline(clip).unwrap_or_else(|| geometric_clip_outline(clip))
+}
+
+/// The clipping region before live geometry effects are applied.
+pub fn geometric_clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    clip.clip_outline(Some(&outline_text), &unite, &intersect)
 }
 
 /// The clipping outline being drawn or written, with warnings from the baked geometry it uses.
@@ -181,11 +186,18 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects.clone();
-        if let Some(e) = crate::group::evaluate_container(None, &o) {
+        if let Some(mut e) = crate::group::evaluate_container(None, &o) {
+            if let Some(h) = cur.projection() {
+                crate::reshape::project_leaves(&mut e, &h, None);
+            }
             return Some(e);
         }
     }
-    let (bp, rule) = cur.clip_outline(Some(&outline_text), &unite, &intersect)?;
+    // As with painted type, reshape its flat glyphs before projecting the result.
+    let outline = |m: &Node| {
+        if matches!(cur.kind, NodeKind::Text(_)) { flat_clip_glyphs(m, None) } else { outline_text(m) }
+    };
+    let (bp, rule) = cur.clip_outline(Some(&outline), &unite, &intersect)?;
     let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
     let mut p = Node::path(n.id, g, Appearance::default());
     if let NodeKind::Path { rule: r, .. } = &mut p.kind {
@@ -193,6 +205,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     p.visible = n.visible;
     p.set_clipping_path(n.is_clipping_path());
+    if let Some(h) = cur.projection() {
+        crate::reshape::project_leaves(&mut p, &h, None);
+    }
     Some(p)
 }
 
@@ -458,6 +473,14 @@ fn outline_text(n: &Node) -> Option<Node> {
 /// Text as one path of its glyph outlines, in document space. Inline symbols can affect
 /// layout through their bounds. Only the glyph contours supply clipping geometry.
 pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
+    let mut glyphs = flat_clip_glyphs(n, inline_bounds)?;
+    if let Some(h) = n.projection() {
+        crate::reshape::project_leaves(&mut glyphs, &h, None);
+    }
+    Some(glyphs)
+}
+
+fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
     let mut bp = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).to_bezpath();

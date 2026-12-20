@@ -10,6 +10,7 @@ mod assets;
 pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
+pub mod bookmarks;
 pub mod brushlib;
 mod brushsym;
 mod buildcmds;
@@ -110,6 +111,7 @@ pub mod stylelib;
 mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
+pub mod materials;
 mod swatch;
 pub mod swatchlib;
 pub(crate) mod symboledit;
@@ -368,6 +370,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(bookmarks::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
@@ -443,6 +446,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(paint::proxy_specs());
         v.extend(overprint::specs());
         v.extend(swatchlib::specs());
+        v.extend(materials::specs());
         v.extend(freeform::specs());
         v.extend(flatten::specs());
         v.extend(stylelib::specs());
@@ -1076,6 +1080,9 @@ pub use compoundshape::selected_member_modes;
 
 /// Make Compound Shape's warning when a member is an open path that encloses no area.
 pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
+
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+pub use patterncmds::selected_repeats;
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};

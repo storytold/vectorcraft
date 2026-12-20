@@ -17,6 +17,7 @@ craft-proof = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86
 # Language packs: the Craft apps' shared font store installs them (#4936).
 craft-font-store = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
 craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
+craft-font-features = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
 # The `.vectorcraft` envelope: its members, version, embedded images and the data after the JSON.
 craft-vectorcraft-format = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
 craft-gzip = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
@@ -57,6 +58,11 @@ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "4cba4
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
+craft-texture = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
+craft-materialx = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
+craft-mesh-ops = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
+craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18", default-features = false, features = ["gltf"] }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
 # The craft-objects clipboard payload other Craft apps paste: objects, text, images and their resources.
 craft-objects = { git = "https://github.com/storytold/craft-libs", rev = "4cba4d86263b8b5732e1fcc6dd812345897dbe18" }
 # The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.

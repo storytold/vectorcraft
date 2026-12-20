@@ -348,8 +348,12 @@ pub(super) fn feed(app: &mut VectorcraftApp, ui: &egui::Ui, canvas: egui::Id, ha
 /// Whether the active tool's value box is open and has the keys: the canvas has them ([`keys_on_canvas`]), the Home
 /// screen does not cover it, and no text field, dialog or Type tool edit has them.
 pub(crate) fn has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    has_keys_for(app, ctx, false)
+}
+
+fn has_keys_for(app: &mut VectorcraftApp, ctx: &egui::Context, menu_pick: bool) -> bool {
     !WindowHost::of(ctx).typing()
-        && !app.dialog_has_keys()
+        && !(if menu_pick { app.dialog_has_keys_for_menu_pick() } else { app.dialog_has_keys() })
         && !crate::menus::home_covers_document(app)
         && !app.session.tool_wants_text()
         && app.session.tool_value_box_open()
@@ -385,8 +389,8 @@ const FOCUS: &str = "vectorcraft.value-box.focus-on-canvas";
 /// Where [`settle_focus`] saves [`focus_on_canvas`] of the last pass without the menu bar.
 const ON_CANVAS: &str = "vectorcraft.value-box.keys-on-canvas";
 
-/// Where each pass saves whether the box has the keys and shows a value ([`note_has_keys`]).
-const SHOWS_VALUE: &str = "vectorcraft.value-box.shows-value";
+/// Where each pass saves the menu-specific key ownership and whether the box shows a value.
+const MENU_KEY: &str = "vectorcraft.value-box.menu-key";
 
 /// Takes, as the window's pass starts, what the pass before it saved of the focus ([`save_focus`]). The menu bar
 /// takes the focus in the pass it opens in and is known to be open only in the next one. When that pass had the focus on
@@ -423,7 +427,8 @@ pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
         cancel_pastes(app);
     }
     let has = has_keys(app, ctx);
-    let shows = has && active_cell(app, app.view_info()).is_some();
+    let menu_has = has_keys_for(app, ctx, true);
+    let shows = menu_has && active_cell(app, app.view_info()).is_some();
     // A document in an OS window of its own has saved that window's focus in this pass ([`feed`]). While the bar has the
     // keys the focus is not saved: the bar still has it in the pass that closes its menu.
     if ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(FOCUS))).is_none() && !menu_bar_has_keys(ctx) {
@@ -431,7 +436,7 @@ pub(crate) fn note_has_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     ctx.data_mut(|data| {
         data.insert_temp(egui::Id::unique(HAS_KEYS), has);
-        data.insert_temp(egui::Id::unique(SHOWS_VALUE), shows);
+        data.insert_temp(egui::Id::unique(MENU_KEY), (menu_has, shows));
     });
     // A canceled read can end after the box has closed: what it shows of the clipboard is taken here.
     while let Some((paste, result)) = app.canvas.value_reads.take_finished(false) {
@@ -448,8 +453,7 @@ pub(crate) fn had_keys(ctx: &egui::Context) -> bool {
 /// Paste, and whether it also showed a value, for Select All, Copy and Cut.
 pub(crate) fn menu_key(app: &VectorcraftApp) -> (bool, bool) {
     let Some(ctx) = &app.ui_ctx else { return (false, false) };
-    let shows = ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(SHOWS_VALUE))).unwrap_or(false);
-    (had_keys(ctx), shows)
+    ctx.data(|data| data.get_temp::<(bool, bool)>(egui::Id::unique(MENU_KEY))).unwrap_or_default()
 }
 
 /// Whether menu row `id` acts on the open box ([`paste_command`], [`edit_command`]), so it is on whatever is selected
@@ -474,14 +478,15 @@ pub(crate) fn edit_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired:
             return app.canvas.value_edits.remove(at).2;
         }
     }
-    has_keys(app, ctx) && edit(app, ctx, &fired.command.id, decimal_sign(&Env::of_root(ctx).units()), app.view_info()).is_some()
+    has_keys_for(app, ctx, fired.source == FireSource::Menu)
+        && edit(app, ctx, &fired.command.id, decimal_sign(&Env::of_root(ctx).units()), app.view_info()).is_some()
 }
 
 /// Select All, Copy or Cut (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
 /// [`edit_command`] runs the menu's: `None` when the box does not have the keys or shows no value, else the result of
 /// the edit.
 pub(crate) fn menu_edit(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
-    if !takes_edit(id) || !has_keys(app, ctx) {
+    if !takes_edit(id) || !has_keys_for(app, ctx, true) {
         return None;
     }
     edit(app, ctx, id, decimal_sign(&Env::of_root(ctx).units()), app.view_info())
@@ -534,9 +539,9 @@ fn edit(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, decimal: char, 
 
 /// Paste and Paste Without Formatting for the open value box: they type in its active value as in a text field, and
 /// the document does not change. A Paste its key fired, which [`feed`] already ran in the order of the keys, runs
-/// nothing more. Another, from a menu, runs here while the box has the keys ([`has_keys`]), and cancels the keyboard
-/// pastes still being read. Returns whether the command went to the box; a text field, a dialog or the Type tool with
-/// the keys keeps it.
+/// nothing more. Another, from a menu, runs here while the box has the keys, with the bar's own popup left out of the
+/// dialog check, and cancels the keyboard pastes still being read. Returns whether the command went to the box; a text
+/// field, a dialog or the Type tool with the keys keeps it.
 pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
     if !takes_paste(&fired.command.id) || fired.phase == FirePhase::Release {
         return false;
@@ -549,7 +554,7 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
             return true;
         }
     }
-    if !has_keys(app, ctx) {
+    if !has_keys_for(app, ctx, fired.source == FireSource::Menu) {
         return false;
     }
     let (decimal, view) = (decimal_sign(&Env::of_root(ctx).units()), app.view_info());
@@ -578,10 +583,10 @@ pub(crate) fn paste_command(app: &mut VectorcraftApp, ctx: &egui::Context, fired
 pub(crate) const NO_TEXT: &str = "The clipboard holds no text to paste";
 
 /// Paste or Paste Without Formatting (`id`) that an automation client invokes as a menu item (`ui.menu.invoke`), as
-/// [`paste_command`] runs the menu's: `None` when the box does not have the keys ([`has_keys`]), else an error when the
+/// [`paste_command`] runs the menu's: `None` when the box does not have the keys, else an error when the
 /// clipboard could not be read or held no text or the box took none of it.
 pub(crate) fn menu_paste(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) -> Option<Result<(), String>> {
-    if !takes_paste(id) || !has_keys(app, ctx) {
+    if !takes_paste(id) || !has_keys_for(app, ctx, true) {
         return None;
     }
     let view = app.view_info();

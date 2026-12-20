@@ -31,6 +31,18 @@ std::thread_local! {
     static LAYOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static INK_OUTLINES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DECORATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many items this thread has read through [`ByRun`](crate::ByRun) ([`run_items_on_this_thread`]).
+    static RUN_ITEMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn count_run_item() {
+    RUN_ITEMS.with(|n| n.set(n.get() + 1));
+}
+
+/// How many glyphs and bars this thread has read by run: each one when a
+/// [`ByRun`](crate::ByRun) is made, and each one it gives.
+pub fn run_items_on_this_thread() -> u64 {
+    RUN_ITEMS.with(std::cell::Cell::get)
 }
 
 pub(crate) fn count_ink_outline() {
@@ -1833,6 +1845,127 @@ pub fn varied_vertical_metrics_font(advance_delta: i16, origin_delta: i16, kind:
         }
     }
     Some(builder.build())
+}
+
+/// [`varied_vertical_metrics_font`] (family [`VARIABLE_LIGATURE_CARET_FAMILY`], weight 400–700, the
+/// same `vhea` and `vmtx`) with `CFF2` outlines in place of `glyf`: [`VARIED_VERTICAL_GLYPH`] is a
+/// rectangle whose top, where its top side bearing puts its vertical origin at 0.88 em, a `blend`
+/// moves up by `top_delta` font units at 700, and every other glyph has no outline. With
+/// `vvar_advance`, a `VVAR` table changes the glyph's advance down the column by `advance_delta` at
+/// 700 and holds no top side bearing deltas. The font has no `VORG` and no `gvar`. `None` when it
+/// can't be built.
+pub fn cff2_vertical_metrics_font(advance_delta: i16, top_delta: i16, vvar_advance: bool) -> Option<Vec<u8>> {
+    use write_fonts::tables::variations::{
+        DeltaSetIndexMap, ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList,
+    };
+    use write_fonts::tables::vvar::Vvar;
+
+    let base = varied_vertical_metrics_font(0, 0, VerticalVariations::Gvar)?;
+    let font = skrifa::FontRef::new(&base).ok()?;
+    let n = font.maxp().ok()?.num_glyphs();
+    let target = source_sans_gid(VARIED_VERTICAL_GLYPH)?;
+    let top = 880_i16.checked_sub(font.vmtx().ok()?.side_bearing(GlyphId::new(u32::from(target)))?)?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"CFF2"), cff2_rectangle_table(n, target, top, top_delta)?);
+    if vvar_advance {
+        let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+        // Two delta sets of one 16-bit delta: none and the advance's.
+        let deltas = [0, advance_delta].into_iter().flat_map(i16::to_be_bytes).collect();
+        let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(ItemVariationData::new(2, 1, vec![0], deltas))]);
+        let map = (0..n).map(|g| u32::from(g == target)).collect::<DeltaSetIndexMap>();
+        builder.add_table(&Vvar::new(store, Some(map), None, None, None)).ok()?;
+    }
+    let outlines = [Tag::new(b"glyf"), Tag::new(b"loca"), Tag::new(b"gvar")];
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) && !outlines.contains(&tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
+/// A `CFF2` table of `glyphs` charstrings, all empty but `target`'s: a rectangle from (100, 0) to
+/// (500, `top`) whose top moves by `top_delta` font units at the axis maximum, through a `blend`
+/// with the one region (0 to 1, peak 1) of the table's item variation store. `None` when it can't
+/// be built.
+fn cff2_rectangle_table(glyphs: u16, target: u16, top: i16, top_delta: i16) -> Option<Vec<u8>> {
+    use write_fonts::tables::variations::{ItemVariationData, ItemVariationStore, RegionAxisCoordinates, VariationRegion, VariationRegionList};
+
+    // Charstring numbers as 16-bit integers (28), then the operator.
+    let op = |s: &mut Vec<u8>, args: &[i16], operator: &[u8]| {
+        for a in args {
+            s.push(28);
+            s.extend_from_slice(&a.to_be_bytes());
+        }
+        s.extend_from_slice(operator);
+    };
+    let mut rectangle = Vec::new();
+    op(&mut rectangle, &[100, 0], &[21]); // rmoveto
+    op(&mut rectangle, &[400], &[6]); // hlineto
+    op(&mut rectangle, &[top, top_delta, 1], &[16, 7]); // blend, vlineto
+    op(&mut rectangle, &[-400], &[6]); // hlineto, the outline closing back down the left side
+    // A CFF2 INDEX: a 32-bit count, then 4-byte offsets from 1 and the data.
+    let index = |items: &[&[u8]]| -> Option<Vec<u8>> {
+        let mut v = u32::try_from(items.len()).ok()?.to_be_bytes().to_vec();
+        if items.is_empty() {
+            return Some(v);
+        }
+        v.push(4);
+        let mut offset = 1_u32;
+        v.extend_from_slice(&offset.to_be_bytes());
+        for item in items {
+            offset += u32::try_from(item.len()).ok()?;
+            v.extend_from_slice(&offset.to_be_bytes());
+        }
+        items.iter().for_each(|item| v.extend_from_slice(item));
+        Some(v)
+    };
+    // DICT operands as 32-bit integers (29), so that offsets do not change the DICT's length.
+    let dict = |d: &mut Vec<u8>, args: &[usize], operator: &[u8]| -> Option<()> {
+        for a in args {
+            d.push(29);
+            d.extend_from_slice(&i32::try_from(*a).ok()?.to_be_bytes());
+        }
+        d.extend_from_slice(operator);
+        Some(())
+    };
+    let charstrings: Vec<&[u8]> = (0..glyphs).map(|g| if g == target { &rectangle[..] } else { &[][..] }).collect();
+    let charstrings = index(&charstrings)?;
+    let region = VariationRegion::new(vec![RegionAxisCoordinates::new(F2Dot14::from_f32(0.0), F2Dot14::from_f32(1.0), F2Dot14::from_f32(1.0))]);
+    let store = ItemVariationStore::new(VariationRegionList::new(1, vec![region]), vec![Some(ItemVariationData::new(0, 0, vec![0], vec![]))]);
+    let store = write_fonts::dump_table(&store).ok()?;
+    let mut vstore = u16::try_from(store.len()).ok()?.to_be_bytes().to_vec();
+    vstore.extend_from_slice(&store);
+    let private = [139, 22]; // 0 vsindex
+    // The header (5 bytes), the top DICT (three operands of 5 bytes and four operator bytes) and the
+    // empty global subroutine INDEX (4 bytes), then the charstrings, the variation store, the font
+    // DICT INDEX and the private DICT.
+    let top_dict_length = 19;
+    let charstrings_at = 5 + top_dict_length + 4;
+    let vstore_at = charstrings_at + charstrings.len();
+    let fd_array_at = vstore_at + vstore.len();
+    let mut font_dict = Vec::new();
+    dict(&mut font_dict, &[private.len(), 0], &[18])?;
+    let private_at = fd_array_at + index(&[&font_dict])?.len();
+    font_dict.clear();
+    dict(&mut font_dict, &[private.len(), private_at], &[18])?;
+    let mut top_dict = Vec::new();
+    dict(&mut top_dict, &[charstrings_at], &[17])?;
+    dict(&mut top_dict, &[fd_array_at], &[12, 36])?;
+    dict(&mut top_dict, &[vstore_at], &[24])?;
+    if top_dict.len() != top_dict_length {
+        return None;
+    }
+    let mut table = vec![2, 0, 5];
+    table.extend_from_slice(&u16::try_from(top_dict_length).ok()?.to_be_bytes());
+    table.extend_from_slice(&top_dict);
+    table.extend_from_slice(&index(&[])?);
+    table.extend_from_slice(&charstrings);
+    table.extend_from_slice(&vstore);
+    table.extend_from_slice(&index(&[&font_dict])?);
+    table.extend_from_slice(&private);
+    Some(table)
 }
 
 /// [`ligature_caret_font`] with its one caret at x = `caret` font units and a `GPOS` `kern` single

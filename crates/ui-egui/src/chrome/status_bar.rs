@@ -1428,7 +1428,7 @@ pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: u
         .map(|(index, note)| {
             let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
                 Some(text) => text.localized(lang, note),
-                None => crate::i18n::message(lang, note),
+                None => crate::i18n::note(lang, note),
             });
             format!("• {shown}")
         })
