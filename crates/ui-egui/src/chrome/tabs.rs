@@ -69,6 +69,32 @@ pub(super) fn reorder_target(app: &VectorcraftApp, from: usize, before: Option<W
     if from < gap { gap - 1 } else { gap }
 }
 
+/// What a close asked for on a document tab closes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabClose {
+    /// The tab's own window.
+    Window,
+    /// Every open document: a Shift-click on the tab's ×.
+    All,
+}
+
+/// What a close that a tab strip reports in this pass closes. The strip reports a middle click and a click on the × alike,
+/// so the button that came up tells them apart. Both come up in one pass only when they were held down together; the close
+/// is then the tab's own.
+fn tab_close(ui: &Ui) -> TabClose {
+    ui.input(|i| {
+        // Whether Shift was held as `wanted` came up, when it came up in this pass.
+        let released = |wanted| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == wanted => Some(modifiers.shift),
+                _ => None,
+            })
+        };
+        let shift_click = released(egui::PointerButton::Primary) == Some(true) && released(egui::PointerButton::Middle).is_none();
+        if shift_click { TabClose::All } else { TabClose::Window }
+    })
+}
+
 /// Document tab strip: the current window's tab shows "Name @ 66.67 % (RGB/Preview)", each other
 /// tab "Name" alone with the whole title as its tooltip (#8582), and the tab of a document with
 /// unsaved changes the strip's modified mark. Each view Window › New Window
@@ -121,6 +147,11 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             DocumentTabsEvent::CloseRequested(w) => {
+                if tab_close(ui) == TabClose::All {
+                    ui.data_mut(|d| d.remove::<Win>(pressed));
+                    run_reporting(app, "file.closeAll", json!({}));
+                    return;
+                }
                 if let Err(e) = doc_windows::close_window(app, w) {
                     app.status(e);
                 }
@@ -164,15 +195,15 @@ pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. With
 /// `in_title_bar`, the strip sits in the title bar the app draws for the window, and a drag that starts on the
 /// strip's room past the tab moves the window as the rest of the bar does. → whether the tab's × or a middle click
-/// asked to close the window.
-pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> bool {
+/// asked to close the window or all documents.
+pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> Option<TabClose> {
     let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
     let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
     let out = strip.show(ui);
     if in_title_bar {
         move_by_empty_room(ui, &out.response, out.hovered.is_some());
     }
-    out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w))
+    out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w)).then(|| tab_close(ui))
 }
 
 /// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the

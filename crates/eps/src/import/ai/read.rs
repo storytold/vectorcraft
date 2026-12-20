@@ -175,12 +175,11 @@ pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_typ
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
-pub(crate) use types::LINKED_PREVIEWS;
 pub(crate) use types::MAX_NODES;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{LINKED_PLACEHOLDERS, PlacedEps, PlacedPage, STYLES_UNREAD};
+pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]

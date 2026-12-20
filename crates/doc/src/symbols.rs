@@ -89,6 +89,8 @@ pub(crate) struct ArtBox {
     /// regions, each measured by [`Node::reach_bounds_with`]. `None` when nothing in the art has
     /// one.
     pub(crate) reshaped: Option<Rect>,
+    /// The box and stroke reach of [`unclipped_reach`], for Outline view.
+    unclipped: Option<(Rect, f64)>,
 }
 
 impl ArtBox {
@@ -122,6 +124,9 @@ pub struct SymbolBoxes<'a> {
     /// How deep symbols nest in the art of each symbol checked so far, by symbol name
     /// ([`Self::depth`]).
     depths: RefCell<HashMap<String, Option<usize>>>,
+    /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
+    /// name ([`Self::outlines_a_layer`]).
+    outlined_layers: RefCell<HashMap<String, bool>>,
     /// Set while symbol art or a click's box is measured, and always in boxes made by
     /// [`Self::quick`]: instances are then measured by their art boxes alone
     /// ([`Self::placed_visual`] returns `None`).
@@ -167,6 +172,9 @@ pub struct SymbolBoxes<'a> {
     sliced_most: u64,
     /// The widths [`Self::measured_width`] has measured, by kind and symbol name.
     widths: RefCell<HashMap<(&'static str, String), Option<f64>>>,
+    /// The boxes [`Self::outline_placement`] has measured, by the placement and whether layer
+    /// Preview is ignored.
+    outline_placements: RefCell<HashMap<(Placing, bool), Option<Rect>>>,
     /// While [`Self::consulted`] runs: the symbols whose art boxes [`Self::art`] has given outside
     /// the measuring of symbol art.
     consulted: RefCell<Option<HashSet<String>>>,
@@ -228,13 +236,14 @@ impl KeptKey {
     }
 }
 
-/// Art boxes, nesting depths and the name index measured by boxes made by
+/// Art boxes, nesting depths, outlined layers and the name index measured by boxes made by
 /// [`Document::kept_symbol_boxes`], kept for the next ones made for the same symbols.
 struct Kept {
     key: KeptKey,
     names: Option<Arc<SymbolNames>>,
     measured: HashMap<String, Option<ArtBox>>,
     depths: HashMap<String, Option<usize>>,
+    outlined_layers: HashMap<String, bool>,
 }
 
 /// How many sets of symbols [`Document::kept_symbol_boxes`] keeps measurements for on each thread:
@@ -285,6 +294,7 @@ impl Drop for KeptBoxes<'_> {
         let b = &self.boxes;
         let mut measured = b.measured.take();
         let mut depths = b.depths.take();
+        let mut outlined_layers = b.outlined_layers.take();
         if let Some(other) = self.also {
             for (name, a) in other.measured.borrow().iter() {
                 measured.entry(name.clone()).or_insert(*a);
@@ -292,9 +302,12 @@ impl Drop for KeptBoxes<'_> {
             for (name, d) in other.depths.borrow().iter() {
                 depths.entry(name.clone()).or_insert(*d);
             }
+            for (name, o) in other.outlined_layers.borrow().iter() {
+                outlined_layers.entry(name.clone()).or_insert(*o);
+            }
         }
         measured.retain(|_, a| a.is_none_or(|a| !a.sliced));
-        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths };
+        let mut kept = Kept { key, names: b.names.get().cloned(), measured, depths, outlined_layers };
         // Nothing is kept while the thread ends or the list is in use.
         let _ = KEPT.try_with(|k| {
             if let Ok(mut k) = k.try_borrow_mut() {
@@ -306,6 +319,9 @@ impl Drop for KeptBoxes<'_> {
                     }
                     for (name, d) in other.depths {
                         kept.depths.entry(name).or_insert(d);
+                    }
+                    for (name, o) in other.outlined_layers {
+                        kept.outlined_layers.entry(name).or_insert(o);
                     }
                 }
                 k.insert(0, kept);
@@ -323,6 +339,7 @@ impl Document {
             names: OnceCell::new(),
             measured: RefCell::default(),
             depths: RefCell::default(),
+            outlined_layers: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
             brush_art: Cell::new(false),
@@ -340,6 +357,7 @@ impl Document {
             stroke_scaled: RefCell::default(),
             sliced_most: MAX_SYMBOL_NODES,
             widths: RefCell::default(),
+            outline_placements: RefCell::default(),
             consulted: RefCell::default(),
             reads: Cell::default(),
         }
@@ -373,7 +391,13 @@ impl Document {
                 if copy {
                     let e = k.get(i)?;
                     let key = KeptKey { symbols: e.key.symbols.clone(), guides: e.key.guides.clone(), inputs };
-                    Some(Kept { key, names: e.names.clone(), measured: e.measured.clone(), depths: e.depths.clone() })
+                    Some(Kept {
+                        key,
+                        names: e.names.clone(),
+                        measured: e.measured.clone(),
+                        depths: e.depths.clone(),
+                        outlined_layers: e.outlined_layers.clone(),
+                    })
                 } else {
                     Some(k.remove(i))
                 }
@@ -388,6 +412,7 @@ impl Document {
                 }
                 *boxes.measured.get_mut() = e.measured;
                 *boxes.depths.get_mut() = e.depths;
+                *boxes.outlined_layers.get_mut() = e.outlined_layers;
                 e.key
             }
             None => KeptKey::of(self, inputs),
@@ -414,6 +439,8 @@ thread_local! {
     pub(crate) static SYMBOLS_READ: Cell<usize> = const { Cell::new(0) };
     /// How many art boxes [`SymbolBoxes::art`] has measured on this thread.
     static ART_BOXES_MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// How many symbols' art [`SymbolBoxes::outlines_a_layer`] has walked on this thread.
+    static OUTLINED_LAYERS_SOUGHT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// How many symbol entries name indexing and inline graph validation have read on this thread
@@ -857,6 +884,54 @@ impl<'a> SymbolBoxes<'a> {
         self.art(name).is_some_and(|a| a.effects)
     }
 
+    /// A box round everything symbol instance `inst` draws in outline, art outside the clipping
+    /// paths included, found without placing the art ([`unclipped_reach`]). `None` when the art has
+    /// no such box, or the instance is placed through 9-slice guides.
+    pub(crate) fn unclipped_placement(&self, inst: &Node) -> Option<Rect> {
+        let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
+        let (mut bounds, mut reach) = self.art(symbol)?.unclipped?;
+        if self.slice_map(symbol, *xf).is_some() {
+            return None;
+        }
+        // The instance's own fills and strokes can paint farther than the symbol's.
+        for part in crate::symbol_overrides::changed_parts(self.symbol_art(symbol)?, &inst.extras().symbol_overrides) {
+            reach += part.appearance.outset();
+            if matches!(part.kind, NodeKind::Text(_)) {
+                bounds = craft_geom::union_opt(Some(bounds), part.visual(Some(self)))?;
+            }
+        }
+        let reach = reach * inst.art_stroke_scale().max(1.0) + inst.appearance.outset();
+        Some(xf.transform_rect_bbox(bounds).inflate(reach, reach))
+    }
+
+    /// The box that `measure` finds round the art of symbol instance `inst` placed in outline. It
+    /// is kept for the copies of the instance that are only moved, unless the instance changes
+    /// the appearance or the stroke scale of the art. `measure` returns `None` when it ran out of
+    /// work, which is not kept.
+    pub(crate) fn outline_placement(
+        &self,
+        inst: &Node,
+        ignore_layer_preview: bool,
+        measure: impl FnOnce() -> Option<Option<Rect>>,
+    ) -> Option<Option<Rect>> {
+        let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return measure() };
+        if !inst.extras().symbol_overrides.is_empty() || crate::symbol_overrides::scales_art_strokes(inst) {
+            return measure();
+        }
+        let [a, b, c, d, e, f] = xf.as_coeffs();
+        let by = craft_geom::Vec2::new(e, f);
+        let key = ((symbol.clone(), [a, b, c, d].map(f64::to_bits)), ignore_layer_preview);
+        let kept = self.outline_placements.borrow().get(&key).copied();
+        if let Some(kept) = kept {
+            return Some(kept.map(|r| r + by));
+        }
+        let measured = measure()?;
+        if self.outline_placements.borrow().len() < MAX_MEASURED_PLACEMENTS {
+            self.outline_placements.borrow_mut().insert(key, measured.map(|r| r - by));
+        }
+        Some(measured)
+    }
+
     /// How far the effects in the art of the symbol named `name` paint past that art when a
     /// transform with the linear part `linear` places it, as `measure` measures it for a linear
     /// part. `measure` runs once for each symbol and linear part. For symbols whose art holds
@@ -948,6 +1023,41 @@ impl<'a> SymbolBoxes<'a> {
             return 0.0;
         }
         self.brush_width(name).map_or(0.0, |w| 16.0 * (w * k).max(1.0) + 8.0)
+    }
+
+    /// Can the art of the symbol named `name` be placed and walked ([`Self::depth`])? It may still
+    /// have no box ([`Self::art`]): a clipping path that leaves no region empties the box, and
+    /// Outline view draws the art it clips.
+    pub(crate) fn places_art(&self, name: &str) -> bool {
+        self.depth(name).is_some()
+    }
+
+    /// Does the art of the symbol named `name`, or the art of a symbol an instance in it shows,
+    /// hold a layer whose Preview is off, which draws in outline in Preview too? Template layers
+    /// don't count. Never when the art can't be placed ([`Self::places_art`]).
+    pub(crate) fn outlines_a_layer(&self, name: &str) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        if !self.places_art(name) {
+            return false;
+        }
+        if let Some(known) = self.outlined_layers.borrow().get(name) {
+            return *known;
+        }
+        #[cfg(test)]
+        OUTLINED_LAYERS_SOUGHT.with(|c| c.set(c.get() + 1));
+        let holds = self.symbol_art(name).is_some_and(|art| {
+            art.try_walk(&mut |n| {
+                let outlined = match &n.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => self.outlines_a_layer(symbol),
+                    NodeKind::Layer { preview, .. } => !preview && !n.is_template(),
+                    _ => false,
+                };
+                if outlined { Break(()) } else { Continue(()) }
+            })
+            .is_break()
+        });
+        self.outlined_layers.borrow_mut().insert(name.to_string(), holds);
+        holds
     }
 
     /// How deep symbols nest in the art of the symbol named `name`: 0 when the art holds no
@@ -1292,6 +1402,43 @@ fn give_up(path: &[(String, Vec<String>, usize)], learned: &mut HashMap<String, 
     None
 }
 
+/// The box round all of symbol art `n`, the art outside its clipping paths included, and the
+/// farthest its strokes reach past that box. Strokes keep their weight when the art is placed, so
+/// any placement of the art lies within its transform of the box, grown by that reach. `None` when
+/// placing the art can reshape it: for repeats, blends, envelopes, live corners, art in perspective,
+/// and instances that change the art they show or whose symbol has 9-slice guides or no art box.
+fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64)> {
+    if n.extras().perspective.is_some() || has_rebuilt_geometry(n) {
+        return None;
+    }
+    let own = n.appearance.outset();
+    match &n.kind {
+        NodeKind::Path { path, .. } => Some((path.control_bounds(), own)),
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Intertwine { children } => {
+            let (mut bounds, mut reach) = (None, 0.0_f64);
+            for c in children {
+                let (b, r) = unclipped_reach(c, symbols)?;
+                (bounds, reach) = (craft_geom::union_opt(bounds, b), reach.max(r));
+            }
+            Some((bounds, reach + own))
+        }
+        NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } => None,
+        NodeKind::SymbolInstance { symbol, xf } => {
+            if !n.extras().symbol_overrides.is_empty() || symbols.doc.symbol_nine_slice(symbol).is_some() {
+                return None;
+            }
+            let (b, r) = symbols.art(symbol)?.unclipped?;
+            Some((Some(xf.transform_rect_bbox(b)), r * n.art_stroke_scale().max(1.0) + own))
+        }
+        // Character strokes scale with the art, and its visual box holds them.
+        NodeKind::Text(t) => Some((n.visual(Some(symbols)), own + t.type_path_outset())),
+        _ => Some((n.geometric(Some(symbols)), own)),
+    }
+}
+
 /// Measures symbol art `art`, with the instances in it measured by `symbols`.
 fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
@@ -1380,6 +1527,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         brush,
         sliced,
         reshaped,
+        unclipped: unclipped_reach(art, symbols).and_then(|(b, r)| Some((b.filter(finite)?, r))),
     })
 }
 
@@ -2546,6 +2694,32 @@ mod tests {
         let first = art_boxes_measured(clicks);
         assert_eq!(first, 10, "each symbol's art box measured once");
         assert_eq!(art_boxes_measured(clicks), 0, "art boxes measured again");
+    }
+
+    /// Hovers look for a layer whose Preview is off in each symbol's art once, and again when the
+    /// art changes.
+    #[test]
+    fn hit_tests_look_for_outlined_layers_once_while_the_symbols_stay_the_same() {
+        use crate::hit::{self, HitOptions};
+        let mut d = ten_symbols();
+        let sought = |d: &Document| {
+            let before = OUTLINED_LAYERS_SOUGHT.with(Cell::get);
+            for i in 0..10 {
+                assert!(hit::hit_test(d, Point::new(40.0 * f64::from(i) + 20.0, 20.0), HitOptions::default()).is_some(), "instance {i} is hit");
+            }
+            OUTLINED_LAYERS_SOUGHT.with(Cell::get) - before
+        };
+        assert_eq!(sought(&d), 10, "each symbol's art walked once");
+        assert_eq!(sought(&d), 0, "art walked again");
+        assert!(!d.kept_symbol_boxes().outlines_a_layer("S 1"));
+        let mut layer = Node::layer(d.alloc_id(), "Off", crate::LayerColor::Preset(2));
+        if let NodeKind::Layer { children, preview, .. } = &mut layer.kind {
+            children.push(d.symbols[1].art.clone());
+            *preview = false;
+        }
+        d.symbols[1].art = Arc::new(layer);
+        assert!(d.kept_symbol_boxes().outlines_a_layer("S 1"), "the changed art is walked again");
+        assert!(!d.kept_symbol_boxes().outlines_a_layer("S 2"));
     }
 
     #[test]

@@ -1155,7 +1155,8 @@ impl LibraryKind for GraphicStyleLibraries {
     fn describe(s: &LibStyle) -> String {
         describe(s.style())
     }
-    /// Adds the style and applies it to the selection (Alt: on top of its appearance), as one step.
+    /// Adds the style and applies it to the selection (Alt: on top of its appearance), as one step; with nothing
+    /// selected, the next object drawn takes it.
     fn click(app: &mut VectorcraftApp, ui: &Ui, id: &str, name: &str) {
         run_status(app, "graphicStyle.addFromLibrary", json!({"library": id, "name": name, "apply": true, "add": alt_held(ui)}));
     }
