@@ -19,11 +19,20 @@ const TICK: i128 = 100;
 /// How many names and groups one operand is followed through.
 const FUEL: usize = 16;
 
+/// How many operands one step is worked out through: a constant can name another one many times
+/// over.
+const MAX_WORK: usize = 100_000;
+
+thread_local! {
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 type Span = (usize, usize);
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let m = &file.m;
-    if !(contains(m, b"SystemTime") || contains(m, b"UNIX_EPOCH")) || !(contains(m, b"from_nanos") || contains(m, b"Duration::new")) {
+    let clocks = [&b"SystemTime"[..], b"UNIX_EPOCH", b"modified", b"accessed", b"created"];
+    if !clocks.iter().any(|clock| contains(m, clock)) || !(contains(m, b"from_nanos") || contains(m, b"Duration::new")) {
         return vec![];
     }
     let off_windows = |pred: &str| cfg_value(pred, &WINDOWS_TARGET) == Some(false);
@@ -39,7 +48,10 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     (0..m.len())
         .filter(|&at| matches!(m[at], b'+' | b'-' | b'.'))
         .filter_map(|at| steps(m, at))
-        .filter(|&(left, right)| in_regions(&file.regions, right.0) && sub_tick(m, right, FUEL) && is_clock(m, left, FUEL))
+        .filter(|&(left, right)| {
+            WORK.set(0);
+            in_regions(&file.regions, right.0) && is_clock(m, left, FUEL) && sub_tick(m, right, FUEL)
+        })
         .map(|(left, right)| {
             let step = norm(&m[right.0..right.1]);
             let mut hit = file.hit(right.0, Rule::ClockStep, file.test_at(right.0), format!("`{step}` is not a whole number of 100 ns steps"));
@@ -55,19 +67,25 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 }
 
 /// The values of the names in `span`, of the names in those, and so on.
-fn definitions(m: &[u8], (from, to): Span, fuel: usize) -> Vec<Span> {
-    let Some(fuel) = fuel.checked_sub(1) else { return vec![] };
+fn definitions(m: &[u8], span: Span, fuel: usize) -> Vec<Span> {
     let mut out = vec![];
+    add_definitions(m, span, fuel, &mut out);
+    out
+}
+
+fn add_definitions(m: &[u8], (from, to): Span, fuel: usize, out: &mut Vec<Span>) {
+    let Some(fuel) = fuel.checked_sub(1) else { return };
     let mut at = from;
     while at < to {
         let len = m[at..to].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
-        if let Some(value) = std::str::from_utf8(&m[at..at + len]).ok().and_then(|name| value_of(m, name, at)) {
+        if let Some(value) = std::str::from_utf8(&m[at..at + len]).ok().and_then(|name| value_of(m, name, at))
+            && !out.contains(&value)
+        {
             out.push(value);
-            out.extend(definitions(m, value, fuel));
+            add_definitions(m, value, fuel, out);
         }
         at += len.max(1);
     }
-    out
 }
 
 /// The two sides of the addition or subtraction at `at`: an operator, or the `.` of a
@@ -154,6 +172,11 @@ fn sub_tick(m: &[u8], span: Span, fuel: usize) -> bool {
 /// keep the remainder, so a duration whose seconds are unknown still has one.
 fn remainder(m: &[u8], span: Span, fuel: usize) -> Option<i128> {
     let fuel = fuel.checked_sub(1)?;
+    let work = WORK.get();
+    if work >= MAX_WORK {
+        return None;
+    }
+    WORK.set(work + 1);
     let (from, to) = bare(m, span);
     let (mut at, mut sum, mut sign) = (from, 0, 1);
     loop {
@@ -444,6 +467,24 @@ mod tests {
         }
     }
 
+    /// A constant that names another one 64 times over, six levels deep, stops at the work limit.
+    #[test]
+    fn a_constant_that_names_another_many_times_has_a_limit() {
+        let mut src = "const N0: u64 = 1;\n".to_owned();
+        for level in 1..=6 {
+            src += &format!("const N{level}: u64 = {};\n", vec![format!("N{}", level - 1); 64].join(" + "));
+        }
+        assert!(notes(&format!("{src}{CLOCK}#[test]\nfn t() {{\n    let late = clock() + Duration::from_nanos(N6);\n}}\n")).is_empty());
+        assert_eq!(super::WORK.get(), super::MAX_WORK, "it stops at the limit");
+        let hits = lint_file(
+            "crates/x/src/tests.rs",
+            &format!("{src}{CLOCK}#[test]\nfn t() {{\n    let late = clock() + Duration::from_nanos(N1);\n}}\n"),
+            &Ctx::default(),
+        );
+        let step = hits.iter().find(|h| h.rule.id() == "clock-step").map(|h| h.gates.len());
+        assert_eq!(step, Some(5), "the step, its definitions once each and the attribute");
+    }
+
     #[test]
     fn every_way_to_write_the_clock_is_read() {
         let step = |clock: &str| in_test(&format!("{clock} + Duration::from_nanos(1);"));
@@ -459,6 +500,8 @@ mod tests {
             assert_eq!(step(clock), 1, "{clock}");
         }
         assert_eq!(notes("#[cfg(test)]\nmod tests {\n    fn later(now: SystemTime) -> SystemTime { now + Duration::from_nanos(1) }\n}\n").len(), 1);
+        let metadata = "#[test]\nfn t() {\n    let late = std::fs::metadata(&path).unwrap().accessed().unwrap() + Duration::from_nanos(1);\n}\n";
+        assert_eq!(notes(metadata).len(), 1, "no other clock in the file");
         assert_eq!(notes("const START: SystemTime = make();\n#[test]\nfn t() { assert!(f(START + Duration::from_nanos(1))); }\n").len(), 1);
     }
 

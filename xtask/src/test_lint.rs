@@ -336,7 +336,7 @@ impl Rule {
                 "give the rewritten file a later modification time (`set_modified` or `set_times`) and assert that its stamp changed: Windows can give a quick rewrite the same times"
             }
             Rule::ClockStep => {
-                "step a `SystemTime` by 100 ns or more (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
+                "step a `SystemTime` by a whole multiple of 100 ns (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
             }
             Rule::SharedFolder => {
                 "give each test a folder of its own (`vectorcraft_testkit::TempDir`, or another name): `cargo test` runs the tests of a crate side by side"

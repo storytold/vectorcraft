@@ -40,9 +40,10 @@ fn literal(file: &File, at: usize) -> Option<(String, usize)> {
     Some((unescape(std::str::from_utf8(&file.src[at + 1..close]).ok()?), close + 1))
 }
 
-/// Whether `t` runs only when someone asks for it.
+/// Whether `t` runs only when someone asks for it, on every target: `#[ignore]`, not a
+/// `cfg_attr` that ignores it on some.
 fn ignored(file: &File, t: &TestFn) -> bool {
-    !words(&file.m, b"ignore", t.attr, t.fn_at).is_empty()
+    words(&file.m, b"ignore", t.attr, t.fn_at).into_iter().any(|at| file.m[..at].trim_ascii_end().ends_with(b"#["))
 }
 
 /// Whether `t` runs in a process of its own when it comes to `at`: it starts itself again there,
@@ -105,7 +106,14 @@ fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
                 let open = skip_ws(m, drop + 4);
                 matching(m, open).is_some_and(|close| norm(&m[open + 1..close]) == *guard)
             });
-            guard != "_" && !dropped && block_close(m, at) >= last
+            // `TURN.lock().unwrap()` keeps the guard; `.clone()` after it keeps a copy of the data.
+            let kept = matching(m, skip_ws(m, at + 4)).is_some_and(|close| {
+                let rest = norm(&m[close + 1..statement_end(m, close + 1)]);
+                let rest = rest.strip_prefix(".unwrap()").or_else(|| rest.strip_prefix(".expect(").and_then(|r| Some(&r[r.find(')')? + 1..])));
+                rest.is_some_and(|rest| rest.is_empty() || rest == ";")
+                    || ["", ";", "?", "?;"].contains(&norm(&m[close + 1..statement_end(m, close + 1)]).as_str())
+            });
+            guard != "_" && kept && !dropped && block_close(m, at) >= last
         })?;
         let owner = m[from..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
         let len = owner.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
@@ -558,6 +566,14 @@ mod tests {
         assert_eq!(folders(&two_locks.replace("A.lock", "a::TURN.lock").replace("B.lock", "b::TURN.lock")).len(), 2, "one name, two locks");
         let held = shared.replace("    let dir", "    let turn = TURN.lock();\n    let dir");
         assert_eq!(folders(&shared.replace("let dir", "let mut dir")).len(), 2, "a folder in a binding that changes");
+        let copied = shared.replace("    let dir", "    let _turn = TURN.lock().unwrap().clone();\n    let dir");
+        assert_eq!(folders(&copied).len(), 2, "a copy of what the lock holds");
+        assert!(
+            folders(&shared.replace("    let dir", "    let _turn = TURN.lock().expect(\"turn\");\n    let dir")).is_empty(),
+            "expect keeps the guard"
+        );
+        let some = |attr: &str| folders(&shared.replace("#[test]\nfn two", &format!("#[test]\n{attr}\nfn two"))).len();
+        assert_eq!((some("#[ignore]"), some("#[cfg_attr(windows, ignore = \"slow\")]")), (0, 2), "ignored on some targets only");
         assert!(folders(&held.replace("(&dir).unwrap();\n}", "(&dir).unwrap();\n    drop(turn);\n}")).is_empty(), "dropped at the end");
         assert_eq!(folders(&held.replace("    assert_eq!", "    drop(turn);\n    assert_eq!")).len(), 2, "dropped before the folder is removed");
         let own = |name: &str| {
