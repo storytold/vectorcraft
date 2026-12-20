@@ -724,7 +724,9 @@ mod tests {
         assert!(cms::unregister_icc(&narrow));
         for (got, of) in inverses {
             let want = of.map(|v| 1.0 - v);
-            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+            for (a, b) in got.into_iter().zip(want) {
+                assert!((a - b).abs() < 1.0 / 255.0, "{got:?}, not {want:?}");
+            }
         }
     }
 
