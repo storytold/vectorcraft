@@ -1373,14 +1373,42 @@ pub fn try_separate_type_clip_reserving<E>(
     separate_type_clip_with(n, Some(&reserve), visit)
 }
 
+/// Separate the clipping path of clip group or clipping layer `n`, of any kind, into the region it
+/// clips to and what it paints ([`Node::clip_paint`]), as [`separate_type_clip`] separates type.
+/// The painted pieces are ordinary art, without the mark of a clipping path, and keep their
+/// effects. `None` when `n` does not clip or is empty.
+pub(crate) fn separate_clip(n: &Node) -> Option<Node> {
+    let id = n.children()?.first()?.id;
+    separate_clip_with(n, None, |part| {
+        if part.id == id && part.is_clipping_path() {
+            Arc::make_mut(part).set_clipping_path(false);
+        }
+        Ok::<_, std::convert::Infallible>(())
+    })
+    .ok()
+    .flatten()
+}
+
+/// [`separate_clip_with`] of a clipping path that is type; `None` for any other.
 fn separate_type_clip_with<E>(
+    n: &Node,
+    charge: Option<&dyn Fn(usize) -> Result<(), E>>,
+    visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+) -> Result<Option<Node>, E> {
+    if !n.children().and_then(|ch| ch.first()).is_some_and(|first| matches!(first.kind, NodeKind::Text(_))) {
+        return Ok(None);
+    }
+    separate_clip_with(n, charge, visit)
+}
+
+fn separate_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
     mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
     let reserve = |nodes| charge.map_or(Ok(()), |charge| charge(nodes));
     let Some((first, rest)) = n.children().and_then(|children| children.split_first()) else { return Ok(None) };
-    if !n.clips() || !matches!(first.kind, NodeKind::Text(_)) {
+    if !n.clips() {
         return Ok(None);
     }
     let paint = first.clip_paint();

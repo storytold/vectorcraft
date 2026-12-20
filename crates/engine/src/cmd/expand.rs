@@ -83,7 +83,7 @@ pub fn has_appearance(s: &Session) -> bool {
     let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
-    roots.iter().filter_map(|r| st.doc.node(*r)).any(|n| super::effectcmd::expandable_except(n, &kept))
+    roots.iter().any(|r| super::effectcmd::expandable_at(&st.doc, *r, &kept))
 }
 
 /// The error when `object.expand` changes nothing and no stroke was too complex to outline.

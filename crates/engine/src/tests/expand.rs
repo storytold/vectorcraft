@@ -1599,3 +1599,327 @@ fn several_strokes_become_stroked_paths_in_appearance_order() {
     let after = render(&s);
     assert!(differing(&before, &after, 8) < 60, "{} pixels differ", differing(&before, &after, 8));
 }
+
+// ---------- The clipping path of a clip group ----------
+
+const OFFSET: &str = "path.offsetPath";
+const SHADOW: &str = "stylize.dropShadow";
+
+/// A square that covers the page.
+fn backdrop(s: &mut Session) -> NodeId {
+    let id = NodeId(run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 200}))["id"].as_u64().unwrap());
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(s, "paint.setStroke", json!({"none": true}));
+    id
+}
+
+fn type_at(s: &mut Session, y: f64, text: &str) -> NodeId {
+    NodeId(run(s, "text.create", json!({"x": 20, "y": y, "text": text, "size": 72}))["id"].as_u64().unwrap())
+}
+
+fn small_square(s: &mut Session, at: f64) -> NodeId {
+    NodeId(run(s, "shape.rectangle", json!({"x": at, "y": at, "width": 30, "height": 30}))["id"].as_u64().unwrap())
+}
+
+/// Make `mask` clip `art`, and select the clip group.
+fn clip(s: &mut Session, mask: NodeId, art: NodeId) -> NodeId {
+    run(s, "select.set", json!({"ids": [art.0, mask.0]}));
+    NodeId(run(s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap())
+}
+
+fn apply(s: &mut Session, id: NodeId, effect: &str) {
+    let params = if effect == OFFSET { json!({"offset": 3}) } else { json!({}) };
+    run(s, "effect.apply", json!({"ids": [id.0], "effect": effect, "params": params}));
+}
+
+/// The bounds and the area of the region clip group `group` clips to.
+fn region(group: &Node) -> (craft_geom::Rect, f64) {
+    use craft_geom::Shape;
+    assert!(group.clips(), "{:?}", group.kind);
+    let (path, _) = vectorcraft_render::effects::clip_outline(&group.children().unwrap()[0]).expect("a region to clip to");
+    (path.bounding_box(), path.area().abs())
+}
+
+fn assert_same_region(name: &str, got: (craft_geom::Rect, f64), want: (craft_geom::Rect, f64)) {
+    let moved = (got.0.origin() - want.0.origin()).hypot().max((got.0.size().to_vec2() - want.0.size().to_vec2()).hypot());
+    assert!(moved < 1e-3 && (got.1 - want.1).abs() < 1.0, "{name}: {got:?}, expected {want:?}");
+}
+
+/// Expanding a clip group keeps the region it clips to, whatever kind of object clips and wherever
+/// in it the effect is: a geometry effect is baked into the region, and a shadow, which the
+/// clipping path does not paint, makes no image in it.
+#[test]
+fn a_clipping_path_with_effects_expands_to_the_region_it_clips_to() {
+    type Mask = fn(&mut Session, &str) -> NodeId;
+    let masks: [(&str, Mask); 5] = [
+        ("type", |s, fx| {
+            let (art, t) = (backdrop(s), type_at(s, 120.0, "HI"));
+            let g = clip(s, t, art);
+            apply(s, t, fx);
+            g
+        }),
+        ("type in a group", |s, fx| {
+            // The group clips where its members overlap.
+            let (art, t, other) = (backdrop(s), type_at(s, 120.0, "HI"), small_square(s, 70.0));
+            run(s, "select.set", json!({"ids": [t.0, other.0]}));
+            let mask = NodeId(run(s, "object.group", json!({}))["id"].as_u64().unwrap());
+            let g = clip(s, mask, art);
+            apply(s, t, fx);
+            g
+        }),
+        ("group of type", |s, fx| {
+            let (art, t) = (backdrop(s), type_at(s, 120.0, "HI"));
+            run(s, "select.set", json!({"ids": [t.0]}));
+            let mask = NodeId(run(s, "object.group", json!({}))["id"].as_u64().unwrap());
+            let g = clip(s, mask, art);
+            apply(s, mask, fx);
+            g
+        }),
+        ("compound path", |s, fx| {
+            // The second square is a hole in the first.
+            let (art, a, b) = (backdrop(s), square(s), small_square(s, 70.0));
+            run(s, "select.set", json!({"ids": [a.0, b.0]}));
+            let mask = NodeId(run(s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+            let g = clip(s, mask, art);
+            apply(s, mask, fx);
+            g
+        }),
+        ("type that clips a layer", |s, fx| {
+            let (_, t) = (backdrop(s), type_at(s, 120.0, "HI"));
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            run(s, "layer.clippingMask.toggle", json!({"id": layer.0}));
+            apply(s, t, fx);
+            run(s, "layer.target", json!({"id": layer.0}));
+            layer
+        }),
+    ];
+    for (mask, make) in masks {
+        for fx in [OFFSET, SHADOW] {
+            for command in ["object.expand", "effect.expandAppearance"] {
+                let name = format!("{command}, {mask}, {fx}");
+                let mut s = session();
+                let group = make(&mut s, fx);
+                let (want, drawn) = (region(&node(&s, group)), render(&s));
+                assert!(want.1 > 0.0, "{name}");
+                if node(&s, group).is_layer() {
+                    // Object › Expand takes the selected objects, never a layer.
+                    if command == "object.expand" {
+                        continue;
+                    }
+                } else {
+                    run(&mut s, "select.set", json!({"ids": [group.0]}));
+                }
+                run(&mut s, command, if command == "object.expand" { json!({"fill": false}) } else { json!({}) });
+                let g = node(&s, group);
+                assert_same_region(&name, region(&g), want);
+                let clip = &g.children().unwrap()[0];
+                assert!(!vectorcraft_render::effects::clip_has_effects(clip), "{name}: {clip:?}");
+                g.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Image(_)), "{name}: a shadow became an image"));
+                let after = render(&s);
+                assert!(differing(&drawn, &after, 24) < 60, "{name}: {} pixels differ", differing(&drawn, &after, 24));
+                run(&mut s, "edit.undo", json!({}));
+                assert!(vectorcraft_render::effects::clip_has_effects(&node(&s, group).children().unwrap()[0]), "{name}: one undo step");
+            }
+        }
+    }
+}
+
+/// Type made a clipping path has nothing to expand, and expanding the art it clips leaves it type.
+#[test]
+fn clipping_type_without_effects_stays_type() {
+    let mut s = session();
+    let (art, t) = (backdrop(&mut s), type_at(&mut s, 120.0, "HI"));
+    let g = clip(&mut s, t, art);
+    assert!(!expandable(&s));
+    assert!(s.execute("effect.expandAppearance", &json!({})).is_err());
+
+    apply(&mut s, art, OFFSET);
+    assert!(expandable(&s));
+    let (type_node, want) = (node(&s, t), region(&node(&s, g)));
+    run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
+    assert_eq!(node(&s, t), type_node);
+    assert_same_region("the art alone expanded", region(&node(&s, g)), want);
+    assert!(node(&s, art).appearance.effects.is_empty());
+
+    // Object › Expand is not held back for an appearance, and its outlines clip as the type does.
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    assert!(!crate::cmd::expand::has_appearance(&s));
+    run(&mut s, "object.expand", json!({"fill": false}));
+    assert_same_region("outlined", region(&node(&s, g)), want);
+}
+
+/// The first clip group in `n`.
+fn first_clip(n: &Node) -> Option<Node> {
+    if n.clips() { Some(n.clone()) } else { n.children()?.iter().find_map(|c| first_clip(c)) }
+}
+
+/// An effect of a group around the clip group, or of an instance of a symbol that holds it, expands
+/// with the region as the canvas draws it.
+#[test]
+fn a_clip_group_inside_an_object_with_an_effect_keeps_its_region() {
+    for symbol in [false, true] {
+        for outer_fx in [OFFSET, SHADOW] {
+            for fx in [OFFSET, SHADOW] {
+                let name = format!("symbol {symbol}, {outer_fx} around {fx}");
+                let mut s = session();
+                let (art, t) = (small_square(&mut s, 70.0), type_at(&mut s, 120.0, "HI"));
+                clip(&mut s, t, art);
+                apply(&mut s, t, fx);
+                let outer = if symbol {
+                    NodeId(run(&mut s, "symbol.new", json!({"name": "Clipped"}))["id"].as_u64().unwrap())
+                } else {
+                    NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap())
+                };
+                apply(&mut s, outer, outer_fx);
+                let before = render(&s);
+                run(&mut s, "effect.expandAppearance", json!({"ids": [outer.0]}));
+                let after = render(&s);
+                assert!(differing(&before, &after, 24) < 60, "{name}: {} pixels differ", differing(&before, &after, 24));
+                if !symbol {
+                    let clip = first_clip(&node(&s, outer)).expect("the clip group");
+                    assert!(!vectorcraft_render::effects::clip_has_effects(&clip.children().unwrap()[0]), "{name}");
+                }
+            }
+        }
+    }
+}
+
+/// A clipping type that paints, with a geometry effect and a shadow: what it paints becomes art
+/// beside its region, the fill under the clipped art and the stroke over it, unclipped.
+#[test]
+fn a_clipping_type_that_paints_expands_to_its_region_and_its_paint() {
+    for alone in [false, true] {
+        let mut s = session();
+        let (art, t) = (small_square(&mut s, 70.0), type_at(&mut s, 120.0, "HI"));
+        let g = clip(&mut s, t, art);
+        // It stays when the type alone expands.
+        apply(&mut s, art, OFFSET);
+        run(&mut s, "select.set", json!({"ids": [t.0]}));
+        run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+        run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+        apply(&mut s, t, OFFSET);
+        apply(&mut s, t, SHADOW);
+        let before = render(&s);
+        let target = if alone { t } else { g };
+        run(&mut s, "effect.expandAppearance", json!({"ids": [target.0]}));
+        let after = render(&s);
+        assert!(differing(&before, &after, 24) < 120, "alone {alone}: {} pixels differ", differing(&before, &after, 24));
+        let n = node(&s, g);
+        let (mut images, mut types, mut ids) = (0, 0, vec![]);
+        n.walk(&mut |c| {
+            images += usize::from(matches!(c.kind, NodeKind::Image(_)));
+            types += usize::from(matches!(c.kind, NodeKind::Text(_)));
+            ids.push(c.id);
+        });
+        assert!(images > 0 && types == 0, "alone {alone}: the shadows are images, the type is outlined");
+        let count = ids.len();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids.dedup();
+        assert_eq!(ids.len(), count, "alone {alone}: every object has an id of its own");
+        assert_eq!(node(&s, art).appearance.effects.len(), usize::from(alone), "alone {alone}");
+    }
+}
+
+/// Expanding just the clipping path, or just an object in the group that clips, keeps the region
+/// and leaves the art it clips and the clip group's own effect as they are.
+#[test]
+fn a_clipping_path_selected_on_its_own_expands_in_its_clip_group() {
+    for grouped in [false, true] {
+        for fx in [OFFSET, SHADOW] {
+            let mut s = session();
+            let (art, t) = (backdrop(&mut s), type_at(&mut s, 120.0, "HI"));
+            let mut mask = t;
+            if grouped {
+                run(&mut s, "select.set", json!({"ids": [t.0]}));
+                mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+            }
+            let g = clip(&mut s, mask, art);
+            for id in [t, art, g] {
+                apply(&mut s, id, fx);
+            }
+            let want = region(&node(&s, g));
+            run(&mut s, "select.set", json!({"ids": [t.0]}));
+            assert!(expandable(&s), "{grouped} {fx}");
+            let r = run(&mut s, "effect.expandAppearance", json!({}));
+            assert_eq!(r["ids"], json!([t.0]), "{grouped} {fx}");
+            let n = node(&s, g);
+            assert_same_region(&format!("{grouped} {fx}"), region(&n), want);
+            assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]), "{grouped} {fx}");
+            assert_eq!((n.appearance.effects.len(), node(&s, art).appearance.effects.len()), (1, 1), "{grouped} {fx}");
+        }
+    }
+}
+
+/// Type with no outline hides the art it clips. The art is still there, and still hidden, once the
+/// type expands, whether or not the type has paint.
+#[test]
+fn a_clipping_type_without_an_outline_goes_on_hiding_the_art() {
+    for painted in [false, true] {
+        let mut s = session();
+        let (art, t) = (backdrop(&mut s), type_at(&mut s, 120.0, " "));
+        let g = clip(&mut s, t, art);
+        if painted {
+            run(&mut s, "select.set", json!({"ids": [t.0]}));
+            run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+        }
+        apply(&mut s, t, OFFSET);
+        let before = render(&s);
+        assert_eq!(before.pixel(100, 100), [255, 255, 255, 255], "painted {painted}: the art is hidden");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
+        assert_eq!(differing(&before, &render(&s), 0), 0, "painted {painted}");
+        let n = node(&s, g);
+        assert!(n.clips() && n.children().unwrap()[1].id == art, "painted {painted}: {n:?}");
+        assert!(!vectorcraft_render::effects::clip_has_effects(&n.children().unwrap()[0]), "painted {painted}");
+        assert!(!expandable(&s), "painted {painted}: nothing is left to expand");
+    }
+}
+
+/// The painted frame of area type shows outside the clip. With no glyphs in it the frame becomes
+/// art of its own, and the art the type hides stays in the document, hidden.
+#[test]
+fn an_empty_clipping_frame_keeps_its_paint_and_hides_the_art() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let art = backdrop(&mut s);
+    let area = json!({"x": 50, "y": 50, "area": {"width": 60, "height": 40}, "text": " "});
+    let t = NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap());
+    let g = clip(&mut s, t, art);
+    s.edit("Paint the frame", |d, _| {
+        let NodeKind::Text(text) = &mut d.node_mut(t).unwrap().kind else { panic!("area type") };
+        text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        Ok(())
+    })
+    .unwrap();
+    apply(&mut s, t, OFFSET);
+    let before = render(&s);
+    assert_eq!((before.pixel(80, 70), before.pixel(150, 150)), ([0, 0, 0, 255], [255, 255, 255, 255]));
+    run(&mut s, "effect.expandAppearance", json!({"ids": [g.0]}));
+    assert!(differing(&before, &render(&s), 8) < 10);
+    let inner = first_clip(&node(&s, g)).expect("a clip group in the group of both");
+    assert_eq!(inner.children().unwrap()[1].id, art);
+    assert!(!expandable(&s));
+}
+
+/// The art in a clip group that clips another is not part of the region: its effects stay.
+#[test]
+fn the_art_of_a_clip_group_that_clips_keeps_its_effects() {
+    let mut s = session();
+    let (art, inner_art, t) = (backdrop(&mut s), small_square(&mut s, 60.0), type_at(&mut s, 120.0, "HI"));
+    let inner = clip(&mut s, t, inner_art);
+    apply(&mut s, t, OFFSET);
+    apply(&mut s, inner_art, SHADOW);
+    let outer = inner.0 + 1000;
+    s.edit("Clip by a clip group", |d, _| {
+        d.wrap(&[art, inner], |mut children| {
+            children.rotate_right(1);
+            Node::new(NodeId(outer), NodeKind::Group { children, clip: true })
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    let want = region(&node(&s, NodeId(outer)));
+    run(&mut s, "effect.expandAppearance", json!({"ids": [outer]}));
+    assert_same_region("nested clip group", region(&node(&s, NodeId(outer))), want);
+    assert_eq!(node(&s, inner_art).appearance.effects.len(), 1);
+    assert!(node(&s, t).appearance.effects.is_empty());
+}

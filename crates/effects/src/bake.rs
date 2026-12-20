@@ -1096,7 +1096,9 @@ fn hoist_transparency(mut p: Node) -> Node {
 /// [`expand_leaf`] every path and compound path in `n` (art made for Expand Appearance, such as a
 /// group's own fills and strokes or outlined type), in place. A group or layer in it with an
 /// appearance of its own ([`crate::has_container_appearance`]) is first made into the art that
-/// appearance paints ([`crate::evaluate_container`]).
+/// appearance paints ([`crate::evaluate_container`]). The clipping path of a clip group in it goes
+/// on clipping to the region it clips to, with what it paints as art beside it when it has effects
+/// or several fills or strokes ([`crate::expand_clipping`]).
 pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
     if matches!(n.kind, NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. }) {
         if let Some(m) = expand_leaf(d, n, stroke_art) {
@@ -1109,7 +1111,22 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
     {
         *n = m;
     }
-    for c in n.children_mut().into_iter().flatten() {
+    let expands = |clip: &Node| {
+        !matches!(clip.kind, NodeKind::Path { clipping: true, .. })
+            && (crate::clip_has_effects(clip)
+                || (matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                    && !clip.appearance.is_basic()
+                    && crate::clip_paints(clip)))
+    };
+    if n.clips()
+        && n.children().and_then(|ch| ch.first()).is_some_and(|first| expands(first))
+        && let Some(m) = crate::expand_clipping(n)
+    {
+        *n = m;
+    }
+    // What is left of the clipping path paints nothing, or what it paints is in its place.
+    let clip = usize::from(n.clips());
+    for c in n.children_mut().into_iter().flatten().skip(clip) {
         expand_art(d, Arc::make_mut(c), stroke_art);
     }
 }

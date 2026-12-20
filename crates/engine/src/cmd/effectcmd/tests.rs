@@ -1501,6 +1501,24 @@ fn type_path_review_safe_mode_preflight_checks_frame_effects() {
     }
 }
 
+/// The check for plug-in effects looks at the paths in a clipping path that expands, and not at a
+/// path that is one by itself, whose effects Expand Appearance keeps.
+#[test]
+fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut path = Node::path(NodeId(101), shape(), Appearance::default());
+    path.set_clipping_path(true);
+    path.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let art = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+    let clipped_by = |mask: Node| Node::new(NodeId(104), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+    let d = Document::new(100.0, 100.0);
+    let holds = |n: &Node| super::holds_plugin_effect(&d, n, false, &mut Default::default(), &Default::default());
+    assert!(!holds(&clipped_by(path.clone())));
+    assert!(holds(&clipped_by(Node::group(NodeId(103), vec![Arc::new(path)]))));
+}
+
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.
 #[test]
 fn type_path_review_expansion_budget_preserves_seeded_frame() {

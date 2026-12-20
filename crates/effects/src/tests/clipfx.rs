@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind};
 
-use crate::{bake_document, clip_outline};
+use crate::{bake_document, clip_has_effects, clip_outline, expanded_clip};
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -56,6 +56,33 @@ fn transform_moves_the_clip() {
     let b = bounds(&clip);
     assert!((b.x0 - 110.0).abs() < 1e-6 && (b.x1 - 210.0).abs() < 1e-6, "the clip moves with the clipping path: {b:?}");
     assert!((b.y0 - 50.0).abs() < 1e-6 && (b.y1 - 150.0).abs() < 1e-6, "{b:?}");
+}
+
+/// An expanded clipping path clips as before without effects; a hidden member of a group is not
+/// part of the region and keeps its effects.
+#[test]
+fn an_expanded_clipping_path_keeps_its_region() {
+    let offset = || fx("path.offsetPath", json!({"offset": 5}));
+    let shadow = || fx("stylize.dropShadow", json!({}));
+    let mut hidden = clipping_path(3, vec![offset()]);
+    hidden.visible = false;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(clipping_path(2, vec![offset(), shadow()])), Arc::new(hidden.clone())]);
+    group.appearance.effects = vec![shadow()];
+    let expanded = expanded_clip(&group).unwrap();
+    assert_eq!(bounds(&expanded), bounds(&group));
+    assert!(!clip_has_effects(&expanded));
+    assert_eq!(*expanded.children().unwrap()[1], hidden);
+
+    // The geometry effect of a fill is in the region too.
+    let mut filled = clipping_path(4, vec![]);
+    filled.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    filled.appearance.items[0].effects_mut().push(offset());
+    let expanded = expanded_clip(&filled).unwrap();
+    assert_eq!(bounds(&expanded), bounds(&filled));
+    assert!(matches!(expanded.kind, NodeKind::Path { .. }) && expanded.is_clipping_path() && !clip_has_effects(&expanded));
+
+    assert!(expanded_clip(&clipping_path(5, vec![])).is_none());
+    assert!(expanded_clip(&Node::group(NodeId(6), vec![Arc::new(hidden)])).is_none());
 }
 
 #[test]
