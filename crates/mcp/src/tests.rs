@@ -1833,6 +1833,68 @@ fn headless_render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback()
     }
 }
 
+/// A `w` × `h` PNG of one color.
+fn one_color_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
+/// `ui.render` draws a linked image from its file, as a PNG export does, and its preview when the
+/// file can't be read, and gives the export's warnings in its order: type that doesn't fit its
+/// frame, a stroke outline drawn with its inner lobes, type in a missing font, and a linked file
+/// drawn from its preview.
+#[test]
+fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
+    const RED: [u8; 3] = [230, 20, 20];
+    const BLUE: [u8; 3] = [20, 20, 230];
+    let dir = vectorcraft_testkit::TempDir::new("render-linked");
+    let pic = dir.join("photo.png").to_string_lossy().into_owned();
+    let saved = dir.join("poster.vectorcraft").to_string_lossy().into_owned();
+    // An image this large is saved as a preview, not as its pixels.
+    std::fs::write(&pic, one_color_png(600, 300, RED)).unwrap();
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 400, "height": 300}})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "at": [200, 150]})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    // The file changes after the save: the reopened document holds the red preview saved for it,
+    // and a PNG export reads the blue file.
+    std::fs::write(&pic, one_color_png(600, 300, BLUE)).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+    let centre = |h: &mut Headless| {
+        let r = h.call("ui.render", json!({})).unwrap();
+        let png = vectorcraft_format::base64_decode(r["pngBase64"].as_str().unwrap()).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(200, 150).0;
+        (rgb, r)
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 6);
+    let (rgb, r) = centre(&mut h);
+    assert!(near(rgb, BLUE), "ui.render draws the linked file, not its preview: {rgb:?}");
+    assert_eq!(r.get("warnings"), None, "{}", r["warnings"]);
+
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("text.create", &json!({"x": 2, "y": 290, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+    let overset =
+        h.session.execute("text.create", &json!({"x": 300, "y": 2, "text": "Ab\nCd\nEf", "size": 6, "area": {"width": 15, "height": 8}})).unwrap();
+    assert_eq!(overset["overflow"], json!([overset["id"]]), "{overset}");
+    // A path whose stroke outline kept its inner lobes when it was baked.
+    let baked = h.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 20, "height": 20})).unwrap();
+    let id = vectorcraft_doc::NodeId(baked["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut h.session.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().baked_stroke_lobes = true;
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    let (rgb, r) = centre(&mut h);
+    assert!(near(rgb, RED), "without the file ui.render draws its preview: {rgb:?}");
+    assert_eq!(r["warnings"], exported["warnings"], "ui.render warns as a PNG export does: {}", r["warnings"]);
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.len() == 4, "{warnings:?}");
+    assert!(warnings[0].contains("doesn't fit its frame"), "{warnings:?}");
+    assert!(warnings[1].contains("inner lobes may be visible"), "{warnings:?}");
+    assert!(warnings[2].contains("Nonexistent Sans Probe"), "{warnings:?}");
+    assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {

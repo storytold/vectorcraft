@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::rasterfx::with_render_warnings;
+use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
@@ -394,13 +394,14 @@ impl Headless {
         // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
         let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
         opts.trace_views = trace_views;
-        let (img, warnings) = with_render_warnings(|| self.renderer.render_region_with(&doc, r, scale, &opts));
+        // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+        let renderer = &mut self.renderer;
+        let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
         // A cancelled render stops drawing: the picture is not whole and is not written.
         vectorcraft_engine::cancel::check().map_err(|e| e.to_string())?;
         let png = img.to_png()?;
         let mut out = json!({"width": img.width, "height": img.height});
-        // As a PNG export says: an image that couldn't be decoded is missing from the picture, and a
-        // Rasterize image was made at the resolution of the drawing around it.
+        // The notes a PNG export of the artboard gives, in its order.
         if !warnings.is_empty() {
             out["warnings"] = json!(warnings);
         }
