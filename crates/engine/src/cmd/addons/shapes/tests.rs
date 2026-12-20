@@ -580,6 +580,100 @@ fn configuring_the_same_radius_redraws_the_elliptical_corners_of_an_older_slice(
     }
 }
 
+/// The [`rect_storing`] rectangle of `xf` cut to a pie, chord or arc.
+fn slice_storing(s: &mut Session, xf: Affine, radius: f64, relative: bool, mode: &str) -> NodeId {
+    let id = rect_storing(s, xf, [radius; 4], relative);
+    configure(s, id, &json!({"arcMode": mode, "startAngle": 20.0, "endAngle": 250.0}));
+    id
+}
+
+/// A sheared slice from an older file that was moved, turned, scaled or mirrored as a whole keeps
+/// its settings, and so does one of today that was skewed. The radii it has cut its corners round
+/// where it is now, once, and another setting cuts them round too.
+#[test]
+fn a_moved_slice_with_stretched_corners_is_drawn_again_where_it_is() {
+    let turned = Affine::translate((31.0, -17.0)) * Affine::rotate(0.7);
+    let upright = SHEARED.inverse();
+    let moves = [Affine::translate((25.0, -10.0)), turned, turned * Affine::scale_non_uniform(1.5, 0.6), Affine::FLIP_X, SHEARED, upright];
+    for (mode, arc) in [("pie", shapes::EllipseMode::Slice), ("chord", shapes::EllipseMode::Chord), ("arc", shapes::EllipseMode::Arc)] {
+        for (older, relative, m) in moves.iter().flat_map(|m| [(true, false, *m), (true, true, *m), (false, false, *m), (false, true, *m)]) {
+            let what = format!("{mode} older {older} relative {relative} {m:?}");
+            let stored = if relative { 0.5 } else { 10.0 };
+            let mut s = new_session();
+            let id = slice_storing(&mut s, SHEARED, stored, relative, mode);
+            if older {
+                // Half of a 60 pt side leaves 30 pt to a corner, and 0.5 of that is 15 pt.
+                let r = if relative { 15.0 } else { stored };
+                let rounded = shapes::rectangle_with_corners(Rect::new(0.0, 0.0, 100.0, 60.0), [r; 4], Default::default());
+                let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+                *path = shapes::apply_shape_arc(rounded, Point::new(50.0, 30.0), 20.0, 250.0, arc).transformed(SHEARED);
+            }
+            s.execute("object.transform", &json!({"ids": [id.0], "matrix": m.as_coeffs()})).unwrap();
+            let moved = path_of(&s, id);
+
+            // Today's slice of the rectangle where the move puts it.
+            let today = slice_storing(&mut s, m * SHEARED, stored, relative, mode);
+            let lengths = shape_of(&s, id).corner_lengths().unwrap();
+            for (a, b) in lengths.iter().zip(shape_of(&s, today).corner_lengths().unwrap()) {
+                assert!((a - b).abs() < 1e-6, "{what}: {a} vs {b}");
+            }
+            let radii = json!({"radii": lengths});
+            let stretched = path_off(&moved, &path_of(&s, today)) > 1e-3;
+            // Upright again, the older corners are round and today's are the stretched ones.
+            assert!(if m == upright { stretched != older } else { stretched || !older }, "{what}");
+            assert_eq!(configure(&mut s, id, &radii), u32::from(stretched), "{what}");
+            assert_same_path(&path_of(&s, id), &path_of(&s, today), &what);
+            assert_eq!(configure(&mut s, id, &radii), 0, "{what}: a second time");
+            if stretched {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(path_of(&s, id), moved, "{what}");
+            }
+            for slice in [id, today] {
+                assert_eq!(configure(&mut s, slice, &json!({"endAngle": 200.0})), 1, "{what}");
+            }
+            assert_same_path(&path_of(&s, id), &path_of(&s, today), &what);
+        }
+    }
+}
+
+/// The largest distance between the anchors and handles of two paths, infinite when their anchor
+/// counts differ.
+fn path_off(a: &PathData, b: &PathData) -> f64 {
+    if a.anchors().count() != b.anchors().count() {
+        return f64::INFINITY;
+    }
+    let pairs = a.anchors().zip(b.anchors());
+    pairs.map(|((_, _, x), (_, _, y))| x.p.distance(y.p).max(x.h_in.distance(y.h_in)).max(x.h_out.distance(y.h_out))).fold(0.0, f64::max)
+}
+
+/// A slice with the corners of an older file in a compound path that is moved keeps its settings,
+/// and stays as it is once one of its anchors is edited.
+#[test]
+fn an_older_slice_in_a_moved_compound_path_keeps_its_settings() {
+    let mut s = new_session();
+    let id = slice_storing(&mut s, SHEARED, 10.0, false, "pie");
+    let older = shape_of(&s, id).elliptical_path().unwrap();
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected path") };
+        assert_ne!(*path, older);
+        *path = older;
+    }
+    let front = id_of(&mut s, "path.create", json!({"d": "M90,40 L110,40 L110,50 Z"}));
+    let compound = id_of(&mut s, "object.compoundPath.make", json!({"ids": [id.0, front.0]}));
+    s.execute("object.move", &json!({"ids": [compound.0], "dx": 25, "dy": -10})).unwrap();
+    let lengths = shape_of(&s, id).corner_lengths().unwrap();
+    assert_eq!(configure(&mut s, id, &json!({"radii": lengths})), 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let p = path_of(&s, id).subpaths[0].anchors[1].p;
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 1, "x": p.x + 3.0, "y": p.y})).unwrap();
+    let path = path_of(&s, id);
+    assert_eq!(configure(&mut s, id, &json!({"radii": lengths})), 0);
+    assert_eq!(path_of(&s, id), path);
+}
+
 /// `corners` picks the corners `radius` sets on each rectangle, whose others keep their radius, also
 /// where they are stored as fractions or the rectangle is sheared.
 #[test]
@@ -776,6 +870,39 @@ fn a_star_with_stored_settings_stays_as_edited_by_its_anchors() {
     assert_eq!(r["updated"], 0);
     assert_eq!(path_of(&s, star), path);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A live shape without stored settings stays as edited too: reversed, or with a corner moved to
+/// where the outline looks like a star. A command that moves no anchor is no edit.
+#[test]
+fn a_live_shape_without_stored_settings_stays_as_edited_by_its_anchors() {
+    let star = ("addon.shapes.star", json!({"cx": 100, "cy": 100, "radius1": 60}));
+    let hexagon = ("addon.shapes.polygon", json!({"cx": 100, "cy": 100, "radius": 60}));
+    for ((command, params), edit, p) in [
+        (&star, "path.reverse", json!({})),
+        (&star, "path.moveAnchor", json!({"anchor": 0, "x": 100.0, "y": 37.0})),
+        (&hexagon, "path.moveAnchor", json!({"anchor": 0, "x": 100.0, "y": 37.0})),
+    ] {
+        let mut s = new_session();
+        let id = id_of(&mut s, command, params.clone());
+        let mut p = p.clone();
+        p["id"] = json!(id.0);
+        s.execute(edit, &p).unwrap();
+        let path = path_of(&s, id);
+        assert!(CustomShape::detect_star_from_path(&path).is_some(), "{command} {edit}: the outline looks like a star");
+        let undo = s.doc().unwrap().history.undo.len();
+        assert_eq!(configure(&mut s, id, &json!({"sides": 8})), 0, "{command} {edit}");
+        assert_eq!(path_of(&s, id), path, "{command} {edit}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{command} {edit}");
+    }
+
+    let mut s = new_session();
+    let id = id_of(&mut s, star.0, star.1);
+    let path = path_of(&s, id);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    s.execute("path.convertAnchors", &json!({"to": "corner"})).unwrap();
+    assert_eq!(path_of(&s, id), path);
+    assert_eq!(configure(&mut s, id, &json!({"sides": 8})), 1);
 }
 
 /// Shapes that have no live shape, so only their stored settings draw them again, each with a

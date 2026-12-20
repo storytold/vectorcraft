@@ -162,7 +162,7 @@ pub(in crate::cmd) fn needs_recut(path: &PathData, live: &LiveShape) -> bool {
 }
 
 /// Whether two outlines differ by more than the rounding differences a move can introduce.
-pub(in crate::cmd) fn drawn_differently(path: &PathData, other: &PathData) -> bool {
+fn drawn_differently(path: &PathData, other: &PathData) -> bool {
     path.subpaths.len() != other.subpaths.len()
         || path.subpaths.iter().zip(&other.subpaths).any(|(a, b)| {
             a.closed != b.closed

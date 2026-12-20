@@ -402,8 +402,8 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
                 let before = CustomShape::read_for_update(n, spiral_hint)?;
                 let mut cs = before.clone();
                 let stored = CustomShape::read(n).is_some();
-                // Radii draw a rectangle from an older file again, also at the radii it has.
-                let recut = rect_radii(p).is_some() && n.path_data().is_some_and(|path| has_older_corners(path, n.live_shape(), &before));
+                // Radii cut stretched corners again, also at the radii the rectangle has.
+                let recut = rect_radii(p).is_some() && has_stretched_corners(n, &before);
                 let changed = apply_shape_params(&mut cs, p, reset) && (cs != before || !stored || recut);
                 changed.then(|| {
                     let relaid = relaid(n, &before, &cs);
@@ -431,14 +431,13 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "updated": updated }))
 }
 
-/// Whether `path` draws the rectangle `shape` with the corners of an older file, which setting its
-/// radii cuts again. A rectangle cut to an arc has no live shape, so its path is compared with the
-/// one an older version drew; any other path, such as a moved one, stays as it is.
-fn has_older_corners(path: &craft_geom::PathData, live: Option<&LiveShape>, shape: &CustomShape) -> bool {
-    use super::super::object::{drawn_differently, needs_recut};
-    match live {
-        Some(live) => needs_recut(path, live),
-        None => shape.elliptical_path().is_some_and(|older| !drawn_differently(path, &older) && drawn_differently(path, &shape.to_path())),
+/// Whether `n`, read as the rectangle `shape`, has corners that setting its radii cuts again: those
+/// of an older file, or of a rectangle cut to an arc (which has no live shape) that a transform
+/// stretched.
+fn has_stretched_corners(n: &vectorcraft_doc::Node, shape: &CustomShape) -> bool {
+    match n.live_shape() {
+        Some(live) => n.path_data().is_some_and(|path| super::super::object::needs_recut(path, live)),
+        None => shape.has_stretched_corners(n),
     }
 }
 

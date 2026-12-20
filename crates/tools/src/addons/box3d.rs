@@ -487,28 +487,59 @@ impl CustomShape {
         out
     }
 
-    /// This stored shape where `outline` draws it: `outline` is the shape's own outline, moved,
-    /// turned, scaled, skewed or mirrored ([`fit_affine`]). `None` when an anchor or handle was
-    /// edited. `snapped` allows for the moves of the outline's segments onto the pixel grid.
+    /// This stored shape where `outline` draws it: `outline` is the shape's own outline, or the one
+    /// an older version drew ([`CustomShape::elliptical_path`]), moved, turned, scaled, skewed or
+    /// mirrored ([`fit_affine`]). `None` when an anchor or handle was edited. `snapped` allows for
+    /// the moves of the outline's segments onto the pixel grid.
     fn placed_on(&self, outline: &PathData, snapped: bool) -> Option<Self> {
         let drawn = self.to_path();
         if same_outline(&drawn, outline, Affine::IDENTITY, same_tolerance(outline)) {
             return Some(self.clone());
         }
-        let (from, to) = (control_points(&drawn), control_points(outline));
-        if from.len() != to.len() {
-            return None;
-        }
-        let fit = fit_affine(&from, &to)?;
-        if same_outline(&drawn, outline, fit, same_tolerance(outline)) {
-            return Some(self.moved(&drawn, fit));
+        let to = control_points(outline);
+        // Each outline with the move alone and the affine map that take it nearest to `outline`.
+        let fits: Vec<(PathData, [Affine; 2])> = [Some(drawn), self.elliptical_path()]
+            .into_iter()
+            .flatten()
+            .filter_map(|drawn| {
+                let from = control_points(&drawn);
+                let fit = fit_affine(&from, &to)?;
+                Some((drawn, [Affine::translate(centroid(&to) - centroid(&from)), fit]))
+            })
+            .collect();
+        for (drawn, [_, fit]) in &fits {
+            if same_outline(drawn, outline, *fit, same_tolerance(outline)) {
+                return Some(self.moved(drawn, *fit));
+            }
         }
         if !snapped {
             return None;
         }
         // A move alone first, so that snapping leaves the shape's own angles as they are.
-        let shift = Affine::translate(centroid(&to) - centroid(&from));
-        [shift, fit].into_iter().find(|m| same_outline(&drawn, outline, *m, snap_tolerance(*m))).map(|m| self.moved(&drawn, m))
+        fits.iter().find_map(|(drawn, maps)| {
+            let m = maps.iter().find(|m| same_outline(drawn, outline, **m, snap_tolerance(**m)))?;
+            Some(self.moved(drawn, *m))
+        })
+    }
+
+    /// Whether `n`, which this shape was read from, draws a rectangle cut to an arc with stretched
+    /// corners: those an older version drew ([`CustomShape::elliptical_path`]), or the corners of a
+    /// rectangle that was skewed, scaled or made upright again after it was cut.
+    /// [`CustomShape::to_path`] cuts them round.
+    pub fn has_stretched_corners(&self, n: &Node) -> bool {
+        if !matches!(self, CustomShape::Rectangle { arc_mode, .. } if *arc_mode != EllipseMode::Whole) {
+            return false;
+        }
+        let Some(path) = n.path_data() else { return false };
+        // The moves of a snap to the pixel grid are no stretch.
+        let tolerance = if Self::is_snapped(n, Self::stored(n).as_ref()) { SNAP_TOLERANCE } else { same_tolerance(path) };
+        !same_outline(&self.to_path(), path, Affine::IDENTITY, tolerance)
+    }
+
+    /// Whether a snap to the pixel grid can have moved the outline that `stored` drew on `n`. An
+    /// earlier version stored no note of a snap, so a pixel-aligned object counts as snapped.
+    fn is_snapped(n: &Node, stored: Option<&Stored>) -> bool {
+        n.extras().pixel_aligned || stored.is_some_and(|s| s.snapped)
     }
 
     /// The outline of `n` that its stored shape drew: its path, or the one its Live Corners are cut
@@ -558,8 +589,7 @@ impl CustomShape {
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
         let stored = Self::stored(n);
-        // An earlier version stored no note of a snap, so a pixel-aligned object is read as snapped.
-        let snapped = n.extras().pixel_aligned || stored.as_ref().is_some_and(|s| s.snapped);
+        let snapped = Self::is_snapped(n, stored.as_ref());
         match (stored.map(|s| s.shape), live.as_deref()) {
             // A stored shape that has a live shape was written with it, so without one the path
             // was expanded or edited and is not a shape any more, even when it still looks like a star.
@@ -573,17 +603,27 @@ impl CustomShape {
         }
     }
 
-    /// Note that the anchors of `n` were edited, so that its stored shape is not read any more. An
-    /// edit can be as small as a snap to the pixel grid, or turn a triangle into its mirror image,
-    /// which the outline alone does not show ([`CustomShape::read`]).
+    /// Note that the anchors of `n` are edited, before its live shape goes, so that its stored or
+    /// live shape is not read any more. An edit can be as small as a snap to the pixel grid, or
+    /// turn a triangle into its mirror image, which the outline alone does not show
+    /// ([`CustomShape::read`]), and the outline of an edited live shape can still look like a star.
     pub fn anchors_edited(n: &mut Node) {
-        if Self::entry(n).is_some_and(|text| text != EDITED) {
-            n.edit_attrs(|a| {
+        match Self::entry(n) {
+            Some(EDITED) => {}
+            Some(_) => n.edit_attrs(|a| {
                 if let Some(e) = a.data.iter_mut().find(|(k, _)| k == KEY) {
                     e.1 = EDITED.into();
                 }
-            });
+            }),
+            None if Self::is_live(n) => n.edit_attrs(|a| a.data.push((KEY.into(), EDITED.into()))),
+            None => {}
         }
+    }
+
+    /// Whether `n` is a live shape whose path is drawn from its numbers. Live Corners keep a path's
+    /// own outline, and a line has no anchors to look like another shape.
+    fn is_live(n: &Node) -> bool {
+        n.live_shape().is_some_and(|l| !matches!(l, LiveShape::Path { .. } | LiveShape::Line { .. }))
     }
 
     /// Give `n`, which takes the path of `from`, the stored shape of `from` too, or none when `from`
@@ -600,9 +640,14 @@ impl CustomShape {
     }
 
     /// Whether `n` has the note of [`CustomShape::anchors_edited`] although its path is the one it
-    /// had as `was`, before the edit.
+    /// had as `was`, before the edit. An anchor command ends a live shape even when it moves nothing,
+    /// so for one without a stored shape the path alone is compared.
     pub fn left_unchanged(was: &Node, n: &Node) -> bool {
-        Self::entry(n) == Some(EDITED) && was.kind == n.kind && Self::entry(was).is_some_and(|text| text != EDITED)
+        Self::entry(n) == Some(EDITED)
+            && match Self::entry(was) {
+                Some(text) => text != EDITED && was.kind == n.kind,
+                None => Self::is_live(was) && was.path_data() == n.path_data(),
+            }
     }
 
     /// Take back the note on `n` when its path is [left unchanged](CustomShape::left_unchanged).

@@ -190,8 +190,8 @@ pub(super) fn path_mut(d: &mut vectorcraft_doc::Document, id: NodeId) -> Result<
 /// Transform `anchors` of path `id` by `xf` when the path has cut Live Corners: the anchors of its
 /// uncut outline move (with `interpolate` and a move, as [`move_interpolating_handles`] moves
 /// them) and the corners are cut again with the same radii, so they stay live
-/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns `None`, changing nothing, for a path
-/// without cut corners.
+/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns `None`, changing no outline, for a path
+/// without cut corners, which is then edited through [`path_mut`].
 fn transform_live_corner_anchors(
     d: &mut vectorcraft_doc::Document,
     id: NodeId,
@@ -200,6 +200,7 @@ fn transform_live_corner_anchors(
     interpolate: bool,
 ) -> Option<()> {
     let n = d.node_mut(id)?;
+    CustomShape::anchors_edited(n);
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return None };
     let c = xf.as_coeffs();
     vectorcraft_doc::edit_corner_anchors(path, live, anchors, |base, set| {
@@ -212,9 +213,7 @@ fn transform_live_corner_anchors(
                 }
             }
         }
-    })?;
-    CustomShape::anchors_edited(n);
-    Some(())
+    })
 }
 
 /// For each anchor of path `id` as drawn (per subpath), the anchor of its uncut outline it comes
