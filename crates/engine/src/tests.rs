@@ -4792,7 +4792,9 @@ fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
         let tile = &group.children().unwrap()[0];
         assert!((tile.opacity - 128.0 / 255.0).abs() < 1e-6);
         let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("a solid tile") };
-        assert!(color.to_rgb().iter().all(|v| (v - gray).abs() <= 2.0 / 255.0), "{color:?} vs {gray}");
+        for component in color.to_rgb() {
+            assert!((component - gray).abs() <= 2.0 / 255.0, "{color:?} vs {gray}");
+        }
     });
 }
 

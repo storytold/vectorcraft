@@ -4104,7 +4104,10 @@ fn image_letters_average_displayed_ink_without_changing_raw_recognition() {
         assert!(!cut);
         let Paint::Solid { color, .. } = pieces[0].appearance.fill_paint() else { panic!("a solid letter fill") };
         let rgb = color.to_rgb();
-        assert!(rgb.iter().zip(&expected).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{rgb:?} vs {expected:?}");
+        assert_eq!(rgb.len(), expected.len());
+        for (actual, wanted) in rgb.into_iter().zip(&expected) {
+            assert!((actual - *wanted).abs() <= 2.0 / 255.0, "{rgb:?} vs {expected:?}");
+        }
     });
 }
 
