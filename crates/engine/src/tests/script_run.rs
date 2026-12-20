@@ -1222,6 +1222,7 @@ fn between_slices_every_change_is_refused_and_readers_see_the_committed_art() {
         ..serde_json::from_value(json!({"kind": "move", "pos": {"x": 0.0, "y": 0.0}})).unwrap()
     };
     assert!(matches!(s.pointer(&press, ViewInfo::default()), Err(EngineError::Busy)));
+    assert!(matches!(s.tool_value_box_edit(tools::value_box::ValueEdit::Clear, ViewInfo::default()), Err(EngineError::Busy)));
     let inspected = s.execute("document.inspect", &json!({})).unwrap();
     assert_eq!(inspected["layers"][0]["children"].as_array().map(Vec::len), Some(1), "{inspected}");
     assert_eq!(state(&s), before, "the refused commands changed nothing");

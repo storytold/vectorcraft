@@ -1,4 +1,4 @@
-use super::targets::{Targets, span};
+use super::targets::{ShownTargets, Targets, span};
 use super::{
     Affine, GlyphSnap, GuideStyle, Handle, HitOptions, Line, NodeId, OrientedBox, Overlay, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathSeg,
     Point, Rect, ScreenFrame, ToolContext, Vec2, constrain_angle_from, hit_test,
@@ -161,7 +161,7 @@ fn grid_snap_guides_near(cx: &ToolContext, points: impl IntoIterator<Item = Poin
 pub struct PointSnap {
     /// The smart guide targets, or with Smart Guides off those of Snap to Point, and how near (in
     /// screen pixels) they pull; none with pixels or the grid snapping instead, or nothing on.
-    targets: Option<(Targets, f64)>,
+    targets: Option<(ShownTargets, f64)>,
     /// The kind of edit the point serves: whether Snap to Pixel rounds it
     /// ([`ToolContext::snaps_to_pixel`]).
     op: PixelOp,
@@ -172,6 +172,18 @@ pub struct PointSnap {
 }
 
 impl PointSnap {
+    /// Snapping onto `targets`, which pull within their number of screen pixels.
+    fn onto(op: PixelOp, targets: Option<(Targets, f64)>) -> Self {
+        Self { targets: targets.map(|(t, tol)| (ShownTargets::new(t), tol)), op, edges: None }
+    }
+
+    /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
+    /// guide objects while they are hidden (the ruler guides also while locked).
+    fn shown(&self, cx: &ToolContext) -> Option<(&Targets, f64)> {
+        let (t, tol) = self.targets.as_ref()?;
+        Some((t.of(cx), *tol))
+    }
+
     /// Snapping for a drawn point.
     pub fn new(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
         Self::for_op(cx, PixelOp::Drawing, targets)
@@ -211,7 +223,7 @@ impl PointSnap {
         } else {
             None
         };
-        Self { targets, op, edges: None }
+        Self::onto(op, targets)
     }
 
     /// Snapping for a point placed anywhere, as a drawing tool's ([`DrawSnap`]) is: the art in the
@@ -256,8 +268,8 @@ impl PointSnap {
             let hit = aligned_grid_line(q.x, step).is_some() || aligned_grid_line(q.y, step).is_some();
             return (q, grid_snap_guides(cx, [q]), [hit; 2]);
         }
-        match &self.targets {
-            Some((t, tol)) => t.drawing_hit(p, from, cx.tol(*tol)),
+        match self.shown(cx) {
+            Some((t, tol)) => t.drawing_hit(p, from, cx.tol(tol)),
             None => (keep(p), vec![], [false; 2]),
         }
     }
@@ -295,8 +307,8 @@ impl PointSnap {
         }
         // The geometric box lines up when it turns with the box the handle drags.
         let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| (g.rect, !cx.scale_strokes));
-        match &self.targets {
-            Some((t, tol)) => t.snap_scale_edges(bx, edges, handle, a, proportional, from_center, cx.tol(*tol)),
+        match self.shown(cx) {
+            Some((t, tol)) => t.snap_scale_edges(bx, edges, handle, a, proportional, from_center, cx.tol(tol)),
             None => (a, vec![]),
         }
     }
@@ -443,7 +455,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 9],
+    view: [bool; 10],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -465,6 +477,7 @@ impl SnapKey {
                 cx.snap_to_grid,
                 cx.snap_to_grid && cx.force_snap_to_grid,
                 cx.guides,
+                cx.guides_visible,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
                 cx.outline,
@@ -485,7 +498,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 9],
+    view: [bool; 10],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -548,7 +561,7 @@ impl DrawSnap {
     /// Guides snapping tolerance (the Knife's straight cut). The targets serve this press only.
     pub fn press_on_paths(&mut self, cx: &ToolContext, p: Point) -> Point {
         let targets = Targets::for_drawing_in_view(cx.doc, &[], visible(cx), None, cx.hit_options()).styled(cx).anchors_and_paths();
-        self.targets = Some((None, PointSnap { targets: Some((targets, cx.snapping_tolerance)), op: PixelOp::Drawing, edges: None }));
+        self.targets = Some((None, PointSnap::onto(PixelOp::Drawing, Some((targets, cx.snapping_tolerance)))));
         self.snap(cx, p, None)
     }
 
@@ -567,11 +580,12 @@ impl DrawSnap {
     /// again on every move, as [`PointSnap::snap_from`] reads pixels and the grid), nothing in
     /// reach, or an anchor, center or crossing in reach of `p` or at `corner`.
     pub fn circle_radius(&mut self, cx: &ToolContext, center: Point, p: Point, corner: Point, r: f64) -> Option<f64> {
-        let Some((_, PointSnap { targets: Some((t, tol)), op, .. })) = &self.targets else { return None };
-        if !cx.smart_guides || !cx.snap_tangent || cx.snaps_to_pixel(*op) || cx.snap_to_grid {
+        let (_, snap) = self.targets.as_ref()?;
+        if !cx.smart_guides || !cx.snap_tangent || cx.snaps_to_pixel(snap.op) || cx.snap_to_grid {
             return None;
         }
-        let (radius, guides) = t.tangent_radius(center, p, corner, r, cx.tol(*tol))?;
+        let (t, tol) = snap.shown(cx)?;
+        let (radius, guides) = t.tangent_radius(center, p, corner, r, cx.tol(tol))?;
         self.guides = guides;
         Some(radius)
     }
@@ -607,11 +621,11 @@ impl DrawSnap {
     /// targets lies, when one is within the snapping tolerance: none otherwise, and none while
     /// pixels or the grid snap instead.
     pub(crate) fn point_within_reach(&self, cx: &ToolContext, p: Point) -> Option<f64> {
-        let Some((_, PointSnap { targets: Some((t, tol)), .. })) = &self.targets else { return None };
+        let (t, tol) = self.targets.as_ref()?.1.shown(cx)?;
         if !cx.smart_guides {
             return None;
         }
-        let tol = cx.tol(*tol);
+        let tol = cx.tol(tol);
         let point = t.nearest_point(p, tol).map(|(q, _)| q.distance(p));
         let crossing = t.crossing(p, tol).map(|q| q.distance(p));
         match (point, crossing) {
@@ -623,11 +637,11 @@ impl DrawSnap {
     /// Whether `q`, where a point at `p` snapped to, is the nearest Smart Guides point (an anchor or
     /// a center) or the nearest crossing of the targets within the snapping tolerance of `p`.
     pub(crate) fn snapped_to_point(&self, cx: &ToolContext, p: Point, q: Point) -> bool {
-        let Some((_, PointSnap { targets: Some((t, tol)), .. })) = &self.targets else { return false };
+        let Some((t, tol)) = self.targets.as_ref().and_then(|(_, snap)| snap.shown(cx)) else { return false };
         if !cx.smart_guides {
             return false;
         }
-        let tol = cx.tol(*tol);
+        let tol = cx.tol(tol);
         let at = |a: Point| a.distance(q) <= 1e-9 * tol.max(1.0);
         t.nearest_point(p, tol).is_some_and(|(a, _)| at(a)) || t.crossing(p, tol).is_some_and(at)
     }
@@ -636,8 +650,11 @@ impl DrawSnap {
     /// gathered ([`Targets::snap_hit`]), whether or not its guides show. False with Smart Guides
     /// off, with no targets, and while pixels or the grid snap instead.
     pub(crate) fn lands_on_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> bool {
-        let Some((_, PointSnap { targets: Some((t, tol)), op, .. })) = &self.targets else { return false };
-        cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol)).2
+        let Some((_, snap)) = &self.targets else { return false };
+        cx.smart_guides
+            && !cx.snaps_to_pixel(snap.op)
+            && !cx.snap_to_grid
+            && snap.shown(cx).is_some_and(|(t, tol)| t.snap_hit(p, from, cx.tol(tol)).2)
     }
 
     /// Whether the last hover, press or drag landed on a target, including Snap to Point,
@@ -654,7 +671,7 @@ impl DrawSnap {
     /// Matching artwork edges from the targets the last drawing pass already gathered.
     pub(crate) fn parallel_edge(&self, cx: &ToolContext, a: Point, b: Point) -> Option<[Overlay; 2]> {
         let (_, PointSnap { targets: Some((targets, _)), .. }) = self.targets.as_ref()? else { return None };
-        targets.parallel_edge(cx, a, b).map(|(_, lines)| lines)
+        targets.all.parallel_edge(cx, a, b).map(|(_, lines)| lines)
     }
 
     /// Hide the guides (the gesture ended).
@@ -669,7 +686,7 @@ impl DrawSnap {
     /// alone gathers targets without labels), or when the last snap gathered no targets.
     pub(crate) fn label(&mut self, p: Point, text: &str) {
         self.guides = match &self.targets {
-            Some((_, PointSnap { targets: Some((t, _)), .. })) => t.label(p, text).into_iter().collect(),
+            Some((_, PointSnap { targets: Some((t, _)), .. })) => t.all.label(p, text).into_iter().collect(),
             _ => vec![],
         };
     }

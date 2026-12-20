@@ -7,7 +7,9 @@
 //! centre to the next one's (padded beyond, so the outside of a turn keeps the colour of the point
 //! it turns at); across, from the stroke's left edge to its right edge. Ribs sit on the bisectors
 //! of gentle turns, so neighbouring slices meet where both give the same colour; a sharp corner
-//! gets a fan of ribs round its outside, painted in the corner's colour.
+//! gets a fan of ribs round its outside. Along, the fan has the corner's color, and the fan where
+//! a closed subpath starts and ends changes from the end color to the start color on the corner's
+//! bisector. Across, the fan follows the join the stroke draws there ([`Corner`]).
 //!
 //! Clipped to the stroke's outline, the slices paint it: the canvas and the SVG and PDF writers
 //! fill them ([`gradient_slices`]); Outline Stroke turns the strip into a gradient mesh
@@ -30,6 +32,19 @@ const SHARP: f64 = 1.25;
 /// Past this stretch (a turn of about 150°) the inside of a corner is not cut on its bisector,
 /// which would reach far back along both sides: the slices either side overlap there instead.
 const HAIRPIN: f64 = 4.0;
+/// The stretch (a turn of about 5°) past which a corner with a round or bevel join gets a fan when
+/// the gradient runs across the stroke: one rib on the bisector shades the corner as a miter.
+const SOFT: f64 = 1.001;
+/// The most one slice of a round join turns, in radians (7.5°): its straight piece of the gradient
+/// stays within 0.3% of the distance from the corner.
+const FAN_STEP: f64 = std::f64::consts::PI / 24.0;
+/// The least a bevel join's gradient is shortened to, as a fraction of its length across the sides:
+/// a path that turns straight back (within about 0.0001° of 180°) has a bevel of no depth.
+const FLAT_BEVEL: f64 = 1e-6;
+/// The least length of an across gradient in a corner's slices, as a fraction of the flattening
+/// tolerance (0.02 pt in a file, whose ends differ in two decimals): rounded to no length, it would
+/// draw in its last color alone.
+const MIN_AXIS: f64 = 0.4;
 /// Rows of a mesh across the stroke (more where the gradient has stops).
 const MESH_ROWS: usize = 16;
 /// The most stops of the gradient [`gradient_meshes`] puts rows or columns at
@@ -63,13 +78,42 @@ struct Rib {
     t: f64,
     /// Where the across gradient starts and ends: this far left and right of the path.
     band: (f64, f64),
+    /// In a fan, from `c` to where the across gradient of the slice up to the next rib is 1 left of
+    /// the path (square to the lines of one color).
+    axis: Vec2,
+}
+
+/// How the colors of an across gradient turn round the outside of a corner.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Corner {
+    /// Parallel to each side, meeting on the bisector.
+    Miter,
+    /// In arcs about the corner.
+    Round,
+    /// Straight between the two sides, parallel to the bevel.
+    Bevel,
+}
+
+/// A turn of a flattened subpath.
+#[derive(Clone, Copy)]
+struct Turn {
+    p: Point,
+    /// The directions the path arrives and leaves in (unit vectors).
+    din: Vec2,
+    dout: Vec2,
+    /// How far across its ribs reach.
+    r: f64,
+    /// Fraction of the subpath's length there.
+    t: f64,
+    /// A corner of the path, where the stroke draws its join, and not a point of a curve.
+    corner: bool,
 }
 
 impl Rib {
     /// A rib square to direction `d`, reaching `r` either side of `c`.
     fn square(c: Point, d: Vec2, r: f64, t: f64, band: (f64, f64)) -> Self {
         let n = left(d);
-        Rib { c, l: c + n * r, r: c - n * r, reach: (r, r), t, band }
+        Rib { c, l: c + n * r, r: c - n * r, reach: (r, r), t, band, axis: n }
     }
     /// The point `x` left of the path along the rib (negative: right).
     fn at(&self, x: f64) -> Point {
@@ -153,63 +197,131 @@ impl Lay<'_> {
         self.bands(t, closed, side, VertexMark::default()).1
     }
 
-    /// The ribs at a turn at `p` from direction `din` to `dout` (unit vectors), reaching `r`
-    /// across: one on the bisector, or a fan round the outside of a sharp corner (its miter, or the
-    /// box round its round or bevel join).
-    fn turn(&self, p: Point, din: Vec2, dout: Vec2, r: f64, t: f64, band: (f64, f64)) -> Vec<Rib> {
+    /// How the fan at a turn whose bisector is `stretch` times as long as the sides are wide is
+    /// laid out: at a `corner` of the path as the join the stroke draws there, a miter past the
+    /// limit being a bevel; at a tight turn of a curve, which has no join, round. Along the stroke
+    /// the whole fan has one color, so the fewer ribs of a bevel do for an arc.
+    fn corner(&self, stretch: f64, corner: bool) -> Corner {
+        let across = self.st.gradient_mode == StrokeGradientMode::Across;
+        match self.st.join {
+            _ if across && !corner => Corner::Round,
+            LineJoin::Miter if stretch <= self.st.miter_limit => Corner::Miter,
+            LineJoin::Round if across => Corner::Round,
+            _ => Corner::Bevel,
+        }
+    }
+
+    /// The ribs at a turn: one on the bisector, or a fan round the outside of a sharp corner (its
+    /// miter, the arc of its round join, or the box round its bevel).
+    fn turn(&self, turn: Turn, band: (f64, f64)) -> Vec<Rib> {
+        let Turn { p, din, dout, r, t, corner } = turn;
         let (nin, nout) = (left(din), left(dout));
         let den = 1.0 + nin.dot(nout);
         let stretch = if den > 1e-12 { (2.0 / den).sqrt() } else { f64::INFINITY };
-        if stretch <= SHARP {
+        let join = self.corner(stretch, corner);
+        // A rib on the bisector colors the corner as a miter does.
+        let joined = corner && join != Corner::Miter && self.st.gradient_mode == StrokeGradientMode::Across;
+        if stretch <= if joined { SOFT } else { SHARP } {
             let m = (nin + nout) / den;
-            return vec![Rib { c: p, l: p + m * r, r: p - m * r, reach: (r, r), t, band }];
+            return vec![Rib { c: p, l: p + m * r, r: p - m * r, reach: (r, r), t, band, axis: m }];
         }
         // `s` is 1 when the outside of the turn is on the left; `out_dir` the outward bisector.
         let s = if dout.dot(nin) > 0.0 { -1.0 } else { 1.0 };
         let sum = nin + nout;
         let out_dir = if sum.hypot() > 1e-9 { unit(sum) * s } else { din };
         let (o1, o2) = (p + nin * (s * r), p + nout * (s * r));
-        let mitered = stretch <= std::f64::consts::SQRT_2 || (self.st.join == LineJoin::Miter && stretch <= self.st.miter_limit);
-        let outer = if mitered { vec![o1, p + out_dir * (stretch * r), o2] } else { vec![o1, o1 + din * r, o2 - dout * r, o2] };
+        // Each rib's outer end, its reach (how far across its end counts as), and the axis of the
+        // slice up to the next rib. The outer ends reach past the join, so caps of dashes and
+        // antialiased edges lie on the fan too.
+        let outer: Vec<(Point, f64, Vec2)> = match join {
+            Corner::Round => {
+                let angle = din.cross(dout).abs().atan2(din.dot(dout));
+                // At least two slices: the edge from the first rib straight to the last cuts the arc.
+                let n = (angle / FAN_STEP).ceil().max(2.0);
+                let step = angle / n;
+                let toward = |k: f64| {
+                    let (sin, cos) = (s * step * k).sin_cos();
+                    Vec2::new(nin.x * cos - nin.y * sin, nin.x * sin + nin.y * cos)
+                };
+                // The ribs between the first and the last are long enough that the straight edges
+                // between their ends stay outside the arc.
+                let long = r / step.cos();
+                let middle = (1..n as usize).map(|k| k as f64).map(|k| (p + toward(k) * (s * long), long, toward(k + 0.5)));
+                std::iter::once((o1, r, toward(0.5))).chain(middle).chain(std::iter::once((o2, r, nout))).collect()
+            }
+            Corner::Miter => vec![(o1, r, nin), (p + out_dir * (stretch * r), r, nout), (o2, r, nout)],
+            Corner::Bevel => {
+                // A point of the bevel at the stroke's edge stands `depth` of the half-width out.
+                let depth = (1.0 / stretch).max(FLAT_BEVEL);
+                let axis = out_dir * (s * depth);
+                let at = |o: Point| (o, (o - p).dot(out_dir) / depth, axis);
+                let mut ends = vec![(o1, r, axis)];
+                if stretch <= std::f64::consts::SQRT_2 {
+                    ends.push(at(p + out_dir * (stretch * r)));
+                } else {
+                    ends.extend([at(o1 + din * r), at(o2 - dout * r)]);
+                }
+                ends.push((o2, r, axis));
+                ends
+            }
+        };
         let last = outer.len() - 1;
         outer
             .into_iter()
             .enumerate()
-            .map(|(k, o)| {
+            .map(|(k, (o, o_reach, axis))| {
                 let (inner, inner_reach) = match k {
                     _ if stretch <= HAIRPIN => (p - out_dir * (stretch * r), r),
                     0 => (p - nin * (s * r), r),
                     _ if k == last => (p - nout * (s * r), r),
                     _ => (p, 0.0),
                 };
-                let o_reach = o.distance(p);
                 if s > 0.0 {
-                    Rib { c: p, l: o, r: inner, reach: (o_reach, inner_reach), t, band }
+                    Rib { c: p, l: o, r: inner, reach: (o_reach, inner_reach), t, band, axis }
                 } else {
-                    Rib { c: p, l: inner, r: o, reach: (inner_reach, o_reach), t, band }
+                    Rib { c: p, l: inner, r: o, reach: (inner_reach, o_reach), t, band, axis }
                 }
             })
             .collect()
     }
 
-    fn step_turn(&self, out: &mut Vec<Rib>, c: (Point, Vec2, Vec2, f64, f64), bands: ((f64, f64), (f64, f64)), keep_after: bool) {
-        let (p, din, dout, r, t) = c;
+    /// The ribs at a turn, cut on its bisector: those up to it and those from it on, each with a
+    /// rib on the bisector.
+    fn split_turn(&self, turn: Turn, band: (f64, f64)) -> (Vec<Rib>, Vec<Rib>) {
+        let mut ribs = self.turn(turn, band);
+        let n = ribs.len();
+        let after = ribs.split_off(n.div_ceil(2));
+        // The fan is the same on both sides of the bisector, so it passes half way between the two
+        // middle ribs when there is no rib on it.
+        let middle = match (ribs.last().copied(), after.first()) {
+            (Some(a), Some(b)) if n.is_multiple_of(2) => {
+                let reach = (a.reach.0.midpoint(b.reach.0), a.reach.1.midpoint(b.reach.1));
+                let middle = Rib { l: a.l.midpoint(b.l), r: a.r.midpoint(b.r), reach, ..a };
+                ribs.push(middle);
+                Some(middle)
+            }
+            (a, _) => a,
+        };
+        (ribs, middle.into_iter().chain(after).collect())
+    }
+
+    fn step_turn(&self, out: &mut Vec<Rib>, turn: Turn, bands: ((f64, f64), (f64, f64)), keep_after: bool) {
         let (before, after) = bands;
-        let pre = self.turn(p, din, dout, r, t, before);
+        let pre = self.turn(turn, before);
         if pre.len() > 1 {
             // The outline draws the whole join at both before/after widths, so the wider one paints
             // the corner fan; coincident ribs at the ends keep each adjacent straight slice's band.
             let join = (before.0.max(after.0), before.1.max(after.1));
             out.extend(pre.first().copied());
-            out.extend(self.turn(p, din, dout, r, t, join));
+            out.extend(self.turn(turn, join));
             if keep_after {
-                let post = self.turn(p, din, dout, r, t, after);
+                let post = self.turn(turn, after);
                 out.extend(post.last().copied());
             }
         } else {
             out.extend(pre);
             if keep_after {
-                out.extend(self.turn(p, din, dout, r, t, after));
+                out.extend(self.turn(turn, after));
             }
         }
     }
@@ -233,16 +345,17 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
     let cap = |t: f64| cap_extent(st.cap, 2.0 * lay.half(t, false, VertexMark::default()));
     lay.ext = (cap(0.0).max(heads.0) + margin, cap(1.0).max(heads.1) + margin);
     let subs = subpaths(bp);
-    let count = subs.len();
+    let end_index = st.end_arrow_index(subs.len());
     let mut out = vec![];
     for (k, (range, closed)) in subs.into_iter().enumerate() {
         let segs = segments(&bp.elements()[range]);
         let flat = flatten(&segs, closed, tol.max(1e-4));
         let side = (st.align != StrokeAlign::Center && closed_path && closed)
             .then(|| band_on_left(bp, rule, &flat.pts, st.align, (4.0 * tol).min(hw / 2.0)));
-        // Arrowheads sit on the start of the first subpath and the end of the last one.
-        let heads = (if k == 0 { heads.0 } else { 0.0 }, if k + 1 == count { heads.1 } else { 0.0 });
-        let trims = (if k == 0 { trims.0 } else { 0.0 }, if k + 1 == count { trims.1 } else { 0.0 });
+        // Arrowheads sit on the start of the first subpath and the end of the last one, or of the
+        // stroke's `end_arrow_subpath`.
+        let heads = (if k == 0 { heads.0 } else { 0.0 }, if k == end_index { heads.1 } else { 0.0 });
+        let trims = (if k == 0 { trims.0 } else { 0.0 }, if k == end_index { trims.1 } else { 0.0 });
         let ribs = match flat.pts.len() {
             0 => continue,
             // A subpath of no length: a dot (round and projecting caps paint it).
@@ -288,8 +401,8 @@ fn strips(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64, margin: f64,
                     .map(|(t, m)| (span.0 + (span.1 - span.0) * t, m))
                     .chain(head_ends.map(|s| (s, VertexMark::default())))
                     .collect();
-                let ((pts, _, _), vmarks) = split_at_marked(&flat, closed, &at, &segs);
-                strip(&lay, &pts, &vmarks, (closed, total, side), heads, span)
+                let ((pts, corners, _), vmarks) = split_at_marked(&flat, closed, &at, &segs);
+                strip(&lay, (&pts, &corners), &vmarks, (closed, total, side), heads, span)
             }
         };
         out.push(ribs);
@@ -310,12 +423,13 @@ fn band_on_left(bp: &BezPath, rule: FillRule, pts: &[Point], align: StrokeAlign,
     inside == (align == StrokeAlign::Inside)
 }
 
-/// The ribs along one flattened subpath `pts` of length `total` (`heads`: how far arrowheads
-/// reach from its start and end). `span` is the stretch of the subpath the width profile is laid
-/// along: the whole of it, or what is left between tip-aligned arrowheads.
+/// The ribs along one flattened subpath `pts` of length `total` (`corners`: which of its points are
+/// corners of the path; `heads`: how far arrowheads reach from its start and end). `span` is the
+/// stretch of the subpath the width profile is laid along: the whole of it, or what is left between
+/// tip-aligned arrowheads.
 fn strip(
     lay: &Lay,
-    pts: &[Point],
+    (pts, corners): (&[Point], &[bool]),
     vmarks: &[VertexMark],
     (closed, total, side): (bool, f64, Option<bool>),
     heads: (f64, f64),
@@ -376,31 +490,45 @@ fn strip(
         out.push(Rib::square(pts[0] - d * lay.ext.0, d, reach(0), 0.0, b));
         out.push(Rib::square(pts[0], d, reach(0), 0.0, b));
     }
+    let turn_at = |v: usize, t: f64| Turn {
+        p: pts[v],
+        din: dir[(v + seg_count - 1) % seg_count],
+        dout: dir[v % seg_count],
+        r: reach(v),
+        t,
+        corner: corners.get(v).copied().unwrap_or(false),
+    };
+    // Along a closed subpath the gradient ends where it starts: half of the first corner's fan has
+    // the start color and half has the end color. (Only an across gradient has a band to step at a
+    // width profile's seam.)
+    let split_start = lay.st.gradient_mode != StrokeGradientMode::Across;
     let (first, last) = if closed { (0, n) } else { (1, n - 1) };
     for i in first..last {
         let v = i % n;
         let t = t_at(along[v]);
         let (before, after) = lay.bands(t, closed, side, vmarks[v]);
-        let (din, dout) = (dir[(v + seg_count - 1) % seg_count], dir[v % seg_count]);
-        if closed && i == 0 {
-            let ribs = lay.turn(pts[v], din, dout, reach(v), t, after);
-            let skip = ribs.len().saturating_sub(1);
+        let turn = turn_at(v, t);
+        if closed && i == 0 && split_start {
+            out.extend(lay.split_turn(turn, after).1);
+        } else if closed && i == 0 {
             // A closed subpath starts after the fan of its first corner and ends with it.
-            out.extend(ribs.into_iter().skip(skip));
+            out.extend(lay.turn(turn, after).last().copied());
         } else if before != after {
-            lay.step_turn(&mut out, (pts[v], din, dout, reach(v), t), (before, after), true);
+            lay.step_turn(&mut out, turn, (before, after), true);
         } else {
-            out.extend(lay.turn(pts[v], din, dout, reach(v), t, after));
+            out.extend(lay.turn(turn, after));
         }
     }
     if closed {
         let before = lay.bands(1.0, closed, side, vmarks[0]).0;
         let after = lay.bands(0.0, closed, side, vmarks[0]).1;
-        let (din, dout) = (dir[seg_count - 1], dir[0]);
-        if before != after {
-            lay.step_turn(&mut out, (pts[0], din, dout, reach(0), 1.0), (before, after), false);
+        let turn = turn_at(0, 1.0);
+        if split_start {
+            out.extend(lay.split_turn(turn, before).0);
+        } else if before != after {
+            lay.step_turn(&mut out, turn, (before, after), false);
         } else {
-            out.extend(lay.turn(pts[0], din, dout, reach(0), 1.0, before));
+            out.extend(lay.turn(turn, before));
         }
     } else {
         let (d, b) = (dir[seg_count - 1], lay.bands(1.0, closed, side, vmarks[n - 1]).0);
@@ -498,9 +626,15 @@ pub fn gradient_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, tol: f64,
             }
             let (from, to, span) = if across {
                 let axis = b.c - a.c;
-                let n = if axis.hypot() > 1e-9 { left(unit(axis)) } else { unit((a.l - a.r) + (b.l - b.r)) };
                 let mid = a.c.midpoint(b.c);
                 let (l, r) = ((a.band.0 + b.band.0) / 2.0, (a.band.1 + b.band.1) / 2.0);
+                let n = if axis.hypot() > 1e-9 {
+                    left(unit(axis))
+                } else {
+                    // Keep the gradient of a nearly flat bevel long enough to draw and to write.
+                    let (length, least) = (a.axis.hypot() * (l + r), (tol * MIN_AXIS).min(l + r));
+                    if length > 0.0 { a.axis * (least / length).max(1.0) } else { a.axis }
+                };
                 (mid + n * l, mid - n * r, (0.0, 1.0))
             } else {
                 (a.c, b.c, (a.t, b.t))

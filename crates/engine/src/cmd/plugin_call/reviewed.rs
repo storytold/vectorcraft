@@ -390,6 +390,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.pattern.replaceArt",
     "object.puppetWarp",
     "object.puppetWarp.pins",
+    "object.pushTogether",
     "object.rasterize",
     "object.reflect",
     "object.repeat.expand",

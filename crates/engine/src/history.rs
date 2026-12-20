@@ -135,18 +135,62 @@ impl TransformAgain {
             st.history_transform_again = Some(self);
         }
     }
+}
 
-    /// Go back to a history state, as a canceled undo group or scope does, where Transform Again
-    /// repeated `live` and the state's own value ([`crate::DocState::history_transform_again`]) was
-    /// `history`. With `follow` on, both are put back as they were. Off, Transform Again repeats what
-    /// it does now, and the state keeps its value for the steps recorded next.
-    pub(crate) fn restore(st: &mut crate::DocState, live: Self, history: Option<Self>, follow: bool) {
-        if follow {
-            live.go_to(st, true);
-            st.history_transform_again = history;
-        } else {
-            history.unwrap_or(live).go_to(st, false);
+/// What Transform Again repeats once the journal drops the entries of a canceled undo group or scope:
+/// the values from when the group or scope began, moved on by each Undo or Redo of a step outside the
+/// group, whose entry the journal keeps.
+#[derive(Clone, Debug)]
+pub(crate) struct RepeatBaseline {
+    /// What Transform Again repeats.
+    live: TransformAgain,
+    /// The history state's own value ([`crate::DocState::history_transform_again`]).
+    history: Option<TransformAgain>,
+    /// How many times a step outside the group was undone or redone in the group.
+    moves: usize,
+    /// The last of `moves` that followed the history and so changed `live`.
+    live_move: usize,
+}
+
+impl RepeatBaseline {
+    /// What Transform Again repeats now in `st`, with the moves its open undo group has counted.
+    pub(crate) fn capture(st: &mut crate::DocState) -> Self {
+        let (moves, live_move) = st.undo_group.as_ref().map_or((0, 0), |g| (g.transform_again.moves, g.transform_again.live_move));
+        RepeatBaseline { live: st.live_transform_again(), history: st.history_transform_again.clone(), moves, live_move }
+    }
+
+    /// Count an Undo or Redo of a step outside the group. `live` is what Transform Again repeats after
+    /// one that follows the history, and `history` is the new state's own value.
+    pub(crate) fn moved(&mut self, live: Option<TransformAgain>, history: Option<TransformAgain>) {
+        self.moves += 1;
+        if let Some(live) = live {
+            self.live = live;
+            self.live_move = self.moves;
         }
+        self.history = history;
+    }
+
+    /// Whether a step outside the group was undone or redone between this baseline and `later`, one
+    /// of the same group.
+    pub(crate) fn moved_by(&self, later: &Self) -> bool {
+        later.moves > self.moves
+    }
+
+    /// This baseline moved on by the Undos and Redos that the group counted after it, up to `group`.
+    pub(crate) fn followed_by(self, group: &Self) -> Self {
+        RepeatBaseline {
+            live: if group.live_move > self.moves { group.live.clone() } else { self.live },
+            history: if self.moves < group.moves { group.history.clone() } else { self.history },
+            moves: group.moves,
+            live_move: group.live_move,
+        }
+    }
+
+    /// Transform Again and the history state repeat what this baseline holds, whether or not General ›
+    /// Transform Again Follows Undo History is on.
+    pub(crate) fn restore(self, st: &mut crate::DocState) {
+        self.live.go_to(st, true);
+        st.history_transform_again = self.history;
     }
 }
 
@@ -610,6 +654,7 @@ impl HistoryEntry {
                 + vectorcraft_doc::paint_heap_bytes(&p.stroke)
                 + p.appearance.as_ref().map_or(0, vectorcraft_doc::appearance_heap_bytes)
                 + p.style.as_ref().map_or(0, String::capacity)
+                + p.patterns.heap_bytes()
         };
         let bytes = self.color_mode_paints.as_ref().map_or(0, |(before, after)| owned(before).saturating_add(owned(after)));
         let bytes = bytes
