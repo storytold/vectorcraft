@@ -1,5 +1,5 @@
 use super::error::{EngineError, Result};
-use super::history::{History, HistoryEntry, TransformAgain};
+use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
@@ -954,7 +954,7 @@ impl DocState {
                     slot => *slot = Some(paints),
                 }
                 e.recost_paints();
-                self.history.trim_with_group(self.undo_group.as_ref());
+                self.trim_history();
             }
             self.revision += 1;
         }
@@ -1021,7 +1021,7 @@ impl DocState {
                     }
                 }
                 self.history.recost_last(&self.doc);
-                self.history.trim_with_group(self.undo_group.as_ref());
+                self.trim_history();
                 return;
             }
             g.first = Some(doc.clone());
@@ -1049,9 +1049,8 @@ impl DocState {
         e.transform_again = TransformAgain::at(self);
         self.history.push_undo(e);
         let group_redo = self.undo_group.as_mut().map(|group| {
-            let dropped: Vec<_> = group.redo.extract_if(.., |e| e.group_redo).collect();
+            group.redo.retain(|e| !e.group_redo);
             group.earlier_redo.append(&mut group.redo);
-            self.history.drop_bookmarks_of(&dropped, |b| b.marks(&self.doc) || group.keeps_bookmark(b));
             &mut group.redo
         });
         self.history.clear_redo(group_redo);
@@ -1061,7 +1060,16 @@ impl DocState {
         {
             group.undone_target = Some(target);
         }
-        self.history.trim_with_group(self.undo_group.as_ref());
+        self.trim_history();
+    }
+    /// Lets steps go while the history is over its step limit or memory budget, and the bookmarks
+    /// on states that nothing keeps within reach ([`crate::history::Holds`]).
+    pub fn trim_history(&mut self) {
+        self.history.trim(Holds::new(&self.doc, self.interaction.as_ref(), self.undo_group.as_ref()));
+    }
+    /// Removes the bookmarks on states that nothing keeps within reach ([`crate::history::Holds`]).
+    pub(crate) fn prune_bookmarks(&mut self) {
+        self.history.prune_bookmarks(Holds::new(&self.doc, self.interaction.as_ref(), self.undo_group.as_ref()));
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
     /// whose snapshot something held a `Weak` to when a later interaction was canceled is still known.

@@ -105,8 +105,19 @@ pub(crate) fn changes_bookmarks(id: &str) -> bool {
     matches!(id, "history.addBookmark" | "history.editBookmark" | "history.removeBookmark")
 }
 
-/// Refuse bookmark changes inside a batch, whose successful steps are journaled.
-fn require_standalone(s: &Session, cmd: &str) -> Result<()> {
+/// Refuse params that are neither an object nor null (none given): each name looked up in them
+/// would read as left out.
+fn require_object(p: &Value, cmd: &str) -> Result<()> {
+    if !p.is_null() && !p.is_object() {
+        return Err(bad(cmd, "params must be an object or null"));
+    }
+    Ok(())
+}
+
+/// Refuse malformed params, and bookmark changes inside a batch, whose successful steps are
+/// journaled.
+fn require_standalone(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    require_object(p, cmd)?;
     if s.batch_stash.is_some() {
         return Err(bad(cmd, "bookmark changes cannot run as batch steps"));
     }
@@ -140,7 +151,7 @@ fn change_and_trim<T>(
 
 fn add_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "history.addBookmark";
-    require_standalone(s, C)?;
+    require_standalone(s, p, C)?;
     s.follow_bookmarks();
     let name = name_param(p, C)?;
     let note = note_param(p, C)?.unwrap_or_default();
@@ -176,7 +187,7 @@ fn add_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn edit_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "history.editBookmark";
-    require_standalone(s, C)?;
+    require_standalone(s, p, C)?;
     s.follow_bookmarks();
     let id = u64_req(p, "id", C)?;
     let name = name_param(p, C)?;
@@ -211,7 +222,7 @@ fn edit_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn remove_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "history.removeBookmark";
-    require_standalone(s, C)?;
+    require_standalone(s, p, C)?;
     s.follow_bookmarks();
     let id = u64_req(p, "id", C)?;
     let st = s.doc_mut()?;
@@ -221,7 +232,8 @@ fn remove_bookmark(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "removed": id }))
 }
 
-fn list_bookmarks(s: &mut Session, _: &Value) -> Result<Value> {
+fn list_bookmarks(s: &mut Session, p: &Value) -> Result<Value> {
+    require_object(p, "history.bookmarks")?;
     s.follow_bookmarks();
     let st = s.doc()?;
     let h = &st.history;

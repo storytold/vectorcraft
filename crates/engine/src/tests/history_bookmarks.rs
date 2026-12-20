@@ -4,6 +4,7 @@
 
 use serde_json::{Value, json};
 
+use crate::history::Holds;
 use crate::*;
 
 /// A new document with `n` rectangles drawn, one step each.
@@ -408,6 +409,133 @@ fn bad_bookmark_params_are_errors_that_change_nothing() {
 }
 
 #[test]
+fn bookmark_commands_refuse_params_that_are_not_an_object() {
+    let mut s = session_with_steps(1);
+    for cmd in ["history.addBookmark", "history.editBookmark", "history.removeBookmark", "history.bookmarks"] {
+        for p in [json!([]), json!("Name"), json!(1), json!(true)] {
+            let error = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(error.contains("params must be an object or null"), "{cmd} {p}: {error}");
+        }
+    }
+    assert!(listed(&mut s).is_empty());
+    s.execute("history.addBookmark", &Value::Null).unwrap();
+    assert_eq!(s.execute("history.bookmarks", &Value::Null).unwrap()["bookmarks"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn canceling_a_second_symbol_edit_keeps_the_first_returns_bookmark() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let symbol = s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().symbol.clone();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().history.bookmark(id).is_some(), "the step that entered symbol editing can be redone");
+
+    s.begin_undo_group();
+    s.execute("symbol.edit", &json!({"name": symbol})).unwrap();
+    s.end_undo_group(true);
+    assert!(s.doc().unwrap().history.bookmark(id).is_some(), "the canceled edit did not end the first one");
+
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let r = s.execute("history.bookmarks", &json!({})).unwrap();
+    assert_eq!(r["bookmarks"][0]["id"], json!(id));
+    assert_eq!(r["bookmarks"][0]["index"], json!(r["current"].as_u64().unwrap() + 1));
+}
+
+#[test]
+fn deleting_the_symbol_editing_layer_keeps_the_saved_redo_bookmark_for_undo() {
+    let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().layer;
+    s.execute("layer.delete", &json!({"ids": [layer.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none());
+    assert!(s.doc().unwrap().history.bookmark(id).is_some(), "Undo goes back into symbol editing");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some());
+    assert!(s.doc().unwrap().history.bookmark(id).is_some());
+}
+
+#[test]
+fn leaving_symbol_editing_at_the_byte_budget_drops_the_redo_bookmark_before_trimming() {
+    // Deleting the symbol on the editing layer leaves the mode in the same step.
+    for (leave, p) in [("symbol.exitEditing", json!({})), ("symbol.delete", json!({"name": "Box"}))] {
+        let run = |budget: Option<usize>| {
+            let (mut s, id) = enter_symbol_editing_with_a_bookmarked_redo();
+            for dx in 0..History::MIN_STEPS {
+                s.execute("object.move", &json!({"dx": dx + 1, "dy": 0})).unwrap();
+            }
+            if let Some(budget) = budget {
+                s.doc_mut().unwrap().history.byte_budget = budget;
+            }
+            s.execute(leave, &p).unwrap();
+            let h = &s.doc().unwrap().history;
+            assert!(h.bookmark(id).is_none(), "{leave}");
+            (h.undo.len(), h.bytes())
+        };
+        let (steps, bytes) = run(None);
+        assert_eq!(run(Some(bytes + BOOKMARK_THUMBNAIL_BYTES / 2)), (steps, bytes), "{leave}");
+    }
+}
+
+#[test]
+fn a_new_edit_drops_the_bookmark_of_an_undone_symbol_edit_before_trimming() {
+    let run = |budget: Option<usize>| {
+        let mut s = session_with_steps(History::MIN_STEPS + 1);
+        let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 10, "height": 10})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let redo_row = s.doc().unwrap().history.undo.len() + 1;
+        let id = add(&mut s, json!({"index": redo_row}));
+        s.execute("symbol.edit", &json!({"id": instance["id"]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().history.bookmark(id).is_some());
+        if let Some(budget) = budget {
+            s.doc_mut().unwrap().history.byte_budget = budget;
+        }
+        s.execute("shape.rectangle", &json!({"x": 80, "y": 40, "width": 10, "height": 10})).unwrap();
+        let h = &s.doc().unwrap().history;
+        assert!(h.bookmark(id).is_none());
+        (h.undo.len(), h.bytes())
+    };
+    let (steps, bytes) = run(None);
+    assert_eq!(run(Some(bytes + BOOKMARK_THUMBNAIL_BYTES / 2)), (steps, bytes));
+}
+
+#[test]
+fn trimming_keeps_the_current_states_bookmark_after_a_canceled_symbol_edit() {
+    for previewing in [false, true] {
+        let mut s = session_with_steps(1);
+        let instance = s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 10, "height": 10})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let row = s.doc().unwrap().history.undo.len() + 1;
+        let id = add(&mut s, json!({"index": row, "name": "Now"}));
+        s.begin_undo_group();
+        s.execute("symbol.edit", &json!({"id": instance["id"]})).unwrap();
+        s.end_undo_group(true);
+
+        // The step set aside by the canceled edit is the current state now, or a preview's start.
+        if previewing {
+            s.execute("edit.redo", &json!({})).unwrap();
+            s.execute("select.all", &json!({})).unwrap();
+            s.begin_interaction("Move").unwrap();
+            s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        }
+        let st = s.doc_mut().unwrap();
+        st.history.limit = 1;
+        if previewing {
+            st.trim_history();
+        } else {
+            s.execute("edit.redo", &json!({})).unwrap();
+        }
+        assert!(s.doc().unwrap().history.bookmark(id).is_some(), "previewing: {previewing}");
+        if previewing {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(listed(&mut s), [(1, "Now".to_owned(), String::new())], "previewing: {previewing}");
+    }
+}
+
+#[test]
 fn a_bookmark_goes_when_its_state_leaves_the_history() {
     // Trimmed by the History States limit.
     let mut s = session_with_steps(3);
@@ -484,7 +612,7 @@ fn releasing_a_held_branch_drops_the_redo_bookmark_before_trimming() {
             assert!(h.bytes() > budget.unwrap());
         }
 
-        h.release(&mark, &st.doc, st.undo_group.as_ref());
+        h.release(&mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
         (h.undo.len(), h.bytes(), h.bookmarks().len())
     };
 
@@ -556,7 +684,7 @@ fn a_bookmark_follows_a_document_replacement_after_trimming_undo() {
     for limit in [1, 0] {
         let mut history = history.clone();
         history.limit = limit;
-        history.trim();
+        history.trim(Holds::new(&before, None, None));
         assert_eq!(history.undo.len(), limit);
 
         let mut now = before.clone();
@@ -656,7 +784,7 @@ fn a_pending_shape_builder_edit_is_not_applied_by_adding_a_bookmark() {
     s.execute("select.all", &json!({})).unwrap();
     let st = s.doc_mut().unwrap();
     st.history.limit = 2;
-    st.history.trim();
+    st.trim_history();
     let oldest = st.history.undo[0].doc.clone();
     let view = ViewInfo::default();
     s.select_tool("shapeBuilder", view).unwrap();
@@ -985,7 +1113,7 @@ fn bookmarks_count_in_the_historys_memory_and_go_first_with_their_step() {
     let oldest = h.undo[0].bytes;
     let st = s.doc_mut().unwrap();
     st.history.byte_budget = bare + mark - oldest - mark / 2;
-    st.history.trim();
+    st.trim_history();
     let h = &s.doc().unwrap().history;
     assert_eq!(h.undo.len(), 11, "one step went");
     assert!(h.bookmarks().is_empty(), "with its bookmark");

@@ -1,3 +1,5 @@
+use crate::history::Holds;
+
 use super::{
     Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, Value, bad,
     check_numbers, check_switches, collect_points, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids, number_or, ok, outermost,
@@ -664,10 +666,10 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     let r = draw_on_plane(s, req);
     let st = s.doc_mut()?;
     if r.is_ok() {
-        st.history.release(&mark, &st.doc, st.undo_group.as_ref());
+        st.history.release(&mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
         return r;
     }
-    st.history.put_back(mark, &before.doc, before.undo_group.as_ref());
+    st.history.put_back(mark, Holds::new(&before.doc, before.interaction.as_ref(), before.undo_group.as_ref()));
     // A drawing refused before it changed anything (a bad shape param) leaves the revision as it was.
     if st.revision == before.revision {
         return r;
@@ -847,13 +849,22 @@ pub(crate) fn finish_edit_text(st: &mut crate::DocState, id: NodeId) {
     };
     st.change_unsaved(clear);
     st.history.rewrites += 1;
+    let mut replaced = vec![];
     for e in st.history.undo.iter_mut().chain(st.history.redo.iter_mut()) {
         let saved = Arc::ptr_eq(&e.doc, &st.saved_doc);
+        let before = Arc::as_ptr(&e.doc);
         clear(&mut e.doc);
         e.doc.drop_lookup_cache();
         if saved {
             st.saved_doc = e.doc.clone();
         }
+        if !std::ptr::eq(before, Arc::as_ptr(&e.doc)) {
+            replaced.push((before, e.doc.clone()));
+        }
+    }
+    // A bookmark on one of those states stays on it.
+    for (before, doc) in &replaced {
+        st.history.rebind_bookmarks(*before, doc);
     }
     if let Some(it) = &mut st.interaction {
         let before = Arc::as_ptr(&it.doc);

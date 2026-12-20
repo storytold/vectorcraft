@@ -282,7 +282,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let out = apply_as_given(s, p, &q, replaces, Some(f));
     if let Some(st) = s.active_mut() {
         st.history.limit = limit;
-        st.history.trim_with_group(st.undo_group.as_ref());
+        st.trim_history();
     }
     out
 }

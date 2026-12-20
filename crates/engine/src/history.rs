@@ -693,6 +693,33 @@ impl Bookmark {
     }
 }
 
+/// What keeps a state of the history within reach besides the steps the history holds itself. A
+/// bookmark stays exactly while its state is within reach ([`History::prune_bookmarks`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Holds<'a> {
+    /// The document now.
+    now: &'a Arc<Document>,
+    /// The committed document a preview in progress started from.
+    baseline: Option<&'a Arc<Document>>,
+    /// The open undo group, which can give back the redo steps it set aside.
+    group: Option<&'a crate::UndoGroup>,
+}
+
+impl<'a> Holds<'a> {
+    pub(crate) fn new(now: &'a Arc<Document>, interaction: Option<&'a crate::Interaction>, group: Option<&'a crate::UndoGroup>) -> Self {
+        Holds { now, baseline: interaction.map(|it| &it.doc), group }
+    }
+}
+
+impl crate::cmd::symboledit::Return {
+    /// Whether `e` is the step that saved this return, in either direction, while one of its states
+    /// is still in symbol editing. An edit merged into the step that leaves symbol editing again
+    /// makes it a step that no longer enters the mode.
+    fn entered_by(&self, e: &HistoryEntry) -> bool {
+        self.entry == Some(e.origin) && (e.next_symbol_editing || e.doc.symbol_edit.is_some())
+    }
+}
+
 /// A step's original serial and memory figures ([`HistoryEntry::costs`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StepCosts {
@@ -827,10 +854,10 @@ impl StackMark {
     }
 
     /// Puts `steps` back as they were. → `false` when a step under the newest one was removed since.
-    fn put_back(self, steps: &mut Vec<HistoryEntry>, dropped: &mut Vec<HistoryEntry>) -> bool {
+    fn put_back(self, steps: &mut Vec<HistoryEntry>) -> bool {
         let kept = self.len.saturating_sub(1);
         let intact = steps.len() >= kept && kept.checked_sub(1).is_none_or(|i| steps.get(i).is_some_and(|e| e.serial == self.below));
-        dropped.extend(steps.drain(kept.min(steps.len())..));
+        steps.truncate(kept);
         steps.extend(self.newest);
         intact
     }
@@ -975,21 +1002,19 @@ impl History {
         self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().flatten())
     }
 
-    /// Whether this is the step that saved the current symbol editing return, in either direction,
-    /// while one of its states is still in symbol editing. An edit merged into the step that leaves
-    /// symbol editing again makes it a step that no longer enters the mode.
-    fn is_symbol_edit_entry(&self, e: &HistoryEntry) -> bool {
-        self.symbol_edit_return.entry == Some(e.origin) && (e.next_symbol_editing || e.doc.symbol_edit.is_some())
-    }
-
-    /// The redo steps that can return when the reachable symbol editing entry is taken back.
-    fn reachable_symbol_edit_redo(&self, group: Option<&crate::UndoGroup>) -> &[HistoryEntry] {
-        let saved = &self.symbol_edit_return.redo;
-        if saved.is_empty() {
-            return &[];
+    /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the
+    /// step that entered symbol editing for the return now is gone.
+    pub(crate) fn restore_symbol_edit_return(&mut self, mut saved: crate::cmd::symboledit::Return) {
+        let now = &self.symbol_edit_return;
+        let same = now.entry == saved.entry && Arc::ptr_eq(&now.redo, &saved.redo);
+        if same || self.steps().any(|e| now.entered_by(e)) {
+            return;
         }
-        let reachable = self.steps().chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo)).any(|e| self.is_symbol_edit_entry(e));
-        if reachable { saved } else { &[] }
+        if let Some(e) = self.undo.iter().find(|e| saved.entered_by(e)) {
+            // The state may have been replaced since ([`History::rebind_bookmarks`]).
+            saved.before = Some(e.doc.clone());
+        }
+        self.symbol_edit_return = saved;
     }
 
     fn step_states(&self) -> impl Iterator<Item = *const Document> + '_ {
@@ -1025,75 +1050,49 @@ impl History {
         });
     }
 
-    /// Removes bookmarks on states outside the active and set-aside stacks and outside `now` (the
-    /// document now, and the document a drag in progress started from). The redo steps saved on
-    /// entry to symbol editing keep their bookmarks while the entry step is reachable.
-    pub(crate) fn prune_bookmarks(&mut self, now: &[&Arc<Document>]) {
-        if self.bookmarks.is_empty() {
+    /// The states within reach, leaving out the step `without`: those of the undo, redo and
+    /// set-aside steps, of the document now and of the last one tracked ([`SeenNow`]) while no step
+    /// was made since, the state a preview started from, the redo steps an open undo group can give
+    /// back, and the redo steps that leaving symbol editing can give back while the step that
+    /// entered it is itself within reach.
+    fn reachable_states(&self, holds: Holds<'_>, without: Option<&HistoryEntry>) -> HashSet<*const Document> {
+        let group = holds.group;
+        let steps = || {
+            let other = move |e: &&HistoryEntry| !without.is_some_and(|w| std::ptr::eq(*e, w));
+            self.steps().filter(other).chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo))
+        };
+        let returns = std::iter::once(&self.symbol_edit_return)
+            .chain(group.map(|g| &g.symbol_edit_return))
+            .filter(|back| !back.redo.is_empty() && steps().any(|e| back.entered_by(e)));
+        let seen = self
+            .seen_now
+            .as_ref()
+            .filter(|seen| (seen.undo, seen.redo, seen.last) == (self.undo.len(), self.redo.len(), self.undo.last().map(|e| e.serial)));
+        steps()
+            .chain(returns.flat_map(|back| back.redo.iter()))
+            .map(|e| Arc::as_ptr(&e.doc))
+            .chain(std::iter::once(holds.now).chain(holds.baseline).map(Arc::as_ptr))
+            .chain(seen.map(|seen| seen.doc.as_ptr()))
+            .collect()
+    }
+
+    /// Removes the bookmarks whose states are out of reach ([`Holds`]). While the history is held
+    /// ([`History::mark`]) every bookmark stays, since [`History::put_back`] can bring its state
+    /// back; the end of the hold prunes them.
+    pub(crate) fn prune_bookmarks(&mut self, holds: Holds<'_>) {
+        if self.bookmarks.is_empty() || self.held {
             return;
         }
-        let kept: HashSet<_> = self
-            .steps()
-            .chain(self.reachable_symbol_edit_redo(None))
-            .map(|e| Arc::as_ptr(&e.doc))
-            .chain(now.iter().map(|doc| Arc::as_ptr(doc)))
-            .collect();
+        let kept = self.reachable_states(holds, None);
         self.bookmarks.retain(|b| kept.contains(&b.state.as_ptr()));
     }
 
-    /// Removes bookmarks held only by an unreachable symbol-editing return.
-    fn prune_unreachable_symbol_redo_bookmarks(&mut self, group: Option<&crate::UndoGroup>) {
-        let saved = &self.symbol_edit_return.redo;
-        if self.bookmarks.is_empty() || saved.is_empty() || !self.reachable_symbol_edit_redo(group).is_empty() {
-            return;
-        }
-        let saved: HashSet<_> = saved.iter().map(|e| Arc::as_ptr(&e.doc)).collect();
-        let kept: HashSet<_> = self.steps().map(|e| Arc::as_ptr(&e.doc)).collect();
-        self.bookmarks
-            .retain(|b| !saved.contains(&b.state.as_ptr()) || kept.contains(&b.state.as_ptr()) || group.is_some_and(|g| g.keeps_bookmark(b)));
-    }
-
-    /// The memory of the bookmarks on the state `doc`: what dropping that state's step frees with it.
-    fn bookmark_bytes(&self, doc: &Arc<Document>) -> usize {
-        self.bookmarks.iter().filter(|b| b.marks(doc)).map(Bookmark::bytes).sum()
-    }
-
-    /// Removes the bookmarks on the states of `dropped`, the steps just let go, unless a step
-    /// still kept or set aside has the same state, or `keep` protects it.
-    pub(crate) fn drop_bookmarks_of(&mut self, dropped: &[HistoryEntry], keep: impl Fn(&Bookmark) -> bool) {
-        if self.bookmarks.is_empty() || dropped.is_empty() {
-            return;
-        }
-        let kept: HashSet<_> = self.step_states().collect();
-        let dropped: HashSet<_> = dropped.iter().map(|e| Arc::as_ptr(&e.doc)).collect();
-        self.bookmarks.retain(|b| !dropped.contains(&b.state.as_ptr()) || keep(b) || kept.contains(&b.state.as_ptr()));
-    }
-
-    /// Lets go of the redo steps saved on entry to symbol editing.
-    pub(crate) fn discard_symbol_edit_return(&mut self, now: &Arc<Document>, group: Option<&crate::UndoGroup>) {
-        let dropped = std::mem::take(&mut self.symbol_edit_return);
-        self.drop_symbol_edit_bookmarks(&dropped, now, group);
-    }
-
-    /// Removes the bookmarks on the redo steps of a symbol-editing return that is let go for good,
-    /// unless a held checkpoint can still restore them (its release drops them instead).
-    pub(crate) fn drop_symbol_edit_bookmarks(
-        &mut self,
-        dropped: &crate::cmd::symboledit::Return,
-        now: &Arc<Document>,
-        group: Option<&crate::UndoGroup>,
-    ) {
-        if !self.held {
-            self.drop_bookmarks_of(&dropped.redo, |b| b.marks(now) || group.is_some_and(|g| g.keeps_bookmark(b)));
-        }
-    }
-
-    /// Removes every undo and redo step, and the bookmarks on their states other than `now`.
-    pub(crate) fn clear_steps(&mut self, now: &Arc<Document>) {
-        let undo = std::mem::take(&mut self.undo);
-        let redo = std::mem::take(&mut self.redo);
-        self.drop_bookmarks_of(&undo, |b| b.marks(now));
-        self.drop_bookmarks_of(&redo, |b| b.marks(now));
+    /// Removes every undo and redo step, with the redo steps saved on entry to symbol editing. The
+    /// caller prunes the bookmarks.
+    pub(crate) fn clear_steps(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.symbol_edit_return = Default::default();
     }
 
     /// Start collecting trimmed script edits with an empty allocation and byte count.
@@ -1124,17 +1123,14 @@ impl History {
         }
     }
 
-    /// Without an open undo group, let steps go while over the step limit or the memory budget:
-    /// the oldest undo steps first, then the furthest ahead redo steps.
-    pub fn trim(&mut self) {
-        self.trim_with_group(None);
-    }
-
-    /// Applies the step and memory limits while preserving bookmarks on states an open group can restore.
-    pub(crate) fn trim_with_group(&mut self, group: Option<&crate::UndoGroup>) {
+    /// Lets steps go while over the step limit or the memory budget: the oldest undo steps first,
+    /// then the furthest ahead redo steps. Bookmarks on states out of reach go first, so their
+    /// memory costs no step ([`crate::DocState::trim_history`]).
+    pub(crate) fn trim(&mut self, holds: Holds<'_>) {
+        self.prune_bookmarks(holds);
         let over = self.undo.len().saturating_sub(self.limit);
         if over > 0 {
-            self.trim_undo(over, group);
+            self.trim_undo(over, holds);
         }
         let mut total = self.bytes();
         if total <= self.byte_budget {
@@ -1142,23 +1138,26 @@ impl History {
         }
         let mut n = 0;
         while total > self.byte_budget && self.undo.len() - n > Self::MIN_STEPS {
-            total -= self.undo.get(n).map_or(0, |e| self.trimmed_bytes(e, false, group));
+            total = total.saturating_sub(self.undo.get(n).map_or(0, |e| self.trimmed_bytes(e, false, holds)));
             n += 1;
         }
-        self.trim_undo(n, group);
+        self.trim_undo(n, holds);
         total = self.bytes();
         let mut n = 0;
         while total > self.byte_budget && self.redo.len() - n > Self::MIN_STEPS {
-            total -= self.redo.get(n).map_or(0, |e| self.trimmed_bytes(e, true, group));
+            total = total.saturating_sub(self.redo.get(n).map_or(0, |e| self.trimmed_bytes(e, true, holds)));
             n += 1;
         }
-        self.trim_redo(n, group);
+        self.trim_redo(n, holds);
     }
 
     /// Dropped undo steps have already been applied. A working script keeps only their
     /// identity edits, separate from the surviving steps so Undo cannot reverse the prefix.
-    /// Bookmarks on their states go with them unless a saved step still holds the state.
-    fn trim_undo(&mut self, n: usize, group: Option<&crate::UndoGroup>) {
+    /// Bookmarks on their states go with them unless something else keeps the state.
+    fn trim_undo(&mut self, n: usize, holds: Holds<'_>) {
+        if n == 0 {
+            return;
+        }
         let mut dropped: Vec<HistoryEntry> = self.undo.drain(..n).collect();
         if let Some(seen) = &mut self.seen_now {
             // A zero limit can remove even the newest step of the tracked state.
@@ -1167,62 +1166,40 @@ impl History {
             }
             seen.undo = seen.undo.saturating_sub(n);
         }
-        self.drop_bookmarks_of(&dropped, |b| group.is_some_and(|g| g.keeps_bookmark(b)));
         if let Some(prefix) = &mut self.swatch_prefix {
             for e in &mut dropped {
                 prefix.append(&mut e.swatch_edits);
             }
         }
-        if n > 0 {
-            self.prune_unreachable_symbol_redo_bookmarks(group);
-        }
+        self.prune_bookmarks(holds);
     }
 
     /// Lets the `n` redo steps furthest ahead go, along with bookmarks their states alone hold.
-    fn trim_redo(&mut self, n: usize, group: Option<&crate::UndoGroup>) {
-        let dropped: Vec<HistoryEntry> = self.redo.drain(..n).collect();
+    fn trim_redo(&mut self, n: usize, holds: Holds<'_>) {
+        if n == 0 {
+            return;
+        }
+        self.redo.drain(..n);
         if let Some(seen) = &mut self.seen_now {
             seen.redo = seen.redo.saturating_sub(n);
         }
-        self.drop_bookmarks_of(&dropped, |b| group.is_some_and(|g| g.keeps_bookmark(b)));
-        if n > 0 {
-            self.prune_unreachable_symbol_redo_bookmarks(group);
-        }
+        self.prune_bookmarks(holds);
     }
 
     /// Working undo steps retain identity metadata. Conservatively count all their owned
     /// metadata as retained while choosing steps to drop; recount after the prefix is extended.
-    /// Bookmarks on the step's state count when neither saved symbol history nor the group keeps them.
-    /// The symbol editing entry also frees bookmarks held only by its saved redo steps.
-    fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool, group: Option<&crate::UndoGroup>) -> usize {
+    /// The bookmarks whose states only this step keeps within reach count with it: those on its own
+    /// state, and for the step that entered symbol editing those on the redo steps saved there.
+    fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool, holds: Holds<'_>) -> usize {
         let own = if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes };
-        if self.bookmarks.is_empty() {
+        let entered = std::iter::once(&self.symbol_edit_return)
+            .chain(holds.group.map(|g| &g.symbol_edit_return))
+            .any(|back| !back.redo.is_empty() && back.entered_by(e));
+        if !self.bookmarks.iter().any(|b| entered || b.marks(&e.doc)) {
             return own;
         }
-        let bookmarks = self.bookmark_bytes(&e.doc);
-        let mut bytes = own;
-        if bookmarks > 0
-            && !self
-                .reachable_symbol_edit_redo(group)
-                .iter()
-                .chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo))
-                .any(|saved| Arc::ptr_eq(&e.doc, &saved.doc))
-        {
-            bytes = bytes.saturating_add(bookmarks);
-        }
-        let saved = &self.symbol_edit_return.redo;
-        if !saved.is_empty() && self.is_symbol_edit_entry(e) {
-            let saved_only = self
-                .bookmarks
-                .iter()
-                .filter(|b| {
-                    saved.iter().any(|e| b.marks(&e.doc)) && !self.steps().any(|e| b.marks(&e.doc)) && !group.is_some_and(|g| g.keeps_bookmark(b))
-                })
-                .map(Bookmark::bytes)
-                .sum::<usize>();
-            bytes = bytes.saturating_add(saved_only);
-        }
-        bytes
+        let kept = self.reachable_states(holds, Some(e));
+        self.bookmarks.iter().filter(|b| !kept.contains(&b.state.as_ptr())).fold(own, |bytes, b| bytes.saturating_add(b.bytes()))
     }
 
     /// A [`HistoryMark`] of the history now. Until [`History::release`] or [`History::put_back`],
@@ -1253,7 +1230,8 @@ impl History {
     }
 
     /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
-    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`].
+    /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`]. The caller
+    /// prunes the bookmarks.
     pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
         if let Some(group_redo) = group_redo {
             *group_redo = std::mem::take(&mut self.redo);
@@ -1263,42 +1241,34 @@ impl History {
         } else if self.held && self.set_aside.is_none() {
             self.set_aside = Some(std::mem::take(&mut self.redo));
         } else {
-            let dropped = std::mem::take(&mut self.redo);
-            self.drop_bookmarks_of(&dropped, |_| false);
+            self.redo.clear();
         }
     }
 
     /// Keeps the history as it is now: the limits `mark` held back apply again.
-    pub(crate) fn release(&mut self, mark: &HistoryMark, now: &Arc<Document>, group: Option<&crate::UndoGroup>) {
+    pub(crate) fn release(&mut self, mark: &HistoryMark, holds: Holds<'_>) {
         if mark.nested.is_some() {
             return;
         }
         self.held = false;
-        if let Some(dropped) = self.set_aside.take() {
-            self.drop_bookmarks_of(&dropped, |b| b.marks(now) || group.is_some_and(|g| g.keeps_bookmark(b)));
-        }
-        if !Arc::ptr_eq(&mark.symbol_edit_return.redo, &self.symbol_edit_return.redo) {
-            self.drop_symbol_edit_bookmarks(&mark.symbol_edit_return, now, group);
-        }
+        self.set_aside = None;
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;
-        self.trim_with_group(group);
+        self.trim(holds);
     }
 
     /// Gives the history back as it was at `mark`. → `false` when that is not possible: an undo or
     /// redo step under the newest one was removed or changed in place since.
-    pub(crate) fn put_back(&mut self, mark: HistoryMark, now: &Arc<Document>, group: Option<&crate::UndoGroup>) -> bool {
-        let mut dropped = Vec::new();
+    pub(crate) fn put_back(&mut self, mark: HistoryMark, holds: Holds<'_>) -> bool {
         self.symbol_edit_return = mark.symbol_edit_return;
         // A nested mark gives back only the redo steps set aside after it was taken.
         if mark.nested.as_ref().is_none_or(|n| !n.set_aside)
             && let Some(redo) = self.set_aside.take()
         {
-            dropped = std::mem::replace(&mut self.redo, redo);
+            self.redo = redo;
         }
-        let undo = mark.undo.put_back(&mut self.undo, &mut dropped);
-        let redo = mark.redo.put_back(&mut self.redo, &mut dropped);
-        self.drop_bookmarks_of(&dropped, |b| b.marks(now) || group.is_some_and(|g| g.keeps_bookmark(b)));
+        let undo = mark.undo.put_back(&mut self.undo);
+        let redo = mark.redo.put_back(&mut self.redo);
         let intact = self.rewrites == mark.rewrites && undo && redo;
         if intact {
             self.seen_now = mark.seen_now;
@@ -1309,6 +1279,7 @@ impl History {
         self.held = false;
         self.limit = mark.limit;
         self.byte_budget = mark.byte_budget;
+        self.prune_bookmarks(holds);
         intact
     }
 
@@ -1331,18 +1302,21 @@ impl History {
 /// ([`History::bytes`]): undo steps first, the oldest of all the histories first, then redo steps,
 /// the furthest ahead first. Each history keeps its last [`History::MIN_STEPS`] undo (and redo)
 /// steps, and a held one ([`History::mark`]) keeps all of its steps; their memory still counts.
-/// Returns whether any steps were dropped.
-pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = &'a mut History>, budget: usize) -> bool {
-    let mut all: Vec<&mut History> = histories.into_iter().collect();
-    let total_bytes = |histories: &[&mut History]| histories.iter().fold(0usize, |t, h| t.saturating_add(h.bytes()));
+/// Bookmarks on states out of reach go first ([`Holds`]), and the bookmarks of the steps let go
+/// follow them.
+fn trim_together<'a>(histories: impl IntoIterator<Item = (&'a mut History, Holds<'a>)>, budget: usize) {
+    let mut all: Vec<(&mut History, Holds<'_>)> = histories.into_iter().collect();
+    for (h, holds) in &mut all {
+        h.prune_bookmarks(*holds);
+    }
+    let total_bytes = |histories: &[(&mut History, Holds<'_>)]| histories.iter().fold(0usize, |t, (h, _)| t.saturating_add(h.bytes()));
     let mut total = total_bytes(&all);
     if total <= budget {
-        return false;
+        return;
     }
     fn steps(h: &History, redo: bool) -> &[HistoryEntry] {
         if redo { &h.redo } else { &h.undo }
     }
-    let mut trimmed = false;
     for redo in [false, true] {
         // How many of each history's oldest steps go.
         let mut gone = vec![0usize; all.len()];
@@ -1352,28 +1326,25 @@ pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = &'a mut Hist
                 .iter()
                 .zip(&gone)
                 .enumerate()
-                .filter(|(_, (h, n))| !h.held && steps(h, redo).len().saturating_sub(**n) > History::MIN_STEPS)
-                .filter_map(|(i, (h, n))| steps(h, redo).get(*n).map(|e| (e.serial, i, h.trimmed_bytes(e, redo, None))))
+                .filter(|(_, ((h, _), n))| !h.held && steps(h, redo).len().saturating_sub(**n) > History::MIN_STEPS)
+                .filter_map(|(i, ((h, _), n))| steps(h, redo).get(*n).map(|e| (e.serial, i, *n)))
                 .min();
-            let Some((_, i, bytes)) = next else { break };
-            trimmed = true;
+            let Some((_, i, n)) = next else { break };
+            let bytes = all.get(i).and_then(|(h, holds)| steps(h, redo).get(n).map(|e| h.trimmed_bytes(e, redo, *holds))).unwrap_or_default();
             total = total.saturating_sub(bytes);
             if let Some(n) = gone.get_mut(i) {
                 *n += 1;
             }
         }
-        for (h, n) in all.iter_mut().zip(gone).filter(|(_, n)| *n > 0) {
+        for ((h, holds), n) in all.iter_mut().zip(gone) {
             if redo {
-                h.trim_redo(n.min(h.redo.len()), None);
+                h.trim_redo(n.min(h.redo.len()), *holds);
             } else {
-                h.trim_undo(n.min(h.undo.len()), None);
+                h.trim_undo(n.min(h.undo.len()), *holds);
             }
         }
-        if !redo && trimmed {
-            total = total_bytes(&all);
-        }
+        total = total_bytes(&all);
     }
-    trimmed
 }
 
 /// What [`Session::trim_histories`](crate::Session::trim_histories) last left: the budget, and for
@@ -1418,14 +1389,8 @@ impl crate::Session {
         if self.histories_seen.as_ref() == Some(&self.histories_now()) {
             return;
         }
-        let prune = |d: &mut crate::DocState| {
-            let now: Vec<&Arc<Document>> = std::iter::once(&d.doc).chain(d.interaction.as_ref().map(|it| &it.doc)).collect();
-            d.history.prune_bookmarks(&now);
-        };
-        self.docs.iter_mut().for_each(prune);
-        if trim_together(self.docs.iter_mut().map(|d| &mut d.history), self.history_budget) {
-            self.docs.iter_mut().for_each(prune);
-        }
+        let histories = self.docs.iter_mut().map(|d| (&mut d.history, Holds::new(&d.doc, d.interaction.as_ref(), d.undo_group.as_ref())));
+        trim_together(histories, self.history_budget);
         for d in self.docs.iter_mut().filter(|d| d.interaction.is_none()) {
             d.history.remember_current(&d.doc);
         }
@@ -1478,7 +1443,7 @@ mod prefix_tests {
                     .swatch_edits
                     .push(crate::swatch_state::SwatchEdit::Rename { from: format!("Ink {run} {step}"), to: format!("Ink {run} {}", step + 1) });
                 h.undo.push(entry);
-                h.trim();
+                h.trim(Holds::new(&doc, None, None));
             }
             assert!(h.bytes() > 0);
             let edits = h.take_swatch_prefix();
@@ -1499,7 +1464,7 @@ mod prefix_tests {
             from.reserve(64);
             entry.swatch_edits.push(crate::swatch_state::SwatchEdit::Rename { from, to: format!("Ink {}", n + 1) });
             h.undo.push(entry);
-            h.trim();
+            h.trim(Holds::new(&doc, None, None));
             let prefix = &h.swatch_prefix.as_ref().unwrap().edits;
             assert_eq!(prefix.len(), n + 1);
             let heap = prefix.iter().map(|e| e.heap_bytes()).sum::<usize>();
@@ -1521,7 +1486,7 @@ mod prefix_tests {
             Arc::new(Selection::default()),
             &Document::new(100.0, 100.0),
         ));
-        ordinary.trim();
+        ordinary.trim(Holds::new(&Arc::new(Document::new(100.0, 100.0)), None, None));
         assert_eq!(ordinary.bytes(), 0);
     }
 }

@@ -403,7 +403,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
                 if result.is_err() {
                     h.redo = redo;
                 } else {
-                    h.trim();
+                    st.trim_history();
                 }
             }
             s.end_undo_scope(scope, result.is_err());

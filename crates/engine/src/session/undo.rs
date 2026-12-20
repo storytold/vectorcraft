@@ -10,11 +10,6 @@ impl UndoGroup {
         self.redo.iter().chain(&self.earlier_redo)
     }
 
-    /// Whether a redo step set aside by this group holds the bookmarked state.
-    pub(crate) fn keeps_bookmark(&self, bookmark: &crate::Bookmark) -> bool {
-        self.saved_redo().any(|e| bookmark.marks(&e.doc))
-    }
-
     fn has_undo_step(&self, history: &History) -> bool {
         self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
     }
@@ -53,6 +48,7 @@ impl Session {
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
+                symbol_edit_return: st.history.symbol_edit_return.clone(),
                 undone_target: None,
                 reselect_changed: false,
                 journal: vec![],
@@ -85,6 +81,7 @@ impl Session {
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
+                    symbol_edit_return: st.history.symbol_edit_return.clone(),
                     undone_target: None,
                     reselect_changed: false,
                     journal: vec![],
@@ -213,8 +210,6 @@ impl Session {
                 for step in &mut st.history.redo {
                     step.group_redo = false;
                 }
-                g.earlier_redo.append(&mut g.redo);
-                st.history.drop_bookmarks_of(&g.earlier_redo, |b| b.marks(&st.doc));
             }
             // Redo of a group that changed document color mode restores the new-art colors the
             // whole group left, not the ones right after the conversion.
@@ -225,7 +220,7 @@ impl Session {
             {
                 after.clone_from(&self.paint);
                 e.recost_paints();
-                st.history.trim();
+                st.trim_history();
             }
             // Only while the group's step is still the newest one.
             if cancel
@@ -277,6 +272,7 @@ impl Session {
                 st.revision += 1;
             }
             if cancel {
+                st.history.restore_symbol_edit_return(g.symbol_edit_return);
                 restore_reselect_target(st, g.undone_target, g.reselect_changed);
                 // Restore the repeat state that playback reaches with the group's entries removed,
                 // even if Undo has already taken the group's step back.
@@ -285,6 +281,8 @@ impl Session {
                     crate::history::TransformAgain::restore(st, live, history, follow);
                 }
             }
+            // What only the group could give back is out of reach now.
+            st.prune_bookmarks();
         }
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
@@ -439,6 +437,7 @@ impl Session {
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
         let transform_again = (st.live_transform_again(), st.history_transform_again.clone());
+        let symbol_edit_return = st.history.symbol_edit_return.clone();
         if joined.is_none() {
             self.begin_undo_group();
         }
@@ -450,6 +449,7 @@ impl Session {
             row_remaps,
             journal,
             joined,
+            symbol_edit_return,
             isolation,
             isolation_changes,
             paint,
@@ -636,6 +636,7 @@ impl Session {
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
+        st.history.restore_symbol_edit_return(scope.symbol_edit_return);
         if !Arc::ptr_eq(&undone, &st.doc) {
             st.note_history_restore(undone.peek_next_id());
         }

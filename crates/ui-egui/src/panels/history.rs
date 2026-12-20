@@ -39,16 +39,34 @@ use crate::VectorcraftApp;
 pub struct HistoryUi {
     /// Show Bookmarks Only: the list holds only the states that have a bookmark.
     pub bookmarks_only: bool,
-    /// The document (its uid) and the bookmark (its id) whose fields show under the list.
-    pub editing: Option<(u64, u64)>,
-    /// The editor's rejected field text, keyed by document and bookmark.
-    rejected: Option<((u64, u64), BookmarkEdits)>,
+    /// The bookmark whose fields show under the list.
+    pub editing: Option<EditedBookmark>,
+    /// The editor's rejected field text, and the bookmark it is for.
+    rejected: Option<(EditedBookmark, BookmarkEdits)>,
 }
 
-/// The bookmark being edited: its id, name and note.
+/// A bookmark whose name and note the panel edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EditedBookmark {
+    /// The document (its uid).
+    document: u64,
+    /// The document's [`DocState::reverts`]: File → Revert starts a new history, whose bookmark
+    /// ids start over.
+    reverts: u64,
+    /// The bookmark's id.
+    id: u64,
+}
+
+impl EditedBookmark {
+    fn new(st: &DocState, id: u64) -> Self {
+        Self { document: st.uid, reverts: st.reverts, id }
+    }
+}
+
+/// The bookmark being edited, with its name and note.
 #[derive(Clone, Debug, PartialEq)]
 struct Mark {
-    id: u64,
+    target: EditedBookmark,
     name: String,
     note: String,
 }
@@ -295,7 +313,7 @@ enum BookmarkAct {
     /// Add a bookmark on the state.
     Add(Arc<Document>),
     /// Show the bookmark's name and note under the list.
-    Edit(u64),
+    Edit(EditedBookmark),
     /// Remove the bookmark.
     Remove(u64),
 }
@@ -321,9 +339,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let document = st.uid;
     let current = st.history.undo.len();
     // The bookmark whose fields show under the list, while it is still the active document's.
-    let editing = app.ui.history_ui.editing.filter(|(uid, _)| *uid == document).and_then(|(_, id)| {
+    let target_of = |id| EditedBookmark::new(st, id);
+    let editing = app.ui.history_ui.editing.filter(|edited| *edited == target_of(edited.id)).and_then(|EditedBookmark { id, .. }| {
         let b = st.history.bookmark(id).filter(|b| st.history.bookmark_row(st.history_document(), b).is_some())?;
-        Some(Mark { id, name: b.name.clone(), note: b.note.clone() })
+        Some(Mark { target: target_of(id), name: b.name.clone(), note: b.note.clone() })
     });
     if editing.is_none() {
         app.ui.history_ui.editing = None;
@@ -348,7 +367,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .fill()
         .footer(|ui, _| {
             if let Some(mark) = &editing {
-                let (changes, done) = editor(ui, document, mark, &rejected, app.session.can_change_bookmarks());
+                let (changes, done) = editor(ui, mark, &rejected, app.session.can_change_bookmarks());
                 if !ui.is_sizing_pass() {
                     edits = changes;
                     close_editor |= done;
@@ -417,7 +436,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(state) = context.as_ref() {
                 let snapshot = state.snapshot.clone();
                 let can_step = app.session.active().is_some_and(|st| !Arc::ptr_eq(&snapshot, &st.doc));
-                let can_change_bookmarks = app.session.can_change_bookmarks();
+                let (can_add_bookmark, can_change_bookmarks) = (can_add_bookmark(app), app.session.can_change_bookmarks());
                 let marked = st.history.bookmarks().iter().find(|b| b.marks(&state.bookmark_snapshot)).map(|b| b.id);
                 let shown = Menu::context(tl!("History"), &out.response).show(ui, |ui, _| {
                     if MenuItem::new(tl!("New Document from State")).enabled(crate::menus::enabled(app, "edit.newDocumentFromState")).show(ui).ran {
@@ -427,12 +446,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         target = Some(snapshot.clone());
                     }
                     Divider::horizontal().show(ui);
-                    if MenuItem::new(tl!("Add Bookmark")).enabled(can_change_bookmarks && marked.is_none()).show(ui).ran {
+                    if MenuItem::new(tl!("Add Bookmark")).enabled(can_add_bookmark && marked.is_none()).show(ui).ran {
                         bookmark_act = Some(BookmarkAct::Add(state.bookmark_snapshot.clone()));
                     }
                     if let Some(id) = marked {
                         if MenuItem::new(tl!("Edit Bookmark…")).enabled(can_change_bookmarks).show(ui).ran {
-                            bookmark_act = Some(BookmarkAct::Edit(id));
+                            bookmark_act = Some(BookmarkAct::Edit(target_of(id)));
                         }
                         if MenuItem::new(tl!("Remove Bookmark")).show(ui).ran {
                             bookmark_act = Some(BookmarkAct::Remove(id));
@@ -470,7 +489,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         for (field, change, rejected) in [("name", edits.name, &mut rejected.name), ("note", edits.note, &mut rejected.note)] {
             let change = if close_editor { change.or_else(|| rejected.take()) } else { change };
             if let Some(text) = change {
-                *rejected = match app.run("history.editBookmark", json!({ "id": mark.id, (field): &text })) {
+                *rejected = match app.run("history.editBookmark", json!({ "id": mark.target.id, (field): &text })) {
                     Ok(_) => None,
                     Err(e) => {
                         app.status(e);
@@ -480,7 +499,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         if rejected.name.is_some() || rejected.note.is_some() {
-            app.ui.history_ui.rejected = Some(((document, mark.id), rejected));
+            app.ui.history_ui.rejected = Some((mark.target, rejected));
         } else if close_editor {
             app.ui.history_ui.editing = None;
         }
@@ -491,7 +510,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 app.status(e);
             }
         }
-        Some(BookmarkAct::Edit(id)) => app.ui.history_ui.editing = Some((document, id)),
+        Some(BookmarkAct::Edit(edited)) => app.ui.history_ui.editing = Some(edited),
         Some(BookmarkAct::Remove(id)) => {
             if let Err(e) = app.run("history.removeBookmark", json!({ "id": id })) {
                 app.status(e);
@@ -510,9 +529,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The fields of the bookmark `mark` under the list: its name and its note, each sent with
 /// `history.editBookmark` when its edit commits; both fields take input only when `enabled`.
 /// Returns the edits to send and whether Done was pressed.
-fn editor(ui: &mut Ui, document: u64, mark: &Mark, rejected: &BookmarkEdits, enabled: bool) -> (BookmarkEdits, bool) {
+fn editor(ui: &mut Ui, mark: &Mark, rejected: &BookmarkEdits, enabled: bool) -> (BookmarkEdits, bool) {
     let mut edits = BookmarkEdits::default();
-    let target = (document, mark.id);
+    let target = mark.target;
     let name = super::attributes::side_name(tl!("Name:"));
     Field::new(name.clone()).show(ui, |ui, _| {
         let edit = TextField::new(name.clone(), Bind::given(rejected.name.as_ref().unwrap_or(&mark.name).clone()))
@@ -544,22 +563,39 @@ fn add_bookmark(app: &mut VectorcraftApp, state: Option<Arc<Document>>) -> Resul
                 (st.interaction.is_some() || app.session.tool_waiting()) && st.history.redo.iter().any(|e| Arc::ptr_eq(&e.doc, &state))
             });
             if redo {
-                return Err("history.addBookmark: keep or cancel the edit in progress first".to_owned());
+                return Err(EDIT_IN_PROGRESS.to_owned());
             }
-            resolve_state(app, state, true)?
+            settle_for_bookmark(app)?;
+            state_row(app, &state)?
         }
         None => {
-            settle(app, true)?;
+            settle_for_bookmark(app)?;
             app.session.doc().map_err(|e| e.to_string())?.history.undo.len()
         }
     };
     let labels = names(app);
     let name = labels.get(row).map(String::as_str).map(bookmarks::default_name);
     let added = app.run("history.addBookmark", json!({ "index": row, "name": name }))?;
-    if let (Some(uid), Some(id)) = (app.session.active().map(|st| st.uid), added["id"].as_u64()) {
-        app.ui.history_ui.editing = Some((uid, id));
+    if let (Some(st), Some(id)) = (app.session.active(), added["id"].as_u64()) {
+        app.ui.history_ui.editing = Some(EditedBookmark::new(st, id));
     }
     Ok(added)
+}
+
+/// The error of an Add Bookmark that an edit in progress blocks.
+const EDIT_IN_PROGRESS: &str = "history.addBookmark: keep or cancel the edit in progress first";
+
+/// Keeps typing or a tool edit in progress for Add Bookmark; any other edit in progress (a drag, a
+/// dialog's preview) is an error.
+fn settle_for_bookmark(app: &mut VectorcraftApp) -> Result<(), String> {
+    settle(app, true)?;
+    if app.session.in_interaction() { Err(EDIT_IN_PROGRESS.to_owned()) } else { Ok(()) }
+}
+
+/// Whether Add Bookmark can run: bookmarks can change, and an edit in progress is one that
+/// [`settle_for_bookmark`] keeps.
+fn can_add_bookmark(app: &VectorcraftApp) -> bool {
+    app.session.can_change_bookmarks() && (!app.session.in_interaction() || app.session.typing_in_progress() || app.session.tool_waiting())
 }
 
 /// Settles a tool edit in progress and, with `keep_typing`, keeps typing in progress as a step.
@@ -575,8 +611,13 @@ fn settle(app: &mut VectorcraftApp, keep_typing: bool) -> Result<(), String> {
 /// Keep the clicked snapshot while pending edits settle: they can add or trim history rows.
 fn resolve_state(app: &mut VectorcraftApp, target: Arc<Document>, keep_typing: bool) -> Result<usize, String> {
     settle(app, keep_typing)?;
+    state_row(app, &target)
+}
+
+/// The row of `target` in the active document's history.
+fn state_row(app: &VectorcraftApp, target: &Arc<Document>) -> Result<usize, String> {
     let st = app.session.doc().map_err(|e| e.to_string())?;
-    st.history.state_row(&st.doc, &target).ok_or_else(|| tl!("That history state is no longer available.").to_string())
+    st.history.state_row(&st.doc, target).ok_or_else(|| tl!("That history state is no longer available.").to_string())
 }
 
 fn step_to_state(app: &mut VectorcraftApp, target: Arc<vectorcraft_doc::Document>) {
@@ -624,7 +665,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new("ui.history.stepBackward"), state(tl!("Step Backward"), crate::menus::enabled(app, "edit.undo")));
     states.set(CommandRef::new("ui.history.stepForward"), state(tl!("Step Forward"), crate::menus::enabled(app, "edit.redo")));
     // Typing in progress and a pending tool edit are kept first, and can make a new, unmarked state.
-    let can_add = app.session.can_change_bookmarks()
+    let can_add = can_add_bookmark(app)
         && app.session.active().is_some_and(|st| {
             app.session.typing_in_progress()
                 || app.session.tool_waiting()
@@ -1019,8 +1060,8 @@ mod tests {
     fn done_keeps_a_rejected_bookmark_name_open_for_correction() {
         let mut app = app_with_two_rectangles();
         let id = app.run("history.addBookmark", json!({ "index": 1, "name": "First" })).unwrap()["id"].as_u64().unwrap();
-        let document = app.session.active().unwrap().uid;
-        app.ui.history_ui.editing = Some((document, id));
+        let edited = EditedBookmark::new(app.session.active().unwrap(), id);
+        app.ui.history_ui.editing = Some(edited);
         let saved = marks(&app);
         let mut h = history_harness(app);
 
@@ -1030,7 +1071,7 @@ mod tests {
         assert_eq!(h.value_role("Name", Role::TEXT_INPUT).as_deref(), Some(" "));
         h.click("Done");
         h.frame();
-        assert_eq!(h.app().ui.history_ui.editing, Some((document, id)));
+        assert_eq!(h.app().ui.history_ui.editing, Some(edited));
         assert_eq!(marks(&h.app()), saved);
         assert_eq!(h.value_role("Name", Role::TEXT_INPUT).as_deref(), Some(" "));
 
@@ -1048,8 +1089,8 @@ mod tests {
         let mut app = app_with_two_rectangles();
         let first = app.run("history.addBookmark", json!({ "index": 1, "name": "First" })).unwrap()["id"].as_u64().unwrap();
         let second = app.run("history.addBookmark", json!({ "index": 2, "name": "Second" })).unwrap()["id"].as_u64().unwrap();
-        let document = app.session.active().unwrap().uid;
-        app.ui.history_ui.editing = Some((document, first));
+        let [first, second] = [first, second].map(|id| EditedBookmark::new(app.session.active().unwrap(), id));
+        app.ui.history_ui.editing = Some(first);
         let saved = marks(&app);
         let mut h = history_harness(app);
 
@@ -1058,7 +1099,7 @@ mod tests {
         assert_eq!(h.value("Note").as_deref(), Some("First draft"));
         assert_eq!(marks(&h.app()), saved);
 
-        h.app().ui.history_ui.editing = Some((document, second));
+        h.app().ui.history_ui.editing = Some(second);
         h.frame();
         h.click_role("Name", Role::TEXT_INPUT);
         h.frame();
@@ -1180,7 +1221,7 @@ mod tests {
         app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
         let visible = rows(&app);
         assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].1.as_ref().map(|mark| mark.id), editing.map(|(_, id)| id));
+        assert_eq!(visible[0].1.as_ref().map(|mark| mark.id), editing.map(|edited| edited.id));
         let mut states = CommandStates::default();
         menu_states(&app, &mut states);
         assert!(states.get(&CommandRef::new("ui.history.addBookmark")).is_some_and(|state| !state.is_enabled()));
@@ -1201,6 +1242,50 @@ mod tests {
         assert!(h.shows("Edit Bookmark…"));
         assert!(h.shows("Remove Bookmark"));
         assert!(!h.menu_item_enabled("Add Bookmark"));
+    }
+
+    /// A drag's or a dialog's preview is not kept for a bookmark: Add Bookmark is disabled while it
+    /// shows, also for the state before it, and says what to do when run.
+    #[test]
+    fn add_bookmark_waits_for_a_preview_that_is_not_typing() {
+        let mut app = app_with_two_rectangles();
+        app.session.begin_interaction("Move").unwrap();
+        app.session.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        let mut states = CommandStates::default();
+        menu_states(&app, &mut states);
+        assert!(states.get(&CommandRef::new("ui.history.addBookmark")).is_some_and(|state| !state.is_enabled()));
+
+        let committed = app.session.active().unwrap().history_document().clone();
+        for state in [None, Some(committed)] {
+            assert_eq!(add_bookmark(&mut app, state).unwrap_err(), EDIT_IN_PROGRESS);
+        }
+        assert!(app.session.in_interaction(), "the preview goes on");
+        assert!(marks(&app).is_empty());
+
+        let current = depth(&app).0;
+        assert!(!row_menu_harness(app, current).menu_item_enabled("Add Bookmark"));
+    }
+
+    /// Revert starts a new history whose bookmark ids start over: the fields of a bookmark from
+    /// before it close, and its rejected text is not sent to the new bookmark with the same id.
+    #[test]
+    fn a_revert_while_the_panel_is_hidden_closes_the_bookmark_editor() {
+        let mut app = app_with_two_rectangles();
+        let id = app.run("history.addBookmark", json!({"name": "Before"})).unwrap()["id"].as_u64().unwrap();
+        let edited = EditedBookmark::new(app.session.active().unwrap(), id);
+        app.ui.history_ui.editing = Some(edited);
+        app.ui.history_ui.rejected = Some((edited, BookmarkEdits { name: Some("Rejected".to_owned()), note: None }));
+
+        let saved = app.session.active().unwrap().doc.as_ref().clone();
+        assert!(app.session.replace_document(0, saved));
+        let again = app.run("history.addBookmark", json!({"name": "After"})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(again, id, "the ids start over");
+
+        let mut h = history_harness(app);
+        h.frame();
+        assert!(h.app().ui.history_ui.editing.is_none());
+        assert!(h.app().ui.history_ui.rejected.is_none());
+        assert_eq!(marks(&h.app()), [(0, "After".to_owned(), String::new())]);
     }
 
     #[test]
@@ -1756,7 +1841,7 @@ mod tests {
             app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
             let st = app.session.active_mut().unwrap();
             st.history.limit = 2;
-            st.history.trim();
+            st.trim_history();
             let wanted = st.history.state(&st.doc, row).unwrap().clone();
             let view = app.view_info();
             crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Move, 15.0, 10.0), view);

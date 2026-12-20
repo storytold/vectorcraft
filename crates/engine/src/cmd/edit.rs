@@ -965,7 +965,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.push_redo(turned);
-    st.history.trim_with_group(st.undo_group.as_ref());
+    st.trim_history();
     st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
@@ -1044,7 +1044,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.push_undo(turned);
-    st.history.trim_with_group(st.undo_group.as_ref());
+    st.trim_history();
     st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
@@ -1080,16 +1080,17 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc_mut()?;
     let cleared = st.history.undo.len() + st.history.redo.len();
-    st.history.discard_symbol_edit_return(&st.doc, st.undo_group.as_ref());
-    st.history.clear_steps(&st.doc);
+    st.history.clear_steps();
     if let Some(last) = &mut st.last_selection_cmd {
         last.undone_target = None;
     }
     if let Some(group) = &mut st.undo_group {
-        st.history.drop_bookmarks_of(&std::mem::take(&mut group.redo), |b| b.marks(&st.doc));
-        st.history.drop_bookmarks_of(&std::mem::take(&mut group.earlier_redo), |b| b.marks(&st.doc));
+        group.redo.clear();
+        group.earlier_redo.clear();
+        group.symbol_edit_return = Default::default();
         group.undone_target = None;
     }
+    st.prune_bookmarks();
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }

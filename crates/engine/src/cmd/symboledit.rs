@@ -153,10 +153,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let st = s.doc_mut()?;
     let layer = match layer {
-        Ok(layer) => {
-            st.history.drop_symbol_edit_bookmarks(&previous, &st.doc, st.undo_group.as_ref());
-            layer
-        }
+        Ok(layer) => layer,
         Err(err) => {
             st.history.symbol_edit_return = previous;
             return Err(err);
@@ -248,7 +245,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         st.revision += 1;
         st.rollbacks += 1;
     } else {
-        s.edit("Exit Symbol Editing Mode", |d, sel| {
+        edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
             Ok(())
         })?;
@@ -260,6 +257,25 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
     st.choose_isolation(st.isolation);
     Ok(json!({ "name": se.symbol }))
+}
+
+/// [`Session::edit`] with a step that leaves symbol editing when `leaving`. The redo steps saved on
+/// entry go before the step is counted against the history's memory budget; a failed edit keeps them.
+pub(crate) fn edit_out<T>(
+    s: &mut Session,
+    leaving: bool,
+    label: &str,
+    f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+) -> Result<T> {
+    if !leaving {
+        return s.edit(label, f);
+    }
+    let back = std::mem::take(&mut s.doc_mut()?.history.symbol_edit_return);
+    let r = s.edit(label, f);
+    if r.is_err() {
+        s.doc_mut()?.history.symbol_edit_return = back;
+    }
+    r
 }
 
 /// Leave symbol editing inside an edit (no-op when not editing): drop the editing layer and select
@@ -298,7 +314,8 @@ fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
 /// layer from before it, while they are still there.
 pub(crate) fn leave_editing(s: &mut Session, se: &SymbolEdit) -> Result<()> {
     let st = s.doc_mut()?;
-    st.history.discard_symbol_edit_return(&st.doc, st.undo_group.as_ref());
+    st.history.symbol_edit_return = Return::default();
+    st.prune_bookmarks();
     go_back(st, se);
     st.revision += 1;
     Ok(())

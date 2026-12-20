@@ -518,7 +518,7 @@ pub(super) fn record_new_art_colors(s: &mut Session, before: vectorcraft_tools::
             if let Some(e) = st.history.undo.last_mut() {
                 e.recost_paints();
             }
-            st.history.trim_with_group(st.undo_group.as_ref());
+            st.trim_history();
         }
     }
     Ok(())
