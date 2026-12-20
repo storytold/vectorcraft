@@ -65,6 +65,17 @@ impl KeptPatterns {
         }
     }
 
+    /// Kept fills or strokes, including stand-ins. Convert only if the live paint changed.
+    pub fn kept_paints_mut(&mut self, fill: bool) -> impl Iterator<Item = &mut Paint> {
+        let slot = if fill { &mut self.fill } else { &mut self.stroke };
+        slot.values_mut()
+    }
+
+    /// Kept templates, including stand-ins. Convert only if the live template changed.
+    pub fn kept_templates_mut(&mut self) -> impl Iterator<Item = &mut Appearance> {
+        self.template.values_mut().flatten()
+    }
+
     /// About how many bytes it keeps on the heap.
     pub fn heap_bytes(&self) -> usize {
         let template = |a: &Option<Appearance>| a.as_ref().map_or(0, vectorcraft_doc::appearance_heap_bytes);
@@ -167,6 +178,10 @@ impl<T> Slot<T> {
     fn chosen(&mut self) {
         self.absent.clear();
         self.choices = self.choices.wrapping_add(1);
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.seen.iter_mut().chain(self.absent.iter_mut().flat_map(|a| [&mut a.value, &mut a.stand_in].into_iter().chain(&mut a.seen)))
     }
 
     fn heap_bytes(&self, value: impl Fn(&T) -> usize) -> usize {
@@ -277,8 +292,8 @@ impl PaintDefaults {
     /// no paint. The pattern comes back with a switch to a document that has it and, `redone`, with
     /// the Redo of the step that added it, unless the paint changed or was chosen again meanwhile
     /// (including a paint taken from a selected object).
-    /// The fill and stroke look back over at most the last 32 paints, falling back to the paint
-    /// without a pattern beyond them.
+    /// The fill and stroke look back over at most 30 patterns, falling back to the paint they had
+    /// before any of them.
     pub fn settle_patterns(&mut self, d: &Document, front: u64, redone: bool) {
         let before = |seen: &[Paint], _: &Paint| seen.iter().rev().find(|p| !p.lacks(d)).cloned().unwrap_or(Paint::None);
         self.patterns.fill.settle(&mut self.fill, d, front, redone, before);
