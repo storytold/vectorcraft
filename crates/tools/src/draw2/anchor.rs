@@ -200,6 +200,15 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                     }
                 }
                 let near = c.nearest(raw, 1e-6);
+                if let Some((best_sq, _)) = best {
+                    // Every candidate from this segment is a curve point, or one snapping
+                    // moved by at most the snap allowance: skip the segment before paying
+                    // for candidate validation when even that cannot beat the best point.
+                    let allowance = cx.snapping_tolerance.max(cx.grid_step() * std::f64::consts::FRAC_1_SQRT_2);
+                    if near.distance_sq.sqrt() - allowance >= best_sq.sqrt() {
+                        continue;
+                    }
+                }
                 // Where the nearest point is an end a click cannot split, the segment's
                 // nearest point that can be split is just inside that end.
                 let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
@@ -218,6 +227,20 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                         ts.push(c.inv_arclen(total - want, 1e-3));
                     }
                     let mut samples: Vec<Point> = ts.iter().filter_map(|t| eligible(*t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6)))).collect();
+                    if cx.snap_to_grid {
+                        // Grid-compatible points lie along the whole segment, not only at
+                        // the samples: step along it by the grid spacing (bounded), so a
+                        // diagonal reaches the grid points it crosses.
+                        let stride = cx.grid_step().max(total / 256.0);
+                        let mut s = want;
+                        while s <= total - want {
+                            let t = c.inv_arclen(s, 1e-3);
+                            if let Some(q) = eligible(t) {
+                                samples.push(q);
+                            }
+                            s += stride;
+                        }
+                    }
                     let snapped: Vec<Point> = samples.iter().map(|q| DrawSnap::default().press(cx, *q, &[], None)).collect();
                     samples.extend(snapped);
                     let valid = samples.into_iter().filter(|q| click_cuts_at(cx, *q)).min_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
