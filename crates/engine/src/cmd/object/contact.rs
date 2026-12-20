@@ -680,6 +680,9 @@ impl Shapes<'_, '_> {
             if st.brush.is_some() {
                 return self.boxed(n);
             }
+            if !self.charge(path.subpaths.iter().map(|sp| sp.segment_count()).sum()) {
+                return;
+            }
             match effects::stroke::try_outline_region(path, rule, st) {
                 Ok(outline) => self.add(outline.to_bezpath(), true),
                 Err(_) => {
@@ -876,6 +879,25 @@ mod tests {
         let mut limited = false;
         assert_eq!(pieces(&[(path, true)], true, &mut limited), None);
         assert!(limited);
+    }
+
+    #[test]
+    fn a_stroke_with_too_many_source_segments_is_measured_by_its_preview_box() {
+        use craft_geom::{Anchor, SubPath};
+        use vectorcraft_doc::color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, LineCap, LineJoin, NodeId, StrokeLayer};
+
+        let anchors = (0..=MAX_SEGMENTS + 1).map(|i| Anchor::corner(Point::new(i as f64, 0.0))).collect();
+        let path = PathData::new(vec![SubPath::new(anchors, false)]);
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        st.cap = LineCap::Round;
+        st.join = LineJoin::Round;
+        let n = Node::path(NodeId(1), path, Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
+        let doc = Document::new(100.0, 100.0);
+        let outline = Outline::of(&doc, &n, true, true).unwrap();
+        assert!(outline.limited);
+        let b = effects::preview::visual_bounds(&doc.symbol_boxes(), &n).unwrap();
+        assert_eq!((outline.near_edge, outline.far_edge), (b.x0, b.x1));
     }
 
     #[test]
