@@ -4731,8 +4731,7 @@ pub(crate) fn tagged_working_display(blob: &vectorcraft_doc::ImageBlob) -> [f32;
     assert_eq!(bytes, cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap());
     assert!(vectorcraft_doc::cmyk::valid_icc(&bytes, *b"RGB "));
     let source = IccProfile::from_bytes(None, &bytes).unwrap();
-    assert_eq!(cms::active_settings().rgb, cms::PROPHOTO_RGB);
-    assert!(cms::active().uses_rgb_icc(&source));
+    assert_eq!(cms::active().uses_rgb_icc(&source), cms::active_settings().rgb == cms::PROPHOTO_RGB);
     let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
     let shown = source.to_srgb_into(&native, Intent::RelativeColorimetric).unwrap();
     assert!(shown.iter().zip(native).any(|(a, b)| (a - b).abs() > 5.0 / 255.0));
@@ -4745,12 +4744,63 @@ pub(crate) fn assert_tagged_ink(color: vectorcraft_color::Color, expected: [f32;
     let shown = color.to_rgb();
     assert!(shown.iter().zip(expected).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{shown:?} vs {expected:?}");
     let Color::Rgb { r, g, b } = color else { panic!("expected working RGB") };
-    let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
-    assert!([r, g, b].iter().zip(native).all(|(a, b)| (a - b).abs() <= 1.0 / 25_500.0), "working RGB: {color:?} vs {native:?}");
+    if vectorcraft_color::cms::active_settings().rgb == vectorcraft_color::cms::PROPHOTO_RGB {
+        let native = TAGGED_INK.map(|v| f32::from(v) / 255.0);
+        assert!([r, g, b].iter().zip(native).all(|(a, b)| (a - b).abs() <= 1.0 / 25_500.0), "working RGB: {color:?} vs {native:?}");
+    }
 }
 
 #[test]
 fn object_mosaic_preserves_tagged_working_rgb() {
+    mosaic_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn object_mosaic_uses_displayed_colors_of_other_rgb_profiles() {
+    mosaic_tagged_rgb(vectorcraft_color::cms::SRGB);
+    mosaic_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+#[test]
+fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
+    use image::ImageEncoder as _;
+    use vectorcraft_color::{Paint, cms};
+
+    let mut profile = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    let be = |bytes: &[u8], at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let entry = (0..be(&profile, 128)).map(|i| 132 + i * 12).find(|&i| &profile[i..i + 4] == b"kTRC").unwrap();
+    let start = be(&profile, entry + 4);
+    assert!(be(&profile, entry + 8) >= 14);
+    // A one-entry curve tag holds its gamma in unsigned 8.8 fixed point: 1.0 here.
+    profile[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+    profile[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+    let source = vectorcraft_doc::source_icc::source_profile(Some(&profile), false).expect("non-sRGB gray");
+    let shown = source.to_srgb_into(&[128.0 / 255.0], cms::Intent::RelativeColorimetric).unwrap();
+    let gray = shown.iter().sum::<f32>() / 3.0;
+    assert!(gray > 0.65);
+    let pixels = image::ImageBuffer::from_pixel(4, 4, image::LumaA([128u8, 128]));
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(profile).unwrap();
+    image::DynamicImage::ImageLumaA8(pixels).write_with_encoder(encoder).unwrap();
+
+    let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::SRGB})).unwrap();
+        s.execute("file.place", &json!({"name": "gray.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        let result = s.execute("object.createObjectMosaic", &json!({"columns": 1, "rows": 1})).unwrap();
+        let group = s.doc().unwrap().doc.node(NodeId(result["id"].as_u64().unwrap())).unwrap();
+        let tile = &group.children().unwrap()[0];
+        assert!((tile.opacity - 128.0 / 255.0).abs() < 1e-6);
+        let Paint::Solid { color, .. } = tile.appearance.fill_paint() else { panic!("a solid tile") };
+        for component in color.to_rgb() {
+            assert!((component - gray).abs() <= 2.0 / 255.0, "{color:?} vs {gray}");
+        }
+    });
+}
+
+fn mosaic_tagged_rgb(working: &str) {
     use vectorcraft_color::{Paint, cms};
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(12, 4, |x, _| {
@@ -4762,10 +4812,10 @@ fn object_mosaic_preserves_tagged_working_rgb() {
             [0, 255, 0, 0]
         }
     });
-    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
     cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
         let mut s = session();
-        s.execute("edit.assignProfile", &json!({"rgb": cms::PROPHOTO_RGB})).unwrap();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
         s.execute("file.place", &json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
         let st = s.doc().unwrap();
         let id = st.selection.objects[0];
