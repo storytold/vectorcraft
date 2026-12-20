@@ -10,6 +10,8 @@ use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, S
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::oncanvas::{holding, stored_offset};
+use super::super::switch_or;
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -1170,13 +1172,14 @@ fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
     Ok((path, corners))
 }
 
-/// An edit of one anchor of a top object's outline.
-type AnchorEdit<'a> = &'a dyn Fn(&mut Anchor) -> Result<()>;
+/// An edit of one anchor of a top object's outline, given its envelope's id.
+type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
 
 /// Run `f` on anchors `points` of top object envelope `n`'s outline
 /// ([`live::outline_anchor`] numbers; one past the last fails it, and so does a point it puts
 /// outside the coordinate range).
 fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
+    let id = n.id;
     let (path, corners) = outline_mut(n, cmd)?;
     let far = far_outline_points(path);
     live::reshape_outline(path, corners, |path| {
@@ -1185,7 +1188,7 @@ fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit
             return Err(bad(cmd, "index out of range"));
         }
         for (si, ai) in pairs {
-            f(path.anchor_mut(si, ai).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+            f(id, path.anchor_mut(si, ai).ok_or_else(|| bad(cmd, "index out of range"))?)?;
         }
         check_outline_points(path, &far, cmd)
     })
@@ -1307,17 +1310,17 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
     Ok(merged.into_iter().collect())
 }
 
-/// Run `f` on each mesh point `items` names, as one undo step `label` (an index out of range
-/// fails it, changing nothing); with `anchors`, on warp and mesh envelopes' points too, and
-/// `anchors` on each anchor `items` names of a top object envelope's outline. When they change no
-/// point, nothing changes and no undo step is recorded.
+/// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
+/// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
+/// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
+/// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
     items: &[(NodeId, BTreeSet<usize>)],
     cmd: &str,
     label: &str,
     anchors: Option<AnchorEdit>,
-    mut f: impl FnMut(&mut live::MeshPoint) -> Result<()>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
     let envelopes = anchors.is_some();
     let doc = &s.doc()?.doc;
@@ -1338,7 +1341,7 @@ fn with_points(
         for i in points {
             let q = m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?;
             let before = q.clone();
-            f(q)?;
+            f(*id, q)?;
             changes |= *q != before;
         }
     }
@@ -1355,7 +1358,7 @@ fn with_points(
             }
             edit_grid(d, *id, cmd, envelopes, |m| {
                 for i in points {
-                    f(m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
                 }
                 Ok(())
             })?;
@@ -1415,7 +1418,7 @@ pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
-    with_points(s, &items, C, "Mesh Point Color", None, |pt| {
+    with_points(s, &items, C, "Mesh Point Color", None, |_, pt| {
         if let Some(c) = &paint {
             pt.set_paint(c);
         }
@@ -1477,15 +1480,28 @@ pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
-    let (dx, dy) = (f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    let anchors = |a: &mut Anchor| {
-        a.translate(Vec2::new(dx, dy));
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let drawn = switch_or(p, "drawn", false, C)?;
+    let doc = &s.doc()?.doc;
+    // The move as each mesh is stored.
+    let offsets: BTreeMap<NodeId, Vec2> = items.iter().map(|(id, _)| (*id, if drawn { stored_offset(doc, *id, d) } else { d })).collect();
+    let offset = |id: NodeId| offsets.get(&id).copied().unwrap_or(d);
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(offset(id));
         Ok(())
     };
-    with_points(s, &items, C, "Move Mesh Points", Some(&anchors), |pt| {
-        pt.p = Point::new(pt.p.x + dx, pt.p.y + dy);
-        Ok(())
-    })?;
+    // `Session::edit` refuses a move past the canvas's coordinate range.
+    let edit = |s: &mut Session| {
+        with_points(s, &items, C, "Move Mesh Points", Some(&anchors), |id, pt| {
+            pt.p += offset(id);
+            Ok(())
+        })
+    };
+    if drawn {
+        holding(s, offsets.keys().copied(), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 

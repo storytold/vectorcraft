@@ -953,7 +953,9 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
+    let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
@@ -975,8 +977,9 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let previous_next_id = turned.doc.peek_next_id();
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
-    st.history.redo.push(turned);
-    st.history.trim();
+    st.history.push_redo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -1027,7 +1030,9 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
+    let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
+    st.history.rebind_bookmarks(was, &st.doc);
     let selection = std::mem::replace(&mut st.selection, Arc::unwrap_or_clone(e.selection));
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
@@ -1052,8 +1057,9 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     st.svg_source_targets.extend(e.svg_source_targets);
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
-    st.history.undo.push(turned);
-    st.history.trim();
+    st.history.push_undo(turned);
+    st.trim_history();
+    st.history.remember_current(&st.doc);
     st.note_history_restore(previous_next_id);
     st.revision += 1;
     st.selection.prune(&st.doc);
@@ -1090,16 +1096,17 @@ fn clear_history(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc_mut()?;
     let cleared = st.history.undo.len() + st.history.redo.len();
-    st.history.undo.clear();
-    st.history.redo.clear();
+    st.history.clear_steps();
     if let Some(last) = &mut st.last_selection_cmd {
         last.undone_target = None;
     }
     if let Some(group) = &mut st.undo_group {
         group.redo.clear();
         group.earlier_redo.clear();
+        group.symbol_edit_return = Default::default();
         group.undone_target = None;
     }
+    st.prune_bookmarks();
     st.revision += 1;
     Ok(json!({ "cleared": cleared }))
 }

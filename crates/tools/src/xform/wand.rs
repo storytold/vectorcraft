@@ -118,11 +118,14 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
     crate::draw2::walk_pickable(cx, |n| {
-        if let Some(points) = EditPoints::of(n) {
+        if EditPoints::may_be_on(n)
+            && let Some(points) = EditPoints::drawn(cx.doc, n.id)
+        {
             inside.extend(points.filter(|q| point_in_polygon(poly, q)).into_iter().map(|i| (n.id, i)));
         }
-        if let NodeKind::Path { path, guide, .. } = &n.kind
+        if let NodeKind::Path { guide, .. } = &n.kind
             && (cx.guides || !*guide)
+            && let Some(path) = crate::drawn::path(cx.doc, n.id)
         {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
             if !v.is_empty() {

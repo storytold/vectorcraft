@@ -116,9 +116,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         app.canvas.selection_marks = None;
         marks::release_text_marks(app);
+        crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
     }
     let full = ui.available_rect_before_wrap();
     if crate::menus::home_showing(app) {
+        crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
         home(app, ui, full);
@@ -559,6 +561,9 @@ fn show_body(
             }
         }
         let bar_visibility = ui.scope_id().with("task-bar-visible");
+        if !task_bar_visible {
+            crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
+        }
         let was_visible = ui.data_mut(|data| {
             let previous = data.get_temp::<bool>(bar_visibility).unwrap_or(false);
             data.insert_temp(bar_visibility, task_bar_visible);

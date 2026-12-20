@@ -76,6 +76,8 @@ mod windows_clipboard;
 mod windows_cores;
 #[cfg(windows)]
 mod windows_display_size;
+#[cfg(any(windows, test))]
+mod windows_explorer_icons;
 mod windows_stylus;
 mod windows_symbol_chars;
 mod windows_wintab;
@@ -310,6 +312,9 @@ struct App {
     /// Measures the density of the display that shows the main window, for Display Print Size at
     /// 100% Zoom.
     screen_density: screen_density::Tracker,
+    /// Carries Show App Icon Instead of Artwork in File Explorer to the thumbnail handler.
+    #[cfg(windows)]
+    explorer_icons: windows_explorer_icons::Mirror,
     /// When this frame's input hook started, for the hang report's frame times (`hang_watch`).
     frame_start: Option<std::time::Instant>,
     /// The shortest time between the starts of two frames, while the window presents without vsync
@@ -1156,6 +1161,7 @@ fn main() -> std::process::ExitCode {
                 app.session.style_libraries.set_user_dir(folder("Graphic Styles"));
                 app.session.symbol_libraries.set_user_dir(folder("Symbols"));
                 app.session.brush_libraries.set_user_dir(folder("Brushes"));
+                app.session.material_library_dir = folder("Materials");
                 // With the User Defined libraries listed, the persistent library panels reopen.
                 vectorcraft_ui_egui::panels::library_panel::restore(&mut app);
                 // So do the Libraries panel's libraries; runs without preferences (agents' test
@@ -1361,6 +1367,8 @@ fn main() -> std::process::ExitCode {
                     held_files,
                     display_profile: Default::default(),
                     screen_density: Default::default(),
+                    #[cfg(windows)]
+                    explorer_icons: Default::default(),
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
