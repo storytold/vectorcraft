@@ -5,7 +5,7 @@ use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Scaling};
 
-use super::object::choice;
+use super::object::{align_direction, align_shift, choice};
 use super::panelcmds::{artboard_at, artboards_art, locked_and_hidden, named_or_selected, note_artboards, on_board};
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_switches, cmd, has_doc, index, switch_or};
 use crate::EngineError;
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Align",
             [],
             None,
-            "{index? | indices?: [n…], selectedArtboards?: [n…] (as artboard.duplicate; default: the artboards the Artboard tool has selected, else its active one), horizontal?: \"left\"|\"center\"|\"right\", vertical?: \"top\"|\"center\"|\"bottom\" (one of the two is needed), to?: \"selection\"|\"artboard\" (default \"selection\": the bounds of the artboards together; \"artboard\": artboard `artboard`, which stays where it is), artboard?: n (0-based; the artboard to align to with to: \"artboard\"; default: the Artboard tool's active one; it need not be one of the artboards aligned), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it), moveArt?: bool (the art on each artboard, as artboard.move takes it, moves with it, art on two of them with the first by index, which may stay; default: the Artboard tool's Move Artwork with Artboard option), patterns?: bool, lockedAndHidden?: bool (as artboard.move)} (Align panel › Align Objects with the Artboard tool chosen) each artboard moves until its edge or center is on that edge or center of what it aligns to, with its guides, in one undo step; a locked artboard stays where it is and still counts in the bounds, and the call fails with `the artboard is locked` when every artboard it names is locked; when no artboard moves, no undo step is recorded → {moved: [index…]}",
+            "{index? | indices?: [n…], selectedArtboards?: [n…] (as artboard.duplicate; default: the artboards the Artboard tool has selected, else its active one), horizontal?: \"left\"|\"center\"|\"right\"|\"outsideLeft\"|\"outsideRight\", vertical?: \"top\"|\"center\"|\"bottom\"|\"outsideTop\"|\"outsideBottom\" (one of the two is needed; the outside edges put each artboard against the reference from outside, as object.align's do), to?: \"selection\"|\"artboard\" (default \"selection\": the bounds of the artboards together; \"artboard\": artboard `artboard`, which stays where it is), artboard?: n (0-based; the artboard to align to with to: \"artboard\"; default: the Artboard tool's active one; it need not be one of the artboards aligned), activeArtboard?: n (the journal records that default here, for a replay; `artboard` goes ahead of it), moveArt?: bool (the art on each artboard, as artboard.move takes it, moves with it, art on two of them with the first by index, which may stay; default: the Artboard tool's Move Artwork with Artboard option), patterns?: bool, lockedAndHidden?: bool (as artboard.move)} (Align panel › Align Objects with the Artboard tool chosen) each artboard moves until its edge or center is on that edge or center of what it aligns to (for an outside edge, until its far edge is on that edge), with its guides, in one undo step; a locked artboard stays where it is and still counts in the bounds, and the call fails with `the artboard is locked` when every artboard it names is locked; when no artboard moves, no undo step is recorded → {moved: [index…]}",
             has_doc,
             align
         ),
@@ -155,8 +155,7 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
 
 fn align(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "artboard.align";
-    let h = choice(p, C, "horizontal", &["left", "center", "right"])?;
-    let v = choice(p, C, "vertical", &["top", "center", "bottom"])?;
+    let (h, v) = align_direction(p, C)?;
     if h.is_none() && v.is_none() {
         return Err(bad(C, "give horizontal or vertical"));
     }
@@ -164,22 +163,14 @@ fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(r) = b.reference.map(|(_, r)| r).or_else(|| b.items.iter().map(|(_, r)| *r).reduce(|a, b| a.union(b))) else {
         return Ok(json!({ "moved": [] }));
     };
+    // The reference artboard stays where it is, also for an outside edge.
     let moves: Vec<(usize, Vec2)> = b
         .items
         .iter()
+        .filter(|(i, _)| b.reference.is_none_or(|(r, _)| r != *i))
         .map(|(i, a)| {
-            let dx = match h {
-                Some("left") => r.x0 - a.x0,
-                Some("center") => r.center().x - a.center().x,
-                Some("right") => r.x1 - a.x1,
-                _ => 0.0,
-            };
-            let dy = match v {
-                Some("top") => r.y0 - a.y0,
-                Some("center") => r.center().y - a.center().y,
-                Some("bottom") => r.y1 - a.y1,
-                _ => 0.0,
-            };
+            let dx = align_shift(h, (r.x0, r.center().x, r.x1), (a.x0, a.center().x, a.x1));
+            let dy = align_shift(v, (r.y0, r.center().y, r.y1), (a.y0, a.center().y, a.y1));
             (*i, Vec2::new(dx, dy))
         })
         .collect();

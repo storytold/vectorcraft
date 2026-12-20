@@ -10,10 +10,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId, NodeKind, TextKind, TextObject};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
 
 /// Held by each test while it runs, so `cargo test`, which runs a binary's tests as threads of one
 /// process, runs them one at a time.
@@ -266,6 +266,59 @@ fn threaded_type_flows_again_in_the_fonts_now() {
     assert!(measured_now(&text(&s, a)) && measured_now(&text(&s, b)));
 }
 
+#[test]
+fn refreshing_fonts_keeps_the_carried_font_when_threaded_text_flows() {
+    use craft_geom::Shape;
+
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let story = "iiii ".repeat(60);
+    let font = FileFont { family: "Relayout Carried Wide".into(), style: "Regular".into(), key: "carried".into() };
+    let params = json!({
+        "x": 10, "y": 10, "text": story, "font": font.family, "style": font.style, "size": 12, "area": {"width": 150, "height": 60}
+    });
+    let a = id_of(&s.execute("text.create", &params).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 250, 400]})).unwrap());
+    let first_len = text(&s, a).plain_text().len();
+
+    // Bind the wide subset while the story is still split at the fallback font's line breaks.
+    let info = FileFontInfo {
+        family: font.family.clone(),
+        style: font.style.clone(),
+        postscript: "RelayoutCarriedWide-Regular".into(),
+        ascent: 800.0,
+        descent: -200.0,
+        fs_type: None,
+    };
+    let glyphs = [
+        FileGlyph { ch: 'i', outline: craft_geom::Rect::new(50.0, 0.0, 150.0, 700.0).to_path(0.1), advance: 1500.0 },
+        FileGlyph { ch: ' ', outline: craft_geom::BezPath::new(), advance: 500.0 },
+    ];
+    let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &glyphs).unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.images.insert(font.key.clone(), blob.clone());
+    for id in [a, b] {
+        let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("expected thread frame") };
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![font.clone()], &t.plain_text())));
+        assert!(FontDb::global().bind_file_fonts(t, |key| (key == font.key).then_some(&blob)));
+    }
+
+    s.execute("text.rescanFonts", &json!({})).unwrap();
+
+    let (first, last) = (text(&s, a), text(&s, b));
+    let first_text = first.plain_text();
+    assert_eq!(format!("{first_text}{}", last.plain_text()), story);
+    assert!(!first_text.is_empty() && first_text.len() < first_len, "the wide subset pushes text into the second frame");
+    let db = FontDb::global();
+    for frame in [first, last] {
+        assert!(frame.file_fonts_in_use().contains(&font));
+        let laid = vectorcraft_text::layout(db, &frame);
+        assert!(!laid.glyphs.is_empty());
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)));
+    }
+}
+
 /// Area type wraps around type whose bounds the face changed.
 #[test]
 fn text_wrap_follows_type_measured_again() {
@@ -498,6 +551,52 @@ fn refreshing_fonts_resamples_a_repeaters_pattern_backdrop() {
     assert!(*sample(&s) == *installed, "resampling also works when no type measurements change");
     assert!(!s.doc().unwrap().is_dirty());
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn refreshing_fonts_resamples_a_repeater_stored_only_in_brush_art() {
+    use vectorcraft_doc::{RepeatKind, repeater::BackdropSample};
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Brush Backdrop Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let rectangle = |s: &mut Session| id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":100,"height":70})).unwrap());
+    let tile = rectangle(&mut s);
+    let title = point_type(&mut s, 35.0, FAMILY);
+    s.execute("object.pattern.make", &json!({"ids":[tile,title],"name":"Font Tile","edit":false})).unwrap();
+    let boundary = rectangle(&mut s);
+    s.execute("paint.setFill", &json!({"ids":[boundary],"swatch":"Font Tile"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[boundary],"none":true})).unwrap();
+    let piece = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":12,"height":12})).unwrap());
+    let repeater =
+        id_of(&s.execute("object.repeater.make", &json!({"ids":[piece,boundary],"boundary":boundary,"colorizer":"backdropContent"})).unwrap());
+    s.execute("brush.new", &json!({"type":"scatter","name":"Font Sampler","ids":[repeater]})).unwrap();
+    s.execute("edit.clear", &json!({"ids":[repeater]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(NodeId(repeater)).is_none());
+
+    let sample = |s: &Session| -> Arc<BackdropSample> {
+        let brushes = vectorcraft_brush::library(&s.doc().unwrap().doc);
+        let brush = brushes.iter().find(|brush| brush.name == "Font Sampler").unwrap();
+        let mut sample = None;
+        for art in brush.art() {
+            art.walk(&mut |node| {
+                if let NodeKind::Repeat(repeat) = &node.kind
+                    && let RepeatKind::Repeater(grid) = &repeat.kind
+                {
+                    sample = grid.backdrop.sample.clone();
+                }
+            });
+        }
+        sample.expect("the stored brush Repeater has a backdrop sample")
+    };
+    let fallback = sample(&s);
+    s.doc_mut().unwrap().mark_saved();
+    let undo = s.doc().unwrap().history.undo.len();
+    install(&mut s, FAMILY);
+    assert!(*sample(&s) != *fallback, "the stored brush samples the newly installed type face");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "font arrival adds no undo step");
+    assert!(!s.doc().unwrap().is_dirty(), "font arrival leaves the saved document unmodified");
 }
 
 #[test]

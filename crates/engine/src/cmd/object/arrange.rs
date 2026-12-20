@@ -173,11 +173,65 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     Ok(d.wrap(ids, |children| Node::group(gid, children))?)
 }
 
-pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
+/// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
+/// clipping path of one.
+const UNGROUP_KEEPS_CLIP_GROUPS: &str =
+    "Ungroup leaves clipping masks whole: select the clip group and use Object › Clipping Mask › Release to remove its mask";
+
+/// The status message of an Ungroup that leaves every selected group whole because each is the clipping path of a
+/// clipping layer.
+const UNGROUP_KEEPS_LAYER_CLIPS: &str =
+    "Ungroup leaves clipping masks whole: use Make/Release Clipping Mask in the Layers panel on the layer to remove its mask";
+
+/// The status message of an Ungroup that leaves every selected group whole when the selection holds both kinds.
+const UNGROUP_KEEPS_BOTH_CLIPS: &str = "Ungroup leaves clipping masks whole: select a clip group and use Object › Clipping Mask › Release, \
+     or use Make/Release Clipping Mask in the Layers panel on a clipping layer, to remove its mask";
+
+/// Is `id` the clipping path of a clipping layer?
+fn is_layer_clipping_path(d: &Document, id: NodeId) -> bool {
+    d.position(id)
+        .is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Layer { .. }) && p.clips()))
+}
+
+/// Is `id` a group that Ungroup leaves whole when it keeps clipping masks: a clip group, or a group that is
+/// the clipping path of the clip group or clipping layer that holds it?
+fn is_mask_group(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Group { .. })
+            && (n.clips() || d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
+    })
+}
+
+/// Is `id` a group that Ungroup takes apart (`clips`: clip groups and groups used as clipping paths too)?
+fn ungroup_takes(d: &Document, id: NodeId, clips: bool) -> bool {
+    d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })) && (clips || !is_mask_group(d, id))
+}
+
+/// Whether Ungroup can take apart an outermost selected object, with General › Ungroup Keeps Clipping Masks
+/// as it is set.
+pub fn selection_has_ungroup_target(s: &Session) -> bool {
+    let clips = !s.prefs.ungroup_keeps_clipping_masks;
+    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| ungroup_takes(&st.doc, id, clips))))
+}
+
+pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
+    let clips = ungroups_clip_groups(s, p)?;
     let ids = selected_roots(s)?;
-    // With no group selected, the document, the selection and the undo history stay as they are.
+    // With no group to take apart, the document, the selection and the undo history stay as they are.
     let d = &s.doc()?.doc;
-    if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }))) {
+    if !ids.iter().any(|id| ungroup_takes(d, *id, clips)) {
+        let masks: Vec<NodeId> = ids.iter().copied().filter(|id| is_mask_group(d, *id)).collect();
+        if !masks.is_empty() {
+            // A clip group that is also the clipping path of a clipping layer holds both masks.
+            let layer = masks.iter().any(|id| is_layer_clipping_path(d, *id));
+            let group = masks.iter().any(|id| !is_layer_clipping_path(d, *id) || d.node(*id).is_some_and(Node::clips));
+            let warning = match (layer, group) {
+                (true, true) => UNGROUP_KEEPS_BOTH_CLIPS,
+                (true, false) => UNGROUP_KEEPS_LAYER_CLIPS,
+                _ => UNGROUP_KEEPS_CLIP_GROUPS,
+            };
+            return Ok(json!({ "warning": warning }));
+        }
         return ok();
     }
     s.edit("Ungroup", |d, sel| {
@@ -189,6 +243,10 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
                 new_sel.push(*id);
                 continue;
             };
+            if !clips && is_mask_group(d, *id) {
+                new_sel.push(*id);
+                continue;
+            }
             let mut out = Vec::with_capacity(children.len());
             for c in children {
                 let mut c = (**c).clone();
@@ -208,6 +266,21 @@ pub(super) fn ungroup(s: &mut Session, _: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// Does Ungroup take clip groups apart (`includeClipGroups` param, else General › Ungroup Keeps Clipping
+/// Masks off)? Noted in the journal, so a replay ungroups the same way whatever the preference is at the
+/// time. A saved step without `includeClipGroups` was recorded before the preference existed, so it takes
+/// clip groups apart as it did then. Outside a replay, params that are not an object are refused, since
+/// the journal could not note the value in them.
+fn ungroups_clip_groups(s: &mut Session, p: &Value) -> Result<bool> {
+    if !s.replaying() && !matches!(p, Value::Null | Value::Object(_)) {
+        return Err(bad("object.ungroup", "params must be an object"));
+    }
+    let default = s.replaying() || !s.prefs.ungroup_keeps_clipping_masks;
+    let on = crate::cmd::switch_or(p, "includeClipGroups", default, "object.ungroup")?;
+    s.note_journal("includeClipGroups", json!(on));
+    Ok(on)
 }
 
 pub(super) fn lock(s: &mut Session, _: &Value) -> Result<Value> {

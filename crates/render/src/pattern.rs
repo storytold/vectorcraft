@@ -38,10 +38,18 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
-/// effective Rasterize banding settings, document raster effects PPI, plate tables, neutral mark
-/// reference and visibility probe.
-type TileKey =
-    (String, u64, Ink, std::mem::Discriminant<ColorMode>, (bool, bool, bool, bool, bool, u64), Option<u64>, (bool, u8), Option<(u8, bool)>);
+/// Rasterize banding, coverage opacity, overprint preview settings, original mask source, document raster effects PPI, plate tables,
+/// neutral mark reference and visibility probe.
+type TileKey = (
+    String,
+    u64,
+    Ink,
+    std::mem::Discriminant<ColorMode>,
+    (bool, bool, bool, bool, bool, bool, Option<bool>, bool, u64),
+    Option<u64>,
+    (bool, u8),
+    Option<(u8, bool)>,
+);
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
 /// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
@@ -317,6 +325,9 @@ fn rasterize(
         ink: f.ink,
         plates: f.plates,
         unseparated: f.unseparated,
+        bitmap_source: f.bitmap_source,
+        mask_source: f.mask_source,
+        overprint_preview: crate::proof::overprints(f.opts),
         brush_plate: f.brush_plate,
         neutral_marks: f.neutral_editor_marks,
         editor_reference: f.editor_reference,
@@ -324,6 +335,7 @@ fn rasterize(
         blending_editor_marks: f.blending_editor_marks,
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
         rasterize_bands,
+        coverage_opacity: f.opts.coverage_opacity,
     };
     #[cfg(test)]
     let before = crate::rasterize_band_fallbacks();
@@ -342,6 +354,9 @@ struct TileDraw<'a> {
     ink: Ink,
     plates: Option<&'a crate::proof::PlateLut>,
     unseparated: Option<&'a crate::SymbolBoxes<'a>>,
+    bitmap_source: Option<&'a crate::SymbolBoxes<'a>>,
+    mask_source: Option<&'a crate::SymbolBoxes<'a>>,
+    overprint_preview: bool,
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     neutral_marks: bool,
     editor_reference: u8,
@@ -349,6 +364,8 @@ struct TileDraw<'a> {
     blending_editor_marks: bool,
     editor_marks: Option<&'a std::cell::Cell<bool>>,
     rasterize_bands: bool,
+    /// Draw positive art opacity at full strength.
+    coverage_opacity: bool,
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -375,6 +392,8 @@ fn rasterize_as<T>(
         hard_image_masks,
         three_d_draft,
         rasterize_bands: tile.rasterize_bands,
+        coverage_opacity: tile.coverage_opacity,
+        overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
         skip_templates: proof.is_some(),
         ..Default::default()
@@ -407,6 +426,8 @@ fn rasterize_as<T>(
             unseparated_art: source.as_ref().map(|source| source as &dyn crate::frame::SourceNodes),
             editor_marks: tile.editor_marks,
             unseparated: tile.unseparated,
+            bitmap_source: tile.bitmap_source,
+            mask_source: tile.mask_source,
             brush_plate: tile.brush_plate,
             blended_editor_marks: None,
             editor_probe: tile.editor_probe,
@@ -521,7 +542,17 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             scale.to_bits(),
             ink,
             std::mem::discriminant(&doc.color_mode),
-            (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, draft, rasterize_bands, doc.raster_effects_ppi.to_bits()),
+            (
+                f.opts.mark_undecoded_images,
+                f.opts.smooth_images,
+                f.opts.hard_image_masks,
+                draft,
+                rasterize_bands,
+                f.opts.coverage_opacity,
+                crate::proof::overprints(f.opts).then_some(doc.setup.discard_white_overprint),
+                f.mask_source.is_some(),
+                doc.raster_effects_ppi.to_bits(),
+            ),
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),

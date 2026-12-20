@@ -81,16 +81,23 @@ fn editable_guides(s: &Session) -> Result<Vec<vectorcraft_doc::Guide>> {
 }
 
 /// What a transform command scales besides geometry: Scale Strokes & Effects and Scale Corners from
-/// its `strokes` and `corners` params, else the preferences. The values join the command's journal
-/// entry, so replaying it scales the same way whatever the preferences are then.
+/// its `strokes` and `corners` params, else the preferences, and with strokes scaling, the strokes
+/// in symbol instances' art from its `symbolArtStrokes` param, else General › Scale Strokes in
+/// Symbol Instances for fresh commands. The values join the command's journal entry, including
+/// `symbolArtStrokes` whenever strokes scale. Older steps without it keep the symbol art's stroke
+/// weights on replay.
 pub(crate) fn scaling(s: &mut Session, p: &Value) -> Scaling {
     let sc = scaling_options(s, p);
     s.note_journal("strokes", json!(sc.strokes));
     s.note_journal("corners", json!(!sc.keep_corners));
+    if sc.strokes {
+        s.note_journal("symbolArtStrokes", json!(sc.symbol_art_strokes));
+    }
     sc
 }
 
-/// [`scaling`] without noting the values in the journal.
+/// [`scaling`] without noting the values in the journal. An omitted `symbolArtStrokes` defaults
+/// to false on replay and to the preference for fresh commands.
 pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
     let strokes = bool_or(p, "strokes", s.prefs.scale_strokes);
     let corners = bool_or(p, "corners", s.prefs.scale_corners);
@@ -98,6 +105,7 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
         strokes,
         effects: strokes.then_some(vectorcraft_render::effects::scale_effect),
         keep_type_strokes: !strokes,
+        symbol_art_strokes: strokes && bool_or(p, "symbolArtStrokes", s.prefs.scale_symbol_art_strokes && !s.replaying()),
         keep_corners: !corners,
         ..Scaling::default()
     }
@@ -115,25 +123,11 @@ pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> 
 fn transform_patterns_at(s: &mut Session, p: &Value, ids: &[NodeId], paths: &std::collections::HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
     let d = &s.doc()?.doc;
-    let mut uses = false;
-    for n in ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)) {
-        uses |= uses_pattern_with_masks(n);
-    }
+    let uses = ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
     if uses {
         s.note_journal("patterns", json!(on));
     }
     Ok(on)
-}
-
-/// Whether `n`, a descendant or the art of a linked opacity mask among them (and theirs) has a
-/// pattern fill or stroke: what Transform Patterns moves when `n` is transformed.
-fn uses_pattern_with_masks(n: &vectorcraft_doc::Node) -> bool {
-    let mut uses = false;
-    n.walk(&mut |c| {
-        uses |= vectorcraft_doc::pattern::uses_pattern(c, None)
-            || c.extras().mask.as_deref().is_some_and(|m| m.linked && uses_pattern_with_masks(&m.art));
-    });
-    uses
 }
 
 /// Transform Objects (`objects` param, on unless it is false): off, a transform leaves the art
@@ -145,7 +139,8 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 8] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 9] =
+    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -251,20 +246,24 @@ fn apply_transform_moving_guides(
     // A move of direct-selected anchors may re-map the handles beside them (`interpolate`).
     let mut interpolate = None;
     let mut snapped = false;
+    let edited;
     let ids = if anchors && objects && !copy && !s.doc()?.selection.anchors.is_empty() {
         if c[..4] == [1.0, 0.0, 0.0, 1.0] {
             interpolate = Some(crate::cmd::path::interpolates_handles(s, p, label)?);
         }
         let mut ids = ids;
-        if xf != Affine::IDENTITY {
+        edited = xf != Affine::IDENTITY;
+        if edited {
             let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?;
             ids.extend(guides);
             snapped = aligned;
         }
         ids
     } else if none || (!copy && xf == Affine::IDENTITY) {
+        edited = false;
         if copy { vec![] } else { ids }
     } else {
+        edited = true;
         let kept = if copy { preview_copies(s, &ids, with_guides, below)? } else { None };
         // A move of whole objects, not of copies (which `reindex` covers): the document before it,
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
@@ -275,7 +274,9 @@ fn apply_transform_moving_guides(
             (objects && !copy && ids.iter().any(|id| ancestors.contains(id))).then_some((xf, sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
-        let (targets, refreshed) = s.edit_reporting_snap(label, mesh_effect, |d, sel| {
+        let outer_suppression = s.suppress_step_subject;
+        s.suppress_step_subject |= !objects;
+        let edited = s.edit_reporting_snap(label, mesh_effect, |d, sel| {
             let mut targets = match &kept {
                 // The document becomes the snapshot with the kept copies, untransformed, and the
                 // loop below transforms only the copies.
@@ -336,7 +337,9 @@ fn apply_transform_moving_guides(
                 targets.extend(d.transform_ruler_guides(sel, xf, angled));
             }
             Ok(targets)
-        })?;
+        });
+        s.suppress_step_subject = outer_suppression;
+        let (targets, refreshed) = edited?;
         snapped |= refreshed;
         let st = s.doc_mut()?;
         st.moved = from.and_then(|from| moved_by(&from, st, &held, Vec2::new(c[4], c[5])));
@@ -359,12 +362,18 @@ fn apply_transform_moving_guides(
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
             options["corners"] = json!(!sc.keep_corners);
+            if sc.strokes {
+                options["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+            }
         }
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);
         }
-        st.last_transform = Some(LastTransform::Matrix(xf, options));
-        st.last_perspective = None;
+        // A move by canvas offset repeated on objects that no blend turns stays one for the next repeat.
+        if is_translation && bool_or(p, "drawn", false) {
+            options["drawn"] = json!(true);
+        }
+        crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     if warn_on_snap && snapped {
@@ -385,20 +394,22 @@ fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
 
 /// The [`crate::Moved`] of a move by `by` that took `from` to the document of `st`, given the moved
 /// objects as the transform left them (`held`, each with its index path). `None` unless every moved
-/// object is still that node at its path, none is a member of a blend (whose spine follows its
-/// members), and every object the selection shows, the key object and the key anchor's object
-/// included, is a moved object or inside one. A pass after the transform that changes a moved
-/// object, such as the one that snaps moved pixel-aligned objects to the pixel grid again
-/// ([`super::pixelgrid::refresh`]), copies it first, so it is no longer that node. The checks read
-/// the nodes at their paths and look nothing up by id.
+/// object is still that node at its path, none is inside a blend (whose spine follows its
+/// members, and which can turn them along it), and every object the selection shows, the key object
+/// and the key anchor's object included, is a moved object or inside one. A pass after the
+/// transform that changes a moved object, such as the one that snaps moved pixel-aligned objects to
+/// the pixel grid again ([`super::pixelgrid::refresh`]), copies it first, so it is no longer that
+/// node. The checks read the nodes at their paths and look nothing up by id.
 fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(Vec<usize>, Arc<Node>)], by: Vec2) -> Option<crate::Moved> {
     let d = &st.doc;
     let unchanged = |(p, n): &(Vec<usize>, Arc<Node>)| d.node_at(p).is_some_and(|now| std::ptr::eq(now, Arc::as_ptr(n)));
     if held.is_empty() || !held.iter().all(unchanged) {
         return None;
     }
-    // The node at each path is the moved object, so its parent is the node one level up.
-    let in_blend = |p: &[usize]| p.split_last().and_then(|(_, up)| d.node_at(up)).is_some_and(|parent| matches!(parent.kind, NodeKind::Blend { .. }));
+    // The node at each path is the moved object, so the nodes it is in are those at the shorter paths.
+    let in_blend = |p: &[usize]| {
+        (1..p.len()).any(|len| p.get(..len).and_then(|up| d.node_at(up)).is_some_and(|holder| matches!(holder.kind, NodeKind::Blend { .. })))
+    };
     if held.iter().any(|(p, _)| in_blend(p)) {
         return None;
     }
@@ -575,7 +586,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
             return ok();
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
-        (q["dx"], q["dy"]) = (json!(dx), json!(dy));
+        (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
         return crate::cmd::path::nudge_anchors(s, &q);
     }
     if objects && s.doc()?.selection.is_empty() {
@@ -773,6 +784,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
+    let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -785,12 +797,27 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         if legacy_guide_lines {
             options["guideLines"] = json!(false);
         }
+        // One without symbolArtStrokes keeps the stroke weights in symbols' art.
+        if legacy_art_strokes {
+            options["symbolArtStrokes"] = json!(false);
+        }
         options
     };
     match last {
         LastTransform::Matrix(m, options) => {
+            let options = merge(options);
+            // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
+            let on_canvas = bool_or(&options, "drawn", false) && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let st = s.doc()?;
+            let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
+            if on_canvas && st.selection.objects.iter().any(turned) {
+                let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
+                let by = m.translation();
+                (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));
+                return crate::cmd::path::move_anchors_again(s, &q);
+            }
             let ids = selected_roots_to_transform(s)?;
-            apply_transform(s, "Transform Again", ids, m, &merge(options), true)
+            apply_transform(s, "Transform Again", ids, m, &options, true)
         }
         LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
     }

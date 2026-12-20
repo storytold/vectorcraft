@@ -583,13 +583,156 @@ fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
 
     let before_default_only = s.doc().unwrap().doc.clone();
     let before_default_paint = s.paint.fill.clone();
+    let before_default_stroke = s.paint.stroke.clone();
     let default_only_start = s.journal.len();
-    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "kind": "radial"})).unwrap();
+    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "kind": "radial", "stroke": false})).unwrap();
     let default_only = s.journal_for_action(default_only_start);
     assert!(default_only[0].1.get("typePath").is_none(), "an unmarked default edit does not acquire a frame replay marker");
     assert_eq!(default_only[0].1["defaultsOnly"], json!(true));
     assert_eq!(s.doc().unwrap().doc, before_default_only, "ordinary defaults-only behavior leaves the selected object alone");
+    assert!(matches!(&s.paint.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial));
     assert_ne!(s.paint.fill, before_default_paint, "ordinary defaults-only behavior still changes the default gradient");
+    assert_eq!(s.paint.stroke, before_default_stroke, "a fill-only defaults edit leaves the stroke default alone");
+}
+
+#[test]
+fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
+    use vectorcraft_color::{GradientKind, Paint};
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "created": null})).unwrap();
+    let source =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Source", "area": {"width": 120, "height": 40}})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.typePath", &json!({"ids": [source]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "linear", "stroke": false})).unwrap();
+    let action = s.journal_for_action(start).remove(0);
+    assert_eq!(action.1["typePath"], json!(true));
+
+    let design =
+        s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Frame", "size": 20, "area": {"width": 120, "height": 40}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    s.execute("select.set", &json!({"ids": [design]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Frame"})).unwrap();
+    let graph = NodeId(
+        s.execute(
+            "graph.create",
+            &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("graph.column", &json!({"id": graph.0, "seriesIndexes": [0], "design": "Frame"})).unwrap();
+    let generated_text = {
+        let graph = s.doc().unwrap().doc.node(graph).unwrap().clone();
+        let mut found = None;
+        graph.walk(&mut |node| {
+            if matches!(&node.kind, NodeKind::Text(text) if text.type_path_outline().is_some()) {
+                found = Some(node.id);
+            }
+        });
+        found.expect("the generated design copy retains its area-text frame")
+    };
+    assert!(s.doc().unwrap().doc.is_graph_design_art(generated_text));
+
+    let target = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Target", "area": {"width": 120, "height": 40}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    assert!(matches!(
+        &s.doc().unwrap().doc.node(generated_text).unwrap().kind,
+        NodeKind::Text(text) if text.type_path_outline().is_some()
+    ));
+    assert!(matches!(
+        &s.doc().unwrap().doc.node(NodeId(target)).unwrap().kind,
+        NodeKind::Text(text) if text.type_path_outline().is_some()
+    ));
+    assert!(!s.doc().unwrap().doc.is_graph_design_art(NodeId(target)));
+    let before = s.doc().unwrap().doc.clone();
+
+    // A saved step can encode optional gradient settings as null.
+    let mut marked_params = action.1.clone();
+    marked_params["mode"] = json!(null);
+    marked_params["angle"] = json!(null);
+    let batch = json!({"commands": [{"command": &action.0, "params": marked_params}]});
+    for ids in [[generated_text.0, target], [target, generated_text.0]] {
+        s.execute("select.typePath", &json!({"ids": ids})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
+        assert!(s.doc().unwrap().selection.is_type_paths());
+        let journal_len = s.journal.len();
+
+        let error = s.execute(&action.0, &action.1).unwrap_err().to_string();
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "refused direct replay changes no artwork");
+        assert_eq!(s.journal.len(), journal_len, "refused direct replay adds no journal entry");
+
+        let error = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(error.contains("batch step 0 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "refused batch replay changes no artwork");
+        assert_eq!(s.journal.len(), journal_len, "refused batch replay adds no journal entry");
+    }
+
+    // An action can mutate artwork and then bring a mixed selection in as a later step.
+    // The failed gradient must restore the earlier artwork and the single-frame input.
+    for ids in [[generated_text.0, target], [target, generated_text.0]] {
+        s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+        let journal_len = s.journal.len();
+        let undo_len = s.doc().unwrap().history.undo.len();
+        let default_fill = s.paint.fill.clone();
+        let default_stroke = s.paint.stroke.clone();
+        let selection_and_gradient = json!({"commands": [
+            {"command": "shape.rectangle", "params": {"x": 300, "y": 300, "width": 20, "height": 10}},
+            {"command": "select.typePath", "params": {"ids": ids}},
+            &batch["commands"][0],
+        ]});
+        let error = s.execute("command.batch", &selection_and_gradient).unwrap_err().to_string();
+        assert!(error.contains("batch step 2 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        let restored = s.doc().unwrap();
+        assert_eq!(restored.selection.objects.as_slice(), [NodeId(target)]);
+        assert!(restored.selection.is_type_paths());
+        assert_eq!(restored.doc, before, "the refused saved action removes the earlier rectangle");
+        assert_eq!(restored.history.undo.len(), undo_len);
+        assert_eq!(s.journal.len(), journal_len);
+        assert_eq!(s.paint.fill, default_fill);
+        assert_eq!(s.paint.stroke, default_stroke);
+    }
+    s.execute("select.typePath", &json!({"ids": [target, generated_text.0]})).unwrap();
+
+    let frame_gradient = |s: &Session| {
+        let node = s.doc().unwrap().doc.node(NodeId(target)).unwrap();
+        let NodeKind::Text(text) = &node.kind else { panic!("expected the editable text frame") };
+        match text.type_path_paint.as_deref().map(|appearance| appearance.fill_paint()) {
+            Some(Paint::Gradient(paint)) => Some(paint.gradient.kind),
+            _ => None,
+        }
+    };
+    let initial_fill = frame_gradient(&s);
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": false})).unwrap();
+    assert_eq!(frame_gradient(&s), Some(GradientKind::Radial), "an unmarked edit still paints the editable frame");
+    assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "unmarked edits still skip generated art");
+
+    let mixed = s.journal_for_action(start);
+    let (command, params) = mixed.first().unwrap();
+    assert_eq!(command, "paint.editGradient");
+    assert!(params.get("typePath").is_none(), "a mixed edit must not acquire the single-frame replay requirement");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(frame_gradient(&s), initial_fill);
+    assert_ne!(initial_fill, Some(GradientKind::Radial), "the replay must visibly change the frame");
+    s.execute("select.typePath", &json!({"ids": [generated_text.0, target]})).unwrap();
+    let commands: Vec<_> = mixed.iter().map(|(command, params)| json!({"command": command, "params": params})).collect();
+    s.execute("command.batch", &json!({"commands": commands})).expect("the ordinary mixed action preserves its selection scope");
+    assert_eq!(frame_gradient(&s), Some(GradientKind::Radial), "the recorded mixed edit paints the editable frame");
+    assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "replayed mixed edits still skip generated art");
+
+    s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+    s.execute("command.batch", &batch).expect("the remaining editable frame is still a valid replay target");
+    assert_eq!(frame_gradient(&s), Some(GradientKind::Linear), "replay applies the recorded fill to the editable frame");
+    assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "valid replay does not edit generated art");
 }
 
 #[test]
@@ -795,7 +938,7 @@ fn a_batch_step_records_what_it_took_from_the_preferences() {
     let p = &s.journal.last().unwrap().1;
     assert_eq!(
         p["commands"][2]["params"],
-        json!({"sx": 300, "strokes": true, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
+        json!({"sx": 300, "strokes": true, "symbolArtStrokes": false, "corners": false, "basis": "box", "guideBox": true, "guideLines": true})
     );
     // Replayed with other preferences, the scale still scales the stroke.
     let r = replayed(&s);
@@ -1176,6 +1319,185 @@ fn a_failed_batch_gives_back_the_highlighted_rows_and_the_current_layer() {
     s.execute("layer.collectInNew", &json!({})).unwrap();
     let r = replayed(&s);
     assert_eq!(documents(&r), documents(&s));
+}
+
+/// Runs `p` as a `command.batch` whose `view.capsLock` step panics, and checks that the panic is returned as an
+/// internal error.
+fn panic_in_batch(s: &mut Session, p: &serde_json::Value) {
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    let e = s.execute("command.batch", p).unwrap_err();
+    assert!(matches!(&e, EngineError::Internal { msg, .. } if msg == "view.capsLock panicked"), "{e}");
+}
+
+/// A step that panics rolls the batch back as a failed step does: the documents its steps opened are closed, the ones
+/// they closed are back, the clipboard holds what it held, and the batch is over, so the next one is one undo step.
+#[test]
+fn a_panic_in_a_batch_rolls_it_back_and_ends_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap();
+    let (before, active, journal, next) = (documents(&s), s.active_index(), s.journal.len(), s.peek_untitled());
+    let steps = json!([
+        rect_step(10),
+        {"command": "edit.copy", "params": {}},
+        {"command": "file.close", "params": {}},
+        {"command": "file.new", "params": {}},
+        rect_step(50),
+        {"command": "view.capsLock", "params": {"on": true}},
+    ]);
+    panic_in_batch(&mut s, &json!({ "commands": steps }));
+    assert!(s.batch_stash.is_none(), "no batch is running");
+    assert_eq!(documents(&s), before);
+    assert_eq!(s.active_index(), active);
+    assert!(s.clipboard.nodes.is_empty(), "the step's copy is gone");
+    assert_eq!(s.journal.len(), journal, "the batch isn't journaled");
+    assert_eq!(s.peek_untitled(), next, "the next new document keeps its name");
+    assert!(s.documents().iter().all(|d| d.interaction.is_none()));
+
+    s.execute("command.batch", &json!({"label": "After", "commands": [rect_step(10), rect_step(40)]})).unwrap();
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.last().map(|h| h.label.as_str()), Some("After"));
+    assert_eq!(st.history.undo.len(), 2, "the ellipse and the batch");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(documents(&s), before);
+}
+
+/// The preview or a step of a batch with `discard: true` panics: the document, the clipboard and the journal go back, and
+/// the session is no longer previewing, so the next batch is an undo step and is journaled.
+#[test]
+fn a_panic_in_a_discarding_batch_ends_its_preview() {
+    let caps = json!({"command": "view.capsLock", "params": {"on": true}});
+    for (preview, steps) in [(caps.clone(), json!([rect_step(10)])), (rect_step(10), json!([{"command": "edit.copy"}, caps]))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        let (before, journal) = (documents(&s), s.journal.len());
+        panic_in_batch(&mut s, &json!({"discard": true, "preview": preview, "commands": steps}));
+        assert_eq!(documents(&s), before);
+        assert!(s.clipboard.nodes.is_empty());
+        assert!(!s.previewing && s.doc().unwrap().interaction.is_none(), "the preview is over");
+        assert_eq!(s.journal.len(), journal);
+
+        s.execute("command.batch", &json!({"commands": [rect_step(30)]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), 1);
+        assert_eq!(s.journal.len(), journal + 1);
+    }
+}
+
+/// A command that runs a batch can catch its panic and go on: the session is back at the depth the batch ran at, the
+/// notes for the command's journal entry are back, and a step's restored selection and its selection commands for a
+/// document switch are over.
+#[test]
+fn a_panic_in_a_nested_batch_leaves_the_session_as_the_caller_had_it() {
+    let left = [("file.new", json!({})), ("select.set", json!({"ids": []}))].map(|(id, params)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        (s.depth, s.note_depth) = (1, 1);
+        s.note_journal("noted", json!(true));
+        crate::cmd::PANIC_IN.set(Some(id));
+        let step = json!({"command": id, "params": params, "restoredSelection": id == "select.set"});
+        let panicked = crate::guard::catch_panic(|| s.execute("command.batch", &json!({"commands": [step]})));
+        assert!(panicked.is_err(), "{id}");
+        assert_eq!((s.journal_note.contains_key("noted"), s.note_depth), (true, 1), "{id}");
+        (s.depth, s.batch_stash.is_some(), s.batch_step_prefix.is_some(), s.restoring_selection)
+    });
+    // The batch command itself ran one level below its caller.
+    assert_eq!(left, [(2, false, false, false); 2]);
+}
+
+/// A batch replayed only for the files it writes puts back the preferences when a step panics.
+#[test]
+fn a_panic_in_an_output_only_replay_puts_back_the_preferences() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let before = s.prefs.keyboard_increment;
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": before + 4.0}},
+        {"command": "view.capsLock", "params": {"on": true}},
+    ]);
+    crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+    let batch = json!({"commands": steps, "discardedPreview": true, "previewOutputOnly": true});
+    assert!(matches!(s.replay("command.batch", &batch), Err(EngineError::Internal { .. })));
+    assert_eq!(s.prefs.keyboard_increment, before);
+}
+
+/// A batch that fails or panics after a step drew advances `rollbacks`, as the object's ID is free again; one whose steps
+/// left the document as it was keeps the count.
+#[test]
+fn a_failed_batch_advances_rollbacks_only_when_its_steps_changed_the_document() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    for panics in [false, true] {
+        for draws in [false, true] {
+            let mut steps = if draws { vec![rect_step(10)] } else { vec![] };
+            steps.push(json!({"command": if panics { "view.capsLock" } else { "no.such.command" }, "params": {}}));
+            let batch = json!({ "commands": steps });
+            let rollbacks = s.doc().unwrap().rollbacks;
+            if panics {
+                panic_in_batch(&mut s, &batch);
+            } else {
+                assert!(s.execute("command.batch", &batch).is_err());
+            }
+            assert_eq!(s.doc().unwrap().rollbacks > rollbacks, draws, "panics: {panics}");
+        }
+    }
+    // A document a step drew in and the next one closed is back with the count advanced too.
+    let rollbacks = s.doc().unwrap().rollbacks;
+    let steps = json!([rect_step(10), {"command": "file.close", "params": {}}, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert!(s.doc().unwrap().rollbacks > rollbacks, "the closed document");
+}
+
+/// A batch whose step cancels an undo group and whose next step fails or panics gives back the group with its journal
+/// entries: the ones the cancel drops, and the batch shared with another document that it rewrites. A recording is held
+/// from the entry it started at. The group can then end either way, and the journal replays to the same documents.
+#[test]
+fn a_failed_batch_gives_back_the_journal_entries_of_the_undo_group_its_step_canceled() {
+    for panics in [false, true] {
+        for cancel in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("file.new", &json!({"created": null})).unwrap();
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+            s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+            let shared = json!([rect_step(40), {"command": "document.activate", "params": {"index": 0}}, rect_step(70)]);
+            s.execute("command.batch", &json!({ "commands": shared })).unwrap();
+            s.execute("document.activate", &json!({"index": 1})).unwrap();
+            let held = s.journal.len() - 1;
+            s.journal.hold(Some(held));
+            let (before, journal, rewrites) = (documents(&s), s.journal.clone(), s.journal.rewrites());
+
+            let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+            if panics {
+                panic_in_batch(&mut s, &json!({"commands": [end, {"command": "view.capsLock", "params": {"on": true}}]}));
+            } else {
+                assert!(s.execute("command.batch", &json!({"commands": [end, {"command": "no.such.command"}]})).is_err());
+            }
+            assert_eq!(documents(&s), before, "panics: {panics}");
+            assert_eq!(s.journal, journal, "panics: {panics}");
+            assert_eq!(s.journal.held(), Some(held), "panics: {panics}");
+            assert!(s.journal.rewrites() > rewrites, "a reader of the journal sees that it changed");
+            assert_eq!(documents(&replayed(&s)), before, "panics: {panics}");
+
+            s.execute("edit.undoGroup.end", &json!({ "cancel": cancel })).unwrap();
+            assert_eq!(documents(&s) == before, !cancel);
+            assert_eq!(documents(&replayed(&s)), documents(&s), "panics: {panics}, cancel: {cancel}");
+        }
+    }
+}
+
+/// An undo group that a failed batch began and canceled itself stays gone, and the journal is as it was.
+#[test]
+fn a_failed_batch_leaves_no_undo_group_that_its_own_steps_began_and_canceled() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let (before, journal) = (documents(&s), s.journal.clone());
+    let end = json!({"command": "edit.undoGroup.end", "params": {"cancel": true}});
+    let steps = json!([{"command": "edit.undoGroup.begin"}, rect_step(10), end, {"command": "no.such.command"}]);
+    assert!(s.execute("command.batch", &json!({ "commands": steps })).is_err());
+    assert_eq!(documents(&s), before);
+    assert_eq!(s.journal, journal);
+    assert!(s.doc().unwrap().undo_group.is_none() && s.explicit_undo_group.is_none());
 }
 
 /// Canceling undo groups open in two documents undoes the edits of both and drops the entries of
@@ -2201,6 +2523,30 @@ fn a_move_drag_is_named_for_whether_it_copied() {
         s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 5, 0], "copy": copy})).unwrap();
         s.commit_interaction().unwrap();
         assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, copy: {copy}");
+    }
+}
+
+/// An interaction begun as "Width Point" or "Copy Width Point" names its undo step for the
+/// command its last preview ran.
+#[test]
+fn a_width_point_drag_is_named_for_whether_it_copied() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("path.create", &json!({"anchors": [{"x": 10, "y": 10}, {"x": 210, "y": 10}]})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("stroke.widthPoint.set", &json!({"id": id, "t": 0.5, "left": 3, "right": 3})).unwrap();
+    let last = |s: &Session| s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+    let copy = |t: f64| ("stroke.widthPoint.copy", json!({"id": id, "index": 1, "t": t}));
+    let set = |t: f64| ("stroke.widthPoint.set", json!({"id": id, "index": 1, "t": t, "left": 3, "right": 3}));
+    for (begin, (cmd, params), label) in
+        [("Width Point", copy(0.4), "Copy Width Point"), ("Copy Width Point", set(0.3), "Width Point"), ("Width Point", set(0.2), "Width Point")]
+    {
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction(begin).unwrap();
+        s.preview(cmd, &params).unwrap();
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "begun as {begin}, {cmd}: one new undo step");
+        assert_eq!(last(&s).as_deref(), Some(label), "begun as {begin}, {cmd}");
     }
 }
 

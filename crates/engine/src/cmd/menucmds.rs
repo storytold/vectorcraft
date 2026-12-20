@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
             has_selection,
             transform_each
         ),
@@ -631,7 +631,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let random = switch_or(p, "random", false, "object.transformEach")?;
     let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
-    check_switches(p, &["strokes", "corners", "objects", "patterns"], "object.transformEach")?;
+    check_switches(p, &["strokes", "corners", "objects", "patterns", "symbolArtStrokes"], "object.transformEach")?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
@@ -710,8 +710,11 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     })?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
-        st.last_transform = Some(crate::LastTransform::Each(p.clone()));
-        st.last_perspective = None;
+        let mut params = p.clone();
+        if sc.strokes {
+            params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+        }
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -1243,7 +1246,8 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
     let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
-    let raster = vectorcraft_trace::Raster::decode(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let (raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let space = super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), !layout.is_gray());
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
     // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
     let mut quads = Vec::with_capacity(colors.len());
@@ -1272,9 +1276,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
                 let quad = quads[(r * cols + c) as usize];
                 let color = if gray {
                     let l = (0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32) / 255.0;
-                    Color::rgb(l, l, l)
+                    space.color([l, l, l])
                 } else {
-                    Color::rgb(cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
+                    space.color([cr, cg, cb].map(|v| f32::from(v) / 255.0))
                 };
                 let mut tile = Node::path(d.alloc_id(), polygon_path(&quad), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
                 if ca < 255 {

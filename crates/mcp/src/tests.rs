@@ -1779,6 +1779,122 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
+/// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+}
+
+/// `ui.render`, `screenshot` and `render_preview` warn as a PNG export does when an image couldn't
+/// be decoded and when a Rasterize image was made at the resolution of the drawing around it, and
+/// say nothing when neither happened.
+#[test]
+fn headless_render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 1100, "height": 80}})).unwrap();
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render.get("warnings"), None, "{render}");
+    place_undecodable_png(&mut h.session);
+    h.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    h.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    h.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    h.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render["warnings"], warnings, "ui.render warns as a PNG export does");
+    let mut s = Server::new(Box::new(h));
+    for (id, (name, args)) in (1..).zip([("screenshot", json!({})), ("render_preview", json!({}))]) {
+        let r = call(&mut s, id, name, args);
+        let info: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(info["warnings"], warnings, "{name}: {info}");
+    }
+}
+
+/// A `w` × `h` PNG of one color.
+fn one_color_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
+/// `ui.render` draws a linked image from its file, as a PNG export does, and its preview when the
+/// file can't be read, and gives the export's warnings in its order: type that doesn't fit its
+/// frame, a stroke outline drawn with its inner lobes, type in a missing font, and a linked file
+/// drawn from its preview.
+#[test]
+fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
+    const RED: [u8; 3] = [230, 20, 20];
+    const BLUE: [u8; 3] = [20, 20, 230];
+    let dir = vectorcraft_testkit::TempDir::new("render-linked");
+    let pic = dir.join("photo.png").to_string_lossy().into_owned();
+    let saved = dir.join("poster.vectorcraft").to_string_lossy().into_owned();
+    // An image this large is saved as a preview, not as its pixels.
+    std::fs::write(&pic, one_color_png(600, 300, RED)).unwrap();
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 400, "height": 300}})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "at": [200, 150]})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    // The file changes after the save: the reopened document holds the red preview saved for it,
+    // and a PNG export reads the blue file.
+    std::fs::write(&pic, one_color_png(600, 300, BLUE)).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+    let centre = |h: &mut Headless| {
+        let r = h.call("ui.render", json!({})).unwrap();
+        let png = vectorcraft_format::base64_decode(r["pngBase64"].as_str().unwrap()).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(200, 150).0;
+        (rgb, r)
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 6);
+    let (rgb, r) = centre(&mut h);
+    assert!(near(rgb, BLUE), "ui.render draws the linked file, not its preview: {rgb:?}");
+    assert_eq!(r.get("warnings"), None, "{}", r["warnings"]);
+
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("text.create", &json!({"x": 2, "y": 290, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+    let overset =
+        h.session.execute("text.create", &json!({"x": 300, "y": 2, "text": "Ab\nCd\nEf", "size": 6, "area": {"width": 15, "height": 8}})).unwrap();
+    assert_eq!(overset["overflow"], json!([overset["id"]]), "{overset}");
+    // A path whose stroke outline kept its inner lobes when it was baked.
+    let baked = h.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 20, "height": 20})).unwrap();
+    let id = vectorcraft_doc::NodeId(baked["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut h.session.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().baked_stroke_lobes = true;
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    let (rgb, r) = centre(&mut h);
+    assert!(near(rgb, RED), "without the file ui.render draws its preview: {rgb:?}");
+    assert_eq!(r["warnings"], exported["warnings"], "ui.render warns as a PNG export does: {}", r["warnings"]);
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.len() == 4, "{warnings:?}");
+    assert!(warnings[0].contains("doesn't fit its frame"), "{warnings:?}");
+    assert!(warnings[1].contains("inner lobes may be visible"), "{warnings:?}");
+    assert!(warnings[2].contains("Nonexistent Sans Probe"), "{warnings:?}");
+    assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {

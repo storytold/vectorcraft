@@ -379,6 +379,7 @@ pub(crate) fn warp_image_pieces(
         e.colorize = None;
         e.colorize_overprint = false;
         e.colorize_opaque = false;
+        e.colorize_clear_on_screen = false;
         e.image_quad = None;
         e.embedded_profile = false;
     }
@@ -389,6 +390,7 @@ pub(crate) fn warp_image_pieces(
     // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
     // does; the group of pieces takes none.
     let (colorize, colorize_overprint, colorize_opaque) = (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
+    let colorize_clear_on_screen = n.extras().colorize_clear_on_screen;
     // Each piece shows what the image shows: its color mask's masked pixels, and its inks through
     // the profile it shows them through.
     let (color_mask, embedded_profile) = (n.extras().color_mask.clone(), n.extras().embedded_profile);
@@ -431,6 +433,7 @@ pub(crate) fn warp_image_pieces(
                 image.extras_mut().colorize = colorize.clone();
                 image.extras_mut().colorize_overprint = colorize_overprint;
                 image.extras_mut().colorize_opaque = colorize_opaque;
+                image.extras_mut().colorize_clear_on_screen = colorize_clear_on_screen;
                 image.extras_mut().color_mask = color_mask.clone();
                 image.extras_mut().embedded_profile = embedded_profile;
                 if masked {
@@ -654,9 +657,22 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             }
             mesh_quad_nodes(m, SUBDIVISION)
         }
-        NodeKind::Repeat(r) if hooks.reserve.is_none() && !PlacementBudget::active() => r.expand(hooks.symbols),
-        // Both budgets are charged for every copy before any source art is cloned.
-        NodeKind::Repeat(r) => r.expand_bounded(hooks.symbols, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default(),
+        NodeKind::Repeat(r) => {
+            let mut art = if hooks.reserve.is_none() && !PlacementBudget::active() {
+                r.expand(hooks.symbols)
+            } else {
+                // Both budgets are charged for every copy before any source art is cloned.
+                r.expand_bounded(hooks.symbols, false, |cost| reserve(cost) && PlacementBudget::reserve(cost)).unwrap_or_default()
+            };
+            // The group carrying the boundary's distortion effects takes the Repeater's id, which
+            // seeds Random in a Transform effect, as it does once Expand makes it the Repeater.
+            if r.distorted()
+                && let [group] = art.as_mut_slice()
+            {
+                group.id = n.id;
+            }
+            art
+        }
         NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
@@ -678,16 +694,21 @@ fn blend_cost(keys: &[Arc<Node>], spec: &crate::BlendSpec) -> usize {
         .fold(keys_cost, |total, (pair, steps)| total.saturating_add(steps.saturating_mul(blend_step_cost(&pair[0], &pair[1]))))
 }
 
+/// Bound the objects held by one step using the same member pairs as interpolation.
 fn blend_step_cost(a: &Node, b: &Node) -> usize {
+    if let Some(pairs) = crate::blend::member_pairs_of(a, b) {
+        return pairs.into_iter().fold(1usize, |total, (a, b)| {
+            let cost = match (a, b) {
+                (Some(x), Some(y)) => blend_step_cost(x, y),
+                // An unmatched member interpolates against its collapsed copy, so it can expand as a
+                // pair of itself does (a compound split into one member per contour).
+                (Some(n), None) | (None, Some(n)) => blend_step_cost(n, n).max(n.count_with_masks()),
+                (None, None) => 0,
+            };
+            total.saturating_add(cost)
+        });
+    }
     match (&a.kind, &b.kind) {
-        // Paired groups may retain members from both keys.
-        (NodeKind::Group { children: a, clip: ac }, NodeKind::Group { children: b, clip: bc }) if ac == bc && (!ac || a.len() == b.len()) => {
-            let paired = a.iter().zip(b).map(|(a, b)| blend_step_cost(a, b)).sum::<usize>();
-            // An unmatched member interpolates against its collapsed copy, so it can expand as a
-            // pair of itself does (a compound split into one member per contour).
-            let rest = a.iter().skip(b.len()).chain(b.iter().skip(a.len())).map(|n| blend_step_cost(n, n).max(n.count_with_masks())).sum::<usize>();
-            1 + paired + rest
-        }
         // Compound interpolation can split the contours into individual members.
         (NodeKind::Compound { children: a, .. }, NodeKind::Compound { children: b, .. }) => {
             let contours = |nodes: &[Arc<Node>]| nodes.iter().filter_map(|n| n.path_data()).map(|p| p.subpaths.len()).sum::<usize>();
@@ -718,6 +739,16 @@ pub fn expanded_group_charged(n: &Node, hooks: Hooks, left: &mut usize) -> Optio
     })
 }
 
+/// Expand a Repeat for editing, keeping source IDs until the caller assigns each copy fresh IDs.
+pub fn expanded_repeat_group_charged(n: &Node, doc: &crate::Document, left: &mut usize) -> Option<(Node, usize)> {
+    let NodeKind::Repeat(repeat) = &n.kind else { return None };
+    with_placement_work(left, || {
+        let group = expanded_group_from(n, || repeat.expand_bounded(Some(doc), true, PlacementBudget::reserve).unwrap_or_default());
+        let used = group.count_with_masks();
+        (group, used)
+    })
+}
+
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
@@ -735,28 +766,32 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 
 /// [`expanded_group`] with [`Hooks`].
 pub fn expanded_group_hooks(n: &Node, hooks: Hooks) -> Node {
+    expanded_group_from(n, || expand_live_hooks(n, hooks))
+}
+
+fn expanded_group_from(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Node {
     let _generating = Generating::enter();
-    let clipped = matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped));
+    let one_group = matches!(&n.kind, NodeKind::Repeat(r) if r.expands_to_one_group());
     if PlacementBudget::active() {
         let mask = n.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks());
-        // A clipped Repeater's expansion already includes the group that becomes its root.
-        if !PlacementBudget::reserve(mask.saturating_add(usize::from(!clipped))) {
+        // A clipped or distorted Repeater's expansion already includes the group that becomes its root.
+        if !PlacementBudget::reserve(mask.saturating_add(usize::from(!one_group))) {
             return Node::group(n.id, vec![]);
         }
     }
-    expanded_group_with_children(n, expand_live_hooks(n, hooks))
+    expanded_group_with_children(n, expand())
 }
 
 /// `n` evaluated into a group of `expanded`, with `n`'s id, name, visibility, lock, transparency
-/// and opacity mask. Its effects and other extras are left to the caller.
+/// and opacity mask. Its effects and other extras are left to the caller. A Repeater that expands
+/// to one group ([`crate::RepeatSpec`]'s clip or distortion group) becomes that group, which keeps
+/// the boundary's distortion effects it carries.
 pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
-    let mut g = if matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, crate::RepeatKind::Repeater(grid) if grid.clipped))
-        && expanded.len() == 1
-        && expanded[0].clips()
-    {
-        let mut clip = expanded.remove(0);
-        clip.id = n.id;
-        clip
+    let one_group = |r: &crate::RepeatSpec| r.expands_to_one_group() && (r.distorted() || expanded[0].clips());
+    let mut g = if expanded.len() == 1 && matches!(&n.kind, NodeKind::Repeat(r) if one_group(r)) {
+        let mut root = expanded.remove(0);
+        root.id = n.id;
+        root
     } else {
         Node::new(n.id, NodeKind::Group { children: expanded.into_iter().map(Arc::new).collect(), clip: false })
     };
@@ -997,7 +1032,7 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
 /// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
-/// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
+/// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
@@ -1011,15 +1046,31 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
                     o = o.max(t.type_path_outset());
                 }
             }
-            if let (Some(s), NodeKind::SymbolInstance { symbol, .. }) = (symbols, &c.kind)
+            if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
             {
-                let reach = if s.art_strokes() { art.reach } else { 0.0 };
-                o = o.max(reach + s.brush_pad(symbol));
+                let k = c.art_stroke_scale();
+                let reach = if s.art_strokes() { art.placed_reach(s.placed_stretch(symbol, *xf), k) } else { 0.0 };
+                o = o.max(reach + s.scaled_brush_pad(symbol, k));
             }
         });
     }
     o
+}
+
+/// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
+/// any direction ([`crate::TextObject::char_paint_radius`]), those in the art of the symbols its
+/// instances show included, stretched as the instances and the cells of Repeaters place them.
+pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
+    match &art.kind {
+        NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()),
+        NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |art| art.char_reach * symbols.placed_stretch(symbol, *xf)),
+        NodeKind::Repeat(r) => {
+            let reach: Vec<f64> = r.repeated().iter().map(|n| max_char_reach(n, symbols)).collect();
+            r.reach_of_copies(symbols, &reach)
+        }
+        _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
+    }
 }
 
 #[cfg(test)]

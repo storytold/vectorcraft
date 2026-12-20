@@ -390,6 +390,12 @@ impl NineSliceMap {
         b
     }
 
+    /// How much the map stretches the most stretched direction of the art in any of the nine cells.
+    pub(crate) fn max_stretch(&self) -> f64 {
+        let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
+        cells.fold(0.0, f64::max)
+    }
+
     /// The guides in symbol space: the two x values and the two y values.
     fn cuts(&self) -> ([f64; 2], [f64; 2]) {
         let inv = self.natural.inverse();
@@ -525,7 +531,7 @@ impl NineSliceMap {
     }
 
     /// This map placing without clip groups, as [`Self::place_unclipped`] does.
-    pub(crate) fn unclipped(&self) -> Self {
+    pub fn unclipped(&self) -> Self {
         Self { clips: false, ..*self }
     }
 

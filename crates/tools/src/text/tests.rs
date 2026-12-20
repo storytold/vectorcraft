@@ -1798,6 +1798,79 @@ fn counted<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (v, vectorcraft_text::test_fonts::layouts_on_this_thread() - before)
 }
 
+/// A way an edit ends, and its name.
+type End = (&'static str, fn(&mut TypeTool, &ToolContext));
+
+/// The Type tool keeps the edited text's layout while it edits, and lets it go however the edit
+/// ends.
+#[test]
+fn the_edited_layout_goes_with_the_edit() {
+    let (d, id) = doc_with_text("abc");
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let ends: [End; 4] = [
+        ("Escape", |tool, c| drop(tool.key(c, ToolKey::Escape, Mods::default()))),
+        ("another tool", |tool, c| drop(tool.deactivate(c))),
+        ("the stopEditing option", |tool, _| tool.set_option("stopEditing", &json!(true))),
+        ("the type deleted", |tool, c| {
+            let empty = Document::new(500.0, 500.0);
+            drop(tool.overlays(&ToolContext { doc: &empty, ..cx(&empty, c.selection, c.paint) }));
+        }),
+    ];
+    for (name, end) in ends {
+        let mut tool = TypeTool::new("type");
+        tool.start_editing(id, 0);
+        tool.overlays(&c);
+        assert!(tool.cache.lock().unwrap().is_some(), "{name}: kept while editing");
+        end(&mut tool, &c);
+        assert!(tool.cache.lock().unwrap().is_none(), "{name}");
+    }
+}
+
+/// The question about missing fonts edits nothing, so the clicked type's layout is not kept, and the
+/// edit in progress keeps its own.
+#[test]
+fn the_missing_font_question_keeps_no_layout_of_the_clicked_type() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let mut d = Document::new(500.0, 500.0);
+    let edited = add_styled_text(&mut d, 100.0, &[("Edited", "Source Sans 3", "Regular")]);
+    let missing = add_styled_text(&mut d, 300.0, &[("Missing", NO_SUCH_FAMILY, "Regular")]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let at = caret_at(&c, missing, 2);
+
+    let mut tool = TypeTool::new("type");
+    let (token, _) = asked(&click(&mut tool, &c, at.x, at.y));
+    assert!(tool.cache.lock().unwrap().is_none(), "while the question is open");
+    tool.set_option("missingFontEdit", &json!({"token": token, "ok": false}));
+    assert!(tool.cache.lock().unwrap().is_none(), "after Cancel");
+
+    tool.start_editing(edited, 0);
+    tool.overlays(&c);
+    asked(&click(&mut tool, &c, at.x, at.y));
+    let (_, laid_out) = counted(|| tool.overlays(&c));
+    assert_eq!((tool.editing, laid_out), (Some(edited), 0), "the edit in progress");
+}
+
+/// A click that moves the edit to other type lays that type out once: the overlays read the layout
+/// the click was placed with.
+#[test]
+fn a_click_into_other_type_lays_it_out_once() {
+    let _inputs = crate::testutil::steady_layout_inputs();
+    let (d, ids) = area_frames(&["One", "Two"]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(ids[0], 0);
+    tool.overlays(&c);
+    let (_, laid_out) = counted(|| {
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 55.0, 115.0));
+        tool.overlays(&c)
+    });
+    assert_eq!(tool.editing, Some(ids[1]));
+    assert_eq!(laid_out, 1);
+}
+
 /// A document with area type frames of `texts` (each 120 × 40 pt, one under the other) and their ids.
 fn area_frames(texts: &[&str]) -> (Document, Vec<NodeId>) {
     let mut d = Document::new(500.0, 2000.0);
@@ -2244,6 +2317,26 @@ fn caret_at(c: &ToolContext, id: NodeId, b: usize) -> Point {
     Point::new(at.x + 0.1, at.y)
 }
 
+/// A click on type that is a blend key, drawn a quarter turn from where it is stored, puts the
+/// caret at the character drawn under the pointer.
+#[test]
+fn a_click_on_turned_blend_key_type_puts_the_caret_where_it_is_drawn() {
+    let mut d = Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let mut t = TextObject::point(Point::new(50.0, 106.0), "Hello", CharStyle { size: 20.0, ..Default::default() });
+    // Centered on (100, 100).
+    t.cached_bounds = Some(Rect::new(0.0, -16.0, 100.0, 4.0));
+    let m = crate::testutil::add_turned_blend_key(&mut d, Node::new(id, NodeKind::Text(Box::new(t))));
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    for byte in [1, 4] {
+        let at = m * caret_at(&c, id, byte);
+        let mut tool = TypeTool::new("type");
+        click(&mut tool, &c, at.x, at.y);
+        assert_eq!((tool.editing, tool.caret), (Some(id), byte));
+    }
+}
+
 /// The question a click asked → its token and fields.
 fn asked(acts: &[Action]) -> (u64, Value) {
     match acts {
@@ -2545,6 +2638,49 @@ fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
     let actions = tool.ime_preedit(&c, "", None);
     assert!(!actions.contains(&Action::Cancel));
     assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
+}
+
+/// Retyping the selected characters as they are is no step, and the Undo of the step before it still puts the caret where
+/// that step changed the text.
+#[test]
+fn undo_after_retyped_text_puts_the_caret_where_the_text_changed() {
+    let (mut d, id, mut tool) = editing("abc def");
+    let mut before = d.clone();
+    let NodeKind::Text(t) = &mut before.node_mut(id).unwrap().kind else { panic!("text") };
+    edit::replace_range(&mut t.runs, 0, 4, "");
+    tool.start_editing(id, 4);
+    tool.caret = 7;
+    type_in(&mut tool, &mut d, "def");
+    assert_eq!((plain_of(&d, id).as_str(), tool.anchor, tool.caret), ("abc def", 7, 7));
+    assert!(tool.typing.is_none());
+    history_step(&mut tool, &before, id, "edit.undo");
+    assert_eq!((tool.anchor, tool.caret), (0, 0));
+}
+
+/// Marking the selected characters as they are begins no typing session. Type laid out again in other fonts keeps that
+/// marking while the text stays as it was, and ends it when the text flowed, so the commit replaces no other characters.
+#[test]
+fn a_relayout_that_changes_the_text_ends_the_marking_of_unchanged_text() {
+    for flowed in [false, true] {
+        let (mut d, id, mut tool) = editing("one two");
+        let (mut sel, p) = (Selection::default(), paint());
+        sel.set([id]);
+        tool.anchor = 4;
+        tool.caret = 7;
+        assert_eq!(tool.ime_preedit(&cx(&d, &sel, &p), "two", None), vec![]);
+        assert!(tool.composing());
+        if flowed {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+            edit::replace_range(&mut t.runs, 0, 4, "");
+            assert_eq!(t.plain_text(), "two");
+        }
+        tool.notify(&cx(&d, &sel, &p), "text.relayout");
+        assert_eq!(tool.composing(), !flowed);
+        let snap = d.clone();
+        let acts = tool.text_input(&cx(&d, &sel, &p), "!");
+        apply(&mut d, &snap, &acts);
+        assert_eq!(plain_of(&d, id), if flowed { "two!" } else { "one !" });
+    }
 }
 
 #[test]

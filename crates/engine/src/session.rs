@@ -13,6 +13,7 @@ use super::{
 mod documents;
 mod edit;
 mod execute;
+mod plugin_art;
 mod undo;
 
 pub(crate) use edit::EditValidation;

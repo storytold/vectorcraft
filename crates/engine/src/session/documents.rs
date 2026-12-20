@@ -25,6 +25,18 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve| {
+            vectorcraft_render::effects::outline_text_with_inlines(
+                symbols,
+                &symbols.document().inline_bounds(),
+                text,
+                &vectorcraft_render::effects::InstanceRowEffects::default(),
+                |count| reserve(count).then_some(()).ok_or(()),
+                |_, _| Ok(None),
+            )
+            .ok()
+            .flatten()
+        });
         // Direct Selection picks and outlines the parts of a dynamic symbol's instance where the
         // effects of the instance's fill and stroke draw them.
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);
@@ -65,6 +77,7 @@ impl Session {
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
+            repeater_geometry_clipboard: None,
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
@@ -94,9 +107,11 @@ impl Session {
             last_view: ViewInfo::default(),
             preview_memo: Default::default(),
             depth: 0,
+            suppress_step_subject: false,
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
             tool_set_since_reset: false,
@@ -117,6 +132,7 @@ impl Session {
             recent_colors: vec![],
             pending_paint: None,
             swatch_libraries: Default::default(),
+            material_library_dir: None,
             graph_design_libraries: Default::default(),
             freeform_point: None,
             style_libraries: Default::default(),
@@ -191,6 +207,7 @@ impl Session {
             held_interaction: None,
             previewing: false,
             checking_before_edit: false,
+            held_keys: None,
             decoded_images: Default::default(),
             envelope_defaults: None,
             liquify_stroke: None,
@@ -198,10 +215,13 @@ impl Session {
             pointer_held: false,
             holds_previews: false,
             sampled_preview: None,
+            tool_drag: None,
+            ended_gesture: false,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
             press_point: None,
+            press_left_dialog_preview: false,
             ruler_guide: None,
             ruler_origin: None,
             port_marks: Default::default(),
@@ -394,9 +414,11 @@ impl Session {
     /// through, in place of the working spaces (with no document open, or none assigned: the working
     /// spaces), after a switch, an open, a close, a revert or a restored document brought another
     /// document or another assignment to the front. The open documents redraw when the active color
-    /// settings change.
+    /// settings change. New art is left no paint of a pattern that document lacks
+    /// ([`Session::settle_new_art_patterns`]).
     pub(crate) fn sync_front_profiles(&mut self) {
         cmd::colormgmt::use_front_profiles(self);
+        self.settle_new_art_patterns(false);
     }
 
     /// Register the composite fonts of the document now in front ([`cmd::compositefonts::sync`]),
@@ -472,6 +494,9 @@ impl Session {
                 log::warn!("{warning}");
             }
         });
+        if st.interaction.is_none() {
+            st.history.follow_current(&st.doc);
+        }
     }
 
     /// Lays out again the type of each open document measured before the fonts last changed
@@ -506,7 +531,9 @@ impl Session {
         if self.depth > 0 || self.holds_interaction() || self.script_running() || self.plugin_calls_open() || self.tool_busy() {
             return (false, true);
         }
-        self.measure_type_in_fonts_now(true)
+        let measured = self.measure_type_in_fonts_now(true);
+        self.follow_bookmarks();
+        measured
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
@@ -574,6 +601,8 @@ impl Session {
         // Ruler guides a reader left in the saved list become nodes on their layers.
         doc.guides_into_nodes();
         cmd::dimension::conform(&mut doc);
+        // Type in no thread numbers its list paragraphs from 1 (an edit checks only what it changed).
+        cmd::threads::restart_all_unthreaded_counts(&mut doc);
         // A plane held by Automatic Plane Positioning when the file was saved is back in its place.
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
         self.reset_tool_for_doc_switch();
@@ -586,6 +615,7 @@ impl Session {
         self.stamp_activated(i);
         self.sync_opened_composite_fonts(i);
         self.sync_front_profiles();
+        self.evaluate_plugin_art(i);
         if self.depth == 0
             && let Some(label) = self.explicit_undo_group.clone()
         {
@@ -607,6 +637,7 @@ impl Session {
         doc.resolve_inline_art();
         doc.guides_into_nodes();
         cmd::dimension::conform(&mut doc);
+        cmd::threads::restart_all_unthreaded_counts(&mut doc);
         vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(&mut doc);
         // In the back, type set in a font named like a composite font is measured again below, in
         // the document's own composite fonts, not in the front document's.
@@ -656,7 +687,7 @@ impl Session {
         st.layers_open = old.layers_open.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
-            stash.push(old);
+            stash.docs.push(old);
         }
         if back {
             self.measure_back_document(index);
@@ -664,6 +695,7 @@ impl Session {
             self.sync_opened_composite_fonts(index);
             self.sync_front_profiles();
         }
+        self.evaluate_plugin_art(index);
         true
     }
 
@@ -734,7 +766,7 @@ impl Session {
         }
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
-            stash.push(old);
+            stash.docs.push(old);
         }
         if let Some(uid) = front {
             self.active = self.docs.iter().position(|d| d.uid == uid);
@@ -832,7 +864,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // has now.
         cmd::textwrap::refresh(&before, d);
         if !d.text_threads.is_empty() {
-            cmd::threads::reflow(&before, d);
+            cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
         }
         // Measuring is not an edit of the symbol: leaving with no edit still takes the entering
         // step back.
@@ -854,7 +886,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             let synced = d.clone();
             d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
             if !d.text_threads.is_empty() {
-                cmd::threads::reflow(&synced, d);
+                cmd::fileio::reflow_threads_keeping_file_fonts(&synced, d);
             }
         }
         if let (Some(e), Some(edited)) = (d.symbol_edit.as_mut(), edited) {
@@ -864,7 +896,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
             cmd::maskedit::sync(d);
         }
     });
-    let sampled_changed = refresh_font_backdrops(st).unwrap_or_else(|e| {
+    let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
@@ -872,8 +904,10 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     changed || sampled_changed
 }
 
-/// Stage sampling and everything it invalidates together, outside edit history.
-fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
+/// Refresh what the Repeaters of `st`'s document store of their boundaries after `inputs` changed →
+/// whether the document changed. Stage sampling and everything it invalidates together, outside
+/// edit history.
+pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::RenderInputs) -> Result<bool> {
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
@@ -884,7 +918,7 @@ fn refresh_font_backdrops(st: &mut DocState) -> Result<bool> {
         &st.doc,
         &HashSet::new(),
         &mut cmd::textwrap::WrapRefreshBudget::new(),
-        true,
+        Some(inputs),
     )?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);

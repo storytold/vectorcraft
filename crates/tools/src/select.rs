@@ -46,7 +46,10 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at};
+use vectorcraft_doc::hit::{
+    Hit, HitKind, HitOptions, compound_part_hit, drawn_transform, hit_test, hit_test_in_unfilled_interiors, hit_test_noting_unfilled_interiors,
+    hit_test_with_unfilled_interior_origin, leaves_at, marquee_in_view, painted_stroke_hit, selected_hidden_at,
+};
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
 use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 
@@ -54,7 +57,7 @@ use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, sc
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{PointSnap, RotationEdges, Targets, distance_guides, hold_on_path};
+use crate::guides::{ArtWithoutGuides, PointSnap, RotationEdges, ShownTargets, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -213,6 +216,44 @@ enum State {
     },
 }
 
+/// Temporary pattern transformation mode for a Selection gesture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PatternMode {
+    #[default]
+    Preference,
+    Together,
+    Only,
+}
+
+impl PatternMode {
+    fn of(ev: &PointerEvent) -> Self {
+        if ev.backquote {
+            Self::Only
+        } else if ev.mods.ctrl && ev.mods.shift {
+            Self::Together
+        } else {
+            Self::Preference
+        }
+    }
+
+    fn apply(self, params: &mut Value) {
+        if let Some(map) = params.as_object_mut() {
+            map.remove("objects");
+            map.remove("patterns");
+            if self != Self::Preference {
+                map.insert("patterns".into(), json!(true));
+            }
+            if self == Self::Only {
+                map.insert("objects".into(), json!(false));
+            }
+        }
+    }
+
+    fn matches(self, params: &Value) -> bool {
+        params.get("patterns").is_some() == (self != Self::Preference) && params.get("objects").is_some() == (self == Self::Only)
+    }
+}
+
 #[derive(Default)]
 pub struct SelectionTool {
     state: State,
@@ -227,8 +268,8 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
-    /// Held state used for the most recent bounding-box preview.
-    last_backquote: bool,
+    /// Pattern mode used for the most recent bounding-box preview.
+    last_pattern_mode: PatternMode,
     /// Whether Alt was held for the most recent rotation or shear preview.
     last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview. For shear, this stays
@@ -277,7 +318,7 @@ fn distance_target(cx: &ToolContext, p: Point, m: Mods) -> Option<DistanceTo> {
     if !(cx.smart_guides && cx.distance_guides && m.alt) || cx.selection.objects.is_empty() {
         return None;
     }
-    match hit_test(cx.doc, p, cx.selection_hit_options()).map(|h| (h.top_object(cx.isolation), h)) {
+    match hit_under(cx, p).map(|h| (h.top_object(cx.isolation), h)) {
         Some((id, h)) => selected_under(cx, &h, id).is_none().then_some(DistanceTo::Object(id)),
         None => cx.doc.artboard_at(p).map(DistanceTo::Artboard),
     }
@@ -306,12 +347,12 @@ pub(crate) struct MoveSnap {
     /// The selection's geometric bounds, which Smart Guides line up with the other art's geometric
     /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436).
     edges: Option<Rect>,
-    targets: Option<Targets>,
-    points: Option<Targets>,
+    targets: Option<ShownTargets>,
+    points: Option<ShownTargets>,
     /// The targets and points for a copy, gathered with the others before the previews move the
     /// original.
-    copy_targets: Option<Targets>,
-    copy_points: Option<Targets>,
+    copy_targets: Option<ShownTargets>,
+    copy_points: Option<ShownTargets>,
     /// With Smart Guides on, the ruler guides View › Snap to Point still pulls the grabbed point
     /// onto (#1534), and lines the bounds up with (#5746), within the Snapping Tolerance as drawing
     /// does; `points` holds them with Smart Guides off.
@@ -341,13 +382,13 @@ impl MoveSnap {
 
     fn gather(cx: &ToolContext, for_move: fn(&ToolContext, &[NodeId]) -> Targets) -> Self {
         let guides = cx.smart_guides && !cx.snap_to_grid;
-        let points = |exclude: &[NodeId]| if cx.snap_to_grid { None } else { Targets::snap_to_point(cx, exclude) };
+        let points = |exclude: &[NodeId]| if cx.snap_to_grid { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| cx.doc.bounds_of(&cx.selection.objects, false)).flatten(),
-            targets: guides.then(|| for_move(cx, &cx.selection.objects)),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| for_move(cx, &[])),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             by_edge: false,
@@ -360,26 +401,14 @@ impl MoveSnap {
         Self { bounds, edges: None, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, by_edge: false }
     }
 
-    /// The ruler guides stopped showing since the move began (View › Hide Guides, or Trim View,
-    /// #8363): the move no longer snaps to them, for the rest of it, while its other targets stay.
-    /// They were gathered when it began, and nothing pulls toward a guide the canvas does not draw.
-    fn forget_hidden_rulers(&mut self, cx: &ToolContext) {
-        if cx.guides {
-            return;
-        }
-        self.rulers = None;
-        for t in [&mut self.points, &mut self.copy_points].into_iter().flatten() {
-            t.forget_rulers();
-        }
-    }
-
     /// The move (`copy`: the copy) by `d` of the selection grabbed at `start`, snapped, and its
     /// guides. With Smart Guides › Snap to Last Location, a move within Snapping Tolerance of where
     /// it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
-        self.forget_hidden_rulers(cx);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        if let Some(ov) = targets.as_ref().and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
+        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
+        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
@@ -408,9 +437,9 @@ impl MoveSnap {
                 guides = ov;
                 taken = [true; 2];
             } else if let Some((q, ov)) = if self.by_edge {
-                t.snap_held_onto_path(start + d, b + d, cx.snap_tol(), self.rulers.as_ref())
+                t.snap_held_onto_path(start + d, b + d, cx.snap_tol(), rulers)
             } else {
-                t.snap_onto_path(start + d, cx.snap_tol(), self.rulers.as_ref())
+                t.snap_onto_path(start + d, cx.snap_tol(), rulers)
             } {
                 // Grabbed by an anchor ([`Self::by_anchor`]), it lands on a path near it, or where
                 // the path crosses another or a ruler guide, instead of lining the bounds up. Held
@@ -429,7 +458,7 @@ impl MoveSnap {
         // A ruler guide within reach of the grabbed point wins over lining the bounds up; on an
         // axis without one that Smart Guides left free, the bounds line up with the ruler guides
         // (#5746), alongside the Smart Guides.
-        if let Some(t) = self.rulers.as_ref().filter(|_| !on_path) {
+        if let Some(t) = rulers.filter(|_| !on_path) {
             let (adj, ov, held) = t.snap_moved_to_rulers(start + d, self.bounds.map(|b| b + d), cx.snap_tol(), taken);
             if adj != Vec2::ZERO {
                 d += adj;
@@ -461,7 +490,6 @@ impl MoveSnap {
     /// length does not snap, and Snap to Last Location goes back to where the move began first, as
     /// in [`Self::snap`].
     pub(crate) fn snap_along(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
-        self.forget_hidden_rulers(cx);
         let len = d.hypot();
         if !len.is_finite() || len <= 1e-9 {
             return (d, vec![]);
@@ -469,7 +497,9 @@ impl MoveSnap {
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        if let Some(ov) = targets.as_ref().and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
+        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
+        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
         let mut guides = vec![];
@@ -494,7 +524,7 @@ impl MoveSnap {
                 guides = ov;
             }
         }
-        if let Some(t) = &self.rulers {
+        if let Some(t) = rulers {
             let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
             if q != start + d {
                 d = q - start;
@@ -553,14 +583,72 @@ struct MemoState {
     measurements: u64,
     /// How many times the memo has checked its key.
     checks: u64,
+    /// The last hit [`selection_hit`] found.
+    hit: Option<KeptHit>,
+    /// How many times [`selection_hit`] hit-tested the document.
+    hit_tests: u64,
+}
+
+/// What a hit of the selection tools depends on: the document as it is, what live art reads outside
+/// it, the point and the hit options (isolation, the tolerance at the view's zoom, Outline mode, the
+/// path-only preferences, and whether guides show and are locked).
+#[derive(PartialEq)]
+struct HitKey {
+    revision: (u64, u64),
+    /// [`outside_inputs`].
+    outside: (u64, u64),
+    at: Point,
+    /// With `unfilled_interiors` off; [`KeptHit::hit`] answers with and without them.
+    options: HitOptions,
+}
+
+/// The hit at one [`HitKey`].
+struct KeptHit {
+    key: HitKey,
+    hit: KeptArt,
+}
+
+/// What lies under the point of a [`KeptHit`].
+enum KeptArt {
+    /// The hit with and without the insides of unfilled closed paths.
+    Either(Option<Hit>),
+    /// Nothing, and whether an unfilled closed path holds the point was not noted.
+    Unnoted,
+    /// Nothing but an unfilled closed path holding the point, whose inside was not looked in.
+    Unlooked,
+    /// The hit inside an unfilled closed path, where nothing else is hit.
+    Interior(Hit),
+}
+
+impl KeptArt {
+    /// What [`selection_hit`] answers, with or without the insides of unfilled closed paths. None
+    /// when `interiors` asks for a look inside not yet made.
+    fn answer(&self, interiors: bool) -> Option<(Option<Hit>, bool)> {
+        match self {
+            Self::Either(hit) => Some((hit.clone(), false)),
+            Self::Interior(hit) if interiors => Some((Some(hit.clone()), true)),
+            Self::Unnoted | Self::Unlooked if interiors => None,
+            Self::Interior(_) | Self::Unnoted | Self::Unlooked => Some((None, false)),
+        }
+    }
+}
+
+/// What a measurement or a hit depends on besides the document as it is: the fonts, hyphenation
+/// exceptions, plug-ins and stroke trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed
+/// files read ([`vectorcraft_doc::placed_document::reads_revision`]).
+pub(crate) fn outside_inputs() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(held) = crate::testutil::HELD_OUTSIDE_INPUTS.get() {
+        return held;
+    }
+    (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision())
 }
 
 /// The measurements for one key; a slot holds `None` until it is measured.
 struct Measured {
     revision: (u64, u64),
-    /// The fonts, hyphenation exceptions and plug-ins live art is drawn and hit with
-    /// ([`vectorcraft_doc::hit::live_inputs`]).
-    live: u64,
+    /// What live art and placed files are drawn and hit with ([`outside_inputs`]).
+    outside: (u64, u64),
     objects: Vec<NodeId>,
     measure: vectorcraft_effects::preview::Measure,
     bounds: Option<Option<Rect>>,
@@ -576,6 +664,8 @@ struct Measured {
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
     anchor_boxes: Option<ScopedAnchorBoxes>,
     lone_anchors: Option<ScopedAnchors>,
+    /// The anchors [`SelectionTool::nearby_guide_anchor`] has checked.
+    anchor_coverage: Option<AnchorCoverage>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
     /// The last guide point used by Selection's pointer, cursor, or press at the same position.
@@ -583,12 +673,46 @@ struct Measured {
 }
 
 type HoverPoint = Option<(Point, &'static str)>;
+type HoverPoints = (HoverPoint, HoverPoint);
 type ScopedAnchors = (Option<NodeId>, std::sync::Arc<[(NodeId, Point)]>);
 type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
+/// Whether each anchor checked so far has no art above it covering it, by its path and its
+/// position. The answers hold for one set of hit-test options and for the [`Measured`] they are kept
+/// in: one document state and the placed files read so far, whose art can cover an anchor.
+struct AnchorCoverage {
+    options: vectorcraft_doc::hit::HitOptions,
+    uncovered: HashMap<(NodeId, u64, u64), bool>,
+}
+
+impl AnchorCoverage {
+    /// How many answers are kept at most. One hover looks at no more than [`ANCHOR_BUDGET`]
+    /// anchors, so the answers for pointer positions near each other fit together.
+    const KEPT: usize = 4 * ANCHOR_BUDGET;
+
+    fn new(options: vectorcraft_doc::hit::HitOptions) -> Self {
+        Self { options, uncovered: HashMap::new() }
+    }
+
+    /// The kept answer for the anchor of `owner` at `at`, else `check`'s, which is then kept. Once
+    /// [`Self::KEPT`] answers are kept, a new one drops them.
+    fn uncovered(&mut self, owner: NodeId, at: Point, check: impl FnOnce() -> bool) -> bool {
+        let key = (owner, at.x.to_bits(), at.y.to_bits());
+        if let Some(kept) = self.uncovered.get(&key) {
+            return *kept;
+        }
+        let answer = check();
+        if self.uncovered.len() >= Self::KEPT {
+            self.uncovered.clear();
+        }
+        self.uncovered.insert(key, answer);
+        answer
+    }
+}
+
 struct MeasuredHoverPoint {
     key: HoverPointKey,
-    point: HoverPoint,
+    points: HoverPoints,
 }
 
 #[derive(PartialEq)]
@@ -651,7 +775,7 @@ impl BehindKey {
 impl Measured {
     fn is_for(&self, cx: &ToolContext) -> bool {
         self.revision == cx.revision
-            && self.live == vectorcraft_doc::hit::live_inputs()
+            && self.outside == outside_inputs()
             && self.measure == cx.bounds_measure()
             && self.objects == cx.selection.objects
     }
@@ -670,12 +794,18 @@ impl PreviewMemo {
         self.0.try_borrow().map_or(0, |st| st.checks)
     }
 
+    /// How many times [`selection_hit`] hit-tested the document: each hit it could not answer from
+    /// the last one. A look inside unfilled closed paths that finishes the last one is part of it.
+    pub fn hit_tests(&self) -> u64 {
+        self.0.try_borrow().map_or(0, |st| st.hit_tests)
+    }
+
     /// The measurements for the state `cx` shows, after the ones for any other state are dropped.
     fn current<'m>(st: &'m mut MemoState, cx: &ToolContext) -> &'m mut Measured {
         st.checks += 1;
         let fresh = || Measured {
             revision: cx.revision,
-            live: vectorcraft_doc::hit::live_inputs(),
+            outside: outside_inputs(),
             objects: cx.selection.objects.clone(),
             measure: cx.bounds_measure(),
             bounds: None,
@@ -687,6 +817,7 @@ impl PreviewMemo {
             part_boxes: None,
             anchor_boxes: None,
             lone_anchors: None,
+            anchor_coverage: None,
             behind: None,
             hover_point: None,
         };
@@ -703,14 +834,14 @@ impl PreviewMemo {
         {
             return v;
         }
-        let live = vectorcraft_doc::hit::live_inputs();
+        let outside = outside_inputs();
         let v = measure();
-        // Live inputs that changed while it measured leave the value unkept: only the entry for the
+        // Inputs that changed while it measured leave the value unkept: only the entry for the
         // inputs it was measured with takes it.
         if let Ok(mut st) = self.0.try_borrow_mut() {
             st.measurements += 1;
             let m = Self::current(&mut st, cx);
-            if m.live == live {
+            if m.outside == outside {
                 *slot(m) = Some(v.clone());
             }
         }
@@ -725,6 +856,63 @@ fn remembered<T: Clone>(cx: &ToolContext, slot: impl Fn(&mut Measured) -> &mut O
         Some(memo) => memo.remember(cx, slot, measure),
         None => measure(),
     }
+}
+
+/// The topmost editable object of `doc` under `p` with `options`, and whether it was hit only inside
+/// an unfilled closed path ([`hit_test_with_unfilled_interior_origin`]). `memo` keeps the last hit, so
+/// the tool's hover, its cursor and the canvas's hover outline hit-test the document once for a point
+/// and not again while the pointer rests. `revision` is [`ToolContext::revision`]; without a memo, or
+/// once anything in the key changes, the document is hit-tested. With `note_interiors`, for callers
+/// whose point Smart Guides may look inside unfilled closed paths at next, a hit asked for without the
+/// insides of those paths notes whether one holds `p`. One asked for with them then finishes that hit
+/// test: it makes only the second walk, which looks inside those paths, and only when one holds `p`.
+pub fn selection_hit(
+    memo: Option<&PreviewMemo>,
+    doc: &vectorcraft_doc::Document,
+    revision: (u64, u64),
+    p: Point,
+    options: HitOptions,
+    note_interiors: bool,
+) -> (Option<Hit>, bool) {
+    let Some(memo) = memo else { return hit_test_with_unfilled_interior_origin(doc, p, options) };
+    let interiors = options.unfilled_interiors;
+    let outside = outside_inputs();
+    let key = HitKey { revision, outside, at: p, options: HitOptions { unfilled_interiors: false, ..options } };
+    let mut begun = false;
+    if let Ok(st) = memo.0.try_borrow()
+        && let Some(kept) = st.hit.as_ref().filter(|kept| kept.key == key)
+    {
+        match kept.hit.answer(interiors) {
+            Some(answer) => return answer,
+            None => begun = matches!(kept.hit, KeptArt::Unlooked),
+        }
+    }
+    let hit = if !begun && !interiors && !note_interiors {
+        hit_test(doc, p, options).map_or(KeptArt::Unnoted, |hit| KeptArt::Either(Some(hit)))
+    } else {
+        let (painted, passed_interior) = if begun { (None, true) } else { hit_test_noting_unfilled_interiors(doc, p, options) };
+        if !passed_interior {
+            KeptArt::Either(painted)
+        } else if interiors {
+            hit_test_in_unfilled_interiors(doc, p, options).map_or(KeptArt::Either(None), KeptArt::Interior)
+        } else {
+            KeptArt::Unlooked
+        }
+    };
+    let answer = hit.answer(interiors).unwrap_or_default();
+    if let Ok(mut st) = memo.0.try_borrow_mut() {
+        st.hit_tests += u64::from(!begun);
+        // Inputs that changed during the test leave the hit unkept.
+        if outside_inputs() == outside {
+            st.hit = Some(KeptHit { key, hit });
+        }
+    }
+    answer
+}
+
+/// The object a press of the selection tools at `p` would hit ([`selection_hit`]).
+fn hit_under(cx: &ToolContext, p: Point) -> Option<Hit> {
+    selection_hit(cx.preview_memo, cx.doc, cx.revision, p, cx.selection_hit_options(), cx.smart_guides).0
 }
 
 /// Selection bounds used for the bounding box: visual bounds as drawn with Use Preview Bounds
@@ -767,10 +955,21 @@ fn painted_bounds(cx: &ToolContext) -> Option<Rect> {
                 return Some(Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY));
             }
             let symbols = cx.doc.symbol_boxes();
-            let reach = tops.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
-            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &tops, true);
-            let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &tops, false);
-            reach.chain(drawn).chain(geometric).reduce(|a, b| a.union(b))
+            let (plain, mapped): (Vec<_>, Vec<_>) =
+                tops.into_iter().map(|id| (id, drawn_transform(cx.doc, id))).partition(|(_, m)| *m == Affine::IDENTITY);
+            let plain: Vec<_> = plain.into_iter().map(|(id, _)| id).collect();
+            let reach = plain.iter().filter_map(|id| cx.doc.node(*id)).filter_map(|n| n.reach_bounds_with(&symbols));
+            let drawn = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, true);
+            let geometric = vectorcraft_effects::preview::bounds_of(cx.doc, &plain, false);
+            let mapped = mapped.into_iter().filter_map(|(id, m)| {
+                let node = cx.doc.node(id)?;
+                use vectorcraft_effects::preview::{Measure, bounds_in_with};
+                let reach = node.reach_bounds_with(&symbols).map(|b| m.transform_rect_bbox(b));
+                let drawn = bounds_in_with(&symbols, node, m, Measure { preview: true, glyphs: false });
+                let geometric = bounds_in_with(&symbols, node, m, Measure { preview: false, glyphs: false });
+                reach.into_iter().chain(drawn).chain(geometric).reduce(|a, b| a.union(b))
+            });
+            reach.chain(drawn).chain(geometric).chain(mapped).reduce(|a, b| a.union(b))
         },
     )
 }
@@ -875,12 +1074,12 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
 fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
     cx.selection.objects.iter().copied().filter_map(move |id| {
-        let n = cx.doc.node(id).filter(|n| n.shows_center())?;
+        cx.doc.node(id).filter(|n| n.shows_center())?;
         // After the center: on a locked artboard it measures the art of the layer object holding `id`.
         if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
             return None;
         }
-        Some((id, n.center_point_with(&symbols)?))
+        Some((id, vectorcraft_doc::hit::drawn_object(cx.doc, id)?.center_point_with(&symbols)?))
     })
 }
 
@@ -915,12 +1114,14 @@ fn with_object_bounds<R>(cx: &ToolContext, walk: impl FnOnce(&mut dyn FnMut(Node
 pub(crate) fn inside(cx: &ToolContext, r: Rect, ids: Vec<NodeId>) -> Vec<NodeId> {
     let symbols = cx.doc.symbol_boxes();
     let within = |b: Rect| r.min_x() <= b.min_x() && b.max_x() <= r.max_x() && r.min_y() <= b.min_y() && b.max_y() <= r.max_y();
-    // Locked or hidden guides, which the marquee leaves out, don't count toward a group's box (#8538).
-    let measure = |n: &vectorcraft_doc::Node| match n.without_guides().filter(|_| !cx.guides) {
+    // Locked or hidden guides, which the marquee leaves out, don't count toward the box of the object
+    // that holds them (#8538).
+    let mut without_guides = (!cx.guides).then(|| ArtWithoutGuides::new(cx.doc));
+    let mut measure = |n: &vectorcraft_doc::Node| match without_guides.as_mut().and_then(|art| art.of(n)) {
         Some(art) => art.geometric_bounds_with(&symbols),
         None => n.geometric_bounds_with(&symbols),
     };
-    ids.into_iter().filter(|id| cx.doc.node(*id).and_then(measure).is_some_and(within)).collect()
+    ids.into_iter().filter(|id| cx.doc.node(*id).and_then(&mut measure).is_some_and(within)).collect()
 }
 
 /// What of the bounding box is under the pointer.
@@ -1454,7 +1655,9 @@ pub(crate) fn hold_point(cx: &ToolContext, h: &Hit, p: Point) -> Point {
 /// [`hold_point`]'s point of the path hit, None when the press holds no point of it.
 pub(crate) fn held_on_path(cx: &ToolContext, h: &Hit, p: Point) -> Option<Point> {
     let reach = if matches!(h.kind, HitKind::Stroke | HitKind::Outline) { f64::INFINITY } else { cx.tol(HOVER_REACH) };
-    cx.doc.node(h.leaf).and_then(|n| n.path_data()).and_then(|pd| hold_on_path(pd, p, reach))
+    let pd = cx.doc.node(h.leaf).and_then(|n| n.path_data())?;
+    // The path as stored, and the point back where the path is drawn, for a key its blend moves.
+    hold_on_path(pd, crate::direct::to_stored(cx, h.leaf) * p, reach).map(|q| drawn_transform(cx.doc, h.leaf) * q)
 }
 
 /// While an opacity mask or a pattern is edited, a Shaper double-click selects a Shaper Group's
@@ -1469,7 +1672,7 @@ fn selected_source_hit(cx: &ToolContext, p: Point) -> Option<(Hit, NodeId)> {
     let is_sources = |g: &NodeId| cx.doc.node(*g).is_some_and(|n| n.name.as_deref() == Some(vectorcraft_doc::shaper::SOURCES));
     let mut containers = cx.doc.paint_order(cx.selection.objects.iter().filter_map(|id| cx.doc.parent_of(*id)).filter(is_sources));
     containers.dedup();
-    let front = hit_test(cx.doc, p, cx.selection_hit_options());
+    let front = hit_under(cx, p);
     containers.into_iter().rev().find_map(|sources| {
         let group = cx.doc.parent_of(sources)?;
         if let Some(f) = &front
@@ -1495,8 +1698,19 @@ impl SelectionTool {
     /// press there grabs the object by that point, so with Smart Guides or View → Snap to Point
     /// that point is the one that snaps (#1274).
     fn hover_point(cx: &ToolContext, p: Point) -> HoverPoint {
+        Self::hover_points(cx, p).0
+    }
+
+    /// The point and label to show while the pointer moves. This can include a center cue that is
+    /// deliberately not a press target when Select Inside Unfilled Shapes is off.
+    fn hover_label_point(cx: &ToolContext, p: Point) -> HoverPoint {
+        Self::hover_points(cx, p).1
+    }
+
+    /// Measure the press target and display label together so their hit walk and bounds are shared.
+    fn hover_points(cx: &ToolContext, p: Point) -> HoverPoints {
         if !cx.smart_guides && !cx.snap_to_point {
-            return None;
+            return (None, None);
         }
         let reach = cx.tol(HOVER_REACH);
         let Some(memo) = cx.preview_memo else {
@@ -1519,37 +1733,51 @@ impl SelectionTool {
             && let Some(kept) = &PreviewMemo::current(&mut state, cx).hover_point
             && kept.key == key
         {
-            return kept.point;
+            return kept.points;
         }
-        let live = vectorcraft_doc::hit::live_inputs();
-        let point = Self::measure_hover_point(cx, p, reach);
+        let outside = outside_inputs();
+        let points = Self::measure_hover_point(cx, p, reach);
         if let Ok(mut state) = memo.0.try_borrow_mut() {
             let entry = PreviewMemo::current(&mut state, cx);
-            if entry.live == live {
-                entry.hover_point = Some(MeasuredHoverPoint { key, point });
+            if entry.outside == outside {
+                entry.hover_point = Some(MeasuredHoverPoint { key, points });
             }
         }
-        point
+        points
     }
 
-    /// Find the guide point when the pointer, document, selection or relevant settings changed.
-    fn measure_hover_point(cx: &ToolContext, p: Point, reach: f64) -> HoverPoint {
+    /// Find the press target and optional display-only unfilled center when relevant state changed.
+    fn measure_hover_point(cx: &ToolContext, p: Point, reach: f64) -> HoverPoints {
         #[cfg(test)]
         tests::HOVER_POINTS_MEASURED.with(|count| count.set(count.get() + 1));
+        let options = cx.selection_hit_options();
+        let probe_unfilled = cx.smart_guides && !options.unfilled_interiors && !options.path_only && !options.outline;
         // The hit and the object that a press at `p` moves, found as the press finds them: a
         // selected Shaper original shape while a mask or a pattern is edited
         // ([`selected_source_hit`]), else the art under `p`.
-        let (hit, scope) = match selected_source_hit(cx, p) {
-            Some((h, sources)) => (Some(h), Some(sources)),
-            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+        let (hit, scope, interior_only) = match selected_source_hit(cx, p) {
+            Some((h, sources)) => (Some(h), Some(sources), false),
+            None if probe_unfilled => {
+                let options = HitOptions { unfilled_interiors: true, ..options };
+                let (hit, interior_only) = selection_hit(cx.preview_memo, cx.doc, cx.revision, p, options, true);
+                (hit, cx.isolation, interior_only)
+            }
+            None => (hit_under(cx, p), cx.isolation, false),
         };
+        let label_only_center = if interior_only { hit.as_ref().map(|h| h.top_object(scope)) } else { None };
+        let hit = if interior_only { None } else { hit };
         let under = hit.as_ref().map(|h| h.top_object(scope));
         // The anchor of `n` (object `id`) near `p`: the hit path's first, when it is inside `id`,
         // then any of the other paths `id` holds.
         let anchor_of = |id: NodeId, n: &vectorcraft_doc::Node| {
             let mut budget = ANCHOR_BUDGET;
             let leaf = hit.as_ref().filter(|h| h.leaf != id && h.ancestry.contains(&id)).and_then(|h| cx.doc.node(h.leaf));
-            leaf.and_then(|l| anchor_near(l, p, reach, &mut budget, None)).or_else(|| anchor_near(n, p, reach, &mut budget, leaf.map(|l| l.id)))
+            // A key its blend moves is measured as stored, and its anchor is where it is drawn.
+            let mut drawn_near = |n: &vectorcraft_doc::Node, skip| {
+                let at = crate::direct::to_stored(cx, n.id) * p;
+                anchor_near(n, at, reach, &mut budget, skip).map(|q| drawn_transform(cx.doc, n.id) * q)
+            };
+            leaf.and_then(|l| drawn_near(l, None)).or_else(|| drawn_near(n, leaf.map(|l| l.id)))
         };
         // A press on an unselected object selects it alone: the selected ones stay behind. A press
         // on selected art inside it keeps the selection, and that art is the object grabbed.
@@ -1557,7 +1785,7 @@ impl SelectionTool {
         let under = kept.or(under);
         let selected = if hit.is_none() || kept.is_some() { &cx.selection.objects[..] } else { &[] };
         with_object_bounds(cx, |bounds| {
-            under.into_iter().chain(selected.iter().copied()).find_map(|id| {
+            let point = under.into_iter().chain(selected.iter().copied()).find_map(|id| {
                 let n = cx.doc.node(id)?;
                 let anchor = anchor_of(id, n);
                 anchor.map(|q| (q, "anchor")).or_else(|| {
@@ -1567,11 +1795,21 @@ impl SelectionTool {
                     let c = bounds(id)?.center();
                     (c.distance(p) <= reach).then_some((c, "center"))
                 })
-            })
+            });
+            let label = point.or_else(|| {
+                label_only_center.and_then(|id| {
+                    let center = bounds(id)?.center();
+                    (center.distance(p) <= reach).then_some((center, "center"))
+                })
+            });
+            (point, label)
         })
     }
 
     /// Labels also reach an anchor just outside its path, including a path with only one point.
+    /// The session's [`PreviewMemo`] keeps which anchors are covered, so moves over the same area
+    /// test each anchor for covering art once while the document and the hit-test options stay as
+    /// they are.
     fn nearby_guide_anchor(cx: &ToolContext, p: Point) -> HoverPoint {
         if !cx.smart_guides || !cx.anchor_path_labels {
             return None;
@@ -1586,6 +1824,13 @@ impl SelectionTool {
         let mut budget = ANCHOR_BUDGET;
         let mut visibility = vectorcraft_doc::hit::SourceAnchorVisibility::new(cx.doc, opt, ANCHOR_BUDGET);
         let cover = vectorcraft_doc::hit::HitOptions { hide_templates: cx.hide_templates, ..opt };
+        let outside = outside_inputs();
+        let mut coverage = cx
+            .preview_memo
+            .and_then(|memo| PreviewMemo::current(&mut *memo.0.try_borrow_mut().ok()?, cx).anchor_coverage.take())
+            .filter(|kept| kept.options == cover)
+            .unwrap_or_else(|| AnchorCoverage::new(cover));
+        let mut found = None;
         for &(id, _) in nearby {
             if budget == 0 {
                 break;
@@ -1593,14 +1838,25 @@ impl SelectionTool {
             let Some(node) = cx.doc.node(id).filter(|_| editable(id)) else { continue };
             let anchor = anchor_near_where(node, p, reach, &mut budget, None, |owner, anchor| {
                 visibility.shows(owner, anchor)
-                    && vectorcraft_doc::hit::hit_test_covering_art(cx.doc, anchor, cover)
-                        .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
+                    && coverage.uncovered(owner, anchor, || {
+                        #[cfg(test)]
+                        tests::COVERING_ART_TESTS.with(|count| count.set(count.get() + 1));
+                        vectorcraft_doc::hit::hit_test_covering_art(cx.doc, anchor, cover)
+                            .is_none_or(|h| !crate::direct::above(cx, anchor, h.leaf, owner))
+                    })
             });
             if let Some(anchor) = anchor {
-                return Some((anchor, "anchor"));
+                found = Some((anchor, "anchor"));
+                break;
             }
         }
-        None
+        if let Some(Ok(mut state)) = cx.preview_memo.map(|memo| memo.0.try_borrow_mut()) {
+            let entry = PreviewMemo::current(&mut state, cx);
+            if entry.outside == outside {
+                entry.anchor_coverage = Some(coverage);
+            }
+        }
+        found
     }
 
     /// The point a press `ev` grabs the selection by ([`Self::hover_point`]), and whether it is an
@@ -1738,6 +1994,10 @@ impl Tool for SelectionTool {
 
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle) || self.guide.busy()
+    }
+
+    fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
+        pattern_link_press(cx, p, mods)
     }
 
     fn edits_on_release(&self) -> bool {
@@ -1928,7 +2188,7 @@ impl Tool for SelectionTool {
         let m = ev.mods;
         self.hover = None;
         if matches!(ev.kind, PointerKind::Move) && matches!(self.state, State::Idle) {
-            self.hover = Self::hover_point(cx, p).or_else(|| Self::nearby_guide_anchor(cx, p));
+            self.hover = Self::hover_point(cx, p).or_else(|| Self::nearby_guide_anchor(cx, p)).or_else(|| Self::hover_label_point(cx, p));
         }
         match (ev.kind, self.state.clone()) {
             (PointerKind::DoubleClick, _) => self.double_click(cx, p, m),
@@ -1947,10 +2207,10 @@ impl Tool for SelectionTool {
                 self.press_art(cx, ev)
             }
             (PointerKind::Drag, State::Moving { start, press, hold, grip, began, exclude, .. }) => {
-                self.drag_moving(cx, p, m, ev.backquote, (start, press, hold, grip, began), exclude)
+                self.drag_moving(cx, p, m, PatternMode::of(ev), (start, press, hold, grip, began), exclude)
             }
             (PointerKind::Drag, State::Scaling { handle, bx, areas }) => {
-                self.last_backquote = ev.backquote;
+                self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
                 // Scale in the box's own frame: along the objects' axes when it is rotated.
                 let mut a = scale_for_drag(bx.rect, handle, bx.to_local(p), m.shift, m.alt);
@@ -1977,14 +2237,11 @@ impl Tool for SelectionTool {
                 if areas {
                     params["typeAreas"] = json!(true);
                 }
-                if ev.backquote {
-                    params["objects"] = json!(false);
-                    params["patterns"] = json!(true);
-                }
+                self.last_pattern_mode.apply(&mut params);
                 vec![Action::Preview(cmd.into(), params)]
             }
             (PointerKind::Drag, State::Rotating { center, start, .. }) => {
-                self.last_backquote = ev.backquote;
+                self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
                 let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
@@ -1998,10 +2255,7 @@ impl Tool for SelectionTool {
                 if m.alt {
                     params["drawBehind"] = json!(true);
                 }
-                if ev.backquote {
-                    params["objects"] = json!(false);
-                    params["patterns"] = json!(true);
-                }
+                self.last_pattern_mode.apply(&mut params);
                 vec![Action::Preview("object.transform".into(), params)]
             }
             (PointerKind::Drag, State::Shearing { handle, bx, start, press, .. }) => {
@@ -2016,17 +2270,14 @@ impl Tool for SelectionTool {
                     }
                     out.push(Action::Begin("Shear".into()));
                 }
-                self.last_backquote = ev.backquote;
+                self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_alt = m.alt;
                 let delta = bx.to_local(p) - start;
                 self.last_box_pos = Some(p);
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
-                if ev.backquote {
-                    params["objects"] = json!(false);
-                    params["patterns"] = json!(true);
-                }
+                self.last_pattern_mode.apply(&mut params);
                 out.push(Action::Preview("object.transform".into(), params));
                 out
             }
@@ -2119,7 +2370,7 @@ impl Tool for SelectionTool {
                 released(b, released_away, |b| b.drag(cx, p, m.cmd), BracketDrag::finish)
             }
             (PointerKind::Up, State::Moving { began, deselect, key, exclude, .. }) => {
-                self.release_move(cx, ev.backquote, began, deselect, key, exclude)
+                self.release_move(cx, PatternMode::of(ev), began, deselect, key, exclude)
             }
             (PointerKind::Up, State::Scaling { .. } | State::Rotating { .. } | State::Shearing { .. }) => self.finish_box_transform(cx, ev),
             (PointerKind::Up, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
@@ -2266,7 +2517,7 @@ impl Tool for SelectionTool {
         // may not reach. The box's handles and the ruler guides take a press before it, so they
         // take the pointer too (on a thin box the centre lies within a handle's reach), and with
         // Cmd/Ctrl held the press selects the object behind instead.
-        if near_selected && !m.cmd && hit_center(cx, p, cx.point_tol()).is_some() {
+        if near_selected && hit_center(cx, p, cx.point_tol()).is_some() && (!m.cmd || pattern_link_press(cx, p, m)) {
             return Cursor::SelectionMove;
         }
         // View → Snap to Point: over an anchor a press would grab the object by, the arrow turns
@@ -2279,7 +2530,7 @@ impl Tool for SelectionTool {
         }
         // A plain arrow is the same over art and empty space when nothing is selected.
         if (m.alt || !cx.selection.objects.is_empty())
-            && let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options())
+            && let Some(h) = hit_under(cx, p)
             && (selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt)
         {
             return Cursor::SelectionMove;
@@ -2293,6 +2544,7 @@ impl SelectionTool {
     fn press_art(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let m = ev.mods;
+        let link_press = m.cmd && pattern_link_press(cx, p, m);
         let (grabbed, by_anchor) = Self::grabbed_at(cx, ev);
         let grab = grabbed.unwrap_or(p);
         // 2b. A selected object's centre point (Attributes › Show Center), drawn while it
@@ -2300,7 +2552,7 @@ impl SelectionTool {
         // (an unfilled shape), which a press there would otherwise take for a marquee. A
         // click there is a click on that object: it makes it the key object of several,
         // and a Shift-click takes it out of the selection on release.
-        if !m.cmd
+        if (!m.cmd || link_press)
             && let Some((id, center)) = hit_center(cx, p, cx.point_tol())
         {
             let several = cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty();
@@ -2311,6 +2563,7 @@ impl SelectionTool {
         // 3. Objects: once armed, Cmd/Ctrl-click selects the one under the selected one
         // (cycling).
         if m.cmd
+            && !link_press
             && cx.select_behind
             && cx.behind_armed
             && let Some(behind) = object_behind(cx, p)
@@ -2357,7 +2610,7 @@ impl SelectionTool {
     fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         let bx = shown_box(cx)?;
         let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
-        self.last_backquote = false;
+        self.last_pattern_mode = PatternMode::Preference;
         self.last_box_alt = false;
         self.last_box_pos = None;
         self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev, revision: cx.revision };
@@ -2386,13 +2639,13 @@ impl SelectionTool {
         let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
         let replay_pos = if matches!(self.state, State::Shearing { .. }) && self.last_box_pos != Some(ev.pos) {
             Some(ev.pos)
-        } else if ev.backquote || self.last_backquote || alt_changed {
+        } else if PatternMode::of(ev) != PatternMode::Preference || self.last_pattern_mode != PatternMode::Preference || alt_changed {
             self.last_box_pos
         } else {
             None
         };
         let mut out = replay_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }));
-        self.last_backquote = false;
+        self.last_pattern_mode = PatternMode::Preference;
         self.last_box_alt = false;
         self.last_box_pos = None;
         self.state = State::Idle;
@@ -2403,6 +2656,27 @@ impl SelectionTool {
         out.push(Action::Commit);
         out
     }
+}
+
+/// Whether Ctrl+Shift reserves this press for a whole-object pattern transform. Other
+/// Cmd/Ctrl selection gestures still lend the user's last part-selection tool.
+fn pattern_link_press(cx: &ToolContext, p: Point, mods: Mods) -> bool {
+    if !(mods.ctrl && mods.shift) || mods.alt || mods.space {
+        return false;
+    }
+    let patterned = |id| cx.doc.node(id).is_some_and(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
+    let selected_pattern = || cx.selection.objects.iter().copied().any(patterned);
+    if shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some()) || hit_center(cx, p, cx.point_tol()).is_some() {
+        return selected_pattern();
+    }
+    let (hit, scope) = match selected_source_hit(cx, p) {
+        Some((hit, sources)) => (Some(hit), Some(sources)),
+        None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+    };
+    hit.is_some_and(|hit| {
+        let top = hit.top_object(scope);
+        if selected_under(cx, &hit, top).is_some() { selected_pattern() } else { patterned(top) }
+    })
 }
 
 /// Does a Cmd/Ctrl press at `p` with the Selection tool select behind: is Select Behind on and
@@ -2432,7 +2706,7 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
     // other object under the pointer there is nothing to select behind: the press is lent.
     // A shown bounding box's handles and rotate zones are not passed to Select Behind: the press
     // there is lent.
-    let live = vectorcraft_doc::hit::live_inputs();
+    let outside = outside_inputs();
     let behind = painted_bounds(cx).is_some_and(|b| b.inflate(tol, tol).contains(p))
         && !shown_box(cx).is_some_and(|b| box_hit(cx, &b, p).is_some())
         && {
@@ -2444,9 +2718,9 @@ pub fn selects_behind_at(cx: &ToolContext, p: Point) -> bool {
         && let Ok(mut st) = memo.0.try_borrow_mut()
     {
         st.measurements += 1;
-        // Only the entry for the live inputs it was found with keeps the answer.
+        // Only the entry for the inputs it was found with keeps the answer.
         let m = PreviewMemo::current(&mut st, cx);
-        if m.live == live {
+        if m.outside == outside {
             m.behind = Some((key, behind));
         }
     }
@@ -2461,7 +2735,7 @@ fn under_pointer(cx: &ToolContext, p: Point) -> Vec<(NodeId, bool)> {
     leaves_at(cx.doc, p, cx.selection_hit_options())
         .into_iter()
         .map(|h| {
-            let part = cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol));
+            let part = compound_part_hit(cx.doc, h.leaf, p, tol);
             let picked = h.ancestry.iter().copied().chain(std::iter::once(h.leaf)).chain(part).any(|id| cx.selection.contains(id));
             (part.unwrap_or(h.leaf), picked)
         })
@@ -2646,7 +2920,7 @@ impl SelectionTool {
     fn release_move(
         &mut self,
         cx: &ToolContext,
-        backquote: bool,
+        pattern_mode: PatternMode,
         began: bool,
         deselect: Option<NodeId>,
         key: Option<NodeId>,
@@ -2661,29 +2935,29 @@ impl SelectionTool {
             self.last_move = None;
             return vec![Action::Exec("select.globalEditExclude".into(), json!({ "id": id.0 }))];
         }
-        let changed_mode = self.last_move.as_ref().is_some_and(|params| params.get("objects").is_some()) != backquote;
+        let changed_mode = self.last_move.as_ref().is_some_and(|params| !pattern_mode.matches(params));
         let last = self.last_move.take().map(|mut params| {
-            if backquote {
-                params["objects"] = json!(false);
-                params["patterns"] = json!(true);
-            } else if let Some(map) = params.as_object_mut() {
-                map.remove("objects");
-                map.remove("patterns");
-            }
+            pattern_mode.apply(&mut params);
             params
         });
         match (began, deselect, key) {
             // In Construction mode, an original shape dropped wholly outside the group's
             // bounds leaves the group, in the move's undo step (`releaseOutside`).
-            (true, ..) if backquote || changed_mode || (construction(cx) && last.as_ref().is_some_and(|p| p["copy"] != json!(true))) => match last {
-                Some(mut params) => {
-                    if construction(cx) && params["copy"] != json!(true) && !backquote {
-                        params["releaseOutside"] = json!(true);
+            (true, ..)
+                if pattern_mode != PatternMode::Preference
+                    || changed_mode
+                    || (construction(cx) && last.as_ref().is_some_and(|p| p["copy"] != json!(true))) =>
+            {
+                match last {
+                    Some(mut params) => {
+                        if construction(cx) && params["copy"] != json!(true) && pattern_mode != PatternMode::Only {
+                            params["releaseOutside"] = json!(true);
+                        }
+                        vec![Action::Preview("object.transform".into(), params), Action::Commit]
                     }
-                    vec![Action::Preview("object.transform".into(), params), Action::Commit]
+                    None => vec![Action::Commit],
                 }
-                None => vec![Action::Commit],
-            },
+            }
             (true, ..) => vec![Action::Commit],
             (false, Some(id), _) => vec![Action::Exec("select.toggle".into(), json!({ "id": id.0 }))],
             // A click on the key object again: no key.
@@ -2741,6 +3015,12 @@ impl SelectionTool {
             let top = h.top_object(cx.isolation);
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))) {
                 return vec![Action::SwitchTool("type".into())];
+            }
+            if cx.doc.node(top).is_some_and(
+                |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),
+            ) && m == Mods::default()
+            {
+                return vec![Action::Dialog("repeaterStyle".into(), json!({ "id": top.0 }))];
             }
             // A symbol instance: its symbol is edited in symbol editing mode, except one inside
             // the art of a symbol already being edited.
@@ -2819,13 +3099,13 @@ impl SelectionTool {
                     // grid, else with Smart Guides to the other objects, else with Snap to
                     // Point to their anchors; the ruler guides with Snap to Point.
                     self.targets = Some(PointSnap::scaling_selection(cx));
-                    self.last_backquote = false;
+                    self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_pos = None;
                     self.state = State::Scaling { handle, bx, areas };
                     return Some(vec![Action::Begin(label.into())]);
                 }
                 Some(BoxHit::Rotate) => {
-                    self.last_backquote = false;
+                    self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_alt = false;
                     self.last_box_pos = None;
                     self.rotation_edges = RotationEdges::begin(cx);
@@ -2866,7 +3146,7 @@ impl SelectionTool {
         cx: &ToolContext,
         p: Point,
         m: Mods,
-        backquote: bool,
+        pattern_mode: PatternMode,
         (start, press, hold, grip, began): (Point, Point, Point, Grip, bool),
         exclude: Option<(NodeId, NodeId)>,
     ) -> Vec<Action> {
@@ -2910,10 +3190,7 @@ impl SelectionTool {
         if m.alt {
             params["drawBehind"] = json!(true);
         }
-        if backquote {
-            params["objects"] = json!(false);
-            params["patterns"] = json!(true);
-        }
+        pattern_mode.apply(&mut params);
         self.last_move = Some(params.clone());
         self.moved = Some(d);
         out.push(Action::Preview("object.transform".into(), params));

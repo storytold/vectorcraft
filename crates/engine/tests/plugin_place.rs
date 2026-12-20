@@ -289,6 +289,33 @@ fn built_in_formats_and_open_only_importers_keep_their_files() {
     assert_eq!(r["format"], "plugin.test.place.openonly");
 }
 
+#[test]
+fn a_freehand_extension_alone_does_not_displace_an_installed_importer() {
+    use vectorcraft_plugins::import::{MAX_INPUT_BYTES, Mode};
+    let mut s = with_document();
+    install(&mut s, &tpl::returning(&placing("test.place.shared", r#"["fh11"]"#), ART));
+    install(&mut s, &tpl::returning(&tpl::importer("test.place.fhopen", r#"["ft11"]"#, "{}"), ART));
+    let data = b"other drawing";
+    assert_eq!(fileio::document_prefix_limit("other.fh11", data, Some(Mode::Place)).unwrap(), Some(MAX_INPUT_BYTES));
+    assert_eq!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Import)).unwrap(), data);
+    assert!(fileio::read_document_stream_for("other.ft11", data.as_slice(), 8, Some(Mode::Place)).is_err());
+    assert!(fileio::read_document_stream_for("bad.fh11", &b"AGD6....."[..], 8, Some(Mode::Import)).is_err());
+    let open = |s: &mut Session, name: &str, bytes: &[u8]| {
+        s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)}))
+    };
+    assert_eq!(open(&mut s, "other.FH11", data).unwrap()["format"], "plugin.test.place.shared");
+    assert_eq!(place(&mut s, "other.fh11", data, json!({})).unwrap()["format"], "plugin.test.place.shared");
+    assert_eq!(open(&mut s, "other.ft11", data).unwrap()["format"], "plugin.test.place.fhopen");
+    assert!(place(&mut s, "other.ft11", data, json!({})).is_err());
+
+    let drawing = vectorcraft_freehand::synth::demo_at(11);
+    assert_eq!(open(&mut s, "art.fh11", &drawing).unwrap()["format"], "freehand");
+    assert_eq!(place(&mut s, "art.fh11", &drawing, json!({})).unwrap()["format"], "freehand");
+    assert!(open(&mut s, "bad.fh11", b"AGD6....").is_err());
+    assert!(place(&mut s, "bad.fh11", b"AGD6....", json!({})).is_err());
+    assert_eq!(place(&mut s, "art.fh11", &drawing, json!({"importer":"plugin.test.place.shared"})).unwrap()["format"], "plugin.test.place.shared");
+}
+
 /// File › Place's dialog lists a placing importer's extensions, under its name and in "All placeable
 /// files", and not an open-only importer's; relinking an image keeps the built-in filters. A file only
 /// a placing importer reads is dropped onto the canvas to be placed rather than opened.

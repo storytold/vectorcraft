@@ -421,7 +421,15 @@ pub(crate) fn offered(app: &mut VectorcraftApp) -> Option<Offer> {
     let mut offer = offer?;
     let on_artboards = app.session.tool_id() == "artboard";
     let blank = !on_artboards && blank_canvas(app);
-    offer.anchor = anchor(app, &view, on_artboards, blank);
+    let uid = app.session.active()?.uid;
+    // A live font preview restyles the selected text, so its bounds follow the hovered family and would drag the bar,
+    // and the font list open from it, along. The bar stays where it hung before the preview began.
+    let held = app.font_preview_owner.and_then(|_| app.canvas.task_bar_anchor.take()).filter(|(held_uid, _)| *held_uid == uid);
+    offer.anchor = match held {
+        Some((_, points)) => points,
+        None => anchor(app, &view, on_artboards, blank),
+    };
+    app.canvas.task_bar_anchor = (!offer.anchor.is_empty()).then(|| (uid, offer.anchor.clone()));
     (!offer.anchor.is_empty()).then_some(offer)
 }
 
@@ -497,6 +505,13 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let mut local = app.ui.task_bar_place.for_key(key);
     let before = local;
     let paints = chip_paints(app, ui.ctx());
+    let paint_popover = app.session.prefs.task_bar_paint_popover;
+    crate::panels::retain_task_bar_paint_popover(
+        app,
+        ui,
+        paint_popover && offer.chips.contains(&Chip::Fill),
+        paint_popover && offer.chips.contains(&Chip::Stroke),
+    );
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.
@@ -544,7 +559,12 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
                     Chip::Fill | Chip::Stroke => {
                         let stroke = *chip == Chip::Stroke;
                         let (paint, mixed) = if stroke { (&paints.1, paints.3) } else { (&paints.0, paints.2) };
-                        let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(paint, &|_| None)) };
+                        if paint_popover {
+                            crate::panels::paint_chip_for(app, ui, stroke, paint, mixed, true);
+                            continue;
+                        }
+                        let display = crate::panels::color::indicator_paint(app, paint);
+                        let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(&display, &|_| None)) };
                         // The fallback is unused: without the popover a click never switches the paint to Solid.
                         let chip = PaintChip::new(chip.label(has_shape), Bind::given(value), Srgba::BLACK)
                             .popover(false)

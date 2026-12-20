@@ -22,13 +22,22 @@ fn app(background: bool) -> VectorcraftApp {
     app
 }
 
-/// `bytes` written to a fresh file named `name` in a folder of `test`'s own → its path.
+/// `bytes` written to a fresh file named `name` in a folder of `test`'s own → its path. The file
+/// has an old modification time ([`crate::tests_folder::settle`]), so each link to it keeps the
+/// same time however long after the write it is read.
 fn saved(test: &str, name: &str, bytes: &[u8]) -> String {
     let dir = std::env::temp_dir().join(format!("vc-placing-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
+    crate::tests_folder::settle(&path);
     path.to_string_lossy().into_owned()
+}
+
+/// Whether the active document has links and each one keeps its file's modification time.
+fn links_keep_times(app: &VectorcraftApp) -> bool {
+    let times = crate::tests_folder::link_times(&app.session.doc().unwrap().doc);
+    !times.is_empty() && times.iter().all(Option::is_some)
 }
 
 /// A `w` × `h` picture of one color in `format`.
@@ -204,6 +213,7 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
         assert!(crate::opening::long_operation_busy(&app), "{name}");
         assert!(state(&app) == before, "{name}: nothing is placed until the file is read");
         placed(&mut app);
+        assert!(links_keep_times(&at_once), "{name}: the link's time does not depend on when the file is read");
         assert!(state(&app) == state(&at_once), "{name}: placed as at once");
         assert!(app.ui.status.is_empty(), "{name}: {}", app.ui.status);
         assert!(!crate::opening::long_operation_busy(&app), "{name}");
@@ -344,7 +354,7 @@ fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
         let main = std::thread::current().id();
         let trace = Arc::new(Mutex::new(Vec::new()));
         let reads = trace.clone();
-        app.services.clipboard_read_later = Some(Box::new(move |mimes, _| {
+        app.services.clipboard_read_later = Some(Box::new(move |mimes| {
             assert_eq!(mimes, PASTE_ORDER);
             let reads = reads.clone();
             Some(Box::new(move |mimes| {
@@ -362,7 +372,7 @@ fn an_any_thread_clipboard_paste_reads_text_vector_and_picture_on_the_worker() {
         let work = app.adopt_system_clipboard_or_defer(true).unwrap().unwrap();
         assert!(trace.lock().unwrap().is_empty());
         let (result, _) = std::thread::spawn(work).join().unwrap();
-        assert_eq!(result.unwrap().unwrap().mime, expected);
+        assert_eq!(result.unwrap().unwrap().into_flavour().mime, expected);
         let reads = trace.lock().unwrap();
         assert_eq!(reads.as_slice(), if vector || text == "keep this text" { &[false][..] } else { &[false, true, true][..] });
     }
@@ -405,7 +415,7 @@ fn board_app() -> (VectorcraftApp, Arc<Mutex<Vec<Flavor>>>) {
     let board = Arc::new(Mutex::new(Vec::new()));
     app.clipboard = Clipboard::new(Board(board.clone()));
     let read_from = board.clone();
-    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+    app.services.clipboard_read_later = Some(Box::new(move |_| {
         let read_from = read_from.clone();
         Some(Box::new(move |mimes: &[&str]| Ok(Board::first_of(&read_from, mimes))))
     }));
@@ -501,35 +511,40 @@ fn a_paste_of_the_apps_own_copy_keeps_a_gradient_mesh() {
     }
 }
 
-/// Once another app's copy has replaced the internal clipboard, by a paste or by a
-/// `clipboard.importSvg` command, the formats an earlier Copy wrote are no longer the app's own:
-/// when the system clipboard holds them again, Paste loads them rather than pasting what the other
-/// app copied.
+/// Another app's copy: a red square.
+const RED_SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+
+fn is_red(n: &vectorcraft_doc::Node) -> bool {
+    n.appearance.fill_paint().color() == vectorcraft_color::Color::from_hex("#ff0000")
+}
+
+/// Whatever replaces the internal clipboard after a Copy (a `clipboard.importSvg` command, or a
+/// paste of another app's copy) is newer than that Copy: Paste takes it, also while the system
+/// clipboard holds the Copy's formats.
 #[test]
-fn formats_of_an_earlier_copy_are_loaded_after_another_apps_copy_replaces_the_internal_clipboard() {
+fn a_newer_internal_clipboard_pastes_over_the_copy_the_clipboard_holds() {
     use vectorcraft_engine::cmd::clipboard::SVG;
 
-    let red = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
     for by_paste in [true, false] {
         let (mut app, board) = board_app();
         copy_stroked_path(&mut app, false);
         let ours = board.lock().unwrap().clone();
         if by_paste {
-            *board.lock().unwrap() = vec![Flavor::new(SVG, red.as_bytes().to_vec())];
-            assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Path { .. }), "the other app's rectangle");
+            *board.lock().unwrap() = vec![Flavor::new(SVG, RED_SQUARE.as_bytes().to_vec())];
+            assert!(is_red(&paste_one(&mut app)), "the other app's square");
             *board.lock().unwrap() = ours;
         } else {
-            app.run("clipboard.importSvg", json!({"svg": red})).unwrap();
+            app.run("clipboard.importSvg", json!({"svg": RED_SQUARE})).unwrap();
         }
-        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Group { .. }), "by paste: {by_paste}: the earlier copy's SVG, loaded");
+        assert!(is_red(&paste_one(&mut app)), "by paste: {by_paste}: the newer internal clipboard");
     }
 }
 
 /// A Copy or Cut run through the engine alone, of the same path after an edit, replaces the internal
-/// clipboard without writing formats: the formats the earlier Copy wrote are then loaded as they are,
-/// not taken as the new internal clipboard.
+/// clipboard without writing formats: the system clipboard still holds the earlier copy, but Paste
+/// takes the newer one.
 #[test]
-fn an_engine_copy_or_cut_of_the_same_edited_path_invalidates_earlier_formats() {
+fn an_engine_copy_or_cut_without_formats_pastes_over_the_copy_the_clipboard_holds() {
     for command in ["edit.copy", "edit.cut"] {
         let (mut app, _) = board_app();
         let (source, stroke) = copy_stroked_path(&mut app, false);
@@ -539,7 +554,8 @@ fn an_engine_copy_or_cut_of_the_same_edited_path_invalidates_earlier_formats() {
         let copied = &app.session.clipboard.nodes[0];
         assert_eq!(copied.id, source);
         assert_ne!(copied.appearance.stroke_at(None), Some(&stroke));
-        assert!(matches!(paste_one(&mut app).kind, vectorcraft_doc::NodeKind::Group { .. }), "{command}: the earlier copy's SVG, loaded");
+        let newer = copied.appearance.stroke_at(None).cloned();
+        assert_eq!(paste_one(&mut app).appearance.stroke_at(None), newer.as_ref(), "{command}: the newer copy");
     }
 }
 
@@ -553,7 +569,7 @@ fn a_replaced_system_clipboard_cancels_a_queued_paste() {
     assert!(app.session.clipboard.has_art());
     let before = state(&app);
     let clipboard = app.session.clipboard.clone();
-    app.services.clipboard_read_later = Some(Box::new(|_, _| Some(Box::new(|_| Err("the system clipboard changed".into())))));
+    app.services.clipboard_read_later = Some(Box::new(|_| Some(Box::new(|_| Err("the system clipboard changed".into())))));
 
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1);
@@ -577,7 +593,7 @@ fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let reads = calls.clone();
-    app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+    app.services.clipboard_read_later = Some(Box::new(move |_| {
         let reads = reads.clone();
         Some(Box::new(move |mimes| {
             let mut reads = reads.lock().unwrap();
@@ -598,7 +614,7 @@ fn saved_text_probe_failure_allows_a_png_paste_and_keeps_the_failed_copy() {
     assert_eq!(calls.len(), 3, "clipboard reads: {calls:?}, status: {}", app.ui.status);
     assert_eq!(calls[0], [TEXT]);
     assert_eq!(calls[1].as_slice(), &PASTE_ORDER[..PASTE_ORDER.len() - 1]);
-    assert_eq!(calls[2], PASTE_ORDER);
+    assert_eq!(calls[2], vectorcraft_engine::cmd::clipboard::PUBLIC_ORDER);
     let st = app.session.doc().unwrap();
     assert!(matches!(st.doc.node(st.selection.objects[0]).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Image(_))));
     assert_eq!(app.written_clipboard_text().as_deref(), Some(saved_copy_text.as_str()));
@@ -614,7 +630,7 @@ fn a_canceled_paste_clears_a_failed_copy_after_reading_changed_text() {
     assert!(app.ui.status.starts_with("Couldn't copy to the system clipboard: "));
     assert_ne!(held_text.as_deref(), Some("old text"));
 
-    app.services.clipboard_read_later = Some(Box::new(|_, _| {
+    app.services.clipboard_read_later = Some(Box::new(|_| {
         let mut reads = 0;
         Some(Box::new(move |mimes| {
             reads += 1;
@@ -647,9 +663,9 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                 app.run("edit.copy", json!({})).unwrap();
-                let saved = app.field_paste_text();
+                let saved = app.field_paste_text().unwrap();
                 assert_ne!(saved.as_deref(), Some("old text"));
-                app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+                app.services.clipboard_read_later = Some(Box::new(move |_| {
                     let mut reads = 0;
                     Some(Box::new(move |_| {
                         reads += 1;
@@ -671,7 +687,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 }
                 if newer_copy {
                     app.run("edit.copy", json!({})).unwrap();
-                    assert_eq!(app.field_paste_text(), saved);
+                    assert_eq!(app.field_paste_text().unwrap(), saved);
                 }
                 let before = state(&app);
                 assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
@@ -679,7 +695,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 poll(&mut app);
                 assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
                 let expected = if outcome < 2 && !newer_copy { Some("old text".to_owned()) } else { saved };
-                assert_eq!(app.field_paste_text(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
+                assert_eq!(app.field_paste_text().unwrap(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
             }
         }
     }
@@ -698,12 +714,12 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                 app.run("edit.copy", json!({})).unwrap();
-                let saved = app.field_paste_text();
+                let saved = app.field_paste_text().unwrap();
                 assert_ne!(saved.as_deref(), Some("old text"));
                 let (entered, started) = channel();
                 let (resume, release) = channel();
                 let release = Arc::new(Mutex::new(release));
-                app.services.clipboard_read_later = Some(Box::new(move |_, _| {
+                app.services.clipboard_read_later = Some(Box::new(move |_| {
                     let mut reads = 0;
                     let entered = entered.clone();
                     let release = release.clone();
@@ -725,7 +741,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 started.recv().unwrap();
                 if newer_copy {
                     app.run("edit.copy", json!({})).unwrap();
-                    assert_eq!(app.field_paste_text(), saved);
+                    assert_eq!(app.field_paste_text().unwrap(), saved);
                 }
                 let before = state(&app);
                 assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
@@ -747,7 +763,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 assert_eq!(app.ui.status, "Another message");
                 assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
                 let expected = if outcome < 2 && !newer_copy && !disconnected { Some("old text".to_owned()) } else { saved };
-                assert_eq!(app.field_paste_text(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
+                assert_eq!(app.field_paste_text().unwrap(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
             }
         }
     }
@@ -891,7 +907,7 @@ fn a_paste_while_another_app_holds_the_clipboard_open_says_so() {
         crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
         assert!(!app.session.clipboard.is_empty());
         let before = state(&app);
-        let busy = "Couldn't paste from the clipboard: the clipboard is busy";
+        let busy = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
         if user {
             crate::menus::invoke(&mut app, "edit.paste", json!({}));
         } else {
@@ -1036,7 +1052,7 @@ fn a_busy_picture_request_after_an_unreadable_bitmap_leaves_the_document_unchang
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
     placed(&mut app);
-    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.");
     assert!(state(&app) == before, "nothing is pasted");
 }
 
@@ -1061,7 +1077,10 @@ impl ClipboardBackend for OpenedAfterThePictureName {
     fn has(&mut self, mimes: &[&str]) -> bool {
         mimes.contains(&TEXT) || mimes.contains(&BITMAP)
     }
-    fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if !self.has(mimes) {
+            return Ok(None);
+        }
         if self.opened {
             return Err(ClipboardError::Busy);
         }
@@ -1084,7 +1103,7 @@ fn a_picture_name_read_before_another_app_opens_the_clipboard_is_not_pasted_as_t
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
     placed(&mut app);
-    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.");
     assert!(state(&app) == before, "nothing is pasted");
 }
 
@@ -2110,6 +2129,7 @@ fn the_place_cursors_clicks_read_their_files_off_the_ui_thread() {
         press(app, (100.0, 100.0), (180.0, 110.0));
     }
     placed(&mut app);
+    assert!(links_keep_times(&at_once), "the links' times do not depend on when the files are read");
     assert!(state(&app) == state(&at_once), "the drag places as at once");
     assert_eq!(names(&app), ["a.tif", "b.bmp"]);
     assert_eq!(app.session.tool_id(), at_once.session.tool_id());

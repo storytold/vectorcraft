@@ -139,8 +139,12 @@ fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> 
         "select.globalEdit" => {
             if app.session.active().is_some_and(|d| d.global_edit.is_some()) { "Stop Global Edit" } else { "Start Global Edit" }.into()
         }
-        "edit.undo" => app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.label)).unwrap_or_else(|| "Undo".into()),
-        "edit.redo" => app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.label)).unwrap_or_else(|| "Redo".into()),
+        "edit.undo" => {
+            app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.described())).unwrap_or_else(|| "Undo".into())
+        }
+        "edit.redo" => {
+            app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.described())).unwrap_or_else(|| "Redo".into())
+        }
         "perspective.grid.show" => if perspective_grid(app).is_some_and(|g| g.visible) { "Hide Grid" } else { "Show Grid" }.into(),
         "perspective.grid.rulers" => if perspective_grid(app).is_some_and(|g| g.rulers) { "Hide Rulers" } else { "Show Rulers" }.into(),
         "perspective.grid.lock" => if perspective_grid(app).is_some_and(|g| g.locked) { "Unlock Grid" } else { "Lock Grid" }.into(),
@@ -222,6 +226,10 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
         }
         // Basic and Advanced share this command id, so the label, not the id, is what translates.
         "window.toolbarAdvanced" => crate::i18n::tr(lang, label).to_string(),
+        // Radial, Grid and Mirror end in "…" while they open Repeat Options after the make: the plain label translates.
+        "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror" if label.ends_with('…') => {
+            format!("{}…", crate::i18n::tr_id(lang, id, label.trim_end_matches('…')))
+        }
         "effect.last" => match &app.last_effect {
             Some((e, _)) => {
                 // A plug-in's name is already in the UI language from its translations.

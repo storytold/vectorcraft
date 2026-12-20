@@ -70,6 +70,36 @@ fn layer_children(s: &Session) -> usize {
 
 // ---------- Shape Builder ----------
 
+/// A merge warns when the remaining path loses edges between its winding levels.
+#[test]
+fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
+    for n in [4, 260] {
+        let mut s = session();
+        let path = PathData::new(
+            (0..n).flat_map(|k| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-f64::from(k))).subpaths).collect(),
+        );
+        let id = s
+            .edit("t", |d, sel| {
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))?;
+                sel.set([id]);
+                Ok(id)
+            })
+            .unwrap();
+        let params = json!({"ids": [id.0], "points": [[300, 300]]});
+        let r = s.execute("shapeBuilder.merge", &params).unwrap();
+        assert_eq!(r["regions"], 1);
+        if n > 256 {
+            assert_eq!(r["warning"], "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.");
+            s.execute("edit.undo", &json!({})).unwrap();
+            let ui = s.apply_actions(vec![vectorcraft_tools::Action::Exec("shapeBuilder.merge".into(), params)]).unwrap();
+            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warning"].as_str())));
+        } else {
+            assert!(r.get("warning").is_none());
+        }
+    }
+}
+
 #[test]
 fn shape_builder_drag_merges_touched_regions() {
     let mut s = session();
@@ -1512,6 +1542,267 @@ fn shape_builder_tool_gap_detection_option() {
         (s.tool_options_of("shapeBuilder")["gapDetection"].clone(), s.tool_options_of("shapeBuilder")["gapLength"].clone()),
         (json!(true), json!(6.0))
     );
+}
+
+/// The center of [`ring_of_circles`].
+const RING_CENTER: (f64, f64) = (400.0, 300.0);
+/// The radius of [`ring_of_circles`]' small circles: 5 mm.
+const RING_R: f64 = 14.173228346456693;
+
+/// Unfilled circles of radius 6 and 8 × [`RING_R`] about [`RING_CENTER`], and six of radius
+/// [`RING_R`] between them: the first on the center's right and each next one turned 60° about the
+/// center, as Rotate with copies places them. The first and fourth touch the big circles at
+/// anchors; the turned ones miss them by about 0.02 pt where the curves bulge between anchors.
+/// The circles are selected, the small ones last.
+pub(crate) fn ring_of_circles(s: &mut Session) -> Vec<NodeId> {
+    let (cx, cy) = RING_CENTER;
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let circle = |s: &mut Session, x: f64, r: f64| {
+        let made = s.execute("shape.ellipse", &json!({"x": x - r, "y": cy - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let mut ids = vec![circle(s, cx, 6.0 * RING_R), circle(s, cx, 8.0 * RING_R)];
+    for k in 0..6 {
+        let small = circle(s, cx + 7.0 * RING_R, RING_R);
+        s.execute("select.set", &json!({"ids": [small.0]})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 60 * k, "origin": [cx, cy]})).unwrap();
+        ids.push(small);
+    }
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    ids
+}
+
+/// The point in the middle of [`ring_of_circles`]' ring at `degrees`: 30, 90, 150, ... are in the
+/// pockets between the small circles.
+pub(crate) fn ring_point(degrees: f64) -> Point {
+    let a = degrees.to_radians();
+    Point::new(RING_CENTER.0 + 7.0 * RING_R * a.cos(), RING_CENTER.1 + 7.0 * RING_R * a.sin())
+}
+
+/// The area of one pocket of [`ring_of_circles`]: a sixth of the ring less one small circle.
+pub(crate) fn ring_pocket_area() -> f64 {
+    std::f64::consts::PI * RING_R * RING_R * (64.0 - 36.0 - 6.0) / 6.0
+}
+
+/// Shape Builder over the ring of circles: with Gap Detection off, or a Gap Length below the
+/// hairlines left where the turned circles miss the ring's circles, the pockets between the small
+/// circles are one region; a Gap Length of 0.05 pt bridges the hairlines, so the hover outlines one
+/// pocket and a click merges only it, as one undo step.
+#[test]
+fn shape_builder_gap_detection_closes_hairlines_between_circles() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let v = ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    let (at, beside) = (ring_point(30.0), ring_point(90.0));
+    let inside = |bp: &kurbo::BezPath, p: Point| kurbo::Shape::winding(bp, kurbo::Point::new(p.x, p.y)) != 0;
+    // The outline the hover draws round the region under the pointer.
+    let hovered = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        let outlines: Vec<kurbo::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                vectorcraft_tools::Overlay::Path { path, width: 1.0, .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert!(outlines.iter().any(|bp| inside(bp, at)), "the hover outlines the region under the pointer");
+        outlines.iter().any(|bp| inside(bp, beside))
+    };
+    let kids = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.children(d.default_layer()).map(|c| c.iter().map(|n| n.id).collect::<Vec<_>>()).unwrap_or_default()
+    };
+    let click = |s: &mut Session| {
+        let before = s.doc().unwrap().doc.clone();
+        let old = kids(s);
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.merge");
+        let merged = kids(s).into_iter().find(|i| !old.contains(i) && inside(&outline(&node(s, *i)).0.to_bezpath(), at)).expect("the merged pocket");
+        let a = area(s, merged);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "one undo step takes the merge back");
+        a
+    };
+    let pocket = ring_pocket_area();
+    for (detect, length) in [(false, 3.0), (true, 0.01)] {
+        s.set_tool_option_cmd(&json!({"values": {"gapDetection": detect, "gapLength": length}})).unwrap();
+        assert!(hovered(&mut s), "{detect} {length}: the pockets are one region");
+        let a = click(&mut s);
+        assert!(a > 2.0 * pocket, "{detect} {length}: the click merges more than one pocket: {a}");
+    }
+    s.set_tool_option_cmd(&json!({"values": {"gapDetection": true, "gapLength": 0.05}})).unwrap();
+    assert!(!hovered(&mut s), "the hairlines are bridged: one pocket is outlined");
+    let a = click(&mut s);
+    assert!((a - pocket).abs() < 0.01 * pocket, "the click merges one pocket: {a} for {pocket}");
+}
+
+/// Live Paint over the ring of circles: paint leaks between the pockets through the hairlines
+/// until Gap Detection is on with a size above them.
+#[test]
+fn live_paint_gap_detection_closes_hairlines_between_circles() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let g = live_group_only(&mut s);
+    let face = |s: &Session, p: Point| vectorcraft_tools::builder::face_at(&node(s, g), p).map(|f| f.id);
+    let (a, b) = (ring_point(30.0), ring_point(90.0));
+    assert!(face(&s, a).is_some());
+    assert_eq!(face(&s, a), face(&s, b), "Gap Detection off: one face");
+    s.execute("livePaint.gapOptions", &json!({"detect": true, "size": 0.01})).unwrap();
+    assert_eq!(face(&s, a), face(&s, b), "the hairlines are wider than 0.01 pt");
+    let r = s.execute("livePaint.gapOptions", &json!({"size": 0.05})).unwrap();
+    assert!(!gaps_of(&r).is_empty(), "the hairlines are gaps");
+    assert!(face(&s, a).is_some() && face(&s, b).is_some());
+    assert_ne!(face(&s, a), face(&s, b), "a face for each pocket");
+    let f = s.execute("livePaint.fill", &json!({"group": g.0, "point": [a.x, a.y], "color": "#00ff00"})).unwrap();
+    let filled = node(&s, NodeId(f["face"].as_u64().unwrap()));
+    let filled_area = craft_pathops::area(filled.path_data().unwrap(), FillRule::NonZero).abs();
+    assert!((filled_area - ring_pocket_area()).abs() < 0.01 * ring_pocket_area(), "one pocket is filled: {filled_area}");
+}
+
+/// Close Gaps With Paths over the ring of circles adds a path across each hairline once: a second
+/// Close finds no gap left, adds no path and makes no undo step.
+#[test]
+fn close_gaps_with_paths_twice_adds_no_more_paths() {
+    let mut s = session();
+    ring_of_circles(&mut s);
+    let g = live_group_only(&mut s);
+    let sources = |s: &Session| vectorcraft_tools::builder::sources(&node(s, g)).unwrap().children().unwrap().len();
+    let before = sources(&s);
+    let first = s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})).unwrap();
+    let closed = first["closed"].as_u64().unwrap() as usize;
+    assert!(closed > 0, "the hairlines are closed: {first}");
+    assert_eq!(sources(&s), before + closed);
+    assert!(gaps_of(&first).is_empty(), "no gap is left: {first}");
+    let depth = history_state(&s).0;
+    let second = s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})).unwrap();
+    assert_eq!((&second["closed"], gaps_of(&second).len()), (&json!(0), 0), "{second}");
+    assert_eq!(sources(&s), before + closed, "no path is added again");
+    assert_eq!(history_state(&s).0, depth, "no undo step");
+}
+
+/// Eighty unfilled circles 0.0001 pt apart about one center, and a line from just outside them,
+/// selected: the closed paths nearly touch so often that the gap search passes its work limit at
+/// a gap of 0.05 pt.
+fn crowded_circles(s: &mut Session) -> Vec<NodeId> {
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let mut ids: Vec<NodeId> = (0..80)
+        .map(|i| {
+            let r = 10.0 + f64::from(i) * 0.0001;
+            let made = s.execute("shape.ellipse", &json!({"x": 100.0 - r, "y": 100.0 - r, "width": 2.0 * r, "height": 2.0 * r})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        })
+        .collect();
+    ids.push(line(s, (100.0 + 10.0 + 79.0 * 0.0001 + 0.04, 100.0), (120.0, 100.0)));
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    ids
+}
+
+/// When the gap search passes its work limit, Shape Builder, Fill Area and Live Paint's Gap Options
+/// stop with the work-limit status instead of closing only some of the gaps, and Live Paint Info
+/// reports the limit with `gapsLimited`.
+#[test]
+fn gap_search_past_its_work_limit_is_an_error() {
+    let limit = |r: std::result::Result<Value, crate::EngineError>| r.expect_err("the gap search passes its work limit").to_string();
+    let mut s = session();
+    let ids = crowded_circles(&mut s);
+    let before = snapshot(&s);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let msg = limit(s.execute("shapeBuilder.regions", &json!({"ids": all, "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    let msg = limit(s.execute("shapeBuilder.merge", &json!({"ids": all, "points": [[100.0, 100.0]], "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    let msg = limit(s.execute("shapeBuilder.copyRegion", &json!({"point": [100.0, 100.0], "gap": 0.05})));
+    assert!(msg.contains("Shape Builder: the paths have too many segments or pieces"), "{msg}");
+    assert!(*s.doc().unwrap().doc == before.0, "Shape Builder and Fill Area change nothing");
+    assert_eq!(history_state(&s).0, before.1.0);
+    s.execute("select.set", &json!({"ids": all})).unwrap();
+    let g = live_group_only(&mut s);
+    let depth = history_state(&s).0;
+    let lp = "Live Paint: the paths have too many segments or pieces to paint";
+    let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "size": 0.05, "closeGaps": true})));
+    assert!(msg.contains(lp), "{msg}");
+    assert_eq!(history_state(&s).0, depth, "Close Gaps With Paths adds no path");
+    // Gap Options opens from Info, so Info still answers, with the stored options and gapsLimited.
+    let info = s.execute("livePaint.info", &json!({"group": g.0})).expect("Info answers past the gap search's work limit");
+    assert_eq!(info["gapsLimited"], json!(true), "{info}");
+    assert!(info["gapOptions"]["points"].as_f64().is_some(), "{info}");
+    assert!(info["gaps"].is_array(), "{info}");
+    // A new preview color, or a new size with Gap Detection off, needs no complete list of gaps.
+    for params in [json!({"id": g.0, "color": "Green"}), json!({"id": g.0, "detect": false, "size": 0.05})] {
+        let r = s.execute("livePaint.gapOptions", &params).expect("Gap Options applies a change that needs no complete gap search");
+        assert_eq!(r["gapsLimited"], json!(true), "{params}: {r}");
+    }
+    let applied = history_state(&s).0;
+    assert_eq!(applied, depth + 2, "each change is one undo step");
+    assert!((gap_options(&s, g).size.points() - 0.05).abs() < 1e-9, "{:?}", gap_options(&s, g));
+    assert_eq!(gap_options(&s, g).color, [0x4f, 0xff, 0x4f], "the preview color is Green");
+    // Gap Detection on builds the faces with every gap closed, so it stops with the status.
+    let msg = limit(s.execute("livePaint.gapOptions", &json!({"id": g.0, "detect": true})));
+    assert!(msg.contains(lp), "{msg}");
+    assert_eq!(history_state(&s).0, applied, "Gap Detection on changes nothing");
+}
+
+/// Shape Builder and its regions query run the checked gap search once, before building a map,
+/// and past the work limit build no map. A map keeps the answer, so asking it again does not
+/// search again.
+#[test]
+fn gap_search_runs_once_before_the_map() {
+    use vectorcraft_tools::builder::{BuilderMap, gap_searches, maps_built, shape_builder_shapes, sorted_roots};
+    let mut s = session();
+    let ids = crowded_circles(&mut s);
+    let all: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    let past_limit = [
+        ("shapeBuilder.regions", json!({"ids": all, "gap": 0.05})),
+        ("shapeBuilder.merge", json!({"ids": all, "points": [[100.0, 100.0]], "gap": 0.05})),
+    ];
+    for (cmd, params) in past_limit {
+        let (searches, maps) = (gap_searches(), maps_built());
+        assert!(s.execute(cmd, &params).is_err(), "{cmd} passes the gap search's work limit");
+        assert_eq!((gap_searches() - searches, maps_built() - maps), (1, 0), "{cmd}: one search and no map");
+    }
+    let d = &s.doc().unwrap().doc;
+    let (shapes, _) = shape_builder_shapes(d, &sorted_roots(d, &ids), true);
+    let searches = gap_searches();
+    let map = BuilderMap::of_shapes(shapes, false, 0.05);
+    assert_eq!(gap_searches() - searches, 1, "the map searches once while building");
+    assert!(map.gaps_limited());
+    assert!(map.gaps_limited());
+    assert_eq!(gap_searches() - searches, 1, "asking the map does not search again");
+}
+
+#[test]
+fn fill_area_and_checked_shape_builder_keep_the_bridges_from_their_single_gap_search() {
+    use vectorcraft_tools::builder::{AreaFinder, BuilderMap, gap_searches, shape_builder_shapes};
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    let made = s
+        .execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 0, "y": 2}, {"x": 0, "y": 10}, {"x": 10, "y": 10}, {"x": 10, "y": 0}, {"x": 0, "y": 0}
+            ]}),
+        )
+        .unwrap();
+    let roots = [NodeId(made["id"].as_u64().unwrap())];
+    let d = &s.doc().unwrap().doc;
+    let (shapes, _) = shape_builder_shapes(d, &roots, false);
+    let searches = gap_searches();
+    let map = BuilderMap::checked(shapes, false, 3.0);
+    assert_eq!(gap_searches() - searches, 1);
+    assert!(!map.gaps_limited());
+    assert_eq!(map.regions.len(), 1);
+    assert_eq!(gap_searches() - searches, 1);
+    let mut finder = AreaFinder::new(d, &roots, None, 3.0, false);
+    let searches = gap_searches();
+    for p in [Point::new(5.0, 5.0), Point::new(6.0, 6.0)] {
+        let enclosed = finder.find(p).expect("the gap is bridged");
+        assert!((craft_pathops::area(&enclosed.path, FillRule::NonZero).abs() - 100.0).abs() < 1e-6);
+        assert!(!finder.gaps_limited());
+        assert_eq!(gap_searches() - searches, 1, "the cached map and merge reuse the gap search");
+    }
 }
 
 #[test]
@@ -4618,6 +4909,39 @@ fn live_paint_group_default_clears_the_faces_and_gives_the_edges_a_thin_black_st
     assert_eq!(node(&s, r).appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()));
 }
 
+/// Edit Colors › Blend Front to Back grades the faces of a Live Paint group, selected itself, as a
+/// key of a selected blend or in a compound shape (itself selected or a blend's key), and leaves its
+/// hidden source paths as they are.
+#[test]
+fn edit_colors_blend_leaves_live_paint_sources_alone() {
+    for containers in [&[][..], &["object.blend.make"], &["object.compoundShape.make"], &["object.compoundShape.make", "object.blend.make"]] {
+        let mut s = session();
+        let g = live(&mut s);
+        let faces: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|f| f.id).collect();
+        for (f, color) in faces.iter().zip(["#000000", "#ff0000", "#ffffff"]) {
+            s.execute("paint.setFill", &json!({"ids": [f.0], "color": color})).unwrap();
+        }
+        let sources = sources_looks(&s, g);
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let mut inner = g.0;
+        for make in containers {
+            // With no fill, the other object takes no part in the blend of colors.
+            let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
+            s.execute("paint.setFill", &json!({"ids": [r.0], "none": true})).unwrap();
+            s.execute("select.set", &json!({"ids": [r.0, inner]})).unwrap();
+            inner = s.execute(make, &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+        }
+        s.execute("edit.colors.blendFrontToBack", &json!({})).unwrap();
+        assert_eq!(sources_looks(&s, g), sources, "in {containers:?}");
+        let fills: Vec<Paint> = part_looks(&s, g).0.iter().map(|f| f.fill_paint()).collect();
+        assert_eq!((&fills[0], &fills[2]), (&Paint::solid(Color::BLACK), &Paint::solid(Color::WHITE)), "the end faces stay");
+        let Paint::Solid { color, .. } = &fills[1] else { panic!("{fills:?}") };
+        let percent = color.to_rgb().map(|c| (c * 100.0).round());
+        assert_eq!(percent, [50.0; 3], "the middle face is halfway between the ends in {containers:?}");
+    }
+}
+
 /// Invert on a whole selected Live Paint group recolors its faces' fills and leaves its edges and
 /// hidden source paths as they are.
 #[test]
@@ -4687,9 +5011,9 @@ fn live_paint_group_gradient_vector_and_freeform_edits_change_its_faces() {
     assert_eq!(sources_looks(&s, g), sources0);
 }
 
-/// The Live Paint rules stop where a paint command stops: a Live Paint group in a compound shape or
-/// a blend keeps its parts' paint when the compound shape or blend takes the default, Invert
-/// remembers the faces' color the proxy shows, and a Live Paint group without faces lets the Fill
+/// The Live Paint rules stop where a paint command stops: a Live Paint group in a compound shape
+/// keeps its parts' paint when the compound shape takes the default, one in a blend takes it on its
+/// parts as in a group, Invert remembers the faces' color the proxy shows, and a Live Paint group without faces lets the Fill
 /// proxy show the next selected object's fill, while an empty plain group does not.
 #[test]
 fn live_paint_group_rules_stop_where_paint_commands_stop() {
@@ -4722,17 +5046,27 @@ fn live_paint_group_rules_stop_where_paint_commands_stop() {
     s.execute("paint.setFill", &json!({"ids": [g.0, edge.0], "color": "#0000ff"})).unwrap();
     assert!(node(&s, edge).appearance.fill_paint().is_none(), "an edge given with its group takes no fill");
 
-    // The same for a blend's key.
-    let mut s = session();
-    let g = live(&mut s);
-    let looks = part_looks(&s, g);
-    let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
-    s.execute("select.set", &json!({"ids": [g.0, r.0]})).unwrap();
-    let b = NodeId(s.execute("object.blend.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
-    s.execute("paint.default", &json!({})).unwrap();
-    s.execute("paint.swap", &json!({})).unwrap();
-    assert_eq!(part_looks(&s, g), looks, "a blend's key keeps its paint");
+    // A Live Paint group that is a blend's key takes the paint on its parts, as one in a group does.
+    let painted_in = |container: &str| {
+        let mut s = session();
+        let g = live(&mut s);
+        let sources = sources_looks(&s, g);
+        let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
+        s.execute("select.set", &json!({"ids": [g.0, r.0]})).unwrap();
+        let c = NodeId(s.execute(container, &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+        let mut looks = vec![part_looks(&s, g)];
+        for command in ["paint.default", "paint.swap"] {
+            s.execute(command, &json!({})).unwrap();
+            looks.push(part_looks(&s, g));
+        }
+        assert_eq!(sources_looks(&s, g), sources, "the hidden source paths keep their paint in {container}");
+        looks
+    };
+    let in_blend = painted_in("object.blend.make");
+    assert_ne!(in_blend[1], in_blend[0], "a blend's key takes the default");
+    assert_ne!(in_blend[2], in_blend[1], "a blend's key swaps its paints");
+    assert_eq!(in_blend, painted_in("object.group"), "the parts take them as in a group");
 
     // A Live Paint group inside a selected group: Invert recolors its faces' fills only.
     let mut s = session();

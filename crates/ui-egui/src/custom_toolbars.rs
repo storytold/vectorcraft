@@ -49,6 +49,7 @@ use crate::state::{CustomToolbar, UiState};
 use crate::toolbar::Owner;
 use crate::{VectorcraftApp, panel_docking};
 
+pub(crate) mod icons;
 pub(crate) mod items;
 
 /// The most toolbars a workspace keeps.
@@ -263,6 +264,7 @@ pub(crate) fn duplicate(app: &mut VectorcraftApp, name: Option<&str>) -> Result<
     let source = panel_docking::floating_window(panel_docking::layout_of(&app.ui), &panel_id(copy.id)).map(|w| w.rect);
     copy.id = next_id(&app.ui.custom_toolbars);
     let (id, name) = (copy.id, copy.name.clone());
+    icons::register_for(copy.commands.iter().map(String::as_str));
     app.ui.custom_toolbars.push(copy);
     match source {
         Some(r) => float_new(app, id, [r.min.x, r.min.y], 1, r.width())?,
@@ -290,7 +292,9 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 /// id of its own: one saved without an id or repeating an earlier toolbar's gets the lowest id nobody
 /// holds (a hand-edited preferences file or workspace). A command that is not known now stays: it may
 /// be an uninstalled plug-in's. A button's own label loses the spaces at its ends, and stays only while
-/// the toolbar holds its command and [`check_label`] takes it and it is not empty.
+/// the toolbar holds its command and [`check_label`] takes it and it is not empty. The saved
+/// preferences and a workspace switched to read their toolbars back through here, and the command
+/// icon set is registered when a kept toolbar holds one of its commands ([`icons::register_for`]).
 pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
     let mut names = BTreeSet::new();
     bars.retain_mut(|b| {
@@ -336,6 +340,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             b.id = id;
         }
     }
+    icons::register_for(bars.iter().flat_map(|b| b.commands.iter().map(String::as_str)));
 }
 
 /// Close the strips torn off toolbar `id` whose group it no longer holds (a group that is gone, now
@@ -602,7 +607,8 @@ fn command_param(p: &Value) -> Result<String, String> {
 /// Put the command button for the Command Palette result or menu bar item `id` ([`items::can_hold`])
 /// in `bar`, moving it if it is there already: at place `at` among its command buttons (0 = the
 /// first; none: at the end). A command that is gone (an uninstalled plug-in's) can still move, but
-/// not be added. A tool, and a UI command that fails without params, can't be added.
+/// not be added. A tool, and a UI command that fails without params, can't be added. A command that
+/// shows an icon of the command icon set registers the set ([`icons::register_for`]).
 pub(crate) fn add_command(bar: &mut CustomToolbar, id: &str, at: Option<usize>) -> Result<(), String> {
     if id.starts_with("tool:") {
         return Err(format!("`{id}` is a tool: toolbar.addTool adds tools"));
@@ -624,6 +630,7 @@ pub(crate) fn add_command(bar: &mut CustomToolbar, id: &str, at: Option<usize>) 
     };
     list.insert(at, id.to_string());
     bar.commands = list;
+    icons::register_for([id]);
     Ok(())
 }
 
@@ -1273,6 +1280,93 @@ mod tests {
         let mut again = self::app();
         again.ui = prefs.sanitized();
         again
+    }
+
+    /// Whether the icon of the button for `id` is registered.
+    fn button_icon_registered(id: &str) -> bool {
+        let icon = items::icon(id, crate::icons::ToolIcons::Current);
+        icon.is_some_and(|name| craft::ui::primitives::has_icon(&IconId::new(name)))
+    }
+
+    /// Whether the command icon set is registered: both of its drawings resolve.
+    fn command_icon_registered() -> bool {
+        let registered = button_icon_registered("object.arrange.bringToFront");
+        assert_eq!(registered, button_icon_registered("object.arrange.sendToBack"), "the set's icons register together");
+        registered
+    }
+
+    /// The toolbar Mine of `app`, holding `commands`, set without `toolbar.addCommand`.
+    fn holding(app: &mut VectorcraftApp, commands: &[&str]) {
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        find_mut(&mut app.ui, "Mine").unwrap().commands = commands.iter().map(|c| c.to_string()).collect();
+    }
+
+    // The command icon set's registration is the whole process's, so each of these tests runs alone in
+    // a child process.
+
+    /// The command icon set is not registered when the app starts, when a toolbar adds a command
+    /// without one of its icons, or when adding Bring to Front is refused. Adding Bring to Front
+    /// registers it, and the button's icon resolves.
+    #[test]
+    fn adding_a_command_registers_the_command_icon_set() {
+        if !crate::testing::in_own_process("custom_toolbars::tests::adding_a_command_registers_the_command_icon_set") {
+            return;
+        }
+        let mut app = app();
+        app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+        app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();
+        assert!(!command_icon_registered(), "the set is registered before a toolbar holds one of its commands");
+        let refused = app.run("toolbar.addCommand", json!({"command": "object.arrange.bringToFront", "toolbar": "Mine", "at": 9}));
+        assert!(refused.is_err() && !command_icon_registered(), "a refused addition registers the set: {refused:?}");
+        app.run("toolbar.addCommand", json!({"command": "object.arrange.bringToFront", "toolbar": "Mine"})).unwrap();
+        assert!(command_icon_registered(), "adding Bring to Front leaves the set unregistered");
+    }
+
+    /// A saved toolbar that holds Send to Back registers the command icon set when it loads; one that
+    /// holds only other commands does not.
+    #[test]
+    fn loading_a_toolbar_registers_the_command_icon_set() {
+        if !crate::testing::in_own_process("custom_toolbars::tests::loading_a_toolbar_registers_the_command_icon_set") {
+            return;
+        }
+        let mut app = app();
+        holding(&mut app, &["object.group"]);
+        let _ = reloaded(&app);
+        assert!(!command_icon_registered(), "a toolbar without its commands registers the set");
+        find_mut(&mut app.ui, "Mine").unwrap().commands.push("object.arrange.sendToBack".into());
+        let again = reloaded(&app);
+        assert_eq!(find(&again.ui, "Mine").unwrap().commands, ["object.group", "object.arrange.sendToBack"]);
+        assert!(command_icon_registered(), "loading Send to Back leaves the set unregistered");
+    }
+
+    /// Switching to a workspace whose toolbar holds Send to Back registers the command icon set.
+    #[test]
+    fn switching_to_a_workspace_registers_the_command_icon_set() {
+        if !crate::testing::in_own_process("custom_toolbars::tests::switching_to_a_workspace_registers_the_command_icon_set") {
+            return;
+        }
+        let mut app = app();
+        app.run("window.workspace.new", json!({"name": "Drawing"})).unwrap();
+        holding(&mut app, &["object.arrange.sendToBack"]);
+        app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+        assert!(!command_icon_registered(), "the set is registered before a toolbar holding one of its commands is read back");
+        app.run("window.workspace", json!({"name": "Drawing"})).unwrap();
+        assert_eq!(find(&app.ui, "Mine").unwrap().commands, ["object.arrange.sendToBack"]);
+        assert!(command_icon_registered(), "switching to Drawing leaves the set unregistered");
+    }
+
+    /// Copying a toolbar that holds Bring to Front registers the command icon set.
+    #[test]
+    fn copying_a_toolbar_registers_the_command_icon_set() {
+        if !crate::testing::in_own_process("custom_toolbars::tests::copying_a_toolbar_registers_the_command_icon_set") {
+            return;
+        }
+        let mut app = app();
+        holding(&mut app, &["object.arrange.bringToFront"]);
+        assert!(!command_icon_registered(), "the set is registered before a toolbar is copied");
+        let copy = app.run("window.toolbar.duplicate", json!({"name": "Mine"})).unwrap();
+        assert_eq!(copy, json!({"toolbar": "Mine Copy"}));
+        assert!(command_icon_registered(), "copying Mine leaves the set unregistered");
     }
 
     /// Tools added to a toolbar made with New Toolbar leave the Tools panel's toolbar as it was, and

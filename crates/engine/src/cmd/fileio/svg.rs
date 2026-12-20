@@ -3,10 +3,11 @@
 //! (one per artboard, plus the images it links to).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_svg::ExportOptions;
 
 use super::encode::{ARTBOARD_PARAMS, ArtboardPick, Encoded};
@@ -238,7 +239,9 @@ fn encode_flattening(
     // A chosen artboard's file holds the art over it; otherwise the file holds all of it.
     let regions: Option<Vec<craft_geom::Rect>> =
         chosen.then(|| boards.iter().flatten().filter_map(|b| doc.artboards.get(*b)).map(|a| a.rect).collect());
-    let overflow = crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, regions.as_deref());
+    // Inspect original visible text before effects are flattened. Some SVG export paths turn
+    // type into pixels, bypassing the lower-level text writer's omission warning.
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
     use crate::cmd::rasterfx::rasterize_band_warning;
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
@@ -260,9 +263,20 @@ fn encode_flattening(
     let ((flat, previews), outline, band) = without_lobe_fallback(|| prepare(doc));
     let mut enc = Encoded { warnings, ..Encoded::default() };
     if outline {
-        let (_, written_outline, _) = without_lobe_fallback(|| {
-            let artwork = warning_art(doc, regions.as_deref().unwrap_or_default(), &opts);
-            prepare(&artwork)
+        let regions = regions.as_deref().unwrap_or_default();
+        let written_outline = without_lobe_fallback(|| {
+            let artwork = warning_art(doc, regions, &opts);
+            let (_, written_outline, _) = prepare(&artwork);
+            written_outline
+                || (!regions.is_empty()
+                    && padding_sources_report_outline(doc, regions, &opts, |source| {
+                        let ((prepared, _), fallback, _) = prepare(source);
+                        fallback
+                            && super::export::art_over_any(prepared.as_ref().unwrap_or(source), regions)
+                                .layers
+                                .iter()
+                                .any(|layer| holds_artwork(layer))
+                    }))
         });
         if written_outline {
             note_lobe_fallback();
@@ -275,7 +289,8 @@ fn encode_flattening(
         // the opacity masks and other inputs that contribute to the baked pixels. The SVG writes
         // only the symbols and patterns that art uses.
         let artwork = super::export::raster_art_over_any(doc, regions);
-        let written_band = match super::export::without_unused_resources(&artwork) {
+        let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
+        let written_band = match super::export::without_unused_resources(&artwork, hidden) {
             None if regions.is_empty() => band,
             used => without_lobe_fallback(|| prepare(used.as_ref().unwrap_or(&*artwork))).2,
         };
@@ -323,7 +338,11 @@ fn encode_flattening(
     {
         enc.warnings.push(w);
     }
-    enc.warnings.extend(overflow);
+    for warning in text_warnings {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
     Ok(enc)
 }
 
@@ -421,6 +440,169 @@ fn svg_and_emf_report_baked_fallback_only_when_its_raster_padding_is_written() {
     }
 }
 
+/// A stroke outline fallback while preparing an object's raster effects counts when only the
+/// image's padding reaches the artboard.
+#[test]
+fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboard() {
+    use craft_geom::{Rect, shapes};
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect, LayerColor, Node, NodeKind, Symbol, setup::Background};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
+
+    let blur = || Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true };
+    for (x, kind, writes_image) in [
+        (110.0, "path", Some(true)),
+        (700.0, "path", Some(false)),
+        (110.0, "group", Some(true)),
+        (110.0, "plain group", Some(true)),
+        (110.0, "distant effect group", Some(true)),
+        (700.0, "sublayer", Some(false)),
+        (125.7, "group", None),
+        (700.0, "group", Some(false)),
+        (128.0, "symbol", None),
+        (700.0, "symbol", Some(false)),
+        (45.0, "enlarged symbol", Some(true)),
+        (240.0, "reduced symbol", None),
+        (700.0, "mixed symbol", None),
+    ] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        doc.raster_effects.background = Background::White;
+        doc.raster_effects.clipping_mask = false;
+        doc.raster_effects.add_around = 20.0;
+        let mut path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 30.0, x + 12.0, 42.0)), Appearance::default_art());
+        let mut fallback_id = None;
+        let art = match kind {
+            "group" => {
+                let mut group = Node::group(doc.alloc_id(), vec![Arc::new(path)]);
+                group.appearance.effects.push(blur());
+                group
+            }
+            "plain group" | "distant effect group" => {
+                path.appearance.effects.push(blur());
+                let distant = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(700.0, 30.0, 712.0, 42.0)), Appearance::default_art());
+                let distant = if kind == "distant effect group" {
+                    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(distant)]);
+                    group.appearance.effects.push(blur());
+                    group
+                } else {
+                    distant
+                };
+                fallback_id = Some(distant.id);
+                Node::group(doc.alloc_id(), vec![Arc::new(path), Arc::new(distant)])
+            }
+            "sublayer" => {
+                // Multiple raster effects retain the source conservatively before rasterization.
+                path.appearance.effects.extend([blur(), blur()]);
+                fallback_id = Some(path.id);
+                let mut layer = Node::layer(doc.alloc_id(), "Sublayer", LayerColor::Preset(0));
+                layer.children_mut().unwrap().push(Arc::new(path));
+                layer
+            }
+            "symbol" | "enlarged symbol" | "reduced symbol" | "mixed symbol" => {
+                path.appearance.effects.push(blur());
+                let art = if kind == "mixed symbol" {
+                    let ordinary = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(115.0, 30.0, 127.0, 42.0)), Appearance::default_art());
+                    Node::group(doc.alloc_id(), vec![Arc::new(ordinary), Arc::new(path)])
+                } else {
+                    path
+                };
+                doc.symbols.push(Symbol { name: "Blurred".into(), art: Arc::new(art), dynamic: false });
+                let xf = match kind {
+                    "enlarged symbol" => craft_geom::Affine::scale(4.0),
+                    "reduced symbol" => craft_geom::Affine::scale(0.5),
+                    _ => craft_geom::Affine::IDENTITY,
+                };
+                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Blurred".into(), xf })
+            }
+            _ => {
+                path.appearance.effects.push(blur());
+                path
+            }
+        };
+        let id = fallback_id.unwrap_or(art.id);
+        doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
+        if kind == "sublayer" {
+            let regions = [doc.artboards[0].rect];
+            assert!(super::export::art_over_any(&doc, &regions).node(id).is_none());
+            assert!(super::export::raster_art_over_any(&doc, &regions).node(id).is_some());
+        }
+        // Stand in for a stroke outline that keeps its lobes while the object's effects are prepared.
+        let flatten = |d: &Document, filters| {
+            if d.node(id).is_some() {
+                note_lobe_fallback();
+            }
+            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+        };
+        with_trim_inner_lobes(true, || {
+            for profile in ["svg11", "tiny12"] {
+                let p = json!({"artboard": 0, "profile": profile});
+                let out = encode_flattening(&doc, &p, false, LinkBase::default(), flatten).unwrap();
+                let svg = std::str::from_utf8(&out.files[0].1).unwrap();
+                let has_image = svg.contains("<image");
+                if let Some(expected) = writes_image {
+                    assert_eq!(has_image, expected, "{profile}, {kind} at x={x}");
+                }
+                assert_eq!(
+                    out.warnings.iter().filter(|w| *w == STROKE_OUTLINE_LOBES).count(),
+                    usize::from(has_image && !matches!(kind, "plain group" | "distant effect group")),
+                    "stroke outline warning for {profile}, {kind} at x={x}"
+                );
+            }
+        });
+    }
+}
+
+/// Sources whose prepared images all miss the artboard are prepared together once, however many
+/// there are. When their images reach it together, each one is prepared at most once more.
+#[test]
+fn svg_prepares_padding_sources_together_before_one_at_a_time() {
+    use craft_geom::{Affine, Rect, shapes};
+    use serde_json::json;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, Symbol, setup::Background};
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
+
+    for near in [false, true] {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 72.0;
+        doc.raster_effects.background = Background::White;
+        doc.raster_effects.clipping_mask = false;
+        doc.raster_effects.add_around = 20.0;
+        let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 30.0, 12.0, 42.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true });
+        doc.symbols.push(Symbol { name: "Blurred".into(), art: Arc::new(art), dynamic: false });
+        let mut place = |x: f64| {
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Blurred".into(), xf: Affine::translate((x, 0.0)) });
+            let id = instance.id;
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+            id
+        };
+        // A near instance whose padding reaches the artboard reports no fallback of its own.
+        if near {
+            place(110.0);
+        }
+        let far: Vec<_> = (0..8).map(|i| place(700.0 + 40.0 * f64::from(i))).collect();
+        let preparations = Cell::new(0);
+        // Stand in for a stroke outline that keeps its lobes while the last far instance is prepared.
+        let flatten = |d: &Document, filters| {
+            preparations.set(preparations.get() + 1);
+            if far.last().is_some_and(|id| d.node(*id).is_some()) {
+                note_lobe_fallback();
+            }
+            crate::cmd::rasterfx::flatten_pixel_effects_for(d, filters)
+        };
+        let p = json!({"artboard": 0});
+        let out = with_trim_inner_lobes(true, || encode_flattening(&doc, &p, false, LinkBase::default(), flatten).unwrap());
+        assert!(!out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "near={near}");
+        // The document, the art over the artboard, the padding sources together, and with the
+        // near instance each of the nine on its own.
+        assert_eq!(preparations.get(), if near { 12 } else { 3 }, "preparations, near={near}");
+    }
+}
+
 #[test]
 fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
     use craft_geom::{FillRule, Rect, shapes};
@@ -459,12 +641,14 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
     }
 }
 
-/// Match the SVG writer's artwork and resource reach when checking a preparation warning.
+/// Match the SVG writer's artwork and resource reach when checking a preparation warning. The
+/// sources that reach `regions` only through raster padding are checked by
+/// [`padding_sources_report_outline`], which crops their prepared art as the writer does.
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
     use std::sync::Arc;
 
-    let over = (!regions.is_empty()).then(|| super::export::art_over_any(doc, regions));
-    let mut artwork = over.as_ref().unwrap_or(doc).with_placed_art().into_owned();
+    let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
+    let mut artwork = over.with_placed_art().into_owned();
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
     let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
     artwork.layers = written.nodes.into_iter().map(Arc::new).collect();
@@ -472,6 +656,46 @@ fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOption
     artwork.patterns = written.patterns;
     artwork.graph_designs = written.graph_designs;
     artwork
+}
+
+/// Whether the cropped nodes contain artwork, including artwork nested inside sublayers.
+fn holds_artwork(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Layer { .. }) || n.editing_children().iter().any(|child| holds_artwork(child))
+}
+
+/// Whether `reports` holds for one of the sources that only the crop before raster effects keeps
+/// (an image prepared from it can reach `regions` through its padding). Plain layers and groups
+/// are searched member by member. Other missing objects are checked whole, inside their enclosing
+/// layers and groups, with the members kept by the raster crop. The sources are checked together
+/// first and one at a time only when `reports` holds for all of them together, so sources whose
+/// images all miss `regions`, or that report nothing, take one preparation and the rest at most
+/// one more for each source.
+fn padding_sources_report_outline(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, reports: impl Fn(&Document) -> bool) -> bool {
+    fn padding_only(n: &Node, artwork: &Document, out: &mut Vec<NodeId>) {
+        let plain = matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. })
+            && n.appearance.items.is_empty()
+            && n.appearance.effects.is_empty();
+        if !plain && artwork.node(n.id).is_none() {
+            out.push(n.id);
+            return;
+        }
+        for child in n.editing_children() {
+            padding_only(child, artwork, out);
+        }
+    }
+
+    let artwork = super::export::art_over_any(doc, regions);
+    let raster = super::export::raster_art_over_any(doc, regions);
+    let mut ids = vec![];
+    for layer in &raster.layers {
+        padding_only(layer, &artwork, &mut ids);
+    }
+    let check = |ids: &[NodeId]| {
+        let mut source = Document::clone(&raster);
+        source.layers = super::export::enclosed(&raster, &ids.iter().copied().collect::<HashSet<_>>(), false);
+        reports(&warning_art(&source, &[], opts))
+    };
+    !ids.is_empty() && check(&ids) && (ids.len() == 1 || ids.iter().any(|id| check(std::slice::from_ref(id))))
 }
 
 /// A raster preparation fallback belongs only to an export whose art includes the affected node.

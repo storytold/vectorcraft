@@ -49,6 +49,7 @@ impl Document {
             swatches,
             swatch_groups,
             graphic_styles,
+            materials,
             char_styles,
             para_styles,
             composite_fonts,
@@ -69,6 +70,7 @@ impl Document {
             symbol_edit,
             next_id: _,
             unknown,
+            repeater_styles,
             page_isolate,
             page_knockout,
             spot_use_lab,
@@ -96,6 +98,7 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
@@ -122,6 +125,7 @@ impl Document {
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
             && *graphic_styles == other.graphic_styles
+            && *materials == other.materials
             && *char_styles == other.char_styles
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
@@ -154,6 +158,7 @@ impl Document {
             && *mask_edit == other.mask_edit
             && *symbol_edit == other.symbol_edit
             && *unknown == other.unknown
+            && *repeater_styles == other.repeater_styles
             && *page_isolate == other.page_isolate
             && *page_knockout == other.page_knockout
             && *spot_use_lab == other.spot_use_lab
@@ -273,6 +278,7 @@ impl Document {
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
             graphic_styles: default_graphic_styles().into(),
+            materials: Vec::new().into(),
             char_styles: Default::default(),
             para_styles: Default::default(),
             composite_fonts: Default::default(),
@@ -293,6 +299,7 @@ impl Document {
             symbol_edit: None,
             next_id: 1,
             unknown: Default::default(),
+            repeater_styles: Default::default(),
             page_isolate: false,
             page_knockout: false,
             spot_use_lab: true,
@@ -320,6 +327,7 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),
@@ -369,12 +377,20 @@ impl Document {
                 max = max.max(id);
             }
         };
-        self.visit_stored(|n, _| see(n.id.0));
+        let mut has_art_outside_layers = false;
+        self.visit_stored(|n, place| {
+            see(n.id.0);
+            has_art_outside_layers |= !place.in_layers();
+        });
         self.slices.iter().for_each(|s| see(s.id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));
-        self.renumber_stored_duplicates();
+        // The duplicate repair keeps ordinary layer IDs. With no other stored artwork
+        // there is nothing to repair, so avoid collecting and visiting every layer ID again.
+        if has_art_outside_layers {
+            self.renumber_stored_duplicates();
+        }
     }
 
     /// Find a node anywhere in the tree. With the lookup cache built, the node comes from the place the cache has for
