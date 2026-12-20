@@ -209,6 +209,10 @@ impl Tool for CutTool {
         self.snap.clear();
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
+        // Deselecting with the keyboard need not send another pointer move.
+        if self.start.is_none() && cx.selection.is_empty() {
+            return vec![];
+        }
         let mut out = self.snap.guides().to_vec();
         let Some(a) = self.start else { return out };
         let b = self.end;
@@ -307,11 +311,14 @@ mod tests {
         let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
         t.pointer(&cx(&d, &s, &p), &hover);
         assert!(t.overlays(&cx(&d, &s, &p)).is_empty(), "nothing to cut");
+        let empty = Selection::default();
+        let deselected = cx(&d, &empty, &p);
         s.set([id]);
         let cx = cx(&d, &s, &p);
         let label = |o: &[Overlay], name: &str, at: Point| o.iter().any(|o| matches!(o, Overlay::Label { text, p, .. } if text == name && *p == at));
         t.pointer(&cx, &hover);
         assert!(label(&t.overlays(&cx), "anchor", Point::new(100.0, 100.0)));
+        assert!(t.overlays(&deselected).is_empty(), "deselecting under a stationary pointer hides the guide");
         t.hover_ended(&cx);
         assert!(t.overlays(&cx).is_empty());
 
