@@ -1403,6 +1403,7 @@ pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, f
         Some(PaintPopoverHost::TaskBar { document, view, viewport, stroke }) => {
             let visible = if stroke { stroke_visible } else { fill_visible };
             !visible
+                || app.session.fill_active == stroke
                 || app.session.active().is_none_or(|st| st.uid != document)
                 || crate::doc_windows::current(app).is_none_or(|(_, current)| current != view)
                 || ui.ctx().viewport_id() != viewport

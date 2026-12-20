@@ -1927,6 +1927,14 @@ fn the_task_bar_paint_palette_opens_at_its_chip_when_enabled() {
     app.run("window.panel.close", json!({"panel": "swatches"})).unwrap();
     let old: vectorcraft_engine::Prefs = serde_json::from_value(json!({})).unwrap();
     assert_eq!(serde_json::to_value(old).unwrap()["taskBarPaintPopover"], json!(false));
+    let old_file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 2}}).to_string();
+    app.run("prefs.import", json!({"data": old_file})).unwrap();
+    assert_eq!(app.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap(), json!(2.0));
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarPaintPopover"})).unwrap(), json!(false));
+    let saved = app.run("prefs.export", json!({})).unwrap()["data"].clone();
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    app.run("prefs.import", json!({"data": saved})).unwrap();
+    assert_eq!(app.run("prefs.get", json!({"key": "taskBarPaintPopover"})).unwrap(), json!(false));
     app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
     let restored: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::to_value(&app.session.prefs).unwrap()).unwrap();
     assert_eq!(serde_json::to_value(restored).unwrap()["taskBarPaintPopover"], json!(true));
@@ -2077,6 +2085,30 @@ fn the_task_bar_paint_palette_stays_with_its_originating_view() {
         crate::doc_windows::show_window(&mut rig.app(), first);
         assert!(rig.target("Fill").is_some(), "the first view's bar returns");
         assert!(rig.app().ui.paint_popover.is_none(), "its old palette stays closed");
+    });
+}
+
+/// A command that changes the active proxy dismisses a palette hanging from the previous proxy.
+#[test]
+fn the_task_bar_paint_palette_dismisses_when_the_active_proxy_changes() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [r], "color": "#334455"})).unwrap();
+    app.run("paint.setStroke", json!({"ids": [r], "color": "#2244cc"})).unwrap();
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        rig.app().run("paint.toggleActive", json!({"fill": false})).unwrap();
+        rig.settle();
+        assert!(rig.app().ui.paint_popover.is_none(), "a Fill palette must not edit Stroke");
+        rig.click("Stroke");
+        rig.click("Red, #ed1c24");
+        let (fill, stroke) = crate::panels::current_paints(&rig.app());
+        assert_eq!(fill.color().unwrap().to_hex(), "#334455");
+        assert_eq!(stroke.color().unwrap().to_hex(), "#ed1c24");
     });
 }
 
