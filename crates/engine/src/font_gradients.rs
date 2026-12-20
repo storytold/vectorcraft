@@ -128,12 +128,15 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
         GradientSpread::Reflect => Extend::Reflect,
     };
     let repeats = if extend == Extend::Pad { 1 } else { source.repeat_count() };
+    // Linear COLR geometry can represent the shorter period directly. Compressing its stop
+    // offsets would round the period to F2Dot14 and accumulate that error at every repeat.
+    let stop_repeats = if source.kind == GradientKind::Linear { 1 } else { repeats };
     let mut stops: Vec<_> = source
         .stops
         .iter()
         .zip(colors(paint))
         .map(|(stop, rgb)| {
-            let offset = stop.offset / repeats as f32;
+            let offset = stop.offset / stop_repeats as f32;
             ColorStop {
                 offset: (offset.clamp(-2., 32767. / 16384.) * 16384.).round() as i16,
                 palette_index: indices[&rgb],
@@ -148,7 +151,7 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
         if let Some(first) = stops.first().copied().filter(|stop| stop.offset > 0) {
             stops.insert(0, ColorStop { offset: 0, ..first });
         }
-        let end = (16384. / repeats as f32).round() as i16;
+        let end = (16384. / stop_repeats as f32).round() as i16;
         if let Some(last) = stops.last().copied().filter(|stop| stop.offset < end) {
             stops.push(ColorStop { offset: end, ..last });
         }
@@ -158,7 +161,11 @@ fn layer(paint: &GradientPaint, glyph: u16, indices: &BTreeMap<[u8; 3], u16>) ->
         GradientKind::Linear => {
             let vector = geom.end - geom.start;
             let frame = Affine::new([vector.x, vector.y, -vector.y, vector.x, geom.start.x, geom.start.y]);
-            (Fill::Linear { points: [[0, 0], [1000, 0], [0, 1000]], gradient }, frame * Affine::scale(0.001))
+            // Keep most of the shortened length in integer coordinates so the fixed-point
+            // transform stays well conditioned even for many repeats.
+            let span = (1000 / repeats).max(1) as i16;
+            let scale = 1. / (f64::from(span) * f64::from(repeats));
+            (Fill::Linear { points: [[0, 0], [span, 0], [0, span]], gradient }, frame * Affine::scale(scale))
         }
         GradientKind::Radial => {
             let frame = geom.unit_frame().ok_or("A radial color gradient must have a nonzero extent.")?;

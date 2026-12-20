@@ -689,13 +689,16 @@ fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
 ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
-to the colors from the layer rules. Select a palette and use the color controls to replace the
-original colors. Save your settings to keep the palettes with the drawing.
+to the solid colors from the layer rules and the stop colors of `C@gradient` sources.
+Select a palette and use the color controls next to the original color to replace it,
+including every gradient stop that uses that color. Save your settings to keep the palettes with the drawing.
 Binary font export includes the original palette and all added palettes.
 Changing the palette for a proof selects the proof colors.
 
 Set `features.palettes` to a list of palette objects. Each object maps a
-six-digit color from the layer rules to three integers from 0 to 255.
+six-digit color from a solid layer rule or an authored gradient stop (as shown in Color palettes)
+to three integers from 0 to 255. The `C@gradient` rule identifies the source glyph's mapped artboard;
+the stops are taken from that artboard's gradient fill, so their colors need not appear in the rule.
 For example, `[{"FF0000":[0,128,255]}]` replaces red with blue in the
 first additional palette. Set `previewPalette` to 0 for the original
 palette or to the 1-based position of an additional palette.

@@ -1882,8 +1882,14 @@ pub fn color_layer_palette_colors(doc: &Document, sequence: &str, baseline: u16,
                 (ch, rect, artboard_to_font(rect, baseline, 1000. / rect.height()))
             })
             .collect();
-        for paint in crate::font_gradients::collect(doc, &boards, &wanted)?.values() {
-            for rgb @ [r, g, b] in crate::font_gradients::colors(paint) {
+        let gradients = crate::font_gradients::collect(doc, &boards, &wanted)?;
+        for source in wanted {
+            let paint = gradients.get(&source).ok_or_else(|| format!("Draw a gradient on the layer artboard.\n{source}"))?;
+            let mut stops = crate::font_gradients::colors(paint).peekable();
+            if stops.peek().is_none() {
+                return Err("A gradient layer needs color stops.".into());
+            }
+            for rgb @ [r, g, b] in stops {
                 colors.insert(format!("{r:02X}{g:02X}{b:02X}"), rgb);
             }
         }
