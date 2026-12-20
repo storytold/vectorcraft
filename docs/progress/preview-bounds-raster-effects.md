@@ -15,7 +15,8 @@ fills and strokes, and objects at 0% opacity retain their editing bounds. A fill
 unless it has an SVG filter or a Rasterize with a white background. Inner Glow, Feather and shadows and
 glows at 0% opacity add no reach. A symbol instance is measured with the raster effects in its symbol's art, also
 when a group, a clipping group, another symbol or an effect of the instance holds or reshapes it. Raster effects in
-the source art of a repeat, blend or envelope are not measured.
+the source art of a repeat, blend or envelope, and on the fills and strokes of an area type's frame, are not measured,
+also in a symbol's art.
 Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph Bounds keeps the ink of its glyphs
 without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
 change the art separately. A 100 pt square with a Drop Shadow at X and Y

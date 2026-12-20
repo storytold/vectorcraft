@@ -800,7 +800,7 @@ enum SymbolCheck {
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SymbolPass {
     /// [`Drawn::paint`] without the objects that have no raster effects in them.
     Paint,
@@ -810,12 +810,36 @@ enum SymbolPass {
     Extent,
 }
 
-/// A symbol's name, the scale and turn of an instance and of the measurement frame, and what is
-/// measured.
-type SymbolPaintKey = (String, [u64; 8], SymbolPass);
+/// A symbol's name, and the scale and turn of an instance and of the measurement frame.
+type SymbolPaintKey = (String, [u64; 8]);
+
+/// The measurements of art that a symbol instance places alike for a [`SymbolPaintKey`].
+#[derive(Clone, Copy, Default)]
+struct SymbolPaint {
+    /// Results indexed by [`SymbolPass`].
+    passes: [Option<Painted>; 3],
+    /// The most instances that one of the passes counted ([`InstanceCount::counted`]).
+    counted: usize,
+}
+
+/// The count of the instances measured by their art.
+#[derive(Clone, Copy)]
+struct InstanceCount {
+    /// How many more instances can be measured in the current object ([`MAX_INSTANCES`]).
+    left: usize,
+    /// How many of the next instances an earlier pass over the same art counted.
+    paid: usize,
+    /// The instances measured in the current pass over the art of a [`SymbolPaintKey`], without those
+    /// measured under another key.
+    counted: usize,
+}
+
+impl InstanceCount {
+    const FULL: Self = Self { left: MAX_INSTANCES, paid: 0, counted: 0 };
+}
 
 /// One measurement: cached checks for symbol art, and how many more instances can be measured
-/// by their art in the current object ([`MAX_INSTANCES`]).
+/// by their art in the current object.
 /// For [`drawn_art`], both 3D projection and stroke conversion are off.
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
@@ -823,9 +847,9 @@ struct Drawn<'s, 'd> {
     symbol_checks: RefCell<HashMap<String, [Option<bool>; 6]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
-    symbol_paint: RefCell<HashMap<SymbolPaintKey, Painted>>,
-    left: Cell<usize>,
-    /// Whether an instance was refused because none were `left`.
+    symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
+    instances: Cell<InstanceCount>,
+    /// Whether an instance was refused because none were left.
     ran_out: Cell<bool>,
     /// Whether [`Self::raster_extent`] is measuring the art that a symbol instance places.
     in_symbol_art: Cell<bool>,
@@ -840,7 +864,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             symbols,
             symbol_checks: RefCell::default(),
             symbol_paint: RefCell::default(),
-            left: Cell::new(MAX_INSTANCES),
+            instances: Cell::new(InstanceCount::FULL),
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
             three_d: true,
@@ -860,27 +884,32 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// Sets the count of instances left back to [`MAX_INSTANCES`], for the next object.
     fn next(&self) -> &Self {
-        self.left.set(MAX_INSTANCES);
+        self.instances.set(InstanceCount::FULL);
         self
     }
 
     /// `pass`, which measures an object once more, with an allowance of [`MAX_INSTANCES`] of its own.
     fn apart<T>(&self, pass: impl FnOnce() -> T) -> T {
-        let (left, ran_out) = (self.left.replace(MAX_INSTANCES), self.ran_out.get());
+        let (instances, ran_out) = (self.instances.replace(InstanceCount::FULL), self.ran_out.get());
         let out = pass();
-        self.left.set(left);
+        self.instances.set(instances);
         // The pass runs out at the same instance wherever the object is measured.
         self.ran_out.set(ran_out);
         out
     }
 
     fn charge_instance(&self) -> Option<()> {
-        let Some(left) = self.left.get().checked_sub(1) else {
+        let InstanceCount { left, paid, counted } = self.instances.get();
+        let (left, paid) = match paid.checked_sub(1) {
+            Some(paid) => (Some(left), paid),
+            None => (left.checked_sub(1), 0),
+        };
+        let Some(left) = left else {
             self.symbols.mark_preview_work_limit();
             self.ran_out.set(true);
             return None;
         };
-        self.left.set(left);
+        self.instances.set(InstanceCount { left, paid, counted: counted + 1 });
         Some(())
     }
 
@@ -1037,7 +1066,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
 
     /// The art of symbol instance `n` measured as `pass` says in frame `a`, with the raster effects
     /// in it; the document's grid is the frame of an extent. `None` as in [`Self::paint_symbol_art`].
-    /// Instances that place the same art alike are measured once and counted as one.
+    /// Instances that place the same art alike are measured once for each pass and counted as one.
     fn measure_symbol_art(&self, n: &Node, a: Affine, pass: SymbolPass) -> Option<Painted> {
         let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
         // The renderer gives an image the room of every effect in the art, also of those that paint
@@ -1062,25 +1091,36 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let [p, q, r, s, e, f] = xf.as_coeffs();
         let [i, j, k, l, ..] = a.as_coeffs();
-        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits), pass);
-        let cached = self.symbol_paint.borrow().get(&key).copied();
-        let painted = match cached {
+        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits));
+        let cached = self.symbol_paint.borrow().get(&key).copied().unwrap_or_default();
+        let painted = match cached.passes[pass as usize] {
             Some(painted) => painted,
             None => {
                 let at_origin = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: xf.with_translation(Vec2::ZERO) });
                 let outer = self.ran_out.replace(false);
+                // The instances that another pass over this art counted are not counted again.
+                let around = self.instances.get();
+                self.instances.set(InstanceCount { paid: cached.counted, counted: 0, ..around });
                 let painted = paint(&at_origin, a.with_translation(Vec2::ZERO));
+                let InstanceCount { left, counted, .. } = self.instances.get();
+                self.instances.set(InstanceCount { left, ..around });
                 // Past the limit, some instances in the art were measured without their effects.
                 let complete = !self.ran_out.get();
                 self.ran_out.set(outer || !complete);
                 let painted = painted?;
                 if complete {
-                    self.symbol_paint.borrow_mut().insert(key, painted);
+                    let mut results = self.symbol_paint.borrow_mut();
+                    let result = results.entry(key).or_default();
+                    result.passes[pass as usize] = Some(painted);
+                    result.counted = result.counted.max(counted);
                 }
                 painted
             }
         };
-        Some(Painted { bounds: painted.bounds.map(|b| b + (a * Point::new(e, f)).to_vec2()), ..painted })
+        // The renderer also gives an image the room of the instance's own strokes
+        // ([`Self::symbol_art_extent`]).
+        let outset = if pass == SymbolPass::Extent { n.appearance.outset() } else { 0.0 };
+        Some(Painted { bounds: painted.bounds.map(|b| b.inflate(outset, outset) + (a * Point::new(e, f)).to_vec2()), ..painted })
     }
 
     /// Whether what symbol instance `n` paints before its own raster stack is the same for every
