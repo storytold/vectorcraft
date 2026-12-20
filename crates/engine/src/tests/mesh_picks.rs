@@ -335,6 +335,127 @@ fn the_rest_of_an_ended_point_drag_leaves_a_later_preview_alone() {
     }
 }
 
+/// Opens a panel's preview that moves the rectangle `other`, and returns its interaction's id.
+fn panel_move(s: &mut Session, other: u64) -> u64 {
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    s.begin_interaction("Panel Move").unwrap();
+    s.preview("object.move", &json!({"dx": 30, "dy": 30})).unwrap();
+    s.doc().unwrap().interaction.as_ref().unwrap().id
+}
+
+/// A drag that starts over when a modifier changes (an artboard's move becomes a copy, a handle's
+/// scale a distortion, a ruler guide leaves the canvas and comes back) does not join a preview a
+/// panel opened after the drag's own interaction ended. The next press opens an interaction of its own, and
+/// so does the same press once the panel's preview is closed.
+#[test]
+fn an_ended_drag_that_starts_over_leaves_a_later_preview_alone() {
+    let v = ViewInfo::default();
+    let (alt, cmd) = (Mods { alt: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() });
+    for gesture in ["artboard", "freeTransform", "ruler guide"] {
+        for (real_time, closed_first) in [(true, false), (false, false), (true, true), (false, true)] {
+            let at = format!("{gesture}, real time {real_time}, panel closed first {closed_first}");
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            s.prefs.real_time_drawing = real_time;
+            let mut rect =
+                |x: i32, w: i32| s.execute("shape.rectangle", &json!({"x": x, "y": x, "width": w, "height": w})).unwrap()["id"].as_u64().unwrap();
+            let (other, dragged) = (rect(300, 20), rect(100, 50));
+            let guide = gesture == "ruler guide";
+            let (start, mods) = match gesture {
+                "artboard" => (50.0, alt),
+                _ => (150.0, cmd),
+            };
+            s.execute("select.set", &json!({"ids": [dragged]})).unwrap();
+            if !guide {
+                s.select_tool(gesture, v).unwrap();
+            }
+            let send = |s: &mut Session, kind: PointerKind, d: f64, mods: Mods, on_canvas: bool| {
+                let ev = PointerEvent::new(kind, start + d, start + d).with_mods(mods);
+                if guide { s.ruler_guide(true, &ev, on_canvas, v).unwrap() } else { drop(s.pointer(&ev, v).unwrap()) }
+            };
+            if !guide {
+                send(&mut s, PointerKind::Down, 0.0, Mods::default(), true);
+            }
+            send(&mut s, PointerKind::Drag, 10.0, Mods::default(), true);
+            send(&mut s, PointerKind::Drag, 20.0, Mods::default(), true);
+            assert!(s.interaction_joined_by_tool(), "{at}: the drag is under way");
+            s.commit_interaction().unwrap();
+
+            let opened = panel_move(&mut s, other);
+            let (shown, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let joined = |s: &Session| s.doc().unwrap().interaction.as_ref().map(|it| (it.id, it.tool_joined));
+            // The modifier changes, or the guide leaves the canvas and comes back.
+            let restart = |s: &mut Session| {
+                if guide {
+                    send(s, PointerKind::Drag, 25.0, Mods::default(), false);
+                }
+                send(s, PointerKind::Drag, 30.0, if guide { Mods::default() } else { mods }, true);
+            };
+            restart(&mut s);
+            if closed_first {
+                s.commit_interaction().unwrap();
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{at}: the panel's move is one step");
+                if !guide {
+                    send(&mut s, PointerKind::Drag, 35.0, Mods::default(), true);
+                }
+                restart(&mut s);
+                assert!(s.interaction_joined_by_tool(), "{at}: the drag has its own interaction again");
+                send(&mut s, PointerKind::Up, 30.0, if guide { Mods::default() } else { mods }, true);
+                assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2, "{at}: the drag is a step of its own");
+                continue;
+            }
+            assert_eq!(joined(&s), Some((opened, false)), "{at}: the restarted drag does not join the panel's preview");
+            send(&mut s, PointerKind::Drag, 40.0, if guide { Mods::default() } else { mods }, true);
+            send(&mut s, PointerKind::Up, 40.0, if guide { Mods::default() } else { mods }, true);
+            assert_eq!(joined(&s), Some((opened, false)), "{at}: the release does not close the panel's preview");
+            let d = s.doc().unwrap();
+            assert_eq!((&d.doc.layers, &d.doc.artboards), (&shown.layers, &shown.artboards), "{at}: the panel's preview stays as it was");
+            assert_eq!(d.history.undo.len(), undo, "{at}: nothing is committed");
+            s.commit_interaction().unwrap();
+
+            // The next drag starts on the center of the object the panel moved.
+            let center = 340.0 - start;
+            if !guide {
+                send(&mut s, PointerKind::Down, center, Mods::default(), true);
+            }
+            send(&mut s, PointerKind::Drag, center + 20.0, Mods::default(), true);
+            send(&mut s, PointerKind::Up, center + 20.0, Mods::default(), true);
+            assert!(s.doc().unwrap().interaction.is_none(), "{at}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo + 2, "{at}: the next drag is one step");
+        }
+    }
+}
+
+/// A marquee begins no interaction, so dropping its press or pressing Escape during it does not
+/// cancel a panel's preview.
+#[test]
+fn a_canceled_marquee_leaves_a_panel_preview_open() {
+    let v = ViewInfo::default();
+    for tool in ["selection", "directSelection", "lasso", "artboard"] {
+        for (dropped, opened_first) in [(true, false), (false, false), (true, true), (false, true)] {
+            let at = format!("{tool}, dropped {dropped}, preview opened first {opened_first}");
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let other = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            s.select_tool(tool, v).unwrap();
+            let before = if opened_first { Some(panel_move(&mut s, other)) } else { None };
+            for (kind, at) in [(PointerKind::Down, 500.0), (PointerKind::Drag, 520.0), (PointerKind::Drag, 540.0)] {
+                s.pointer(&PointerEvent::new(kind, at, at).with_mods(Mods { shift: tool == "artboard", ..Mods::default() }), v).unwrap();
+            }
+            assert!(s.tool_busy(), "{at}: the marquee is under way");
+            let opened = before.unwrap_or_else(|| panel_move(&mut s, other));
+            let shown = s.doc().unwrap().doc.clone();
+            if dropped {
+                s.drop_tool_press(v).unwrap();
+            } else {
+                s.tool_key(vectorcraft_tools::ToolKey::Escape, Mods::default(), v).unwrap();
+            }
+            assert_eq!(s.doc().unwrap().interaction.as_ref().map(|it| it.id), Some(opened), "{at}: the panel's preview stays open");
+            assert_eq!(s.doc().unwrap().doc.layers, shown.layers, "{at}: the panel's preview stays as it was");
+        }
+    }
+}
+
 /// A second Shift-press on another point during a slide is refused, and the release commits the
 /// slide already shown instead of leaving it open.
 #[test]

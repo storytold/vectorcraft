@@ -303,6 +303,7 @@ impl Session {
             }
         }
         self.tool_drag = None;
+        self.ended_gesture = false;
         Ok(())
     }
 
@@ -1190,6 +1191,7 @@ impl Session {
         }
         match ev.kind {
             PointerKind::Down => {
+                self.ended_gesture = false;
                 self.press_options = Some((self.tool.id().to_string(), Self::persistent_options(self.tool.as_ref())));
                 self.press_options_stored = false;
                 self.press_type_selection =
@@ -1243,7 +1245,10 @@ impl Session {
         }
         match ev.kind {
             PointerKind::Down => self.press_point = Some(self.freeform_point),
-            PointerKind::Up => self.press_point = None,
+            PointerKind::Up => {
+                self.press_point = None;
+                self.ended_gesture = false;
+            }
             _ => {}
         }
         if ev.kind == PointerKind::Up || (lent && matches!(ev.kind, PointerKind::DoubleClick | PointerKind::TripleClick)) {
@@ -1312,7 +1317,11 @@ impl Session {
         if ev.kind != PointerKind::Up {
             self.ruler_guide = Some(g);
         }
-        self.apply_actions(acts).map(drop)
+        let r = self.apply_actions(acts).map(drop);
+        if ev.kind == PointerKind::Up {
+            self.ended_gesture = false;
+        }
+        r
     }
 
     /// The rulers' origin dragged out of their corner, whatever the tool, with the pointer at `p` in
@@ -2313,12 +2322,21 @@ impl Session {
         shown.or(self.held_interaction.as_ref().map(|held| &held.interaction)).map(|it| it.id)
     }
 
-    /// Whether `a` is a preview, a commit or a cancel of a gesture whose interaction has ended
-    /// ([`Self::tool_drag_ended`]), which is not applied. A commit or a cancel also ends the gesture's drag.
+    /// Whether `a` is not applied, because the open interaction is not the tool's own: a preview, a
+    /// commit or a cancel of a gesture whose interaction has ended ([`Self::tool_drag_ended`]), an
+    /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
+    /// interaction (a marquee). A commit or a cancel also ends the gesture's drag.
     fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
         let closes = matches!(a, Action::Commit | Action::Cancel);
-        let skips = (closes || matches!(a, Action::Preview(..))) && self.tool_drag_ended();
+        let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
+        let skips = match a {
+            Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
+            Action::Preview(..) | Action::Commit => ended,
+            Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
+            _ => false,
+        };
         if closes {
+            self.ended_gesture |= ended && (self.pointer_held || self.ruler_guide.is_some());
             self.tool_drag = None;
             // The drag is over: the dabs of a Liquify stroke have no further use.
             self.liquify_stroke = None;
@@ -2343,6 +2361,7 @@ impl Session {
         self.begin_interaction(label)?;
         self.preview_count += 1;
         self.tool_drag = self.open_interaction();
+        self.ended_gesture = false;
         if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.tool_joined = true;
             it.over_dialog_preview |= over_dialog;
@@ -2355,8 +2374,8 @@ impl Session {
 
     /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
     /// in place of the one kept before it, and the kept preview is applied before any other action.
-    /// A preview, a commit or a cancel of a gesture whose interaction has ended does not act on an
-    /// interaction opened since ([`Self::tool_drag_ended`]).
+    /// The rest of a gesture whose interaction has ended does not act on an interaction opened since
+    /// ([`Self::skips_for_ended_drag`]).
     fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         // A preview of these actions failed: the tool's later status messages, and the clearing of
