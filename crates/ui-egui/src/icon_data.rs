@@ -171,6 +171,8 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-print-tiling", include_bytes!("../../../assets/icons/dc-print-tiling.svg")),
     ("dc-pucker", include_bytes!("../../../assets/icons/dc-pucker.svg")),
     ("dc-puppet", include_bytes!("../../../assets/icons/dc-puppet.svg")),
+    ("dc-push-h", include_bytes!("../../../assets/icons/dc-push-h.svg")),
+    ("dc-push-v", include_bytes!("../../../assets/icons/dc-push-v.svg")),
     ("dc-quick-pen", include_bytes!("../../../assets/icons/dc-quick-pen.svg")),
     ("dc-rearrange", include_bytes!("../../../assets/icons/dc-rearrange.svg")),
     ("dc-recolor-arrow", include_bytes!("../../../assets/icons/dc-recolor-arrow.svg")),

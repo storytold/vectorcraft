@@ -338,6 +338,7 @@ pub(crate) fn command_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&
         Button::Distribute(axis, v) => in_table(&align::DISTRIBUTE, axis, v),
         Button::Spacing("vertical") => Some("dc-dist-vspace"),
         Button::Spacing(_) => Some("dc-dist-hspace"),
+        Button::Push(axis) => align::PUSH.iter().find(|r| r.1 == axis).map(|r| r.0),
     }
 }
 

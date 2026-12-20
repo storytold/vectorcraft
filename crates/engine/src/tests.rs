@@ -180,6 +180,7 @@ mod printps;
 mod printtiling;
 mod proxyitems;
 mod puppetwarp;
+mod push_together;
 mod quickpen;
 mod rasterfilters;
 mod rastersettings;

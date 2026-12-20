@@ -66,6 +66,17 @@ fn the_outside_edge_align_icons_fill_their_square() {
     );
 }
 
+#[test]
+fn the_push_together_icons_fill_their_square() {
+    assert_full_size(
+        |app, ui| {
+            app.session.prefs.align_push_together = true;
+            align::show(app, ui);
+        },
+        &["Vertical Push Together", "Horizontal Push Together"],
+    );
+}
+
 /// The colors the icon meshes inside `rect` are tinted with, sorted and without repeats.
 fn icon_tints(shapes: &[Shape], rect: Rect) -> Vec<[u8; 4]> {
     let mut tints: Vec<[u8; 4]> = shapes

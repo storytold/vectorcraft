@@ -104,6 +104,9 @@ pub struct Prefs {
     /// The Align panel, the Control bar and the Properties panel show the outside-edge align
     /// buttons (`object.align` with `outsideLeft`, `outsideRight`, `outsideTop` and `outsideBottom`).
     pub align_outside_edges: bool,
+    /// The Align panel shows the Push Together buttons (`object.pushTogether`), which send the
+    /// Distribute Spacing value.
+    pub align_push_together: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -774,6 +777,7 @@ impl Default for Prefs {
             use_preview_bounds: false,
             align_optical_centers: false,
             align_outside_edges: false,
+            align_push_together: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,

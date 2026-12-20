@@ -13,7 +13,12 @@ use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 /// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
 /// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
-    reshaped_clip_outline(clip).unwrap_or_else(|| clip.clip_outline(Some(&outline_text), &unite, &intersect))
+    reshaped_clip_outline(clip).unwrap_or_else(|| geometric_clip_outline(clip))
+}
+
+/// The clipping region before live geometry effects are applied.
+pub fn geometric_clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    clip.clip_outline(Some(&outline_text), &unite, &intersect)
 }
 
 /// The clipping outline being drawn or written, with warnings from the baked geometry it uses.
