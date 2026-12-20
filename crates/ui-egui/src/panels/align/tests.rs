@@ -948,11 +948,13 @@ fn a_push_together_button_slides_the_objects_until_they_touch() {
     panel.app().run("select.set", json!({"ids": [beside, back]})).unwrap();
     panel.frame();
     panel.click("Horizontal Push Together");
-    assert_eq!(corner(&panel.app(), &beside), (26.0, 12.0), "6 past the back object's right edge: {}", panel.app().ui.status);
+    let moved = corner(&panel.app(), &beside);
+    assert_eq!(moved, (26.0, 12.0), "6 past the back object's right edge: {}", panel.app().ui.status);
     panel.app().run("select.set", json!({"ids": [below, back]})).unwrap();
     panel.frame();
     panel.click("Vertical Push Together");
-    assert_eq!(corner(&panel.app(), &below), (10.0, 26.0), "6 below the back object's bottom edge: {}", panel.app().ui.status);
+    let moved = corner(&panel.app(), &below);
+    assert_eq!(moved, (10.0, 26.0), "6 below the back object's bottom edge: {}", panel.app().ui.status);
 }
 
 /// A dimmed Push Together button says what it needs, and its command is an error with the Artboard tool chosen.

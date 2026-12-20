@@ -15,6 +15,7 @@ pub mod font_collection;
 mod font_components;
 mod font_design;
 pub mod font_export;
+mod font_feature_io;
 mod font_formats;
 mod font_import;
 mod font_metadata;
@@ -702,7 +703,10 @@ pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRow
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
 #[cfg(test)]
 use history::history_budget_for;
-pub use history::{History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject, default_history_budget};
+pub use history::{
+    BOOKMARK_THUMBNAIL_BYTES, BOOKMARK_THUMBNAIL_SIDE, Bookmark, History, HistoryEntry, NamedStep, SUBJECT_NAME_CHARS, StepSubject,
+    default_history_budget,
+};
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
 pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
