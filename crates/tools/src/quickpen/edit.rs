@@ -8,13 +8,12 @@
 //! of an open path goes on drawing from it, as before.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use craft_geom::Point;
 use serde_json::json;
-use vectorcraft_doc::{AnchorRef, Node, NodeId, Selection};
+use vectorcraft_doc::{AnchorRef, NodeId, Selection};
 
-use super::{same_node, shared_node};
+use super::Seen;
 use crate::draw2::{anchor_in, segment_in, shown_paths};
 use crate::guides::{PointSnap, Targets};
 use crate::{Action, Cursor, Overlay, ToolContext, drawn};
@@ -91,8 +90,8 @@ pub(super) struct Edit {
     /// Whether another command changed the document or the selection during the drag: the drag
     /// then previews no more, and its undo step keeps that edit with the move as last shown.
     pub(super) interrupted: bool,
-    /// The grabbed path as the document had it when the press went down.
-    pressed: Option<Arc<Node>>,
+    /// The grabbed path as the document had it, and where the canvas drew it, when the press went down.
+    pressed: Option<Seen>,
     /// The selection when the press went down.
     pressed_selection: Selection,
     snap: Option<PointSnap>,
@@ -101,7 +100,7 @@ pub(super) struct Edit {
 
 impl Edit {
     pub(super) fn new(cx: &ToolContext, grab: Grab, start: Point, shift: bool) -> Self {
-        let pressed = shared_node(cx.doc, grab.id()).cloned();
+        let pressed = Seen::of(cx.doc, grab.id());
         let pressed_selection = cx.selection.clone();
         Self {
             grab,
@@ -138,11 +137,7 @@ impl Edit {
 
     /// Whether the grabbed path and the selection are as they were when the press went down.
     pub(super) fn unchanged(&self, cx: &ToolContext) -> bool {
-        let path = match (cx.doc.node(self.grab.id()), self.pressed.as_ref()) {
-            (Some(now), Some(then)) => same_node(now, then),
-            _ => false,
-        };
-        path && *cx.selection == self.pressed_selection
+        self.pressed.as_ref().is_some_and(|then| then.unchanged(cx.doc, self.grab.id())) && *cx.selection == self.pressed_selection
     }
 
     /// Moves what the press holds by the drag to `p`. The first move selects the anchor, or the

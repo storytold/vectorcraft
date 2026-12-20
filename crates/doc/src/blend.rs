@@ -2201,8 +2201,8 @@ fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
 
 /// How the closed contours of two keys are matched, in the order the contours pair: as a stored
 /// match ([`BlendSpec::matches`]) says while its picked starts, anchor counts, drawn winding,
-/// normalization, and fold hold, else by [`contours::match_contours`] when their anchor counts differ and neither
-/// was folded, and by [`grow_by`] and [`best_rotation`] otherwise. Every match used is recorded in `used`.
+/// normalization, and fold hold, else by [`contours::match_contours`] when neither was folded,
+/// and by [`grow_by`] and [`best_rotation`] otherwise. Every match used is recorded in `used`.
 #[derive(Debug, Default)]
 struct Matcher<'a> {
     stored: BTreeMap<u32, &'a BlendMatch>,
@@ -2265,6 +2265,22 @@ pub struct PathPair {
     counts: (usize, usize),
     /// The subpaths of each path that its arrowheads are placed among ([`crate::arrow::has_line`]).
     lines: (Box<[usize]>, Box<[usize]>),
+    /// Original anchor starts for equal-count contours that gained positional splits.
+    split_endpoints: Vec<SplitEndpoint>,
+}
+
+/// How to recover an equal-count contour before its interpolation splits, using the caller's
+/// original path. The second contour may start inside an original segment.
+#[derive(Clone, Debug)]
+struct SplitEndpoint {
+    contour: usize,
+    picked: [usize; 2],
+    reversed: bool,
+    rotation: usize,
+    split_seam: bool,
+    /// How this contour of each key was turned. The keys' strokes turn with it only where this
+    /// agrees with [`PathPair::orient`].
+    turned: (Orient, Orient),
 }
 
 impl PathPair {
@@ -2294,6 +2310,7 @@ impl PathPair {
         let degenerate = |like: &SubPath, c: Point| SubPath::new(vec![Anchor::corner(c); like.anchors.len().max(1)], like.closed);
         let (mut va, mut vb) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut orient = (Orient::default(), Orient::default());
+        let mut split_endpoints = Vec::new();
         for i in 0..n {
             let (a_contour, b_contour) = (a.subpaths.get(i), b.subpaths.get(i));
             let drawn = [a_contour, b_contour].map(|p| p.map_or(0, |p| p.anchors.len()));
@@ -2379,13 +2396,13 @@ impl PathPair {
             let anchors = match_counts(drawn);
             let picked = [ka, kb].map(|k| k.map(|k| u32::try_from(k).unwrap_or(u32::MAX)));
             let stored = if align_closed { matcher.next(at, picked, anchors, winding, reversed, fold) } else { None };
-            // Two closed contours with different counts are matched by position, and each is split
-            // where the other has an anchor. A stored match without splits, made before contours
-            // were matched this way, does not fit and is matched again.
-            let by_position = (align_closed && fold.is_none() && drawn[0] != drawn[1])
+            // Closed contours are matched by position, even with equal counts. Each is split
+            // where the other has an unmatched anchor. Legacy equal-count rotations still fit
+            // without splits, and are kept. Growth parts belong to the fallback matcher.
+            let by_position = (align_closed && fold.is_none())
                 .then(|| {
                     stored
-                        .filter(|s| contours::fits(&s.splits, s.start as usize, drawn) && (matched || s.start == 0))
+                        .filter(|s| s.parts.is_empty() && contours::fits(&s.splits, s.start as usize, drawn) && (matched || s.start == 0))
                         .map(|s| contours::ContourMatch { splits: s.splits.clone(), start: s.start as usize })
                         .or_else(|| contours::match_contours(&sa, &sb, explicit).filter(|m| contours::fits(&m.splits, m.start, drawn)))
                 })
@@ -2433,6 +2450,22 @@ impl PathPair {
                 } else {
                     0
                 };
+                if r != 0 && (ob.closed || ob.fold.is_some()) {
+                    ob.rotate(arc_fraction(&sb, r));
+                }
+                if drawn[0] == drawn[1]
+                    && let Some(m) = &by_position
+                    && !m.splits[0].is_empty()
+                {
+                    // Map the prepared second start back to its original segment. A split
+                    // start lies between original anchors; use the preceding anchor when
+                    // the endpoint has no stroke that depends on that seam.
+                    let before = m.splits[1].iter().enumerate().take_while(|(index, split)| split.segment as usize + index + 1 < r).count();
+                    let split_seam = m.splits[1].get(before).is_some_and(|split| split.segment as usize + before + 1 == r);
+                    let rotation = r - before - usize::from(split_seam);
+                    let picked = [ka.unwrap_or(0), kb.unwrap_or(0)];
+                    split_endpoints.push(SplitEndpoint { contour: i, picked, reversed, rotation, split_seam, turned: (oa, ob) });
+                }
                 matcher.used.push(BlendMatch {
                     contour: at,
                     picked,
@@ -2444,9 +2477,6 @@ impl PathPair {
                     parts,
                     splits: by_position.map(|m| m.splits).unwrap_or_default(),
                 });
-                if r != 0 && (ob.closed || ob.fold.is_some()) {
-                    ob.rotate(arc_fraction(&sb, r));
-                }
                 sb.anchors.rotate_left(r);
             }
             // One stroke runs along every subpath of a key, each reading it by its own length, so
@@ -2472,7 +2502,7 @@ impl PathPair {
             vb.push(sb);
         }
         let lines = |p: &PathData| p.subpaths.iter().enumerate().filter(|(_, sp)| crate::arrow::has_line(sp)).map(|(i, _)| i).collect();
-        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()), lines: (lines(a), lines(b)) }
+        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()), lines: (lines(a), lines(b)), split_endpoints }
     }
 
     /// How many contours `side`'s key has, and whether its stroke runs along them the other way
@@ -2531,7 +2561,7 @@ impl PathPair {
         order.iter().copied().ne(0..n).then_some(order)
     }
 
-    /// The path at `t` (0 = `a`, 1 = `b`).
+    /// The prepared path at `t` (0 = `a`, 1 = `b`), including interpolation anchors.
     pub fn at(&self, t: f64) -> PathData {
         let subs = self
             .a
@@ -2545,15 +2575,56 @@ impl PathPair {
         PathData::new(subs)
     }
 
+    /// Restore the drawn anchors at an exact key of an equal-count positional match. Keep
+    /// the prepared direction and original-anchor start. With `keep_seam`, the step's stroke
+    /// depends on where its contours start: a prepared contour stays where the stroke turned with
+    /// it to a generated seam. Where the stroke did not turn with one of these contours, all of
+    /// the key's contours are its own, so they keep their directions against each other too.
+    /// Other contour preparation is left alone.
+    fn restore_endpoint(&self, path: &mut PathData, key: &PathData, t: f64, keep_seam: bool) {
+        let turned_with =
+            |e: &SplitEndpoint| if t == 0.0 { self.orient.0.same_direction(&e.turned.0) } else { self.orient.1.same_direction(&e.turned.1) };
+        if keep_seam && !self.split_endpoints.iter().all(turned_with) {
+            for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
+                sp.clone_from(own);
+            }
+            return;
+        }
+        for endpoint in &self.split_endpoints {
+            let i = endpoint.contour;
+            if t == 1.0 && endpoint.split_seam && keep_seam {
+                path.subpaths[i] = self.b[i].clone();
+                continue;
+            }
+            let mut sp = key.subpaths[i].clone();
+            if t == 0.0 {
+                start_at(&mut sp, endpoint.picked[0]);
+            } else {
+                start_at(&mut sp, endpoint.picked[1]);
+                if endpoint.reversed {
+                    reverse_closed(&mut sp);
+                }
+                sp.anchors.rotate_left(endpoint.rotation);
+            }
+            path.subpaths[i] = sp;
+        }
+    }
+
     /// Subpaths at `t`, in order (see [`Self::at`]).
     fn len(&self) -> usize {
         self.a.len()
     }
 }
 
-/// Interpolate two paths anchor-by-anchor (see [`PathPair`]).
+/// Interpolate two paths anchor-by-anchor (see [`PathPair`]). At an exact key, equal-count
+/// contours that gained interpolation splits use their original anchors.
 pub fn lerp_path(a: &PathData, b: &PathData, t: f64) -> PathData {
-    PathPair::new(a, b, (None, None)).at(t)
+    let pair = PathPair::new(a, b, (None, None));
+    let mut path = pair.at(t);
+    if t == 0.0 || t == 1.0 {
+        pair.restore_endpoint(&mut path, if t == 0.0 { a } else { b }, t, false);
+    }
+    path
 }
 
 /// Path data of a path or compound path node (compound children concatenated), its fill rule and
@@ -2722,7 +2793,7 @@ enum Shape {
     Mesh,
     /// Paths and compound paths; `members`: the subpath count of each member when both keys are
     /// compound paths.
-    Path { pair: PathPair, rules: (FillRule, FillRule), members: Option<(Vec<usize>, Vec<usize>)> },
+    Path { pair: Box<PathPair>, rules: (FillRule, FillRule), members: Option<(Vec<usize>, Vec<usize>)> },
     /// Two live rectangles: each step is a live rectangle whose size, transform and corner radii
     /// lie between the keys', so their rounded corners stay circular arcs.
     LiveRect(Box<(LiveRectParts, LiveRectParts)>),
@@ -3753,7 +3824,7 @@ impl Lerp {
                         ids
                     });
                     Shape::Path {
-                        pair: PathPair::with_open_turns(&pa, &pb, starts, open_turns, contour_members, matcher),
+                        pair: Box::new(PathPair::with_open_turns(&pa, &pb, starts, open_turns, contour_members, matcher)),
                         rules: (ra, rb),
                         members: ma.zip(mb),
                     }
@@ -3853,6 +3924,31 @@ impl Lerp {
             Shape::Path { pair, rules, members } => {
                 let mut path = pair.at(t);
                 let mut appearance = self.appearance_on(t, tc, || path.bounds());
+                if (t == 0.0 || t == 1.0)
+                    && !pair.split_endpoints.is_empty()
+                    && let Some((key, ..)) = node_path(base)
+                {
+                    // The appearance is still interpolated at tc, including its prepared
+                    // stroke direction. Path-dependent strokes need the start they were turned to.
+                    let keep_seam = appearance.items.iter().any(|item| match item {
+                        AppearanceItem::Stroke(s) => {
+                            s.dash.is_some()
+                                || s.profile.is_some()
+                                || s.brush.is_some()
+                                || s.path_gradient().is_some()
+                                || s.start_arrow.is_some()
+                                || s.end_arrow.is_some()
+                                || s.pressure.is_some()
+                                || s.tilt.is_some()
+                                || s.bearing.is_some()
+                                || s.rotation.is_some()
+                                || s.wheel.is_some()
+                                || !s.effects.is_empty()
+                        }
+                        _ => false,
+                    });
+                    pair.restore_endpoint(&mut path, &key, t, keep_seam);
+                }
                 let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
                 let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
                 let heads = (sources.start.is_some(), sources.end.is_some());
@@ -7658,12 +7754,146 @@ mod tests {
         let stored = &mut spec.matches[0].contours[0];
         stored.start = (stored.start + 1) % 4;
         assert_ne!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+        assert_eq!(blend_matches(&keys, &spec), spec.matches, "a legacy unsplit rotation is kept");
         let mut split = spec.clone();
         split.matches[0].contours[0].splits = [vec![BlendSplit { segment: 0, at: 0.5 }], vec![BlendSplit { segment: 0, at: 0.5 }]];
-        assert_eq!(blend_matches(&keys, &split), fresh);
+        // Balanced splits now describe a supported equal-count match, even if a fresh match
+        // would not split these particular contours.
+        assert_eq!(blend_matches(&keys, &split), split.matches);
+        let mut invalid = split.clone();
+        invalid.matches[0].contours[0].splits[1].clear();
+        assert_eq!(blend_matches(&keys, &invalid), fresh, "unbalanced splits do not fit");
+        invalid = split.clone();
+        invalid.matches[0].contours[0].splits[0][0].segment = 4;
+        assert_eq!(blend_matches(&keys, &invalid), fresh, "the split segment must exist");
+        split.matches[0].contours[0].parts = vec![1; 4];
+        assert_eq!(blend_matches(&keys, &split), fresh, "splits cannot be combined with growth parts");
         spec.matches[0].contours[0].parts = vec![1; 4];
         assert_eq!(blend_matches(&keys, &spec), fresh);
         assert_eq!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+    }
+
+    /// An equal-count match made by position survives serialization and an edit that would
+    /// otherwise change the positions of its splits.
+    #[test]
+    fn equal_count_generated_splits_survive_native_roundtrip_and_edits() {
+        let disk = Rect::new(-100.0, -100.0, 100.0, 100.0);
+        let keys: Vec<_> = [shapes::ellipse_pie(disk, 45.0, 225.0), shapes::ellipse(disk)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| Arc::new(Node::path(NodeId(i as u64 + 1), path, Appearance::default_art())))
+            .collect();
+        let plain = BlendSpec::default();
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..Default::default() };
+        let stored = &spec.matches[0].contours[0];
+        assert_eq!(stored.anchors, [4, 4]);
+        assert!(stored.splits.iter().all(|s| !s.is_empty()), "both contours gain anchors");
+        assert!(stored.parts.is_empty());
+        let made = middle_step(&keys, &plain);
+        assert_eq!(middle_step(&keys, &spec), made);
+        let mut legacy = spec.clone();
+        legacy.matches[0].contours[0].splits = Default::default();
+        legacy.matches[0].contours[0].start = 1;
+        assert_eq!(blend_matches(&keys, &legacy), legacy.matches, "legacy rotations survive even on contours that now gain anchors");
+        assert_eq!(middle_step(&keys, &legacy).subpaths[0].anchors.len(), 4);
+        assert_ne!(middle_step(&keys, &legacy), made);
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: Box::new(spec.clone()) });
+        let read: Node = serde_json::from_str(&serde_json::to_string(&blend).unwrap()).unwrap();
+        let NodeKind::Blend { mut children, spec: read } = read.kind else { panic!("expected a blend") };
+        assert_eq!(*read, spec);
+        assert_eq!(blend_matches(&children, &read), spec.matches);
+        assert_eq!(middle_step(&children, &read), made);
+        // Rotate only the circle so its anchors face different directions from the pie's.
+        Arc::make_mut(&mut children[1]).transform(Affine::rotate(22.5_f64.to_radians()), false);
+        let fresh = blend_matches(&children, &plain);
+        assert!(!fresh[0].same_steps(&spec.matches[0]), "a fresh match would split other places");
+        assert_eq!(blend_matches(&children, &read), spec.matches);
+        assert_eq!(middle_step(&children, &read), middle_step(&children, &spec));
+        assert_ne!(middle_step(&children, &read), middle_step(&children, &plain));
+    }
+
+    /// The exact keys of an equal-count match that gained splits keep the key's own anchors and the
+    /// place of its gradient fill, wherever the colors are between the keys'.
+    #[test]
+    fn equal_anchor_gradient_endpoints_keep_the_original_path_and_gradient_box() {
+        let disk = Rect::new(-100.0, -100.0, 100.0, 100.0);
+        let keys: Vec<_> = [shapes::ellipse_pie(disk, 45.0, 225.0), shapes::ellipse(disk)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut path)| {
+                path.transform(Affine::translate((i as f64 * 300.0, 0.0)));
+                let mut gradient = red_to_blue(GradientKind::Linear);
+                gradient.pin(path.bounds().unwrap_or_else(|| panic!("key bounds")));
+                Arc::new(Node::path(NodeId(i as u64 + 1), path, Appearance::basic(gradient_fill(gradient), Paint::None, 0.0)))
+            })
+            .collect();
+        let matches = blend_matches(&keys, &BlendSpec::default());
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].contours.len(), 1);
+        let stored = &matches[0].contours[0];
+        assert_eq!(stored.anchors, [4, 4]);
+        assert!(stored.splits.iter().all(|s| !s.is_empty()), "both keys must gain positional splits");
+        let pair = Lerp::new(&keys[0], &keys[1], (None, None));
+        for (t, key) in [(0.0, &keys[0]), (1.0, &keys[1])] {
+            let original = key.path_data().unwrap_or_else(|| panic!("key path"));
+            let expected_gradient = step_geom(key);
+            for color_t in [0.0, 0.35, 1.0] {
+                let step = pair.at_eased(t, color_t);
+                let path = step.path_data().unwrap_or_else(|| panic!("step path"));
+                assert_eq!(path.subpaths.len(), 1);
+                assert_eq!(original.subpaths.len(), 1);
+                assert_eq!(path.subpaths[0].anchors.len(), original.subpaths[0].anchors.len());
+                assert_eq!(path.bounds(), original.bounds());
+                let gradient = step_geom(&step);
+                assert!(gradient.start.distance(expected_gradient.start) < 1e-6, "t={t}, color={color_t}: {gradient:?}");
+                assert!(gradient.end.distance(expected_gradient.end) < 1e-6, "t={t}, color={color_t}: {gradient:?}");
+            }
+        }
+    }
+
+    /// A key with one stroke on two contours that turn to different starts keeps that stroke as it
+    /// is, so the key's own contours carry it at the exact key. A key of one contour turns its
+    /// stroke to the start the contour was split at.
+    #[test]
+    fn exact_keys_keep_a_stroke_gradient_where_split_contours_start_apart() {
+        let key = |paths: &[PathData]| {
+            let mut appearance = Appearance::default();
+            appearance.set_stroke(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+            appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+            Node::path(NodeId(1), PathData::new(paths.iter().map(|p| p.subpaths[0].clone()).collect()), appearance)
+        };
+        let disk = |x: f64| Rect::new(x - 100.0, -100.0, x + 100.0, 100.0);
+        let pies = [shapes::ellipse_pie(disk(0.0), 45.0, 225.0), shapes::ellipse_pie(disk(300.0), 80.0, 260.0)];
+        let circles = [shapes::ellipse(disk(0.0)), shapes::ellipse(disk(300.0))];
+        // A square hole, drawn against the outline round it. Both of the second key's contours run
+        // the other way from the first's, and only the outline is split.
+        let backward = |p: &PathData| {
+            let mut p = p.clone();
+            p.subpaths[0].reverse();
+            p
+        };
+        let hole = shapes::rectangle(Rect::new(20.0, -20.0, 60.0, 20.0));
+        let holed = ([pies[0].clone(), backward(&hole)], [backward(&circles[0]), hole]);
+        for (name, paths, splits) in [("side by side", (&pies, &circles), 2), ("with a hole", (&holed.0, &holed.1), 1)] {
+            let (a, b) = (key(paths.0), key(paths.1));
+            let blend = Lerp::new(&a, &b, (None, None));
+            let Shape::Path { pair, .. } = &blend.shape else { panic!("a path blend") };
+            assert!(pair.split_endpoints.len() == splits && pair.split_endpoints.iter().all(|e| e.split_seam), "{name}");
+            assert!(pair.orient.1.is_identity(), "{name}: the contours start apart, so the stroke does not turn: {:?}", pair.orient.1);
+            for (t, key) in [(0.0, &a), (1.0, &b)] {
+                let step = blend.at(t);
+                assert_eq!(step.appearance.stroke().unwrap().paint, key.appearance.stroke().unwrap().paint);
+                assert_eq!(step.path_data().unwrap().subpaths, key.path_data().unwrap().subpaths, "{name} at {t}");
+            }
+        }
+        // One contour: the stroke turns with it, and both start at the split.
+        let (a, b) = (key(&pies[..1]), key(&circles[..1]));
+        let blend = Lerp::new(&a, &b, (None, None));
+        let Shape::Path { pair, .. } = &blend.shape else { panic!("a path blend") };
+        assert!(pair.split_endpoints[0].split_seam && pair.orient.1.seam() > 0.0);
+        let step = blend.at(1.0);
+        assert_eq!(step.path_data().unwrap().subpaths[0].anchors, pair.b[0].anchors);
+        assert_ne!(step.appearance.stroke().unwrap().paint, b.appearance.stroke().unwrap().paint);
     }
 
     /// A blend read back from a native file keeps its stored splits, also when its keys would now
