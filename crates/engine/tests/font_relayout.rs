@@ -923,18 +923,29 @@ fn a_command_reads_type_measured_in_the_fonts_now() {
 /// Undo, its caret is within the frame's text as it flowed.
 #[test]
 fn the_type_tool_follows_threaded_type_flowed_again() {
+    threaded_type_follows_font_change_during_history("edit.undo", "Relayout Caret Sans");
+}
+
+#[test]
+fn the_type_tool_follows_threaded_type_flowed_again_during_redo() {
+    threaded_type_follows_font_change_during_history("edit.redo", "Relayout Redo Caret Sans");
+}
+
+fn threaded_type_follows_font_change_during_history(command: &str, family: &str) {
     let _serial = serial();
-    const FAMILY: &str = "Relayout Caret Sans";
     let v = ViewInfo::default();
     let mut s = Session::new();
     s.prefs.placeholder_text = false;
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": family, "size": 12, "area": {"width": 150, "height": 60}});
     let a = id_of(&s.execute("text.create", &p).unwrap());
     let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
     s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap();
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    if command == "edit.redo" {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
     s.select_tool("type", v).unwrap();
     // The caret at the end of the middle frame's text, as a click there and End put it.
     let end = text(&s, b).plain_text().len();
@@ -943,11 +954,12 @@ fn the_type_tool_follows_threaded_type_flowed_again() {
     assert_eq!(o["editing"], json!(b), "the Type tool edits the middle frame: {o}");
     let mut other = Session::new();
     other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    install(&mut other, FAMILY);
-    s.execute("edit.undo", &json!({})).unwrap();
+    install(&mut other, family);
+    s.execute(command, &json!({})).unwrap();
     let held = text(&s, b).plain_text().len();
     assert!(held < end, "the wider face leaves less in the frame");
     let o = s.tool_options();
+    assert_eq!(o["editing"], json!(b), "history keeps the middle frame: {o}");
     let caret = o["caret"].as_u64().unwrap_or_else(|| panic!("{o}"));
     assert!(caret as usize <= held, "caret {caret} past the frame's {held} bytes");
 }
