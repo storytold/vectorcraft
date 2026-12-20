@@ -1504,6 +1504,46 @@ fn overprinting_colorized_doc(gray: Vec<u8>, color: Color, overprint: bool) -> D
     d
 }
 
+/// A Repeater whose copies have a distortion that the page cannot hold, as a writer that did not
+/// bake it meets it.
+pub(crate) fn distorted_repeater(d: &mut Document) -> Node {
+    let (art, boundary) = (red_rect(d), red_rect(d));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// The page reports a Repeater written without its distortion only when it holds art of one: not
+/// when that art, or the object that the Repeater is in, is taken back at the page limit.
+#[test]
+fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
+    for clipped in [false, true] {
+        let d = doc_with(|d| {
+            let n = distorted_repeater(d);
+            if !clipped {
+                return vec![n];
+            }
+            // The end of a clipping group can pass the limit after its art fit.
+            let mut clip = red_rect(d);
+            let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path") };
+            *clipping = true;
+            clip.appearance = Appearance::default().into();
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true })]
+        });
+        let page = |max| crate::scene::Scene::new(&d, &opts(&d)).with_max_body(max).run();
+        let warned = |p: &crate::scene::Page| p.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let full = page(usize::MAX);
+        assert!(warned(&full) && full.body.contains("1 0 0 rg\n"), "clipped: {clipped}: {}", full.body);
+        for max in 1..full.body.len() {
+            let page = page(max);
+            assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "clipped: {clipped}, up to {max}: {:?}\n{}", page.warnings, page.body);
+        }
+    }
+}
+
 /// At the page limit the Level 2 passes of an overprinting colorized image are left out
 /// together: the image is never written with some of its inks.
 #[test]

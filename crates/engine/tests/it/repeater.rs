@@ -351,6 +351,8 @@ fn exports_warn_of_a_live_distorted_repeater_only_where_they_write_it() {
     text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Copies"), Default::default()));
     let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
     let plain = || repeater(square(10.0), true, BackdropMode::None);
+    // A distorted Repeater in `levels` intertwined objects, one in another.
+    let nest = |levels| (0..levels).fold(plain(), |art, _| Node::new(NodeId(0), NodeKind::Intertwine { children: vec![Arc::new(art)] }));
     let doc = |art: Node| {
         let mut d = Document::new(100.0, 100.0);
         // Link 0 shows Link 1, and so on to Link 9, which shows Copies.
@@ -370,6 +372,9 @@ fn exports_warn_of_a_live_distorted_repeater_only_where_they_write_it() {
         // HP-GL bakes the art of each symbol instance that it places.
         ("a symbol", grid(shows("Copies")), "hpgl", true, false),
         ("a symbol", grid(shows("Copies")), "hpgl", false, true),
+        // It expands live objects 8 levels deep.
+        ("a Repeater at the deepest level", nest(7), "hpgl", false, true),
+        ("a Repeater past the deepest level", nest(8), "hpgl", false, false),
         // It leaves the graphics in type out.
         ("a graphic in type", grid(text.clone()), "hpgl", false, false),
         ("a graphic in type", grid(text), "svg", false, true),

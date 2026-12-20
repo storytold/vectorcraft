@@ -207,11 +207,14 @@ pub struct WrittenArt {
     pub clear: bool,
     /// The art of opacity masks.
     pub masks: bool,
+    /// The live objects in the art of another one. A writer that expands a level at a time leaves
+    /// them live, so it comes to them itself.
+    pub nested: bool,
 }
 
 impl Default for WrittenArt {
     fn default() -> Self {
-        Self { hidden: false, clear: true, masks: true }
+        Self { hidden: false, clear: true, masks: true, nested: true }
     }
 }
 
@@ -222,7 +225,8 @@ impl Default for WrittenArt {
 ///
 /// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
 /// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
-/// linked and, with Distort Pattern Fills, tiles. The symbols, masks and tiles that the expansion
+/// linked and, with Distort Pattern Fills, the tiles of fills and of strokes that it outlines (not
+/// brushed ones or those of type). The symbols, masks and tiles that the expansion
 /// leaves in the art do not: the writer comes to each of them itself, bakes or places it or leaves it
 /// out within its own limits, and looks through the live objects in it then.
 ///
@@ -287,13 +291,19 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
             let doc = within.map_or(self.doc, |(_, read)| read);
             let inner = Bent { tiles: bent.tiles.saturating_sub(1), ..bent.deeper() };
             self.patterns.insert((within.map(|(p, _)| p.key.clone()), name.to_owned(), bent))
-                && doc.pattern(name).is_some_and(|p| p.art.iter().any(|art| self.holds(art, false, inner, within)))
+                && doc.pattern(name).is_some_and(|p| {
+                    p.art.iter().any(|art| (art.visible || self.written.hidden) && !art.is_template() && self.holds(art, false, inner, within))
+                })
         }
 
         /// `shown`: `n` is in a blend, whose steps can show members that are hidden or at 0% opacity.
         fn holds(&mut self, n: &Node, shown: bool, bent: Bent, within: Within) -> bool {
             if !(shown || self.written.clear || n.opacity > 0.0) {
                 return false;
+            }
+            // Only an envelope evaluates the live objects in it as it is expanded itself.
+            if !self.written.nested && bent == Bent::default() && !matches!(n.kind, NodeKind::Envelope { .. }) {
+                return is_distorted_repeater(n);
             }
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
@@ -316,7 +326,9 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                 _ => (&[][..], &[][..]),
             };
             let rows = n.appearance.items.iter().chain(type_path);
-            let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), (r.style.stroke_width > 0.0).then_some(&r.style.stroke)]).flatten();
+            let is_text = matches!(n.kind, NodeKind::Text(_));
+            let stays_a_stroke = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if is_text || s.brush.is_some());
+            let characters = runs.iter().map(|r| &r.style.fill);
             // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
             let (members, clip) = match &n.kind {
                 NodeKind::Repeat(r) => {
@@ -333,7 +345,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                 || (bent.depth > 0
                     && bent.tiles > 0
                     && rows
-                        .filter(|i| paints(i) && i.opacity() > 0.0)
+                        .filter(|i| paints(i) && i.opacity() > 0.0 && !stays_a_stroke(i))
                         .map(AppearanceItem::paint)
                         .chain(characters)
                         .any(|paint| matches!(paint, Paint::Pattern { pattern, .. } if self.pattern(pattern, bent, within))))

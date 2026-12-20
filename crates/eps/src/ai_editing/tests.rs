@@ -1516,6 +1516,28 @@ fn wrap_bounds_doc() -> Document {
     doc
 }
 
+/// The editing data reports a Repeater written without its distortion only when there was room for
+/// some of its art, not for its group alone.
+#[test]
+fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
+    let mut doc = Document::new(200.0, 200.0);
+    let repeater = crate::tests::distorted_repeater(&mut doc);
+    doc.insert(doc.default_layer(), 0, repeater).unwrap();
+    // No allowance, so the Repeater stays live.
+    let write = |max| vectorcraft_effects::with_repeater_allowance(0, || export_within(&doc, &opts(), max)).unwrap();
+    let read = crate::import::objects_read(&write(crate::import::MAX_EDITING_OBJECTS).program).unwrap();
+    let mut seen = [false; 2];
+    for max in 1..=read {
+        let out = write(max);
+        let mut drawn = false;
+        crate::ai_alone(&out.program).unwrap().0.walk(|n| drawn |= matches!(n.kind, NodeKind::Path { .. }));
+        let warned = out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        assert_eq!(warned, drawn, "room for {max}: {:?}", out.warnings);
+        seen[usize::from(warned)] = true;
+    }
+    assert_eq!(seen, [true; 2], "some limits leave the art out and some do not");
+}
+
 /// A blend whose own art and steps don't all fit within the object limit is written as its steps,
 /// as many as fit, with the limit's warning and the blends warning; it writes no part of its own
 /// art or its record.

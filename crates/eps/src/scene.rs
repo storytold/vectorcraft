@@ -621,6 +621,7 @@ impl<'a> Scene<'a> {
         }
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
+        let warned = self.warned_undistorted();
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 children.iter().for_each(|c| self.node(c, false));
@@ -689,12 +690,14 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-                }
+                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                // Not when all of the art was left out at the size limit.
+                if undistorted && self.body.len() > was {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             // Ruler guides draw on screen only.
@@ -705,8 +708,16 @@ impl<'a> Scene<'a> {
             self.unplace(placed);
             self.forget_codes(codes);
             self.forget_glyphs(glyphs);
+            if !warned {
+                self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// Whether a Repeater written without its distortion was reported already.
+    fn warned_undistorted(&self) -> bool {
+        self.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
     }
 
     /// Take the glyphs `used` gained after its first `n` back out of it.

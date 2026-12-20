@@ -1008,10 +1008,9 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-            }
+            let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
             let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+            let objects = self.objects;
             self.nest += 1;
             self.drawn += 1;
             for c in g.children().map(Vec::as_slice).unwrap_or_default() {
@@ -1019,6 +1018,10 @@ impl<'a> Writer<'a> {
             }
             self.drawn -= 1;
             self.nest -= 1;
+            // Past the object limit none of the art is written.
+            if undistorted && self.objects > objects {
+                self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
         }
         self.wrap_moved = moved;
         self.end_group("U", xy);
