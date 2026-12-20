@@ -329,6 +329,27 @@ fn setting_or_removing_a_smooth_seam_by_index_resets_both_points() {
     }
 }
 
+/// Moving a seam point to another place by its index leaves the other seam point's place and widths
+/// as they are, whether or not the seam was smooth.
+#[test]
+fn moving_a_seam_point_by_index_leaves_the_other_one_alone() {
+    let smooth = json!([[0, 3, 3], [0.25, 4, 4], [0.75, 2, 2], [1, 3, 3]]);
+    let matched = json!([[0, 1, 1], [0.25, 4, 4], [0.75, 2, 2], [1, 1, 1]]);
+    for (points, end) in [(smooth, 3.0), (matched, 1.0)] {
+        for adjust in [false, true] {
+            let (mut s, id, _) = circle();
+            s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": points})).unwrap();
+            let before = profile(&s, id).unwrap();
+            assert_eq!(WidthProfile::has_smooth_seam(&before), end == 3.0, "{before:?}");
+            let moved = json!({"id": id.0, "index": 0, "t": 0.5, "left": 50, "right": 50, "adjustAdjoining": adjust});
+            s.execute("stroke.widthPoint.set", &moved).unwrap();
+            let after = profile(&s, id).unwrap();
+            assert_eq!(after.len(), 4, "{after:?}");
+            assert_eq!((after[1], after[3]), ((0.5, 5.0, 5.0), (1.0, end, end)), "adjust={adjust}");
+        }
+    }
+}
+
 #[test]
 fn removing_one_of_two_interior_points_keeps_the_other_editable() {
     let (mut s, id, _) = circle();
