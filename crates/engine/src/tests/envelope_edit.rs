@@ -408,6 +408,33 @@ fn in_top_object(s: &mut Session) -> NodeId {
     e
 }
 
+#[test]
+fn locked_and_hidden_top_object_envelopes_refuse_outline_edits() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("object.lock", &json!({"ids": [e.0]})).unwrap();
+    let before = (node(&s, e), undo_len(&s));
+    for (cmd, params) in [
+        ("object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": 100, "y": 100})),
+        ("object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": 110, "y": 100})),
+        ("object.mesh.movePoints", json!({"id": e.0, "points": [0], "dx": 10, "dy": 0})),
+        ("object.mesh.deletePoint", json!({"id": e.0, "index": 1})),
+        ("object.envelope.setMeshPoint", json!({"id": e.0, "index": 0, "x": 110, "y": 100})),
+        ("edit.clear", json!({"points": [{"id": e.0, "index": 1}]})),
+    ] {
+        let err = s.execute(cmd, &params).unwrap_err();
+        assert!(err.to_string().contains("the object is hidden or locked"), "{cmd}: {err}");
+        assert_eq!((node(&s, e), undo_len(&s)), before, "{cmd}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.execute("object.hide", &json!({"ids": [e.0]})).unwrap();
+    let before = (node(&s, e), undo_len(&s));
+    let err = s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "x": 110, "y": 100})).unwrap_err();
+    assert!(err.to_string().contains("the object is hidden or locked"), "{err}");
+    assert_eq!((node(&s, e), undo_len(&s)), before);
+}
+
 /// A point of an envelope named by its id can't go past the canvas's coordinate range, selected or
 /// not: the command fails and changes nothing.
 #[test]
@@ -708,6 +735,16 @@ fn delete_removes_the_picked_anchors_of_a_top_object() {
     click(&mut s, (100.0, 100.0), false);
     assert!(s.tool_mesh_points().is_some_and(|p| p.contains(&(e, 0))));
     s.execute(&cmd, &params).unwrap();
+    assert!(s.doc().unwrap().doc.node(e).is_none());
+}
+
+#[test]
+fn saved_clear_without_points_deletes_the_whole_envelope() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    click(&mut s, (100.0, 100.0), false);
+    assert!(s.tool_mesh_points().is_some_and(|p| p.contains(&(e, 0))));
+    s.replay("edit.clear", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.node(e).is_none());
 }
 

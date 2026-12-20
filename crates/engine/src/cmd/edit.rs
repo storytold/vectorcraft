@@ -1586,7 +1586,8 @@ fn inside_selected_object(st: &crate::doc_state::DocState, id: NodeId) -> bool {
 /// `points`, else those picked with the active tool on selected, editable envelopes. An envelope
 /// with every anchor picked is not among them, so Clear deletes it whole. When any selected
 /// envelope has an outline, the anchors to remove (an empty list if none) are noted in the journal,
-/// so a replay removes the same anchors regardless of the active point selection.
+/// so a replay removes the same anchors regardless of the active point selection. A saved step
+/// without `points` deletes the selected envelopes whole, regardless of the active tool's picks.
 fn outline_picks(s: &mut Session, p: &Value) -> Result<Vec<OutlinePicks>> {
     if p.get("points").is_some_and(|v| !v.is_null()) {
         let picks = super::live::mesh_point_items(&json!({"items": p["points"]}), "edit.clear")?;
@@ -1594,10 +1595,16 @@ fn outline_picks(s: &mut Session, p: &Value) -> Result<Vec<OutlinePicks>> {
             return Err(bad("edit.clear", "`points` names an envelope without an anchor"));
         }
         let st = s.doc()?;
+        if picks.iter().any(|(id, _)| st.doc.node(*id).and_then(vectorcraft_doc::live::envelope_outline).is_some() && !st.doc.is_editable(*id)) {
+            return Err(bad("edit.clear", "the object is hidden or locked"));
+        }
         if picks.iter().any(|(id, _)| inside_selected_object(st, *id)) {
             return Err(bad("edit.clear", "`points` names an envelope inside a selected object"));
         }
         return Ok(picks);
+    }
+    if s.replaying() {
+        return Ok(vec![]);
     }
     let (st, picked) = (s.doc()?, s.tool_mesh_points());
     let mut has_outline = false;
