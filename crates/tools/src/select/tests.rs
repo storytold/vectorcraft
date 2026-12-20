@@ -3076,6 +3076,54 @@ fn move_follows_the_while_moving_option() {
     assert!(Targets::for_move(&pixels, &pixels.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), pixels.snap_tol()).is_none());
 }
 
+/// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
+/// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
+/// to Point, moved or copied, freely or along Shift's line.
+#[test]
+fn a_move_leaves_hidden_guide_objects_alone() {
+    let (mut d, id) = doc_with_rect();
+    let corner = Point::new(310.0, 320.0);
+    let triangle = [corner, Point::new(410.0, 380.0), Point::new(330.0, 440.0)];
+    add_guide_object(&mut d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&triangle, true)));
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 550.0));
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let smart = cx(&d, &s, &p);
+    let points = ToolContext { smart_guides: false, ..smart };
+    let held = Point::new(100.0, 100.0);
+    // The held corner 1.4 pt from the guide object's anchor, the left side 2 pt from its left edge,
+    // and the held corner beside its first edge.
+    let onto_anchor = corner + Vec2::new(1.0, 1.0) - held;
+    let beside = Vec2::new(212.0, 60.0);
+    let on_edge = corner.lerp(triangle[1], 0.3) + Vec2::new(-1.0, 1.7) - held;
+    for (shown, by_anchor, by) in [(&smart, false, onto_anchor), (&smart, false, beside), (&smart, true, on_edge), (&points, false, onto_anchor)] {
+        let gather = |c: &ToolContext| if by_anchor { MoveSnap::by_anchor(c) } else { MoveSnap::new(c) };
+        let hidden = guides_hidden(shown);
+        for copy in [false, true] {
+            let mut snap = gather(shown);
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown: {by:?}, copy {copy}");
+            assert_eq!(snap.snap(&hidden, held, by, copy), (by, vec![]), "hidden during the move: {by:?}, copy {copy}");
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown again: {by:?}, copy {copy}");
+            let mut snap = gather(&hidden);
+            assert_eq!(snap.snap(&hidden, held, by, copy), (by, vec![]), "hidden before it: {by:?}, copy {copy}");
+            assert_ne!(snap.snap(shown, held, by, copy).0, by, "shown during the move: {by:?}, copy {copy}");
+        }
+    }
+    let level = Vec2::new(212.0, 0.0);
+    let mut snap = MoveSnap::new(&smart);
+    assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    assert_eq!(snap.snap_along(&guides_hidden(&smart), held, level, false), (level, vec![]));
+    assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    let towards_ruler = Vec2::new(449.0, 0.0);
+    for shown in [&smart, &points] {
+        let mut snap = MoveSnap::new(shown);
+        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+        assert_eq!(snap.snap(&guides_hidden(shown), held, towards_ruler, false).0.x, towards_ruler.x);
+        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+    }
+}
+
 /// #2054: with Smart Guides off, View › Snap to Point lands a dragged handle on another
 /// object's anchor or a ruler guide within its distance (2 px); with Smart Guides on, the
 /// ruler guides still pull it within the Snapping Tolerance (4 px), as a move does (#1534).

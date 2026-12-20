@@ -932,9 +932,11 @@ fn art_color_at(s: &mut Sampler, levels: &mut [Option<Document>], art: impl Into
 /// Gives `n` and everything in it new ids from `doc` (pattern instances all have id 0).
 fn renumber(doc: &mut Document, n: &mut Node) {
     n.id = doc.alloc_id();
-    for c in n.children_mut().into_iter().flatten() {
-        renumber(doc, std::sync::Arc::make_mut(c));
-    }
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            renumber(doc, std::sync::Arc::make_mut(c));
+        }
+    });
 }
 
 /// The color of image `n`'s pixels at `p`, averaged over the raster sample size: a CMYK image's ink
@@ -3763,6 +3765,34 @@ mod tests {
         let live = make(&mut d);
         d.insert(Some(l), usize::MAX, live).unwrap();
         d
+    }
+
+    #[test]
+    fn renumbering_sampled_art_keeps_blend_matches() {
+        use craft_geom::{PathData, SubPath};
+        use vectorcraft_doc::blend::{blend_expand, blend_matches};
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut children: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+            .into_iter()
+            .map(|points| {
+                let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+                Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()))
+            })
+            .collect();
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&children, &plain), ..plain.clone() };
+        for child in &mut children {
+            Arc::make_mut(child).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        let middle = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].path_data().unwrap().clone();
+        let expected = middle(&children, &spec);
+        assert_ne!(middle(&children, &plain), expected);
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+        renumber(&mut doc, &mut blend);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+        assert_eq!(middle(children, spec), expected);
     }
 
     /// Shift-click on a blend samples the step drawn under the cursor, and a gap between its steps
