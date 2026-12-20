@@ -1034,6 +1034,7 @@ fn apply_collection_action(app: &mut VectorcraftApp, ctx: &egui::Context, action
             && import
             && open
         {
+            clear_panel_error(app);
             app.ui.font_import_error = finish_collection_import(app, pending).err();
         }
         ctx.request_repaint();
