@@ -18,6 +18,8 @@ pub struct Features {
     pub preview_alternate: u8,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub glyph_metrics: BTreeMap<char, GlyphMetrics>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub glyph_metric_links: BTreeMap<char, craft_font_metrics::Links>,
     /// Imported fonts retain their source convention. New metrics use TrueType point bounds by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub true_type_bearings: Option<bool>,
@@ -193,6 +195,7 @@ impl Default for Features {
             preview_weight: 400,
             preview_alternate: 0,
             glyph_metrics: BTreeMap::new(),
+            glyph_metric_links: BTreeMap::new(),
             true_type_bearings: None,
             palettes: Vec::new(),
             preview_palette: 0,
@@ -1669,6 +1672,54 @@ impl Features {
             }
         }
         Ok(masters)
+    }
+
+    /// Resolve the saved links against the current drawing and numeric metrics. Keep the previous
+    /// values on any error, including a missing source, cycle or an out-of-range result.
+    pub fn updated_linked_metrics(&self, letters: &Letters) -> Result<BTreeMap<char, GlyphMetrics>, String> {
+        use craft_font_metrics::{Links, Spacing, resolve};
+        let links: BTreeMap<String, Links> = self.glyph_metric_links.iter().map(|(ch, links)| (ch.to_string(), links.clone())).collect();
+        let mut needed: BTreeSet<String> = links.keys().cloned().collect();
+        for link in links.values().flat_map(|links| [&links.advance, &links.left, &links.right]).flatten() {
+            needed.insert(link.glyph.clone());
+        }
+        let composed = crate::font_components::targets(&self.components)?;
+        let mut measured = BTreeMap::new();
+        for glyph in needed {
+            let ch = one_char(&glyph).ok_or_else(|| format!("Use one mapped character for a metric link.\n{glyph}"))?;
+            if composed.contains(&ch) {
+                return Err(format!("Link the metrics of drawn glyphs or the first component instead.\n{ch}"));
+            }
+            let (path, advance) = letters.get(&ch).ok_or_else(|| format!("Link a mapped glyph.\n{ch}"))?;
+            if path.is_empty() {
+                return Err(format!("Draw the glyph before linking its metrics.\n{ch}"));
+            }
+            let (min, max) = if self.true_type_bearings == Some(false) {
+                let bounds = crate::font_formats::cubic_bounds(path)?;
+                (bounds.x_min, bounds.x_max)
+            } else {
+                let masters = self.character_masters(ch)?;
+                let outline = Self::true_type_metric_outline(letters, ch, masters.into_iter().flatten())?;
+                (outline.bbox.x_min, outline.bbox.x_max)
+            };
+            let (advance, left) = self.glyph_metrics.get(&ch).map_or((*advance, min), |metric| (metric.advance, metric.left_bearing));
+            let advance = i32::from(advance);
+            let left = i32::from(left);
+            let width = i32::from(max) - i32::from(min);
+            measured.insert(glyph, Spacing { advance, left, right: advance - left - width });
+        }
+        let resolved = resolve(&measured, &links).map_err(|error| error.to_string())?;
+        let mut metrics = self.glyph_metrics.clone();
+        for &ch in self.glyph_metric_links.keys() {
+            let spacing = resolved.get(&ch.to_string()).ok_or_else(|| format!("Missing linked metrics.\n{ch}"))?;
+            let advance = u16::try_from(spacing.advance).ok().filter(|value| *value <= 16000);
+            let left_bearing = i16::try_from(spacing.left).ok().filter(|value| (-16000..=16000).contains(value));
+            match (advance, left_bearing) {
+                (Some(advance), Some(left_bearing)) => { metrics.insert(ch, GlyphMetrics { advance, left_bearing }); }
+                _ => return Err(format!("Keep linked metrics within 16,000 font units.\n{ch}")),
+            }
+        }
+        Ok(metrics)
     }
 
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
