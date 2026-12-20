@@ -2,9 +2,9 @@
 use crate::font_design::Letters;
 use crate::font_export::{outline_path, outline_sources};
 use crate::font_opentype::{Plan, rules};
-use craft_geom::{Affine, Point, Rect, Shape};
+use craft_geom::{Affine, Point, Rect, Shape, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Node};
 
 pub(crate) fn sources(layers: &str) -> Result<BTreeSet<char>, String> {
@@ -143,6 +143,15 @@ fn radial_encoding(frame: Affine, focal: Point, repeats: u32, off_center: bool) 
         [1000, 1024, 800, 640, 512, 500, 400, 320, 256, 250, 200, 160, 128, 125, 100, 80, 64, 50, 40, 32, 25, 20, 16, 10, 8, 4, 2, 1, balanced];
     let to_unit = frame.inverse();
     let n = f64::from(repeats);
+    let focus_vector = focal.to_vec2();
+    let focus_length = focus_vector.hypot();
+    let toward = if focus_length > 0. { focus_vector / focus_length } else { Vec2::new(1., 0.) };
+    let across = Vec2::new(-toward.y, toward.x);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let rays = [
+        toward, (toward + across) * diagonal, across, (across - toward) * diagonal,
+        -toward, -(toward + across) * diagonal, -across, (toward - across) * diagonal,
+    ];
     let mut best = None;
     let mut best_error = f64::INFINITY;
     for span in spans {
@@ -154,14 +163,31 @@ fn radial_encoding(frame: Affine, focal: Point, repeats: u32, off_center: bool) 
         }
         let relative = to_unit * represented * Affine::scale(f64::from(span));
         let [a, b, c, d, _, _] = relative.as_coeffs();
-        let represented_focal = relative * Point::new(f64::from(center[0]) / f64::from(span), f64::from(center[1]) / f64::from(span));
+        let encoded_focal = Point::new(f64::from(center[0]) / f64::from(span), f64::from(center[1]) / f64::from(span));
+        if encoded_focal.to_vec2().hypot2() >= 1. {
+            continue;
+        }
+        let represented_focal = relative * encoded_focal;
         let focal_error = represented_focal - focal;
         let center_error = relative * Point::ORIGIN - Point::ORIGIN;
         // Bound positional error on the farthest ellipse in the ideal period's unit space.
         // The Frobenius norm bounds the error of the ellipse basis in every direction.
         let drift = (center_error * n + focal_error * (1. - n)).hypot();
         let basis_error = (a - 1.).hypot(b).hypot(c.hypot(d - 1.));
-        let error = focal_error.hypot().max(drift + n * basis_error);
+        // A focal point near the edge makes equal displacements along different rays produce
+        // very different level errors. Evaluate the renderer's radial parameter of the encoded
+        // gradient at authored first and farthest ellipse positions, including the closest side.
+        let encoded = GradientGeom { start: Point::ORIGIN, end: Point::new(1., 0.), aspect: 1., focal: Some(encoded_focal) };
+        let to_encoded = relative.inverse();
+        let mut phase_error = 0.0f64;
+        for level in [1., n] {
+            for ray in rays {
+                let authored = focal + (ray.to_point() - focal) * level;
+                let phase = encoded.param_at(GradientKind::Radial, to_encoded * authored);
+                phase_error = if phase.is_finite() { phase_error.max((phase - level).abs()) } else { f64::INFINITY };
+            }
+        }
+        let error = focal_error.hypot().max(drift + n * basis_error).max(phase_error);
         if error < best_error {
             best = Some((span, center, transform));
             best_error = error;
