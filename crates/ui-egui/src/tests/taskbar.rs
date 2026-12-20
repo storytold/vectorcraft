@@ -2059,6 +2059,27 @@ fn the_task_bar_paint_palette_does_not_follow_other_documents() {
     });
 }
 
+/// A second view of the same document has its own bar. Its chip must not inherit the first view's open palette.
+#[test]
+fn the_task_bar_paint_palette_stays_with_its_originating_view() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 180, "y": 130, "width": 40, "height": 40})).unwrap());
+    app.select_tool("selection");
+    select(&mut app, &[r]);
+    app.run("prefs.set", json!({"key": "taskBarPaintPopover", "value": true})).unwrap();
+    on_canvas(&mut app, |rig| {
+        rig.click("Fill");
+        assert!(rig.app().ui.paint_popover.is_some());
+        let first = crate::doc_windows::current(&rig.app()).unwrap();
+        rig.app().run("window.newWindow", json!({})).unwrap();
+        assert!(rig.target("Fill").is_some(), "the second view has a bar");
+        assert!(rig.app().ui.paint_popover.is_none());
+        crate::doc_windows::show_window(&mut rig.app(), first);
+        assert!(rig.target("Fill").is_some(), "the first view's bar returns");
+        assert!(rig.app().ui.paint_popover.is_none(), "its old palette stays closed");
+    });
+}
+
 /// The Fill and Stroke chips show the paints the proxies show: a group's painted art, and "?" where
 /// the selected objects' paints differ. A click on a chip shows Swatches wherever it is, closed included.
 #[test]

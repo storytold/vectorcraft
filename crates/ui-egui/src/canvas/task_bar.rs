@@ -506,7 +506,12 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let before = local;
     let paints = chip_paints(app, ui.ctx());
     let paint_popover = app.session.prefs.task_bar_paint_popover;
-    crate::panels::retain_task_bar_paint_popover(app, paint_popover && offer.chips.contains(&Chip::Fill), paint_popover && offer.chips.contains(&Chip::Stroke));
+    crate::panels::retain_task_bar_paint_popover(
+        app,
+        ui,
+        paint_popover && offer.chips.contains(&Chip::Fill),
+        paint_popover && offer.chips.contains(&Chip::Stroke),
+    );
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.

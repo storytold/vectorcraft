@@ -1392,14 +1392,16 @@ pub struct PaintPopover {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaintPopoverHost {
     Panel,
-    TaskBar { document: u64, stroke: bool },
+    TaskBar { document: u64, view: u32, viewport: egui::ViewportId, stroke: bool },
 }
 
-pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, fill_visible: bool, stroke_visible: bool) {
+pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, fill_visible: bool, stroke_visible: bool) {
     let hidden = match app.ui.paint_popover.map(|p| p.host) {
-        Some(PaintPopoverHost::TaskBar { document, stroke }) => {
+        Some(PaintPopoverHost::TaskBar { document, view, viewport, stroke }) => {
             let visible = if stroke { stroke_visible } else { fill_visible };
             !visible || app.session.active().is_none_or(|st| st.uid != document)
+                || crate::doc_windows::current(app).is_none_or(|(_, current)| current != view)
+                || ui.ctx().viewport_id() != viewport
         }
         _ => false,
     };
@@ -1451,6 +1453,11 @@ pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool
         .tooltip(tip)
         .show(ui);
     let chip = out.edit.response.id;
+    if task_bar
+        && app.ui.paint_popover.is_some_and(|p| matches!(p.host, PaintPopoverHost::TaskBar { stroke: opened, .. } if opened == stroke) && p.chip != chip)
+    {
+        app.ui.paint_popover = None;
+    }
     if let Some(mods) = out.clicked {
         let view = match (mods.shift, gradient) {
             (true, _) => ChipView::Mixer,
@@ -1461,7 +1468,8 @@ pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool
         // for another panel, or on the other chip, switches to that one.
         let host = if task_bar {
             let Some(st) = app.session.active() else { return };
-            PaintPopoverHost::TaskBar { document: st.uid, stroke }
+            let Some((_, view)) = crate::doc_windows::current(app) else { return };
+            PaintPopoverHost::TaskBar { document: st.uid, view, viewport: ui.ctx().viewport_id(), stroke }
         } else {
             PaintPopoverHost::Panel
         };
