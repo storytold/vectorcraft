@@ -21828,8 +21828,8 @@ where the other has an anchor in the same direction from its centroid, so a pie 
 it is and a star blended to a circle does not turn. Corners up to a quarter turn apart that are each other's nearest pair
 up, and the places between two such pairs spread evenly from one to the next. A contour that turns back as it goes round
 its centroid, as a letter C does, is matched by length along both outlines instead. With a picked start, positions count
-from the picked anchors. Two anchors within 1% of a turn that are each other's nearest pair up as they are, with no
-split. A step of such a pair can have as many anchors as both contours together. When either contour
+from the picked anchors. Once the corners are paired, two other anchors within 1% of a turn that are each
+other's nearest pair up with no split. A step of such a pair can have as many anchors as both contours together. When either contour
 has more than 20,000 anchors, or an open contour pairs with a closed one, the contour with fewer anchors (an open
 contour's counted after it is folded out and back) gains up to 20,000 along its longest segments, and any still
 missing at its end.

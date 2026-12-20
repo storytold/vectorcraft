@@ -7,7 +7,7 @@
 //! The position is the direction from the contour's centroid when both contours run once round
 //! theirs without turning back, as a star, a pie and an ellipse do. Otherwise it is the fraction
 //! of the contour's length, measured along [`CELLS`] chords to a segment, from the starts where
-//! the two lie closest.
+//! the two lie closest, found by sampling starts and refining the best shift.
 
 use std::f64::consts::TAU;
 
@@ -31,7 +31,7 @@ const CORNER_ROUNDS: usize = 8;
 /// The least turn, in radians, an outline makes at a corner.
 const CORNER_TURN: f64 = TAU / 24.0;
 
-/// Starts tried when contours are matched by length.
+/// Evenly spaced starts tried before refining the shift when contours are matched by length.
 const STARTS: usize = 256;
 
 /// The most anchors a contour may have to be matched by position. Each contour can gain as many
@@ -279,8 +279,8 @@ impl<'a> Course<'a> {
 }
 
 /// How far on along `b` the position of each place on `a` lies, for contours matched by length:
-/// the first of [`STARTS`] evenly spaced shifts that puts the two contours closest together, each
-/// centered and scaled to unit size.
+/// the first near-best of [`STARTS`] evenly spaced shifts, refined within one sample step on
+/// either side to bring the contours closer together, each centered and scaled to unit size.
 fn closest_shift(a: &Course, pa: &[Point], b: &Course, pb: &[Point]) -> f64 {
     let spread = |course: &Course, pts: &[Point]| -> Vec<Vec2> {
         let Some((middle, size)) = frame(pts) else { return vec![] };
@@ -298,7 +298,42 @@ fn closest_shift(a: &Course, pa: &[Point], b: &Course, pb: &[Point]) -> f64 {
     let (qa, qb) = (spread(a, pa), spread(b, pb));
     let cost = |s: usize| -> f64 { qa.iter().zip(qb.iter().cycle().skip(s)).map(|(p, q)| (*p - *q).hypot2()).sum() };
     let costs: Vec<f64> = (0..STARTS).map(cost).collect();
-    first_near_least(&costs).unwrap_or(0) as f64 / STARTS as f64
+    let sampled = first_near_least(&costs).unwrap_or(0);
+    let mut best = sampled as f64 / STARTS as f64;
+    if qa.is_empty() || qb.is_empty() {
+        return best;
+    }
+    let Some((middle, size)) = frame(pb) else { return best };
+    let fractional_cost = |shift: f64| -> f64 {
+        qa.iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let u = (k as f64 / STARTS as f64 + shift).rem_euclid(1.0);
+                let seg = (b.at.partition_point(|&v| v <= u).saturating_sub(1) / CELLS).min(b.len() - 1);
+                let q = (b.sp.segment(seg).eval(b.parameter(seg, u)) - middle) / size;
+                (*p - q).hypot2()
+            })
+            .sum()
+    };
+    let step = 1.0 / STARTS as f64;
+    let (mut lo, mut hi) = (best - step, best + step);
+    let mut least = costs[sampled];
+    for _ in 0..20 {
+        let left = lo + (hi - lo) / 3.0;
+        let right = hi - (hi - lo) / 3.0;
+        let (cl, cr) = (fractional_cost(left), fractional_cost(right));
+        for (shift, cost) in [(left, cl), (right, cr)] {
+            if cost < least {
+                (best, least) = (shift, cost);
+            }
+        }
+        if cl <= cr {
+            hi = right;
+        } else {
+            lo = left;
+        }
+    }
+    best.rem_euclid(1.0)
 }
 
 /// Anchors of one contour by position within a turn.
@@ -763,6 +798,43 @@ mod tests {
         }
     }
 
+    /// A rounded C with no corners keeps its places when blended to a copy with an extra anchor.
+    #[test]
+    fn a_smooth_outline_that_turns_back_matches_its_own_copy() {
+        let polygon = letter_c();
+        let n = polygon.anchors.len();
+        let mut anchors = Vec::new();
+        for i in 0..n {
+            let p = polygon.anchors[i].p;
+            let before = p.lerp(polygon.anchors[(i + n - 1) % n].p, 0.2);
+            let after = p.lerp(polygon.anchors[(i + 1) % n].p, 0.2);
+            anchors.push(Anchor { p: before, h_in: before, h_out: before.lerp(p, 2.0 / 3.0), kind: AnchorKind::Smooth });
+            anchors.push(Anchor { p: after, h_in: after.lerp(p, 2.0 / 3.0), h_out: after, kind: AnchorKind::Smooth });
+        }
+        let c = SubPath::new(anchors, true);
+        let mut copy = c.clone();
+        // Split a straight segment so that the sampled contour length stays the same.
+        let extra = copy.insert_anchor(1, 0.37);
+        copy.anchors[extra].kind = AnchorKind::Smooth;
+        for sp in [&c, &copy] {
+            let pts = samples(sp).unwrap();
+            assert!(Course::by_angle(sp, &pts).is_none());
+            assert!(Course::by_length(sp, &pts).unwrap().corners().is_empty());
+        }
+        for start in [1, 3, 6, 11] {
+            let mut copy = copy.clone();
+            copy.anchors.rotate_left(start);
+            let moved = PathData::single(copy).transformed(Affine::translate((300.0, 10.0)));
+            let pair = PathPair::new(&PathData::single(c.clone()), &moved, (None, None));
+            assert_eq!(pair.a[0].anchors.len(), c.anchors.len() + 1);
+            assert_eq!(pair.b[0].anchors.len(), pair.a[0].anchors.len());
+            for (x, y) in pair.a[0].anchors.iter().zip(&pair.b[0].anchors) {
+                let off = (y.p - x.p - Vec2::new(300.0, 10.0)).hypot();
+                assert!(off < 0.01, "start {start}: a place is off by {off} pt, expected less than 0.01 pt");
+            }
+        }
+    }
+
     /// Scaling both contours keeps their match.
     #[test]
     fn a_scaled_pair_matches_the_same_way() {
@@ -874,8 +946,9 @@ mod tests {
         let mut close = shapes::ellipse(disk(0.0, 100.0));
         close.subpaths[0].insert_anchor(1, 0.97);
         // Both circles have an extra anchor after a shared anchor, but the two extra anchors
-        // are not each other's nearest.
+        // are not each other's nearest. Another anchor of the second circle makes the counts differ.
         let mut clustered = [shapes::ellipse(disk(0.0, 100.0)), shapes::ellipse(disk(400.0, 80.0))];
+        clustered[1].subpaths[0].insert_anchor(2, 0.5);
         clustered[0].subpaths[0].insert_anchor(1, 0.012);
         clustered[1].subpaths[0].insert_anchor(1, 0.034);
         let [a, b] = clustered;
