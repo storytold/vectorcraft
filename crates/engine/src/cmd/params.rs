@@ -1166,6 +1166,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
             "document.exportFont" => crate::font_export::check_explicit_options(params)?,
             "document.exportFontFeatures" => crate::font_export::check_feature_file_options(params)?,
+            "document.exportFontCollection" => crate::font_collection::check_explicit_options(params)?,
             _ => {}
         }
     }
@@ -1188,7 +1189,9 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
             let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
-                "document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND if id == "action.batch" => {
+                "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
+                    if id == "action.batch" =>
+                {
                     crate::font_export::check_batch_path(params, step_params, step_id)
                 }
                 _ => Ok(()),

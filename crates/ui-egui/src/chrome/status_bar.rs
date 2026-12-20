@@ -15,7 +15,7 @@ use craft::ui::pickers::{Select, SelectLook};
 use craft::ui::runtime::env::Env;
 use craft::ui::style::TypeRole;
 use craft::ui::text::ZoomField;
-use vectorcraft_engine::WindowView;
+use vectorcraft_engine::doc::CanvasKind;
 
 /// The navigation controls' displayed values and their conversion inputs.
 #[derive(PartialEq)]
@@ -26,6 +26,7 @@ struct Navigation {
     scaling: f32,
     print: Option<f64>,
     shown_zoom: Option<f64>,
+    canvas: CanvasKind,
     has_view: bool,
     turned: usize,
     degrees: f64,
@@ -46,6 +47,7 @@ impl Navigation {
             scaling: app.ui_scaling(),
             print,
             shown_zoom: view.map(|v| crate::state::zoom_display_percent(v.zoom, print)),
+            canvas: app.canvas_of(None),
             has_view: view.is_some(),
             turned: ROTATE_VIEW_ANGLES.iter().position(|(_, a)| (rotation - a).abs() < 1e-9).unwrap_or(usize::MAX),
             // Adding 0.0 turns the -0 of a small negative angle into 0.
@@ -196,6 +198,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             scaling: nav.scaling,
             print: nav.print,
             shown_zoom: nav.shown_zoom,
+            canvas: nav.canvas,
             has_view: nav.has_view,
             lang,
             picked: Outbox::new(&mut picks),
@@ -313,6 +316,9 @@ struct ZoomControls<'a> {
     print: Option<f64>,
     /// The view's zoom percentage, which the Zoom Presets menu checks.
     shown_zoom: Option<f64>,
+    /// The active document's canvas, whose zoom range the Zoom Presets menu lists stops within.
+    #[memo_props(hash = "a canvas kind: standard or infinite")]
+    canvas: CanvasKind,
     /// Whether the active document has a view to zoom.
     has_view: bool,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
@@ -341,7 +347,7 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::InvalidZoom(invalid.message(&Env::of(ui))));
         }
     }
-    let presets = zoom_presets(p.shown_zoom, p.print);
+    let presets = zoom_presets(p.shown_zoom, p.print, p.canvas);
     let open_presets = IconButton::new(IconId::new("chevron_down")).label(tl!("Zoom Presets")).enabled(p.has_view).show(ui);
     if let Some(preset) = Menu::new(tl!("Zoom Presets")).values().opened_by(open_presets.response(), Trigger::Press).pick(ui, &presets).picked {
         p.picked.send(NavigationPick::Preset(preset));
@@ -1021,21 +1027,21 @@ mod tests {
 
     #[test]
     fn the_zoom_presets_list_the_stops_from_the_highest_and_check_the_shown_zoom() {
-        let presets = zoom_presets(Some(200.0), None);
+        let presets = zoom_presets(Some(200.0), None, CanvasKind::Standard);
         let labels: Vec<String> = presets.iter().filter(|e| e.is_item()).map(|e| e.label().as_str().to_owned()).collect();
         assert_eq!(labels.first().map(String::as_str), Some("64000%"));
         assert_eq!(labels.iter().rev().take(3).rev().map(String::as_str).collect::<Vec<_>>(), ["3.13%", "Fit on Screen", "Fit All"]);
         let checked: Vec<_> = presets.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
         assert_eq!(checked, [ZoomPreset::Percent(200.0)]);
-        assert!(zoom_presets(None, None).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
+        assert!(zoom_presets(None, None, CanvasKind::Standard).iter().all(|e| !e.is_checked()), "without a view no stop is checked");
     }
 
     /// With Display Print Size on, 100% is more or less than one screen point per document point, so the stops at
     /// the ends of the list can fall outside the view's zoom range; the menu lists only the stops a pick sets exactly.
     #[test]
     fn the_zoom_presets_leave_out_stops_outside_the_zoom_range_at_print_size() {
-        let percents = |print: Option<f64>| -> Vec<f64> {
-            zoom_presets(None, print)
+        let on = |print: Option<f64>, canvas: CanvasKind| -> Vec<f64> {
+            zoom_presets(None, print, canvas)
                 .iter()
                 .filter_map(|e| match e.value() {
                     Some(ZoomPreset::Percent(pct)) => Some(*pct),
@@ -1043,7 +1049,8 @@ mod tests {
                 })
                 .collect()
         };
-        let stops: Vec<f64> = crate::state::zoom_stop_percents().collect();
+        let percents = |print: Option<f64>| on(print, CanvasKind::Standard);
+        let stops: Vec<f64> = crate::state::zoom_stop_percents(CanvasKind::Standard).collect();
         let n = stops.len();
         assert_eq!(percents(None).len(), n, "at 1:1 every stop is in range");
         let dense = crate::state::print_ppi(true, Some(96.0));
@@ -1052,7 +1059,18 @@ mod tests {
         let sparse = crate::state::print_ppi(true, Some(40.0));
         assert_eq!(percents(sparse).first(), Some(&stops[n - 1]), "64000% at 40 PPI is in range");
         assert_eq!(percents(sparse).last(), Some(&stops[2]), "3.13% and 4.17% at 40 PPI are below the lowest zoom, 6.25% is not");
-        let (min, max) = WindowView::ZOOM_RANGE;
+        // An infinite canvas lists its own stops, further both ways, and a standard canvas's stops are among them.
+        let infinite = on(None, CanvasKind::Infinite);
+        assert_eq!(infinite.first(), Some(&10_000_000.0), "{infinite:?}");
+        assert!(infinite.last().is_some_and(|p| (p - 0.0001).abs() < 1e-12), "{infinite:?}");
+        // Close low stops are told apart: only the shown one is checked.
+        let low_zoom = infinite[infinite.len() - 2];
+        let low = zoom_presets(Some(low_zoom), None, CanvasKind::Infinite);
+        let checked: Vec<_> = low.iter().filter(|e| e.is_checked()).filter_map(|e| e.value().copied()).collect();
+        assert_eq!(checked, [ZoomPreset::Percent(low_zoom)]);
+        assert!(stops.iter().all(|s| infinite.contains(s)), "{infinite:?}");
+        assert!(on(sparse, CanvasKind::Infinite).contains(&stops[0]), "3.13% at 40 PPI is in an infinite canvas's range");
+        let (min, max) = CanvasKind::Standard.zoom_range();
         for print in [None, dense, sparse] {
             for pct in percents(print) {
                 let zoom = crate::state::zoom_from_display_percent(pct, print);
@@ -1161,21 +1179,23 @@ enum ZoomPreset {
 }
 
 /// The Zoom Presets menu: the zoom stops from the highest, the one at the `shown` percent checked, then Fit on Screen
-/// and Fit All. A stop whose zoom falls outside the view's zoom range ([`WindowView::ZOOM_RANGE`]) at the `print`
-/// setting is left out, since `view.setZoom` would set the nearest end of the range instead.
-fn zoom_presets(shown: Option<f64>, print: Option<f64>) -> Vec<Entry<ZoomPreset>> {
-    let (min, max) = WindowView::ZOOM_RANGE;
+/// and Fit All. A stop whose zoom falls outside the zoom range of the view's `canvas` ([`CanvasKind::zoom_range`]) at
+/// the `print` setting is left out, since `view.setZoom` would set the nearest end of the range instead.
+fn zoom_presets(shown: Option<f64>, print: Option<f64>, canvas: CanvasKind) -> Vec<Entry<ZoomPreset>> {
+    let (min, max) = canvas.zoom_range();
     let reachable = |pct: &f64| {
         let zoom = crate::state::zoom_from_display_percent(*pct, print);
         zoom >= min * (1.0 - 1e-9) && zoom <= max * (1.0 + 1e-9)
     };
-    let stops = crate::state::zoom_stop_percents();
+    let stops = crate::state::zoom_stop_percents(canvas);
     let mut entries: Vec<Entry<ZoomPreset>> = stops
         .rev()
         .filter(reachable)
         .map(|pct| {
             let label = crate::state::zoom_label(crate::state::zoom_from_display_percent(pct, print), print);
-            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(|s| (s - pct).abs() < 0.01))
+            // Within 0.01 percentage points, or 1% of a stop below 1% (an infinite canvas's stops are that close).
+            let near = |s: f64| (s - pct).abs() < 0.01_f64.min(pct * 0.01);
+            Entry::new(ZoomPreset::Percent(pct), label).checked(shown.is_some_and(near))
         })
         .collect();
     entries.push(Entry::separator());

@@ -1686,7 +1686,11 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
     let Some(nodes) = lineage(doc, id).filter(|nodes| nodes.iter().any(|n| places_keys(n))) else {
         return craft_geom::Affine::IDENTITY;
     };
-    let placed = placed_chain(&nodes);
+    chain_transform(&placed_chain(&nodes))
+}
+
+/// The transform from where the last object of a [`placed_chain`] is stored to where it is drawn.
+fn chain_transform(placed: &[(Cow<'_, Node>, Option<Rc<PlacedBlend>>)]) -> craft_geom::Affine {
     let mut m = craft_geom::Affine::IDENTITY;
     for pair in placed.windows(2) {
         let [(outer, placement), (key, _)] = pair else { continue };
@@ -1697,6 +1701,63 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
         }
     }
     m
+}
+
+/// Gives `f` the objects of `doc` that `reads` accepts as stored, depth first in paint order: each
+/// as stored, then where the blends that hold it draw it, with the transform between the two
+/// ([`drawn_transform`]). A blend comes with its own keys as stored; they follow it where it draws
+/// them. With `scope` (isolation mode) only that object and what it holds are visited, and none when
+/// `doc` does not hold it. A Shaper Group's original shapes, its first child, are left out unless
+/// `scope` is that child or inside it. A walk places each blend once, and only when it holds an
+/// object `reads` accepts, so it costs less than [`drawn_object`] for each of many objects.
+pub fn walk_drawn<'a>(
+    doc: &'a Document,
+    scope: Option<NodeId>,
+    reads: impl Fn(&Node) -> bool,
+    mut f: impl FnMut(&'a Node, &Node, craft_geom::Affine),
+) {
+    fn shown(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+        n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some()))
+    }
+    fn holds(n: &Node, reads: &impl Fn(&Node) -> bool) -> bool {
+        shown(n).any(|c| reads(c) || holds(c, reads))
+    }
+    fn walk<'a>(
+        n: &'a Node,
+        drawn: &Node,
+        m: craft_geom::Affine,
+        reads: &impl Fn(&Node) -> bool,
+        f: &mut impl FnMut(&'a Node, &Node, craft_geom::Affine),
+    ) {
+        if reads(n) {
+            f(n, drawn, m);
+        }
+        if places_keys(n) && !holds(n, reads) {
+            return;
+        }
+        let placement = placed_blend(drawn);
+        let placed = placement.as_ref().and_then(|placement| placement.node.as_deref()).unwrap_or(drawn);
+        for (i, (child, here)) in shown(n).zip(shown(placed)).enumerate() {
+            let turn = placement.as_ref().and_then(|placement| placement.transforms.get(i));
+            walk(child, here, turn.map_or(m, |t| *t * m), reads, f);
+        }
+    }
+    let Some(id) = scope else {
+        for l in &doc.layers {
+            walk(l, l, craft_geom::Affine::IDENTITY, &reads, &mut f);
+        }
+        return;
+    };
+    let Some(nodes) = lineage(doc, id) else { return };
+    let Some((node, holders)) = nodes.split_last() else { return };
+    if !holders.iter().any(|n| places_keys(n)) {
+        walk(node, node, craft_geom::Affine::IDENTITY, &reads, &mut f);
+    } else if reads(node) || holds(node, &reads) {
+        let placed = placed_chain(&nodes);
+        if let Some((here, _)) = placed.last() {
+            walk(node, here, chain_transform(&placed), &reads, &mut f);
+        }
+    }
 }
 
 /// [`compound_part_at`] for object `id` of `doc` hit at `p` where it is drawn: inside a blend's

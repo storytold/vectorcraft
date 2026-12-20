@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius),startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points and a star's ratio)} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
+            "{ids?, radius?: pt in the document (0 or more; a larger one is fitted to what leaves the neighboring corners as much room: half the rectangle's shorter side at a right angle; a corner keeps a radius it already has), corners?: [0 to 3…] (the corners radius sets, tl 0, tr 1, br 2, bl 3; all four when left out; not with radii; the others keep theirs, or become square with reset), radii?: [tl,tr,br,bl] (each as radius), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar? (a star made a polygon keeps its ratio, and true without spokeRatio gives it back), spokeRatio?: 0.01 to 1 (applied after isStar, and makes a polygon a star), rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool (keeps sides, points and a star's ratio)} an omitted value keeps each shape's setting; a shape that was moved, turned, scaled, skewed or mirrored is drawn where it is now (one drawn as a single straight line only when it was moved), and one whose anchors or handles were edited is a plain path that stays as it is; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -327,7 +327,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
     let divergence = ranged(p, "divergence", 1.0, &DIVERGENCE, c)?;
     let inner_radius = ranged(p, "innerRadius", 0.0, &INNER_RADIUS, c)?;
     let clockwise = bool_or(p, "clockwise", true);
-    let cs = CustomShape::Spiral { center, radius: r, turns, divergence, inner_radius, clockwise };
+    let cs = CustomShape::Spiral { center, radius: r, turns, divergence, inner_radius, clockwise, xf: Affine::IDENTITY };
     insert_custom(s, "Spiral", None, cs)
 }
 
@@ -402,8 +402,8 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
                 let before = CustomShape::read_for_update(n, spiral_hint)?;
                 let mut cs = before.clone();
                 let stored = CustomShape::read(n).is_some();
-                // Radii draw a rectangle from an older file again, also at the radii it has.
-                let recut = rect_radii(p).is_some() && n.path_data().is_some_and(|path| has_older_corners(path, n.live_shape(), &before));
+                // Radii cut stretched corners again, also at the radii the rectangle has.
+                let recut = rect_radii(p).is_some() && has_stretched_corners(n, &before);
                 let changed = apply_shape_params(&mut cs, p, reset) && (cs != before || !stored || recut);
                 changed.then(|| {
                     let relaid = relaid(n, &before, &cs);
@@ -431,14 +431,13 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "updated": updated }))
 }
 
-/// Whether `path` draws the rectangle `shape` with the corners of an older file, which setting its
-/// radii cuts again. A rectangle cut to an arc has no live shape, so its path is compared with the
-/// one an older version drew; any other path, such as a moved one, stays as it is.
-fn has_older_corners(path: &craft_geom::PathData, live: Option<&LiveShape>, shape: &CustomShape) -> bool {
-    use super::super::object::{drawn_differently, needs_recut};
-    match live {
-        Some(live) => needs_recut(path, live),
-        None => shape.elliptical_path().is_some_and(|older| !drawn_differently(path, &older) && drawn_differently(path, &shape.to_path())),
+/// Whether `n`, read as the rectangle `shape`, has corners that setting its radii cuts again: those
+/// of an older file, or of a rectangle cut to an arc (which has no live shape) that a transform
+/// stretched.
+fn has_stretched_corners(n: &vectorcraft_doc::Node, shape: &CustomShape) -> bool {
+    match n.live_shape() {
+        Some(live) => n.path_data().is_some_and(|path| super::super::object::needs_recut(path, live)),
+        None => shape.has_stretched_corners(n),
     }
 }
 

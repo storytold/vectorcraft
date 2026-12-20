@@ -7,12 +7,11 @@
 use craft::theme::Srgba;
 use craft::ui::patterns::form_dialogs::{DialogFields, Param};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
+use vectorcraft_color::hsb_to_rgb;
 
 use super::color_balance::{Adjust, percent_row};
 use super::color_picker::ColorDialogs;
 use crate::VectorcraftApp;
-use crate::panels::c32;
 
 pub(crate) use super::color_balance::Open;
 
@@ -45,11 +44,16 @@ fn params(fields: &DialogFields) -> Value {
     json!({"intensity": fields.number("intensity").unwrap_or(0.0)})
 }
 
+fn intensity_rail(x: f32) -> Srgba {
+    let [r, g, b] = hsb_to_rgb([12.0, x, 0.85]);
+    Srgba::rgb(r, g, b)
+}
+
 fn rows() -> Vec<Param> {
     vec![
         Param::custom("intensity", tl!("Intensity"), |ui, fields, _cx| {
             // The rail runs from grey to a fully saturated colour.
-            percent_row(ui, fields, "intensity", tl!("Intensity"), |x| Srgba::from(c32(&Color::from_hsb(12.0, x, 0.85))));
+            percent_row(ui, fields, "intensity", tl!("Intensity"), intensity_rail);
             ui.response()
         })
         // The slider row draws its own caption.
@@ -64,6 +68,22 @@ mod tests {
 
     use super::*;
     use crate::dialogs::host;
+
+    #[test]
+    fn intensity_rail_keeps_its_srgb_colors_in_wide_working_spaces() {
+        use vectorcraft_color::cms;
+
+        let in_space = |profile: &str| {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                (0..=4).map(|k| intensity_rail(k as f32 / 4.0)).collect::<Vec<_>>()
+            })
+        };
+        let srgb = in_space(cms::SRGB);
+        assert_eq!(egui::Color32::from(srgb[4]), egui::Color32::from_rgb(217, 43, 0));
+        assert_eq!(in_space(cms::PROPHOTO_RGB), srgb);
+        assert_eq!(in_space(cms::DISPLAY_P3), srgb);
+    }
 
     #[test]
     fn commits_without_a_drawn_frame_as_one_step() {

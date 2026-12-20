@@ -700,6 +700,8 @@ impl Session {
             Some(it) if confirmed && it.dialog_preview => &it.doc,
             _ => &st.doc,
         };
+        // The tools check their geometry against the document's coordinate limit.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
