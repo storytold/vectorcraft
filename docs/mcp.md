@@ -456,8 +456,9 @@ color layers require separate authoring.
 features. Local files may be up to 32 MiB.
 For TTC or OTC, call `document.fontCollectionFaces` with the same file
 input. The result has `collection`, and for a collection, `sha256` and
-`faces` with each face's index, family, style, format and partial-name
-indicator. A face with a null format cannot be imported. Pass the chosen
+`faces` with each face's `index`, nullable `family` and `style`,
+boolean `namesPartial`, and `format` (`ttf`, `otf`, or `null`).
+A face with a null format cannot be imported. Pass the chosen
 zero-based `faceIndex` to `document.importFontOutlines` and optionally
 `collectionSha256` from the listing to reject a changed collection.
 Standalone fonts accept only index zero or an omitted index.

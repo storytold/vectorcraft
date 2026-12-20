@@ -386,20 +386,16 @@ mod tests {
 
     #[test]
     fn direct_collection_import_rejects_a_face_disabled_by_the_chooser() -> Result<(), String> {
-        use write_fonts::{FontBuilder, types::Tag};
-
         let source = export(&Letters::from([('A', (Rect::new(30., 0., 220., 500.).to_path(0.1), 300))]), "Family", "", "ttf")?;
-        let font = FontRef::new(&source).map_err(|error| error.to_string())?;
-        let mut builder = FontBuilder::new();
-        for record in font.table_directory().table_records() {
-            let tag = record.tag();
-            if tag != Tag::new(b"loca") {
-                let table = font.table_data(tag).ok_or("Missing fixture table")?;
-                builder.add_raw(tag, table.as_bytes().to_vec());
-            }
-        }
-        let unsupported = builder.build();
-        let packed = craft_font_store::encode_font_collection(&[&source, &unsupported], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let mut packed = craft_font_store::encode_font_collection(&[&source, &source], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let second_directory = u32::from_be_bytes(packed[16..20].try_into().map_err(|_| "Missing second face")?) as usize;
+        let table_count = u16::from_be_bytes(packed[second_directory + 4..second_directory + 6].try_into().map_err(|_| "Missing table count")?) as usize;
+        let loca = (0..table_count)
+            .map(|index| second_directory + 12 + index * 16)
+            .find(|&offset| &packed[offset..offset + 4] == b"loca")
+            .ok_or("Missing loca table")?;
+        // Leave the directory valid, with an empty loca table in only the second face.
+        packed[loca + 12..loca + 16].copy_from_slice(&0_u32.to_be_bytes());
         let data = vectorcraft_format::base64_encode(&packed);
         let mut session = crate::Session::new();
         let listed = session.execute(LIST_CMD, &json!({"name":"Family.ttc","dataBase64":data})).map_err(|error| error.to_string())?;
