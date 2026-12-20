@@ -133,8 +133,8 @@ pub use graph::{
 pub use hit::{Hit, HitKind};
 pub use links::{LinkInfo, PlacementOptions};
 pub use live::{
-    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, EnvelopeKind, GradientMesh,
-    MeshPoint,
+    BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, EnvelopeKind,
+    GradientMesh, MeshPoint,
 };
 pub use live_paint::{GapOptions, GapSize};
 pub use metadata::{CopyrightStatus, DocMetadata};
@@ -484,6 +484,12 @@ pub struct Document {
     /// saved.
     #[serde(skip)]
     pub type_measured: TypeMeasured,
+    /// The count of plug-in changes when what the document's Repeaters store of their boundaries'
+    /// plug-in effects ([`repeater::RepeaterGrid::boundary_distortion`] and the backdrop sample) was
+    /// last evaluated as a whole, or 0 when not yet. Copies of the document carry it, the undo
+    /// history's included. Never saved.
+    #[serde(skip)]
+    pub plugins_evaluated: TypeMeasured,
     /// The id of the artboard an imported file names as its active one (a `.ai` file's
     /// `CropAreaActive`): the document opens with that artboard active. A `.ai` save or export
     /// names it as the file's active artboard. `None`: the first. Native files do not keep it.

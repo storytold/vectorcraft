@@ -4816,6 +4816,81 @@ mod tests {
         assert_eq!(export(1), json!((dest.join("Beta-2.pdf"))), "the second data set keeps the file the first pass wrote: {result}");
     }
 
+    /// In a pass with a redirected save step, whose checks keep their own write record, a file a later
+    /// step writes at a path of its own still counts as written: the redirected export after it takes
+    /// the next number.
+    #[test]
+    fn batch_redirected_export_after_a_redirected_save_keeps_a_file_written_at_its_own_path() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-save-then-own-path");
+        let own = dest.join("Alpha.pdf");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [
+                        {"command": "file.saveAs", "params": {"format": "svg"}},
+                        {"command": "document.exportPdf", "params": {"path": own}},
+                        {"command": "document.export", "params": {"format": "pdf"}}
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        let results = &result["processed"][0]["result"]["results"];
+        assert_eq!(results[0]["path"], json!((dest.join("Alpha.svg"))), "{result}");
+        assert_eq!(results[2]["path"], json!((dest.join("Alpha-2.pdf"))), "the export keeps the PDF the earlier step wrote: {result}");
+        assert_eq!(file_names(&dest), ["Alpha-2.pdf", "Alpha.pdf", "Alpha.svg"], "{result}");
+    }
+
+    /// A step that fails after it wrote one of its files keeps that file counted as written: a later
+    /// data set whose redirected export would write it takes the next number.
+    #[test]
+    fn batch_keeps_the_files_a_failed_step_wrote_before_it_stopped() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-failed-step-writes");
+        let mut s = with_data_sets(&["Alpha", "Beta"]);
+        s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        // The copy's artboard file is refused once as it is written, after the copy itself is in
+        // place; later writes of it are allowed.
+        let (copy, artboard) = (dest.join("Beta.ai"), dest.join("Beta-A.ai"));
+        let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+        let once = refused.clone();
+        let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &Path| {
+            if once.get() || path.file_name() != artboard.file_name() || !copy.is_file() {
+                return Ok(());
+            }
+            once.set(true);
+            Err("refused".to_string())
+        });
+        let result = crate::file_access::with_write_guard(guard, || {
+            s.execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "stopOnError": false,
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [
+                        {"command": "document.export", "params": {"format": "ai"}},
+                        {"command": "file.saveCopy", "params": {"path": (dest.join("Beta.ai")), "separateArtboards": true}}
+                    ],
+                }),
+            )
+            .unwrap()
+        });
+        assert!(refused.get(), "{result}");
+        assert_eq!(result["failed"], 1, "{result}");
+        let error = result["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("action step 2 (`file.saveCopy`) failed:"), "{result}");
+        let export = &result["processed"][1]["result"]["results"][0];
+        assert_eq!(export["path"], json!((dest.join("Beta-2.ai"))), "the export keeps the file the failed step wrote: {result}");
+    }
+
     #[test]
     fn batch_writes_distinct_specimen_pdfs_in_a_folder_with_parent_components() {
         let dest = vectorcraft_testkit::TempDir::new("batch-specimen-parent-components");
