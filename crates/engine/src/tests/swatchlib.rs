@@ -3018,6 +3018,29 @@ fn a_paint_param_keeps_its_color_model_with_keep_model() {
     }
 }
 
+/// In a CMYK document `swatch.edit` keeps the RGB model of a swatch given its own color again, in
+/// `paint` as in `color`, also with `keepModel` false. Another RGB color becomes CMYK.
+#[test]
+fn a_swatch_given_its_own_color_in_a_paint_keeps_its_model() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"}));
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "keepModel": true, "global": true}));
+    let red = Color::from_hex("#ff0000").unwrap();
+    for p in [
+        json!({"color": "#ff0000"}),
+        json!({"paint": {"color": "#ff0000"}}),
+        json!({"paint": {"color": "#ff0000", "keepModel": false}}),
+        json!({"paint": {"color": "#ff0000", "swatch": null}}),
+    ] {
+        let mut q = p.clone();
+        q["name"] = json!("Ink");
+        run(&mut s, "swatch.edit", q);
+        assert_eq!(doc(&s).swatch("Ink").unwrap().paint.color(), Some(red), "{p}");
+    }
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "paint": {"color": "#00ff00"}}));
+    assert!(matches!(doc(&s).swatch("Ink").unwrap().paint.color(), Some(Color::Cmyk { .. })), "another color");
+}
+
 #[test]
 fn organic_fades_add_with_their_method_midpoints_and_opacities_in_rgb_and_cmyk() {
     let lib = vectorcraft_color::libraries::builtin_library("organic-fades").unwrap();
