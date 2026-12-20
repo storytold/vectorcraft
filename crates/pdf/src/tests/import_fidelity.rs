@@ -1564,18 +1564,22 @@ fn a_stretched_stroke_whose_path_misses_the_page_keeps_its_visible_art() {
 fn a_nonuniform_symbol_character_stroke_reopens_with_its_visible_ink() {
     let mut d = Document::new(200.0, 100.0);
     let style = vectorcraft_doc::CharStyle { size: 12.0, stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, ..Default::default() };
-    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "I", style))));
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "I", style);
+    // Use the same measured text geometry as a document opened in the app. Place the ink's right
+    // edge 17 pt off the page: the 20 pt horizontal stroke half-width reaches it, and an average
+    // width of sqrt(10 * 6) * 4 / 2 does not.
+    let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &text);
+    let ink = ink.expect("the I glyph has ink");
+    text.cached_bounds = Some(layout.bounds);
+    text.cached_ink = Some((layout.bounds, Some(ink)));
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
-    let bounds = d.symbol_boxes().art_bounds("Type").unwrap();
-    let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * bounds.x1 - 6.0, 50.0 - 6.0 * bounds.center().y]);
+    let xf = craft_geom::Affine::new([10.0, 0.0, 0.0, 6.0, -10.0 * ink.x1 - 17.0, 50.0 - 6.0 * ink.center().y]);
     add(&mut d, Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf }));
     let imported = roundtrip(&d);
-    assert!(
-        objects(&imported).iter().any(|n| {
-            n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
-        }),
-        "the visible character stroke is retained as painted art"
-    );
+    assert!(objects(&imported).iter().any(|n| {
+        n.appearance.fill().is_some() && n.appearance.stroke().is_none() && n.geometric_bounds().is_some_and(|b| b.x0 < 0.0 && b.x1 > 0.0)
+    }), "the visible character stroke is retained as painted art");
 }
 #[test]
 fn art_past_the_page_clip_keeps_the_clip() {
