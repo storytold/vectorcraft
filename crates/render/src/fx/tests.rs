@@ -874,7 +874,11 @@ fn measured_fill_geometry_is_reused_when_drawing_the_same_moved_path() {
     let rendered = renderer.render(&moved, 160, 160, Affine::IDENTITY, &opts);
     assert_eq!(super::bounds::geometry_evaluations(), measured, "drawing the measured node must not evaluate it again");
     assert!(rendered.pixels != cold.pixels);
-    assert!(rendered.pixels == Renderer::new().render(&moved, 160, 160, Affine::IDENTITY, &opts).pixels);
+    let mut reference = Renderer::new();
+    reference.threads = 1;
+    reference.measured_budget = 0;
+    assert!(rendered.pixels == reference.render(&moved, 160, 160, Affine::IDENTITY, &opts).pixels);
+    assert_eq!(area, crate::changed(&doc, &moved), "the cached measure preserves the original changed area");
     assert_eq!(renderer.measured_bytes(), 0, "the frame releases temporary geometry");
 
     // Changing a parameter must measure the new geometry, rather than reuse the old result.
@@ -910,6 +914,8 @@ fn measured_fill_geometry_is_reused_when_drawing_the_same_moved_path() {
     assert!(hidden.pixels == Renderer::new().render(&offscreen, 160, 160, Affine::IDENTITY, &opts).pixels);
     assert_eq!(renderer.measured_bytes(), 0);
     assert!(renderer.measured_fx_geom.is_empty());
+    let offscreen_node = &offscreen.layers[0].children().unwrap()[0];
+    assert!(!renderer.fx_geom.contains_key(&(Arc::as_ptr(offscreen_node) as usize)), "culled geometry stays out of the drawing cache");
 }
 
 /// A shadow over live geometry keeps the same painted bounds on an unchanged frame.
