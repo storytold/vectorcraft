@@ -167,6 +167,9 @@ struct Drag {
     /// one of several selected points and the seam point of a closed stroke keep the mode the press
     /// gave them ([`WidthTool::switches_with_alt`]).
     live_alt: bool,
+    /// Whether the widths ran round the path when the drag began ([`runs_round`]). Each preview
+    /// starts from that profile, whatever the one before it left on the stroke.
+    smooth: bool,
 }
 
 impl Drag {
@@ -1339,7 +1342,7 @@ impl WidthTool {
 
     /// Stop the slid point at the profile limits.
     fn stop_slide(cx: &ToolContext, d: &mut Drag, sp: &SubPath, (mut next_t, mut nq, mut nn): (f64, Point, Vec2)) {
-        if runs_round(cx.doc, d.spot.owner)
+        if d.smooth
             && let Some(st) = stroke_of(cx.doc, d.spot.owner)
         {
             (next_t, nq, nn) = Self::off_seam(st, sp, (next_t, nq, nn));
@@ -1543,6 +1546,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed,
                             live_alt,
+                            smooth: runs_round(cx.doc, spot.owner),
                         }
                     }
                     None => {
@@ -1569,6 +1573,7 @@ impl Tool for WidthTool {
                             moved: false,
                             fixed: false,
                             live_alt: false,
+                            smooth: runs_round(cx.doc, spot.owner),
                         }
                     }
                 };
@@ -2003,6 +2008,25 @@ mod tests {
         tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 200.0, 300.0));
         d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
         assert_eq!(tool.selected_indices(&cx(&d, &s, &p), id), vec![1, 2], "{:?}", tool.selected);
+    }
+
+    /// A slide that passes a place where every point has the same width still treats the start as
+    /// it did at the press, as the previewed command does.
+    #[test]
+    fn a_slide_keeps_the_seam_it_began_with() {
+        let (mut d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.25, 2.0, 2.0), (0.75, 1.0, 1.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)]);
+        let (s, p) = (Selection::default(), paint());
+        assert!(runs_round(&d, id));
+        let mut tool = WidthTool::default();
+        tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 300.0, 100.0));
+        tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.0, 300.0));
+        // The preview dropped the point onto the narrow half of the step.
+        let points = vec![(0.0, 2.0, 2.0), (0.75, 2.0, 2.0), (0.75, 2.0, 2.0), (1.0, 2.0, 2.0)];
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points });
+        assert!(!runs_round(&d, id));
+        let actions = tool.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Drag, 100.0, 100.0));
+        let t = preview(&actions).1["t"].as_f64().unwrap();
+        assert!(t == WidthProfile::SEAM_INSET || t == 1.0 - WidthProfile::SEAM_INSET, "{t}");
     }
 
     /// A seam as wide as every other point keeps its handle on a path that starts at a corner, and

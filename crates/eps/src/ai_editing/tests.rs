@@ -9198,8 +9198,11 @@ fn a_smooth_width_across_a_closed_paths_start_is_read_back_smooth() {
         assert!(back.smooth_seam(), "{start}: {back:?}");
         assert_eq!(back, smooth.shifted_by(start), "{start}");
     }
-    let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, 3.53, 3.53), (0.0001, 6.0, 6.0), (0.9999, 1.0, 1.0), (1.0, 3.53, 3.53)] };
-    assert_eq!(reopened(&own, 0.0), own);
+    for (end, a, b) in [(3.53, 0.0001, 0.9999), (3.50004, 0.25, 0.75)] {
+        let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, end, end), (a, 6.0, 6.0), (b, 1.0, 1.0), (1.0, end, end)] };
+        assert_eq!(reopened(&own, 0.0), own);
+        assert!(!own.smooth_seam(), "{own:?}");
+    }
 }
 
 /// A filled path or compound path with live effects that fills by the even-odd rule is written as its
