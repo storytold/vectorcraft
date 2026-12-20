@@ -476,6 +476,11 @@ fn a_function_based_shading_with_too_many_invisible_ink_changes_keeps_its_color_
     assert!(gradient_stops(&r.document).iter().any(|s| s.swatch.as_deref() == Some("Ocean") && (s.tint - 1.0).abs() <= Q));
     assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
     assert!(r.document.swatch("Berry").is_some_and(|s| s.spot));
+    // Berry alone, rising and falling 1024 times without a hard change: 2049 stops.
+    let r = ocean_berry_by_function(&entries, "{ pop 1024 mul dup truncate sub 2 mul 1 sub abs 0 exch }", "{ pop 0 0 0 }");
+    assert!(has_gradient(&r.document, GradientKind::Linear));
+    assert_eq!(gradient_stops(&r.document).len(), 2);
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
 }
 
 #[test]
