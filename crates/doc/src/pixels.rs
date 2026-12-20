@@ -468,6 +468,15 @@ impl ImageBlob {
         rgb_grid(&img, rows, cols)
     }
 
+    /// As [`Self::grid_samples`], retaining its RGBA8 rounding and the source profile.
+    pub fn grid_samples_rgb8_with_profile(&self, rows: u32, cols: u32) -> Option<ProfiledSamples<Vec<[u8; 4]>>> {
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        Some((rgb_grid(&img, rows, cols)?, profile.as_deref().cloned(), model))
+    }
+
     /// RGBA8 grid samples in working RGB when the source profile matches, otherwise in the
     /// colors the image displays. Convert each bounded run before averaging its pixels.
     pub fn grid_samples_rgb8_for_working(&self, rows: u32, cols: u32) -> Option<(Vec<[u8; 4]>, bool)> {
