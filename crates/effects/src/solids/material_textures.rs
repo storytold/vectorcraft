@@ -174,7 +174,8 @@ fn height_normal(height: &Image, surface: &SurfaceMaterial) -> Result<Image, Str
                 height.get_gray(x, y, false)
             })
         });
-        encode_normal(normal_from_neighborhood(heights, surface.height_scale), NormalConvention::OpenGl)
+        let [r, g, b] = encode_normal(normal_from_neighborhood(heights, surface.height_scale), NormalConvention::OpenGl);
+        [r, g, b, 1.0]
     })
     .map_err(err)
 }
