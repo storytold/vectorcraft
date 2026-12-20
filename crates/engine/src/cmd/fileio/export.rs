@@ -354,8 +354,8 @@ pub(super) fn band_fallback_over(
 
 /// Whether the art of `prepared` over `regions` (all of it when there is none) that `hidden` lets
 /// the file hold, or a symbol or pattern that art uses, holds an image with a Rasterize band
-/// fallback ([`vectorcraft_render::holds_band_fallback`]). Also yes when such an image is in none
-/// of `prepared` and was not drawn into another image
+/// fallback ([`vectorcraft_render::holds_band_fallback`]). Also yes when such an image is absent
+/// from all layers, symbols and patterns of `prepared` and was not drawn into another image
 /// ([`vectorcraft_render::band_fallback_image_lost`]).
 fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> bool {
     if vectorcraft_render::band_fallback_image_lost(&image_bytes(prepared).iter().map(Arc::as_ptr).collect()) {

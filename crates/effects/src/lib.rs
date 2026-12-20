@@ -68,8 +68,8 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer};
 
 pub use adjust::{
-    ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment, is_adjustment,
-    is_channel,
+    ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, RecoloredImage, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment,
+    is_adjustment, is_channel, with_recolored_images,
 };
 pub use bake::{
     StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,

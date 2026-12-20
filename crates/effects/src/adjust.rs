@@ -540,13 +540,40 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
     let mut masked = vec![];
     color_mask_keys(src, &mut masked);
     masked.retain(|k| d.images.contains_key(*k));
+    let recolored = RECOLORED.get();
     let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
-        let blob = d.images.get(key)?.map_rgb(|rgb| map.apply_rgb8(rgb))?;
+        let source = d.images.get(key)?;
+        let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb))?;
+        let from = source.bytes.clone();
         let k = blob.content_key();
-        d.images.entry(k.clone()).or_insert(blob);
+        let to = &d.images.entry(k.clone()).or_insert(blob).bytes;
+        if let Some(each) = recolored {
+            each(&from, to);
+        }
         Some(k)
     };
     adjust(src, None, &|name| kinds.get(name).copied(), &mut hook, &|key| masked.contains(&key))
+}
+
+/// What [`with_recolored_images`] calls with the encoded bytes of an embedded image and of its
+/// recolored copy.
+pub type RecoloredImage = fn(&Arc<Vec<u8>>, &Arc<Vec<u8>>);
+
+thread_local! {
+    static RECOLORED: std::cell::Cell<Option<RecoloredImage>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` while [`adjust_in_document`] calls `each` on this thread with the encoded bytes of
+/// every embedded image it recolors and those of the recolored copy it puts in the document.
+pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<RecoloredImage>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECOLORED.set(self.0);
+        }
+    }
+    let _restore = Restore(RECOLORED.replace(Some(each)));
+    f()
 }
 
 #[cfg(test)]

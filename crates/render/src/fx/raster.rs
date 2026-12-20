@@ -85,7 +85,8 @@ struct BandFallbackImages {
 
 /// Runs `f` while the images made in it record whether they hold a Rasterize band fallback
 /// ([`give_band_fallbacks`]). Drawing a recorded image counts as a fallback again
-/// ([`rasterize_band_fallbacks`]), so an image made from it holds one too.
+/// ([`rasterize_band_fallbacks`]), so an image made from it holds one too, and the recolored copy
+/// that a color adjustment makes of a recorded image holds its fallbacks.
 pub fn with_band_fallback_images<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(Option<BandFallbackImages>);
     impl Drop for Restore {
@@ -94,7 +95,20 @@ pub fn with_band_fallback_images<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(BAND_FALLBACK_IMAGES.replace(Some(BandFallbackImages::default())));
-    f()
+    crate::effects::with_recolored_images(carry_band_fallback, f)
+}
+
+/// Records that `to`, the encoded bytes of a recolored copy of the image whose bytes are `from`,
+/// holds the Rasterize band fallbacks of `from`, whose pixels count as drawn into it.
+fn carry_band_fallback(from: &std::sync::Arc<Vec<u8>>, to: &std::sync::Arc<Vec<u8>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(s) = scope
+            && s.images.contains_key(&std::sync::Arc::as_ptr(from))
+        {
+            s.drawn.insert(std::sync::Arc::as_ptr(from));
+            s.images.entry(std::sync::Arc::as_ptr(to)).or_insert_with(|| std::sync::Arc::downgrade(to));
+        }
+    });
 }
 
 /// Whether [`with_band_fallback_images`] is running on this thread.
