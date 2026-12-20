@@ -120,7 +120,31 @@ impl<'a> Device<'a> for Builder<'_> {
                 self.push_node(n);
             }
             PathDrawMode::Stroke(props) => {
-                let mut st = stroke_layer(paint, opacity, props, mean_scale(transform));
+                // Normally keep a nonuniformly transformed stroke editable at its average
+                // width. If the path is entirely outside the page, that approximation can
+                // erase a visible strip of the original stroke. Keep the actual painted area
+                // in that case. Hairlines have a fixed device width and remain strokes.
+                let off_page = |b: craft_geom::Rect| {
+                    b.x1 < self.page.x0 || b.x0 > self.page.x1 || b.y1 < self.page.y0 || b.y0 > self.page.y1
+                };
+                let scale = mean_scale(transform);
+                let [a, b, c, d, ..] = transform.as_coeffs();
+                if band.is_none()
+                    && props.line_width > 0.0
+                    && self.page.area() > 0.0
+                    && a.hypot(c).max(b.hypot(d)) > scale * (1.0 + 1e-9)
+                    && off_page(bp.bounding_box())
+                    && let Some(outline) = stroke_outline(path, transform, props)
+                    && !off_page(outline.bounding_box())
+                {
+                    self.last_fill = None;
+                    let mut fill = FillLayer::new(paint);
+                    (fill.opacity, fill.overprint) = (opacity, overprint);
+                    let art = Node::path(self.id(), PathData::from_bezpath(&outline), Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() });
+                    self.push_node(art);
+                    return;
+                }
+                let mut st = stroke_layer(paint, opacity, props, scale);
                 st.overprint = overprint;
                 // Fill-then-stroke of the same path (the `B` operator, or a fill and then a stroke
                 // of the same outline) becomes one object: a path with a fill and a live stroke.
