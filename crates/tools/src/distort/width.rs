@@ -741,7 +741,7 @@ impl WidthSnap {
     ) -> (f64, Point, Vec2) {
         let c = sp.segment(seg);
         let along = if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) };
-        if let Some(hit) = self.snap.crossing(cx, owner, along, q, dragging) {
+        if let Some(hit) = self.crossing(cx, owner, along, q, dragging) {
             u = c.nearest(hit, 1e-9).t;
             q = c.eval(u);
         }

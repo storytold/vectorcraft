@@ -523,10 +523,15 @@ fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
 
 /// Crossings of two segments, preferring the one near `p` for two curves.
 fn crossings(a: &PathSeg, b: &PathSeg, p: Point) -> Vec<Point> {
-    match (a, b) {
-        (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
-        _ => meeting(a, b, p).into_iter().collect(),
-    }
+    // Alternating projections can miss shallow crossings even when both curves run straight.
+    let (line, curve) = if let Some(l) = straight(*a) {
+        (l, b)
+    } else if let Some(l) = straight(*b) {
+        (l, a)
+    } else {
+        return meeting(a, b, p).into_iter().collect();
+    };
+    curve.intersect_line(line).iter().map(|x| line.eval(x.line_t)).collect()
 }
 
 impl Targets {
@@ -2424,6 +2429,21 @@ fn scale_landed(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine) -> R
 mod angled_crossing_tests {
     use super::*;
     use vectorcraft_doc::Guide;
+
+    #[test]
+    fn shallow_crossing_of_straight_cubics_respects_snap_distance() {
+        let flat = Line::new((0.0, 0.0), (120.0, 0.0));
+        let slope = Line::new((0.0, -12.0), (120.0, 12.0));
+        let along = PathSeg::Cubic(PathSeg::Line(flat).to_cubic());
+        let mut paths = Targets::default();
+        paths.segments.push((slope.bounding_box(), PathSeg::Cubic(PathSeg::Line(slope).to_cubic())));
+        let p = Point::new(62.0, 0.0);
+        let hit = Point::new(60.0, 0.0);
+        assert!(paths.crossing_on(along, p, 4.0).unwrap().distance(hit) < 1e-6);
+        assert!(paths.crossing_on(along, p, 1.0).is_none());
+        paths.segments.push((flat.bounding_box(), along));
+        assert!(paths.crossing(p, 4.0).unwrap().distance(hit) < 1e-6);
+    }
 
     #[test]
     fn angled_rulers_snap_to_crossings_within_their_span() {
