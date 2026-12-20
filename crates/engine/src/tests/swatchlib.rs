@@ -2842,11 +2842,9 @@ fn a_tint_of_a_pattern_given_by_name_is_refused() {
     run(&mut s, "object.pattern.done", json!({}));
     let before = (doc(&s).clone(), undo_len(&s));
     for paint in [json!({"pattern": "Dots", "tint": 40}), json!({"pattern": "Dots", "swatch": "Dots", "tint": 40})] {
-        for (cmd, p) in [
-            ("swatch.new", paint.clone()),
-            ("swatch.new", json!({ "paint": paint })),
-            ("swatch.edit", json!({"name": "Dots", "paint": paint})),
-        ] {
+        for (cmd, p) in
+            [("swatch.new", paint.clone()), ("swatch.new", json!({ "paint": paint })), ("swatch.edit", json!({"name": "Dots", "paint": paint}))]
+        {
             let e = s.execute(cmd, &p).expect_err(&format!("{cmd} {p}")).to_string();
             assert!(e.contains("`tint` needs"), "{cmd} {p}: {e}");
             assert_eq!((doc(&s).clone(), undo_len(&s)), before, "{cmd} {p}");
