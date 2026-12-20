@@ -14335,6 +14335,20 @@ renderer) and frames start at most 240 times a second.
 `--present-mode` and `VECTORCRAFT_PRESENT_MODE` take precedence over it (see `docs/development.md` › Desktop graphics
 processor). A value that is not a boolean is an error.
 
+`explorerAppIcon` (Preferences › File Handling › Show App Icon Instead of Artwork in File Explorer, off by default;
+Windows desktop app) makes File Explorer and the file dialogs show the app icon for `.vectorcraft`, `.drawcraft` and
+`.vctemplate` files instead of a picture of the artwork. The icon is the one of the app Windows opens these files with,
+VectorCraft or another, and a blank file icon when no app is set to open them. The running desktop app writes a change
+of it to the `REG_DWORD` value `ExplorerAppIcon` in `HKEY_CURRENT_USER\Software\VectorCraft` (1 while on, removed when
+turned off), which the Explorer thumbnail handler reads, and tells Explorer to drop its saved thumbnails. The value is
+per user: it applies to every VectorCraft installation of that user, a settings folder of its own
+(`VECTORCRAFT_CONFIG_DIR`) does not separate it, and the app that wrote it last decides. An app that starts with
+the preference on writes the value again when it is missing, and one that starts with it off leaves the value as it is.
+When Windows refuses the change, the status bar says so and the app tries again while it runs. A headless session and
+an app run with `VECTORCRAFT_NO_PREFS` do not write it, so use that variable for a test run that must leave the user's
+File Explorer alone. The preference is stored on every system, and its row shows in Preferences on Windows only. The
+value is a boolean or the string "true" or "false"; anything else is an error.
+
 `ctrlWheelScrollsSideways` (on by default): on, Cmd/Ctrl with a mouse wheel's whole notches scrolls the canvas sideways
 instead of zooming while `zoomWithMouseWheel` is off; off, Cmd/Ctrl-wheel zooms about the pointer. Alt + Cmd/Ctrl-wheel
 and a pinch on a Mac trackpad, on a touch screen or in the web build still zoom about the pointer. Under either
