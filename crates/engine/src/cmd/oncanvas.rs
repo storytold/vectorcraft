@@ -5,7 +5,8 @@
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HeldKeys, drawn_transform};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::live::{envelope_grid, warp_grid};
+use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind};
 
 use super::{finite_numbers, object_param, switch_or};
 use crate::{Result, Session};
@@ -30,8 +31,15 @@ fn offset(m: Affine, d: Vec2) -> Vec2 {
 fn settled(n: &Node, q: Point) -> Point {
     let near = |at: &Point| at.distance(q) <= SAME;
     let on_path = || n.anchor_path().and_then(|path| path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).find(near));
+    let on_grid = |m: &GradientMesh| m.points.iter().flat_map(|pt| std::iter::once(pt.p).chain(pt.handles.iter().map(|h| pt.p + *h))).find(near);
     let on_mesh = || match &n.kind {
-        NodeKind::Mesh(m) => m.points.iter().flat_map(|pt| std::iter::once(pt.p).chain(pt.handles.iter().map(|h| pt.p + *h))).find(near),
+        NodeKind::Mesh(m) => on_grid(m),
+        NodeKind::Envelope { kind, .. } => match &**kind {
+            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles),
+            EnvelopeKind::Warp { .. } => warp_grid(n),
+            EnvelopeKind::TopObject { .. } => None,
+        }
+        .and_then(|m| on_grid(&m)),
         _ => None,
     };
     on_path().or_else(on_mesh).unwrap_or(q)

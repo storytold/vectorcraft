@@ -488,8 +488,8 @@ impl Tool for MeshTool {
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
-                    // Adding a line or a mesh keeps the object's bounds, so the point where the
-                    // object is stored is enough.
+                    // The commands take the point where the object is stored. `object.mesh.addLine`
+                    // keeps a turned key where it is drawn, and a new mesh keeps the object's bounds.
                     let p = crate::direct::to_stored(cx, id) * p;
                     match cx.doc.node(id).map(|n| &n.kind) {
                         Some(NodeKind::Mesh(_)) => {

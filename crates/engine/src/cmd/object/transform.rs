@@ -369,6 +369,10 @@ fn apply_transform_moving_guides(
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);
         }
+        // A move by canvas offset repeated on objects that no blend turns stays one for the next repeat.
+        if is_translation && bool_or(p, "drawn", false) {
+            options["drawn"] = json!(true);
+        }
         crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });

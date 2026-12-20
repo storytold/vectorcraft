@@ -114,14 +114,11 @@ impl HeldKeys {
         self.0.is_empty()
     }
 
-    /// The ids of the held keys.
-    pub fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
-        self.0.iter().map(|key| key.id)
-    }
-
     /// Moves each key in `doc`, whose art an edit changed, so that the turn the blend gave it
     /// before the edit draws every point of it where that turn drew it about the center from before.
-    pub fn hold(&self, doc: &mut Document) {
+    /// Returns the ids of the keys and of every object inside the ones that moved.
+    pub fn hold(&self, doc: &mut Document) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self.0.iter().map(|key| key.id).collect();
         for key in &self.0 {
             let Some(now) = doc.node(key.id).and_then(|n| {
                 if key.outer == Affine::IDENTITY {
@@ -140,8 +137,10 @@ impl HeldKeys {
                 && let Some(n) = doc.node_mut(key.id)
             {
                 n.transform(Affine::translate(by.to_vec2()), false);
+                n.walk(&mut |inside| ids.push(inside.id));
             }
         }
+        ids
     }
 }
 

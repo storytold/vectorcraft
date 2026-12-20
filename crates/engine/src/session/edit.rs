@@ -681,12 +681,9 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
-            // The whole key moves, with the objects in it that the edit did not name.
-            let mut held_ids = vec![];
-            if let Some(keys) = &held_keys {
-                keys.hold(doc);
-                held_ids.extend(keys.ids());
-            }
+            // The whole key moves, with the objects in it that the edit did not name. A clipping
+            // group measures as its mask, so each object inside the key is checked on its own.
+            let held_ids = held_keys.as_ref().map(|keys| keys.hold(doc)).unwrap_or_default();
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;

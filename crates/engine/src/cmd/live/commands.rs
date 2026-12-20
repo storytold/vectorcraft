@@ -10,7 +10,7 @@ use super::envelope::{
 };
 use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color, mesh_slide_point};
 use super::{CommandSpec, always, cmd, has_doc, has_multi, has_selection};
-use crate::cmd::oncanvas::on_canvas;
+use crate::cmd::oncanvas::{keeping_turn, on_canvas};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -303,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{id, x, y, color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), swatch?, tint?: % (as object.mesh.setPointColor), tolerance?: pt (0)} add a row and a column through (x, y), inside or on the edge, to a gradient mesh (new point in `color` or `swatch`) or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint); a point outside within `tolerance` of the edge adds them through the nearest point of the edge; at a point that is already a mesh point it adds no line, and records no undo step unless `color` or `swatch` changes a gradient mesh's point (an envelope's points have no color) → {index}",
             has_doc,
-            mesh_add_line
+            |s, p| keeping_turn(s, p, "object.mesh.addLine", mesh_add_line)
         ),
         cmd!(
             "object.mesh.deletePoint",
@@ -312,7 +312,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint)",
             has_doc,
-            mesh_delete_point
+            |s, p| keeping_turn(s, p, "object.mesh.deletePoint", mesh_delete_point)
         ),
         cmd!(
             "object.mesh.expand",

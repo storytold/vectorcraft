@@ -152,6 +152,23 @@ fn transform_again_repeats_a_move_of_a_turned_keys_anchors_on_the_canvas() {
     assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, 20.0)), "after a drag");
 }
 
+/// A repeat on a path that no blend turns leaves the move one on the canvas for a later repeat.
+#[test]
+fn transform_again_stays_on_the_canvas_after_a_repeat_on_a_plain_path() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    let (at, plain_at) = (drawn(&s, bar), drawn(&s, plain));
+    pick(&mut s, &[(bar, &[1, 2])]);
+    s.execute("path.moveAnchors", &json!({"dx": 0, "dy": 10, "drawn": true})).unwrap();
+    pick(&mut s, &[(plain, &[2])]);
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert_at(&drawn(&s, plain), &with_moved(&plain_at, &[2], (0.0, 10.0)), "the plain path");
+    pick(&mut s, &[(bar, &[1, 2])]);
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert_at(&drawn(&s, bar), &with_moved(&at, &[1, 2], (0.0, 20.0)), "the turned key");
+}
+
 /// So does a move of a plain path's anchors with an object inside a turned key selected whole.
 #[test]
 fn transform_again_moves_an_object_inside_a_turned_key_as_the_move_did() {
@@ -190,6 +207,80 @@ fn an_edit_that_moves_the_rest_of_a_turned_key_off_the_canvas_is_refused() {
     let err = s.execute("path.moveAnchors", &json!({"dx": 0, "dy": -40, "drawn": true})).unwrap_err();
     assert!(err.to_string().contains("exceed the canvas"), "{err}");
     assert_eq!(stored(&s, key), before);
+}
+
+/// A clipping group measures as its mask. The objects it clips move with a held key too, so one
+/// that would go off the canvas refuses the edit.
+#[test]
+fn an_edit_that_moves_the_clipped_art_of_a_turned_key_off_the_canvas_is_refused() {
+    let mut s = session();
+    let a = rect(&mut s, (-200.0, 50.0), (20.0, 20.0));
+    let far = rect(&mut s, (MAX_COORD - 20.0, 250.0), (20.0, 20.0));
+    let mask = rect(&mut s, (0.0, 250.0), (20.0, 20.0));
+    s.execute("select.set", &json!({"ids": [far.0, mask.0]})).unwrap();
+    let key = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    blend_round(&mut s, (a, Point::new(-200.0, 50.0)), (key, Point::new(0.0, 250.0)), &[Point::new(0.0, 50.0)]);
+    pick(&mut s, &[(mask, &[0, 3])]);
+    let before = stored(&s, key);
+    // The stored left edge, drawn as the top one, goes 40 pt up: the key moves 20 pt right to keep its turn.
+    let err = s.execute("path.moveAnchors", &json!({"dx": 0, "dy": -40, "drawn": true})).unwrap_err();
+    assert!(err.to_string().contains("exceed the canvas"), "{err}");
+    assert_eq!(stored(&s, key), before);
+}
+
+/// Adding a line to a mesh, and taking it out again, changes the box of its control points. The
+/// corners of a turned key stay where they are drawn.
+#[test]
+fn mesh_lines_of_a_turned_key_leave_its_corners_in_place() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    s.execute("object.mesh.create", &json!({"ids": [bar.0], "rows": 1, "cols": 1})).unwrap();
+    let mesh = s.doc().unwrap().selection.objects[0];
+    let points = |s: &Session| match &drawn_object(&s.doc().unwrap().doc, mesh).unwrap().kind {
+        NodeKind::Mesh(m) => m.points.iter().map(|q| q.p).collect::<Vec<_>>(),
+        _ => panic!("not a mesh"),
+    };
+    // The stored right edge, drawn as the bottom one, bends out along the spine, with handles 10 pt
+    // past the curve's middle at (310, 250).
+    for (index, handle, y) in [(1, 2, 246.0), (3, 3, 254.0)] {
+        s.execute("object.mesh.movePoint", &json!({"id": mesh.0, "index": index, "handle": handle, "x": 320, "y": y})).unwrap();
+    }
+    let corners = points(&s);
+    assert_eq!(corners.len(), 4);
+    let steps = undo_steps(&s);
+    let added = s.execute("object.mesh.addLine", &json!({"id": mesh.0, "x": 310, "y": 250, "tolerance": 0.5})).unwrap();
+    assert_eq!(added["index"], json!(3));
+    let now = points(&s);
+    assert_eq!(now.len(), 6);
+    assert_at(&[now[0], now[1], now[4], now[5]], &corners, "with the line");
+    s.execute("object.mesh.deletePoint", &json!({"id": mesh.0, "index": 3})).unwrap();
+    assert_at(&points(&s), &corners, "without it");
+    assert_eq!(undo_steps(&s), steps + 2);
+}
+
+/// The points and handles of a warp in a turned key, sent to where they are drawn, leave the warp
+/// a warp and record no undo step.
+#[test]
+fn a_warp_point_of_a_turned_key_sent_where_it_is_leaves_the_warp() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    s.execute("select.set", &json!({"ids": [bar.0]})).unwrap();
+    let warp = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 37})).unwrap());
+    let (before, steps) = (stored(&s, warp), undo_steps(&s));
+    let place = vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, warp);
+    assert_ne!(place, craft_geom::Affine::IDENTITY);
+    let grid = vectorcraft_doc::live::warp_grid(&before).unwrap();
+    for (index, pt) in grid.points.iter().enumerate() {
+        let at = place * pt.p;
+        s.execute("object.mesh.movePoint", &json!({"id": warp.0, "index": index, "x": at.x, "y": at.y, "drawn": true})).unwrap();
+        assert_eq!((stored(&s, warp), undo_steps(&s)), (before.clone(), steps), "point {index}");
+        for (handle, v) in pt.handles.iter().enumerate() {
+            let end = place * (pt.p + *v);
+            let p = json!({"id": warp.0, "index": index, "handle": handle, "x": end.x, "y": end.y, "drawn": true});
+            s.execute("object.mesh.movePoint", &p).unwrap();
+            assert_eq!((stored(&s, warp), undo_steps(&s)), (before.clone(), steps), "point {index}, handle {handle}");
+        }
+    }
 }
 
 /// The pattern tiles of an object inside a turned key move with it on the canvas.

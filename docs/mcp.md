@@ -11749,12 +11749,16 @@ by the same canvas offset, in one undo step. `drawn` is accepted by `path.moveAn
 `path.setHandle`, `path.moveHandles`, `path.appendAnchor`, `path.close`, `path.convertAnchor`, `path.reshapeSegment`,
 `path.curvatureEdit`, `addon.pen.append`, `addon.pen.close`, `addon.pen.reshape`, `text.reshapeArea`, `text.reshapePath`,
 `text.setPathHandle`, `object.mesh.movePoint`, `object.mesh.movePoints` and `object.mesh.slidePoint`. On an object that
-no blend turns, the result is the same with and without it, and a value that is not true or false is refused. The canvas
-tools send `drawn`, and `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such
-a move of anchors by the same canvas offset. `path.join` takes no `drawn`: it always finds the nearest ends and joins
+no blend turns, the result is the same with and without it, and a value that is not true or false is refused. On
+the canvas the Direct Selection, Mesh, Pen, Smart Pen, Curvature and Anchor Point tools send `drawn`. The Smooth, Path
+Eraser, Slide Anchor and other freehand path tools, and a path the Quick Pen goes on drawing, use the stored coordinates
+and do not keep the key's turn. Align to Key Anchor lines objects up with the stored place of the anchor.
+`object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by the same canvas offset. `path.join` takes no `drawn`: it always finds the nearest ends and joins
 them where the canvas shows the paths. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
-`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and always leave the rest of
-the path where it is drawn. These are VectorCraft's own rules.
+`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
+the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
+its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+`object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
