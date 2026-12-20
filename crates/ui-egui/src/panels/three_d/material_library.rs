@@ -418,17 +418,21 @@ mod tests {
         app.run("effect.apply", json!({"effect": "threeD.rotate", "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0}})).unwrap();
         app.three_d.page = "materials".into();
         let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, crate::panels::three_d::ID));
-        panel.room(egui::vec2(250.0, 450.0));
+        let dock_height = 200.0;
+        panel.room(egui::vec2(250.0, dock_height));
         panel.frame();
         panel.frame();
-        assert!(!panel.in_view("Import…"), "the narrow dock needs scrolling to reach the import row");
+        let import_visible = |panel: &Panel| {
+            panel.shows("Import…") && panel.rect("Import…").bottom() <= dock_height && panel.in_view("Import…")
+        };
+        assert!(!import_visible(&panel), "the narrow dock needs scrolling to reach the import row");
         for _ in 0..30 {
-            panel.scroll_at(egui::pos2(225.0, 150.0), -120.0);
-            if panel.in_view("Import…") {
+            panel.scroll_at(egui::pos2(225.0, 100.0), -120.0);
+            if import_visible(&panel) {
                 break;
             }
         }
-        assert!(panel.in_view("Import…"), "the material import row must be reachable by scrolling the dock body");
+        assert!(import_visible(&panel), "the material import row must be reachable by scrolling the dock body");
         panel.click("Import…");
         assert!(panel.shows("Material File…"), "the visible Import control must open its menu");
         assert!(panel.shows("Texture Folder…"));
