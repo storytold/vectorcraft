@@ -18659,6 +18659,9 @@ mask and effects. The effects (the object's own, which apply to the type as a wh
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
 glyph.
+Type without glyphs or frame paint is removed, except type that clips a group or layer. Clipping type without glyphs
+becomes an empty clipping path and goes on hiding the art. The painted frame of type that clips becomes a path beside the clip group, under it, and is not part
+of the clip.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
 
 `type.retype` (Type › Retype) turns outlined glyphs back into point text. By default a shape must be exactly a glyph of
