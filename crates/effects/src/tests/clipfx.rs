@@ -85,6 +85,31 @@ fn an_expanded_clipping_path_keeps_its_region() {
     assert!(expanded_clip(&Node::group(NodeId(6), vec![Arc::new(hidden)])).is_none());
 }
 
+/// A brushed stroke of a clipping path becomes its brush art beside the region.
+#[test]
+fn expand_art_expands_a_clipping_paths_brushed_stroke() {
+    for compound in [false, true] {
+        let mut clip = clipping_path(2, vec![]);
+        clip.set_clipping_path(false);
+        if compound {
+            clip = Node::new(NodeId(3), NodeKind::Compound { children: vec![Arc::new(clip)], rule: craft_geom::FillRule::EvenOdd });
+        }
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+        clip.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        assert!(clip.appearance.is_basic());
+        let mut group = clip_group(1, clip);
+        let mut d = Document::new(400.0, 400.0);
+        let mut calls = 0;
+        crate::expand_art(&mut d, &mut group, &mut |d, path, _, _| {
+            calls += 1;
+            Some(Node::path(d.alloc_id(), path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        });
+        assert_eq!(calls, 1);
+        group.walk(&mut |n| assert!(n.appearance.stroke().is_none_or(|s| s.brush.is_none())));
+        assert!(group.children().unwrap().iter().any(|n| n.clips()));
+    }
+}
+
 #[test]
 fn roughen_clips_as_an_export_does() {
     let mut d = Document::new(400.0, 400.0);

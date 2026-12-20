@@ -1850,6 +1850,41 @@ fn a_clipping_path_selected_on_its_own_expands_in_its_clip_group() {
     }
 }
 
+/// A clipping path with a stroke too complex for its live Outline Stroke effect stays as it is, and
+/// the command reports it.
+#[test]
+fn a_clipping_path_with_a_failed_outline_stays_live() {
+    for whole in [true, false] {
+        let (mut s, path) = crate::tests_outlinestroke::filled_path_with_complex_stroke();
+        run(&mut s, "paint.setFill", json!({"ids": [path.0], "none": true}));
+        let art = backdrop(&mut s);
+        run(&mut s, "select.set", json!({"ids": [path.0]}));
+        let mask = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "object.arrange.bringToFront", json!({}));
+        let appearance = node(&s, path).appearance;
+        let group = clip(&mut s, mask, art);
+        s.edit("Set the live outline", |d, _| {
+            let n = d.node_mut(path).unwrap();
+            n.appearance = appearance;
+            n.appearance.effects.push(vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({})).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        let before = node(&s, group);
+        let target = if whole { group } else { path };
+        let error = s.execute("effect.expandAppearance", &json!({"ids": [target.0]})).unwrap_err();
+        assert_eq!(error.to_string(), "Expand Appearance: the stroke is too complex to outline");
+        assert_eq!(node(&s, group), before);
+
+        let other = small_square(&mut s, 70.0);
+        apply(&mut s, other, OFFSET);
+        let out = run(&mut s, "effect.expandAppearance", json!({"ids": [target.0, other.0]}));
+        assert_eq!(out["warning"], json!("Expand Appearance left some objects as they were because a stroke is too complex to outline"));
+        assert_eq!(out["ids"], json!([other.0]));
+        assert_eq!(node(&s, group), before);
+    }
+}
+
 /// The fills and strokes of a compound path's members do not draw, so their effects are not part of
 /// the region, whether the compound path or only the member expands; the member's own effect is.
 #[test]

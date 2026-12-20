@@ -1098,7 +1098,7 @@ fn hoist_transparency(mut p: Node) -> Node {
 /// appearance of its own ([`crate::has_container_appearance`]) is first made into the art that
 /// appearance paints ([`crate::evaluate_container`]). The clipping path of a clip group in it goes
 /// on clipping to the region it clips to, with what it paints as art beside it when it has effects
-/// or several fills or strokes ([`crate::expand_clipping`]).
+/// or a non-basic appearance, including a brushed stroke ([`crate::expand_clipping`]).
 pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
     if matches!(n.kind, NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. }) {
         if let Some(m) = expand_leaf(d, n, stroke_art) {
@@ -1117,7 +1117,8 @@ pub fn expand_art(d: &mut Document, n: &mut Node, stroke_art: StrokeArt) {
         !matches!(clip.kind, NodeKind::Path { clipping: true, .. })
             && (crate::clip_has_effects(clip)
                 || (matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
-                    && !clip.appearance.is_basic()
+                    && (!clip.appearance.is_basic()
+                        || clip.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible)))
                     && crate::clip_paints(clip)))
     };
     if n.clips()
