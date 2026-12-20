@@ -467,6 +467,14 @@ mod tests {
         panel.click("Delete");
         assert!(panel.app().session.doc().unwrap().doc.materials.is_empty());
         assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+        assert!(panel.shows("Clear Material"), "deleting the preset must leave the applied surface clearable");
+        assert!(panel.enabled("Clear Material"));
+        panel.click("Clear Material");
+        let cleared = panel.app().run("effect.list", json!({})).unwrap();
+        assert_eq!(cleared["applied"][0]["effects"][0]["params"]["material"], json!({"roughness": 1.0, "metallic": 0.0}));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(panel.app().run("effect.list", json!({})).unwrap()["applied"], applied);
+        panel.frame();
         panel.click("Material 1");
         panel.click("Add to Document");
         let restored = panel.app().run("material.get", json!({"name": "Material 1"})).unwrap();

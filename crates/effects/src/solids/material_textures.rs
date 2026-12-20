@@ -279,12 +279,81 @@ mod tests {
     use super::*;
     use vectorcraft_doc::{ImageBlob, MaterialMap};
 
-    fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: image::RgbaImage) {
+    fn map(doc: &mut Document, surface: &mut SurfaceMaterial, role: Role, image: impl Into<image::DynamicImage>) {
         let mut bytes = std::io::Cursor::new(Vec::new());
-        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        image.into().write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let key = format!("{role:?}");
         doc.images.insert(key.clone(), ImageBlob::png(bytes.into_inner()));
         surface.maps.insert(role, MaterialMap { key, linear: true });
+    }
+
+    #[test]
+    fn oversized_srgb_color_maps_average_in_linear_light() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        for role in [Role::BaseColor, Role::Emissive] {
+            map(
+                &mut doc,
+                &mut surface,
+                role,
+                image::RgbaImage::from_fn(2048, 2, |x, _| image::Rgba(if x % 2 == 0 { [0, 0, 0, 64] } else { [255, 255, 255, 192] })),
+            );
+            for linear in [false, true] {
+                surface.maps.get_mut(&role).unwrap().linear = linear;
+                let resized = load(Some(&doc), &surface, role).unwrap().unwrap();
+                assert_eq!((resized.width(), resized.height()), (1024, 1));
+                let value = resized.get(512, 0, false);
+                assert!(value[..3].iter().all(|v| (*v - 0.5).abs() < 0.01), "{role:?}, linear={linear}: {value:?}");
+                assert!((value[3] - 128.0 / 255.0).abs() < 0.005, "alpha is linear: {value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_color_maps_keep_sixteen_bit_samples() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial::default();
+        let values = [12345u16, 23456, 34567, 45678];
+        map(&mut doc, &mut surface, Role::BaseColor, image::ImageBuffer::from_pixel(2048, 2, image::Rgba(values)));
+        surface.maps.get_mut(&Role::BaseColor).unwrap().linear = false;
+        let resized = load(Some(&doc), &surface, Role::BaseColor).unwrap().unwrap();
+        let actual = resized.get(512, 0, false);
+        for i in 0..3 {
+            assert!((actual[i] - srgb_to_linear(f32::from(values[i]) / 65535.0)).abs() < 0.00001, "{actual:?}");
+        }
+        assert!((actual[3] - f32::from(values[3]) / 65535.0).abs() < 0.00001, "{actual:?}");
+    }
+
+    #[test]
+    fn height_map_normals_respect_each_surface_wrap_axis() {
+        let mut doc = Document::new(10.0, 10.0);
+        let mut surface = SurfaceMaterial { height_scale: 1.0, ..Default::default() };
+        let heights = [63, 126, 63, 0];
+        map(
+            &mut doc,
+            &mut surface,
+            Role::Height,
+            image::RgbaImage::from_fn(4, 4, |x, y| {
+                let h = (heights[x as usize] + heights[y as usize]) as u8;
+                image::Rgba([h, h, h, 255])
+            }),
+        );
+        for wrap in [
+            [MaterialWrap::Repeat; 2],
+            [MaterialWrap::Repeat, MaterialWrap::Clamp],
+            [MaterialWrap::Mirror, MaterialWrap::Repeat],
+            [MaterialWrap::Clamp; 2],
+            [MaterialWrap::Mirror; 2],
+        ] {
+            surface.wrap = wrap;
+            let mut textures = Textures::default();
+            let slots = textures.add_surface(Some(&doc), &surface).unwrap();
+            let actual = textures.pixels[textures.info[slots.normal as usize].offset as usize];
+            let [gx, gy] = wrap.map(|mode| if mode == MaterialWrap::Repeat { 63.0 / 255.0 } else { 31.5 / 255.0 });
+            let length = (gx * gx + gy * gy + 1.0_f32).sqrt();
+            let expected = [0.5 - gx / length / 2.0, 0.5 + gy / length / 2.0, 0.5 + 1.0 / length / 2.0, 1.0];
+            assert!(actual.iter().zip(expected).all(|(a, b)| (*a - b).abs() < 0.00001), "{wrap:?}: {actual:?}, {expected:?}");
+        }
     }
 
     #[test]

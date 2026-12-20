@@ -49,6 +49,27 @@ fn painted(doc: &Document) -> ([u8; 4], [u8; 4]) {
     (pixel(25, 50), pixel(75, 50))
 }
 
+#[test]
+fn imported_material_names_reserve_space_for_the_collision_suffix() {
+    let mut s = set_up();
+    let data = vectorcraft_format::base64_encode(&texture_zip());
+    for (base, stem) in [
+        ("a".repeat(255), "a".repeat(254)),
+        ("b".repeat(256), "b".repeat(254)),
+        (format!("{}éz", "c".repeat(253)), "c".repeat(253)),
+    ] {
+        command(&mut s, "material.new", json!({"name": base}));
+        for n in [2, 3] {
+            let imported = command(&mut s, "material.import", json!({"name":"Sample.zip","dataBase64":data,"materialName":base}));
+            let expected = format!("{stem} {n}");
+            assert_eq!(imported["name"], expected);
+            let doc = &s.doc().unwrap().doc;
+            assert!(doc.material(&base).unwrap().surface.maps.is_empty());
+            assert!(doc.material(&expected).is_some_and(|preset| preset.valid() && !preset.surface.maps.is_empty()));
+        }
+    }
+}
+
 /// Import, apply and save a live, textured plane through the same commands the panel runs.
 /// The image map must actually draw two different colors and survive without its library entry.
 #[test]
