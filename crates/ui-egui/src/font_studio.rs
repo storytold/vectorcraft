@@ -44,6 +44,18 @@ struct RevealAttempt {
     settles_at: f64,
 }
 
+#[derive(Clone, Debug)]
+struct PaletteColors {
+    revision: u64,
+    sequence: String,
+    baseline: u16,
+    layers: String,
+    working: vectorcraft_color::cms::ColorSettings,
+    profiles_generation: u64,
+    colors: Vec<(String, [u8; 3])>,
+    error: Option<String>,
+}
+
 /// The picked path or browser contents, and the exact collection the face list describes.
 #[derive(Clone)]
 pub(crate) struct PendingCollection {
@@ -165,6 +177,8 @@ pub(crate) struct Studio {
     #[serde(skip)]
     palette_focus: Option<(char, usize, bool)>,
     #[serde(skip)]
+    palette_colors: Option<PaletteColors>,
+    #[serde(skip)]
     instance_weight: Option<u16>,
     #[serde(skip)]
     instance_name: String,
@@ -198,17 +212,25 @@ fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> 
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
-fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) -> bool {
-    let features = &mut studio.features;
-    let notice = &mut studio.palette_notice;
-    let focus = &mut studio.palette_focus;
+fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
     let tr = |s| crate::i18n::tr(lang, s);
-    let colors = features.layer_colors();
     let mut changed = false;
-    if colors.is_empty() && features.palettes.is_empty() {
+    if studio.features.layers.trim().is_empty() && studio.features.palettes.is_empty() {
         return false;
     }
     ui.collapsing(tr("Color palettes"), |ui| {
+        studio.refresh_palette_colors(doc);
+        let Some(cache) = studio.palette_colors.as_ref() else { return };
+        let colors = &cache.colors;
+        let features = &mut studio.features;
+        let notice = &mut studio.palette_notice;
+        let focus = &mut studio.palette_focus;
+        if let Some(error) = &cache.error {
+            let (key, detail) = error.split_once('\n').unwrap_or((error.as_str(), ""));
+            let translated = crate::i18n::tr(lang, key);
+            let message = if detail.is_empty() { translated.to_owned() } else { format!("{translated} {detail}") };
+            Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+        }
         let mut reorder = None;
         egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
             for (ch, layers) in features.color_layer_rows() {
@@ -305,21 +327,24 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
         });
         if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
             egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
-                let stale: Vec<_> = palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
-                for key in stale {
-                    let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
-                    if remove.gained_focus() {
-                        remove.scroll_to_me(None);
-                    }
-                    if remove.clicked() {
-                        palette.remove(&key);
-                        changed = true;
+                if cache.error.is_none() {
+                    let stale: Vec<_> =
+                        palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
+                    for key in stale {
+                        let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
+                        if remove.gained_focus() {
+                            remove.scroll_to_me(None);
+                        }
+                        if remove.clicked() {
+                            palette.remove(&key);
+                            changed = true;
+                        }
                     }
                 }
                 for (key, original) in colors {
                     ui.horizontal(|ui| {
                         ui.label(format!("#{key}"));
-                        let mut color = palette.iter().find_map(|(code, rgb)| code.eq_ignore_ascii_case(&key).then_some(*rgb)).unwrap_or(original);
+                        let mut color = palette.iter().find_map(|(code, rgb)| code.eq_ignore_ascii_case(key).then_some(*rgb)).unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
                             let label = ui.label(format!("{} #{key}", tr(name)));
@@ -330,9 +355,9 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
                             updated |= field.changed();
                         }
                         if updated {
-                            palette.retain(|code, _| !code.eq_ignore_ascii_case(&key));
-                            if color != original {
-                                palette.insert(key, color);
+                            palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
+                            if color != *original {
+                                palette.insert(key.clone(), color);
                             }
                             changed = true;
                         }
@@ -346,6 +371,38 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang
     changed
 }
 impl Studio {
+    fn refresh_palette_colors(&mut self, doc: &vectorcraft_doc::Document) {
+        use vectorcraft_color::cms;
+
+        let baseline = self.baseline.unwrap_or(800);
+        let working = cms::working_settings();
+        let profiles_generation = cms::profiles_generation();
+        if self.palette_colors.as_ref().is_some_and(|cache| {
+            cache.revision == self.revision
+                && cache.sequence == self.sequence
+                && cache.baseline == baseline
+                && cache.layers == self.features.layers
+                && cache.working == working
+                && cache.profiles_generation == profiles_generation
+        }) {
+            return;
+        }
+        let (colors, error) = match vectorcraft_engine::font_export::color_layer_palette_colors(doc, &self.sequence, baseline, &self.features) {
+            Ok(colors) => (colors, None),
+            Err(error) => (self.features.layer_colors(), Some(error)),
+        };
+        self.palette_colors = Some(PaletteColors {
+            revision: self.revision,
+            sequence: self.sequence.clone(),
+            baseline,
+            layers: self.features.layers.clone(),
+            working,
+            profiles_generation,
+            colors,
+            error,
+        });
+    }
+
     fn feature_file_params(&self) -> serde_json::Value {
         serde_json::json!({
             "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space,
@@ -1950,7 +2007,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
                     ("Weight masters (A=B)", &mut f.weight_masters),
                 ] {
-                    let label = ui.label(tr(title));
+                    let label = if title == "Color layers (A=B#FF0000+C#0066FF)" {
+                        ui.label(format!("{} · C@gradient", tr(title)))
+                    } else {
+                        ui.label(tr(title))
+                    };
                     changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
                 }
                 if !f.alternates.is_empty() {
@@ -1998,7 +2059,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
-                changed |= edit_palettes(ui, &mut s, lang);
+                changed |= edit_palettes(ui, &mut s, &st.doc, lang);
             });
             if changed {
                 s.suggestion = None;
@@ -2384,6 +2445,103 @@ mod tests {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn palette_collection_error_keeps_gradient_replacements() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+        use std::collections::BTreeMap;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = app_with_artboards(&[Rect::new(400., 0., 675., 275.)]);
+        let id = app.run("shape.rectangle", serde_json::json!({"x":425,"y":25,"width":200,"height":200}))?["id"].clone();
+        app.run("paint.setStroke", serde_json::json!({"ids":[id],"none":true}))?;
+        app.run(
+            "paint.setFill",
+            serde_json::json!({"ids":[id],"gradient":{
+                "kind":"linear","start":[425,125],"end":[625,125],
+                "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
+            }}),
+        )?;
+        let doc = app.session.active().ok_or("Expected font drawing")?.doc.clone();
+        app.ui.font_studio = Some(Studio {
+            sequence: "A".into(),
+            features: Features {
+                layers: "A=B@gradient".into(),
+                palettes: vec![BTreeMap::from([("FF0000".into(), [0, 255, 0]), ("123456".into(), [1, 2, 3])])],
+                preview_palette: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if let Some(studio) = app.ui.font_studio.as_mut() {
+                edit_palettes(ui, studio, &doc, crate::i18n::Lang::EN);
+            }
+        });
+        panel.room(egui::vec2(800., 1000.));
+        panel.click("Color palettes");
+        panel.frame();
+        assert!(panel.shows_assertive_alert("Enter one character for each artboard, in artboard order."));
+        assert!(!panel.shows("Remove unused replacement #FF0000"));
+        assert!(!panel.shows("Remove unused replacement #123456"));
+        panel.app().ui.font_studio.as_mut().ok_or("Expected font studio")?.sequence = "AB".into();
+        panel.frame();
+        assert!(!panel.shows("Enter one character for each artboard, in artboard order."));
+        assert!(!panel.shows("Remove unused replacement #FF0000"));
+        assert!(panel.shows("Remove unused replacement #123456"));
+        {
+            let app = panel.app();
+            let studio = app.ui.font_studio.as_ref().ok_or("Expected font studio")?;
+            assert_eq!(studio.features.palettes[0]["FF0000"], [0, 255, 0]);
+        }
+        // The source can also be empty while the user is editing it or temporarily unmapped.
+        for source in ['A', 'C'] {
+            panel.app().ui.font_studio.as_mut().ok_or("Expected font studio")?.features.layers = format!("A={source}@gradient");
+            panel.frame();
+            assert!(panel.shows_assertive_alert(&format!("Draw a gradient on the layer artboard. {source}")));
+            assert!(!panel.shows("Remove unused replacement #FF0000"));
+            assert!(!panel.shows("Remove unused replacement #123456"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn palette_colors_cache_tracks_revision_and_font_inputs() -> Result<(), String> {
+        let mut app = app_with_artboards(&[]);
+        let id = app.run("shape.rectangle", serde_json::json!({"x":25,"y":25,"width":200,"height":200}))?["id"].clone();
+        app.run("paint.setStroke", serde_json::json!({"ids":[id],"none":true}))?;
+        app.run(
+            "paint.setFill",
+            serde_json::json!({"ids":[id],"gradient":{
+                "kind":"linear","start":[25,125],"end":[225,125],
+                "stops":[{"offset":0,"color":"#FF0000"},{"offset":1,"color":"#0000FF"}]
+            }}),
+        )?;
+        let mut doc = (*app.session.active().ok_or("Expected font drawing")?.doc).clone();
+        let mut studio =
+            Studio { sequence: "A".into(), features: Features { layers: "A=A@gradient".into(), ..Default::default() }, ..Default::default() };
+        studio.refresh_palette_colors(&doc);
+        assert!(studio.palette_colors.as_ref().unwrap().error.is_none());
+        // A changed drawing with the same revision simulates another frame: collection is not rerun.
+        let mut another = doc.artboards[0].clone();
+        another.id = doc.next_artboard_id();
+        doc.artboards.push(another);
+        studio.refresh_palette_colors(&doc);
+        assert!(studio.palette_colors.as_ref().unwrap().error.is_none());
+        studio.revision += 1;
+        studio.refresh_palette_colors(&doc);
+        assert!(studio.palette_colors.as_ref().unwrap().error.is_some());
+        studio.sequence = "AB".into();
+        studio.refresh_palette_colors(&doc);
+        assert!(studio.palette_colors.as_ref().unwrap().error.is_none());
+        studio.baseline = Some(700);
+        studio.refresh_palette_colors(&doc);
+        assert_eq!(studio.palette_colors.as_ref().unwrap().baseline, 700);
+        studio.features.layers = "A=B#112233".into();
+        studio.refresh_palette_colors(&doc);
+        assert_eq!(studio.palette_colors.as_ref().unwrap().colors, [("112233".into(), [17, 34, 51])]);
+        Ok(())
     }
 
     #[test]
