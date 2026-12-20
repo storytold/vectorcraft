@@ -12,6 +12,7 @@
 //! Hex Color field takes it, that replaces `color` in the next pass); a gradient swatch has a local `gradient` draft. The Preview
 //! box is the dialog's.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use craft::cms::convert::CmykConverter;
@@ -20,23 +21,23 @@ use craft::color_ui::ui::gradient::{GradientEditor, GradientStops, StopRef, Stop
 use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, ColorPopover, ColorWarning, ColorWarningChip, Gamut, PickedColor};
 use craft::color_ui::{CmykModel, GrayModel, not_web_safe, web_safe};
 use craft::theme::{Channel, ColorModel, DefaultOn, HsbModel, LabModel, MAX_CHANNELS, ModelValues, Rgba, Srgba, kept_or_converted};
-use craft::ui::choice::Swatch;
 use craft::ui::buttons::Button;
+use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _, ShowContainer as _, announce};
 use craft::ui::dialog::{DialogId, FieldRefusal};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
-use craft::ui::pickers::Select;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::{HexField, NumberField};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
-use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_color::gradient::MIDPOINT_RANGE;
+use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
 
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
@@ -362,7 +363,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
     match &sw.paint {
         Paint::Solid { color, .. } => {
             colour_fields(&mut fields, *color, sw.spot, sw.global);
-            launch(app, name, fields, colour_rows(gamut(app)))
+            launch(app, name, fields, colour_rows(gamut(app)), None)
         }
         Paint::Gradient(g) => {
             // The preview keeps the opening document's profiles, as `colour_rows` does.
@@ -370,6 +371,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             fields.set("gradient", FieldValue::Json(Value::Null));
             let owner = d.cloned().ok_or("no drawing")?;
             let colors = cms::with_active(profiles.clone(), || GradientSwatchColor::choices(&owner));
+            let opening = owner.clone();
             let state = Mutex::new(GradientDraftUi::default());
             let editor = Param::custom("gradient", tl!("Gradient").to_owned(), move |ui, fields, _| {
                 let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -377,7 +379,7 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
             })
             .on_set(set_gradient_draft)
             .full_width();
-            launch(app, name, fields, vec![name_row(), editor])
+            launch(app, name, fields, vec![name_row(), editor], Some(opening))
         }
         Paint::Pattern { pattern, .. } => {
             app.run("object.pattern.edit", json!({"name": pattern}))?;
@@ -426,23 +428,63 @@ struct GradientSwatchColor {
     link: Option<(String, f32)>,
 }
 
+/// First occurrence of each swatch name, with Registration as the same fallback as Document::swatch.
+fn first_swatches(doc: &vectorcraft_doc::Document) -> Vec<&vectorcraft_color::Swatch> {
+    let mut names = HashSet::new();
+    let mut list: Vec<_> = doc.swatches_iter().filter(|swatch| names.insert(swatch.name.as_str())).collect();
+    if !names.contains(vectorcraft_color::swatch::REGISTRATION) {
+        list.insert(0, vectorcraft_color::swatch::registration());
+    }
+    list
+}
+
 impl GradientSwatchColor {
     fn choices(doc: &vectorcraft_doc::Document) -> Vec<Self> {
         // Resolve the same base colors as Document::tint_paint, once per global swatch. Tint choices
         // can then use their base without scanning the document's palette for each choice.
-        let swatches = || std::iter::once(vectorcraft_color::swatch::registration()).chain(doc.swatches_iter().filter(|swatch| swatch.name != vectorcraft_color::swatch::REGISTRATION));
-        let bases: std::collections::HashMap<_, _> = swatches().filter_map(|swatch| match swatch.paint {
-            Paint::Solid { color, swatch: None, .. } if swatch.global => Some((swatch.name.as_str(), doc.linked_color(color, swatch.spot))),
-            _ => None,
-        }).collect();
-        swatches().filter_map(|swatch| {
-            let stored = swatch.paint.color()?;
-            let link = swatch.tint_of().map(|(name, tint)| (name.to_owned(), tint))
-                .or_else(|| swatch.global.then(|| (swatch.name.clone(), 1.0)));
-            let color = link.as_ref().and_then(|(name, tint)| bases.get(name.as_str()).map(|base| base.tinted(*tint))).unwrap_or(stored);
-            Some(Self { name: swatch.name.clone(), color, link })
-        }).collect()
+        let swatches = first_swatches(doc);
+        let bases: HashMap<_, _> = swatches
+            .iter()
+            .copied()
+            .filter_map(|swatch| match swatch.paint {
+                Paint::Solid { color, swatch: None, .. } if swatch.global => Some((swatch.name.as_str(), doc.linked_color(color, swatch.spot))),
+                _ => None,
+            })
+            .collect();
+        swatches
+            .iter()
+            .copied()
+            .filter_map(|swatch| {
+                let stored = swatch.paint.color()?;
+                let link = swatch.tint_of().map(|(name, tint)| (name.to_owned(), tint)).or_else(|| swatch.global.then(|| (swatch.name.clone(), 1.0)));
+                let color = link.as_ref().and_then(|(name, tint)| bases.get(name.as_str()).map(|base| base.tinted(*tint))).unwrap_or(stored);
+                Some(Self { name: swatch.name.clone(), color, link })
+            })
+            .collect()
     }
+}
+
+/// A draft may carry links from the opening palette, including an imported missing link. A link
+/// that was renamed, replaced, recolored or deleted while the dialog was open must not be restored.
+fn validate_gradient_links(opening: &vectorcraft_doc::Document, current: &vectorcraft_doc::Document, draft: &GradientPaint) -> Result<(), String> {
+    let names: HashSet<_> = draft.gradient.stops.iter().filter_map(|stop| stop.swatch.as_deref()).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let former: HashMap<_, _> = first_swatches(opening)
+        .into_iter()
+        .filter(|swatch| names.contains(swatch.name.as_str()))
+        .map(|swatch| (swatch.name.as_str(), swatch))
+        .collect();
+    let now: HashMap<_, _> = first_swatches(current)
+        .into_iter()
+        .filter(|swatch| names.contains(swatch.name.as_str()))
+        .map(|swatch| (swatch.name.as_str(), swatch))
+        .collect();
+    if former != now || (opening.spot_use_lab != current.spot_use_lab && former.values().any(|swatch| swatch.spot)) {
+        return Err(tl!("A linked color swatch changed. Reopen this dialog to continue.").into());
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -606,7 +648,9 @@ enum StopSwatchChoice {
 fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_doc::Document, colors: &[GradientSwatchColor]) -> egui::Response {
     use StopSwatchChoice::{Custom, Listed, Missing};
     let selected = stop.swatch.as_ref().map_or(Custom, |name| {
-        colors.iter().position(|choice| choice.link.as_ref().is_some_and(|(base, tint)| base == name && *tint == stop.tint))
+        colors
+            .iter()
+            .position(|choice| choice.link.as_ref().is_some_and(|(base, tint)| base == name && *tint == stop.tint))
             .or_else(|| colors.iter().position(|choice| &choice.name == name))
             .map_or(Missing, Listed)
     });
@@ -637,7 +681,9 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
         let tint = (value / 100.0) as f32;
         if tint != stop.tint {
             let profiles = cms::active();
-            stop.color = stop.plates.and_then(|plates| vectorcraft_doc::inks::mixed_stop_color(owner, &profiles, &base.name, tint, plates, profiles.settings().intent))
+            stop.color = stop
+                .plates
+                .and_then(|plates| vectorcraft_doc::inks::mixed_stop_color(owner, &profiles, &base.name, tint, plates, profiles.settings().intent))
                 .unwrap_or_else(|| base.color.tinted(tint));
             stop.tint = tint;
         }
@@ -647,14 +693,18 @@ fn swatch_stop(ui: &mut egui::Ui, stop: &mut GradientStop, owner: &vectorcraft_d
 
 /// Commits a labeled number in the local gradient draft, using the shared field's keyboard and mouse behavior.
 fn gradient_number(ui: &mut egui::Ui, label: &str, value: f64, range: std::ops::RangeInclusive<f64>, unit: &str) -> Option<f64> {
-    let field = Field::new(label).show(ui, |ui, _| {
-        NumberField::new(label, Bind::given(Some(value))).range(range).unit(unit).show(ui)
-    });
+    let field = Field::new(label).show(ui, |ui, _| NumberField::new(label, Bind::given(Some(value))).range(range).unit(unit).show(ui));
     field.inner?.edit.events.committed().copied().flatten()
 }
 
 /// Opens the held dialog over swatch `swatch`: OK is one `swatch.edit` undo step, Cancel rolls the preview back.
-fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Vec<Param>) -> Result<Value, String> {
+fn launch(
+    app: &mut VectorcraftApp,
+    swatch: &str,
+    fields: DialogFields,
+    rows: Vec<Param>,
+    gradient_owner: Option<Arc<vectorcraft_doc::Document>>,
+) -> Result<Value, String> {
     let active = app.session.active().ok_or("no drawing")?;
     let document = (active.uid, active.reverts);
     let color_context = ColorContext::new(&active.doc);
@@ -665,7 +715,7 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
     }
     let opening = Arc::new(());
     let cancelled = Arc::clone(&opening);
-    let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
+    let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let open = app.ui.swatch_options.as_ref().ok_or("the Swatch Options dialog is gone")?;
         let Some(active) = app.session.active().filter(|st| st.uid == open.document.0) else {
             return Err(tl!("Return to the original drawing to edit this swatch").into());
@@ -675,7 +725,10 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         }
         open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
-        gradient_draft(&answer.fields)?;
+        let gradient = gradient_draft(&answer.fields)?;
+        if let (Some(owner), Some(draft)) = (&gradient_owner, &gradient) {
+            validate_gradient_links(owner, &active.doc, draft)?;
+        }
         // A canvas gesture that took the preview off finishes before the swatch changes.
         if app.session.dialog_preview_suspended() {
             return Err(tl!("Finish the current edit before changing this swatch").into());
@@ -1027,6 +1080,27 @@ mod tests {
         assert_eq!(choice.link.as_ref(), Some(&("Lab ink".to_string(), 1.0)));
     }
 
+    #[test]
+    fn gradient_choices_follow_the_first_duplicate_swatch_name() {
+        let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+        for (name, color, global) in [
+            ("Duplicate ink", Color::rgb8(10, 20, 30), true),
+            ("Duplicate ink", Color::rgb8(40, 50, 60), true),
+            ("Duplicate process", Color::rgb8(70, 80, 90), false),
+            ("Duplicate process", Color::rgb8(100, 110, 120), true),
+        ] {
+            doc.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global, spot: false });
+        }
+        let choices = GradientSwatchColor::choices(&doc);
+        let inks: Vec<_> = choices.iter().filter(|choice| choice.name == "Duplicate ink").collect();
+        assert_eq!(inks.len(), 1);
+        assert_eq!(inks[0].color, doc.tint_paint("Duplicate ink", 1.0).unwrap().color().unwrap());
+        let processes: Vec<_> = choices.iter().filter(|choice| choice.name == "Duplicate process").collect();
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].color, doc.swatch("Duplicate process").unwrap().paint.color().unwrap());
+        assert_eq!(processes[0].link, None);
+    }
+
     /// The gradient picker converts screen colors through the opening CMYK space and shows typed ink values in that space.
     #[test]
     fn the_gradient_picker_uses_the_working_cmyk_profile() {
@@ -1053,11 +1127,53 @@ mod tests {
     }
 
     #[test]
+    fn a_gradient_draft_refuses_a_renamed_link_but_accepts_unrelated_palette_edits() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#cc3300", "spot": true})).unwrap();
+        app.run("swatch.new", json!({"name": "Other", "color": "#336699"})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {"stops": [
+                {"offset": 0, "swatch": "Ink", "tint": 40}, {"offset": 1, "color": "#ffffff"}
+            ]}}),
+        )
+        .unwrap();
+        let id = dialog_id(KIND);
+        for unrelated in [true, false] {
+            let Paint::Gradient(mut draft) = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone() else {
+                panic!("gradient swatch")
+            };
+            draft.gradient.stops[0].opacity = if unrelated { 0.4 } else { 0.7 };
+            open(&mut app, "Ramp").unwrap();
+            set(&app, &ctx, &[("preview", json!(false)), ("gradient", json!(draft))]);
+            let name = if unrelated { "Other" } else { "Ink" };
+            let renamed = if unrelated { "Other renamed" } else { "Ink renamed" };
+            app.run("swatch.edit", json!({"name": name, "newName": renamed})).unwrap();
+            let host = app.dialogs().unwrap();
+            host.with(|host| host.confirm_by_id(&ctx, id));
+            crate::dialogs::host::pump(&mut app, &ctx);
+            let actual = &app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint;
+            let Paint::Gradient(actual) = actual else { panic!("gradient swatch") };
+            assert_eq!(actual.gradient.stops[0].opacity, 0.4);
+            assert_eq!(actual.gradient.stops[0].swatch.as_deref(), Some(if unrelated { "Ink" } else { "Ink renamed" }));
+            assert_eq!(with_dialog(&app, id, |_| ()).is_none(), unrelated, "only the stale linked draft is refused");
+            if !unrelated {
+                host.with(|host| host.cancel_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+            }
+        }
+    }
+
+    #[test]
     fn malformed_gradient_fields_are_rejected_without_discarding_the_draft() {
         let (ctx, mut app) = setup();
-        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
-            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
-        ]}})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {"stops": [
+                {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+            ]}}),
+        )
+        .unwrap();
         let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
         let Paint::Gradient(gradient) = &original else { panic!("gradient swatch") };
         let mut draft = gradient.as_ref().clone();
@@ -1084,9 +1200,13 @@ mod tests {
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
-            {"offset": 0, "swatch": "[Registration]", "tint": 40}, {"offset": 1, "color": "#ffffff"}
-        ]}})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {"stops": [
+                {"offset": 0, "swatch": "[Registration]", "tint": 40}, {"offset": 1, "color": "#ffffff"}
+            ]}}),
+        )
+        .unwrap();
         open(&mut app, "Ramp").unwrap();
         set(&app, &ctx, &[("preview", json!(false))]);
         fixture.settle();
@@ -1123,11 +1243,9 @@ mod tests {
             let (ctx, mut app) = setup();
             app.run("swatch.new", json!({"name": "Ink", "color": {"model": "cmyk", "c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}, "spot": true})).unwrap();
             app.run("swatch.new", json!({"name": "Ramp", "gradient": gradient, "keepModel": true})).unwrap();
-            let gradient = |app: &VectorcraftApp| {
-                match &app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint {
-                    Paint::Gradient(g) => g.as_ref().clone(),
-                    _ => panic!("expected a gradient swatch"),
-                }
+            let gradient = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint {
+                Paint::Gradient(g) => g.as_ref().clone(),
+                _ => panic!("expected a gradient swatch"),
             };
             let original = gradient(&app);
             let mut draft = original.clone();
@@ -1145,7 +1263,8 @@ mod tests {
                 with_dialog(&app, id, |dialog| {
                     assert!(dialog.fields().contains("gradient"), "the gradient is an editable draft");
                     dialog.set_field("gradient", FieldValue::Json(json!(draft)));
-                }).unwrap();
+                })
+                .unwrap();
                 assert_eq!(gradient(&app), original, "drafting does not change the swatch before OK");
                 let undo = app.session.active().unwrap().history.undo.len();
                 let host = app.dialogs().unwrap();
@@ -1173,9 +1292,13 @@ mod tests {
         app.ui_ctx = Some(ctx.clone());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
         app.run("swatch.new", json!({"name": "Ink", "color": {"model": "cmyk", "c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}, "spot": true})).unwrap();
-        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
-            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
-        ]}})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {"stops": [
+                {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+            ]}}),
+        )
+        .unwrap();
         let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
         open(&mut app, "Ramp").unwrap();
         set(&app, &ctx, &[("preview", json!(false))]);
@@ -1207,9 +1330,13 @@ mod tests {
         app.ui_ctx = Some(ctx.clone());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
         app.run("swatch.new", json!({"name": "Ink", "color": {"model": "cmyk", "c": 0.0, "m": 1.0, "y": 0.0, "k": 0.0}, "spot": true})).unwrap();
-        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
-            {"offset": 0, "swatch": "Ink", "tint": 40}, {"offset": 1, "color": "#ffffff"}
-        ]}})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {"stops": [
+                {"offset": 0, "swatch": "Ink", "tint": 40}, {"offset": 1, "color": "#ffffff"}
+            ]}}),
+        )
+        .unwrap();
         let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
         let Paint::Gradient(gradient) = &mut doc.swatch_mut("Ramp").unwrap().paint else { panic!("gradient swatch") };
         gradient.gradient.stops[0].color = Color::cmyk(0.3, 0.4, 0.0, 0.0);
@@ -1238,9 +1365,13 @@ mod tests {
         let ctx = fixture.ctx().clone();
         app.ui_ctx = Some(ctx.clone());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        app.run("swatch.new", json!({"name": "Ramp", "gradient": {"stops": [
-            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
-        ]}})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {"stops": [
+                {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+            ]}}),
+        )
+        .unwrap();
         let color = Color::cmyk(0.3, 0.4, 0.0, 0.0);
         let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
         let Paint::Gradient(gradient) = &mut doc.swatch_mut("Ramp").unwrap().paint else { panic!("gradient swatch") };

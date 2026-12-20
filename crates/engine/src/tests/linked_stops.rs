@@ -132,14 +132,21 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     run(&mut s, "swatch.edit", json!({"name": "Mixed", "paint": {"gradient": params, "keepModel": true}}));
     let Paint::Gradient(edited) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
     assert_eq!((edited.gradient.stops[0].color, edited.gradient.stops[0].plates), (second, Some([0.3, 0.0, 0.0, 0.0])));
-    assert_eq!((edited.gradient.stops[1].color, edited.gradient.stops[1].plates, edited.gradient.stops[1].opacity), (mixed, Some([0.3, 0.0, 0.0, 0.0]), 0.4));
+    assert_eq!(
+        (edited.gradient.stops[1].color, edited.gradient.stops[1].plates, edited.gradient.stops[1].opacity),
+        (mixed, Some([0.3, 0.0, 0.0, 0.0]), 0.4)
+    );
     assert_eq!(edited.gradient.stops[1].swatch.as_deref(), Some("Ink"));
     // The spot tint changes, while the independent cyan plate stays at its original amount.
     let mut tint_draft = edited.as_ref().clone();
     tint_draft.gradient.stops[0].tint = 0.6;
     let mixed_at_new_tint = Color::cmyk(0.3, 0.6, 0.0, 0.0);
     tint_draft.gradient.stops[0].color = mixed_at_new_tint;
-    run(&mut s, "swatch.edit", json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&tint_draft), "keepModel": true}}));
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&tint_draft), "keepModel": true}}),
+    );
     let Paint::Gradient(tinted) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
     let stop = &tinted.gradient.stops[0];
     assert_eq!((stop.color, stop.tint, stop.plates), (mixed_at_new_tint, 0.6, Some([0.3, 0.0, 0.0, 0.0])));
@@ -148,7 +155,11 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     // A different explicit color with the same ink metadata is not one of the preserved imported colors.
     changed.gradient.stops[0].color = Color::cmyk(0.8, 0.4, 0.0, 0.0);
     changed.gradient.stops[1].set_color(Color::rgb8(10, 20, 30), None);
-    run(&mut s, "swatch.edit", json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&changed), "keepModel": true}}));
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&changed), "keepModel": true}}),
+    );
     let Paint::Gradient(recolored) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
     assert_eq!(recolored.gradient.stops[1].color, Color::rgb8(10, 20, 30));
     assert_eq!(recolored.gradient.stops[1].swatch, None);

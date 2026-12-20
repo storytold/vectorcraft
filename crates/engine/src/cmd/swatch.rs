@@ -1017,7 +1017,10 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
     let Some(stops) = params.pointer("/gradient/stops").and_then(Value::as_array) else { return };
     // As `parse_stops` does, order the already validated input by its normalized offset, keeping
     // the order of coincident stops. A stop with no explicit color is intentionally resolved normally.
-    let Some(mut input) = stops.iter().map(|stop| Some((stop.get("offset")?.as_f64()?.clamp(0.0, 1.0) as f32, stop))).collect::<Option<Vec<_>>>() else { return };
+    let Some(mut input) = stops.iter().map(|stop| Some((stop.get("offset")?.as_f64()?.clamp(0.0, 1.0) as f32, stop))).collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
     if input.len() != new.stops.len() {
         return;
     }
