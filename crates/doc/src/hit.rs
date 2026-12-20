@@ -2513,7 +2513,7 @@ fn draws_outlined(n: &Node, symbols: &SymbolBoxes) -> bool {
     }
     n.try_walk(&mut |m| {
         let outlined = match &m.kind {
-            NodeKind::SymbolInstance { symbol, .. } => symbols.art(symbol).is_some_and(|a| a.outlined),
+            NodeKind::SymbolInstance { symbol, .. } => symbols.outlines_a_layer(symbol),
             _ => previews_off(m) && !m.is_template(),
         };
         if outlined { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
@@ -3645,7 +3645,8 @@ impl FindPart<'_> {
 fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let in_reach = || with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p));
-    if !symbols.places_art(symbol) || !opt.outline && (symbols.art(symbol).is_none() || !in_reach()) {
+    let shows = || symbols.art(symbol).is_some() || symbols.outlines_a_layer(symbol);
+    if !symbols.places_art(symbol) || !opt.outline && !(shows() && in_reach()) {
         return None;
     }
     let _walk = ArtWalk::open();
@@ -5274,9 +5275,8 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         if !s.places_art(symbol) {
             return false;
         }
-        let art_box = s.art(symbol);
-        let whole = outline || art_box.is_some_and(|a| a.reshaped.is_some() || ArtOnly::on());
-        if !whole && !art_box.is_some_and(|a| a.outlined) {
+        let whole = outline || s.art(symbol).is_some_and(|a| a.reshaped.is_some() || ArtOnly::on());
+        if !whole && !s.outlines_a_layer(symbol) {
             return false;
         }
         let opt = HitOptions { outline, ..HitOptions::default() };

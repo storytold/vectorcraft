@@ -6538,9 +6538,16 @@ fn distant_clipped_instances_leave_the_art_allowance_for_a_near_one() {
 }
 
 /// A symbol whose only art is clipped by members that share no area has no box, and Outline view
-/// still draws that art: clicks and marquees there reach it. In Preview nothing of it shows.
+/// still draws that art: clicks and marquees there reach it. In Preview it shows only in a layer
+/// whose Preview is off.
 #[test]
 fn outline_reaches_symbol_art_whose_mask_leaves_no_region() {
+    for preview in [true, false] {
+        outline_reaches_art_without_a_region(preview);
+    }
+}
+
+fn outline_reaches_art_without_a_region(preview: bool) {
     let mut d = Document::new(600.0, 400.0);
     let mut leaf = |r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art()));
     let members = vec![leaf(Rect::new(0.0, 0.0, 40.0, 40.0)), leaf(Rect::new(60.0, 0.0, 100.0, 40.0))];
@@ -6549,7 +6556,12 @@ fn outline_reaches_symbol_art_whose_mask_leaves_no_region() {
     mask.extras_mut().clip_intersect = true;
     let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), art]);
     clip.set_clips(true);
-    group_symbol(&mut d, "Hidden", vec![Arc::new(clip)]);
+    let mut layer = Node::layer(d.alloc_id(), "Art", crate::LayerColor::Preset(2));
+    if let NodeKind::Layer { children, preview: on, .. } = &mut layer.kind {
+        children.push(Arc::new(clip));
+        *on = preview;
+    }
+    group_symbol(&mut d, "Hidden", vec![Arc::new(layer)]);
     assert!(d.symbol_boxes().art("Hidden").is_none(), "the art has no box");
     let inst = instance_of(&mut d, "Hidden");
     let id = inst.id;
@@ -6560,8 +6572,9 @@ fn outline_reaches_symbol_art_whose_mask_leaves_no_region() {
     assert_eq!(hit_test(&d, edge, outline).map(|h| h.leaf), Some(id));
     assert_eq!(hit_test(&d, Point::new(150.0, 50.0), outline), None, "inside the outline");
     assert_eq!(marquee_in_view(&d, r, None, false, true, false), [id]);
-    assert_eq!(hit_test(&d, edge, HitOptions::default()), None, "Preview");
-    assert!(marquee(&d, r, None, false).is_empty(), "Preview");
+    let shown = (!preview).then_some(id);
+    assert_eq!(hit_test(&d, edge, HitOptions::default()).map(|h| h.leaf), shown, "Preview, layer preview {preview}");
+    assert_eq!(marquee(&d, r, None, false), Vec::from_iter(shown), "Preview, layer preview {preview}");
 }
 
 /// Outline view draws a template layer in Preview, so its clipping paths clip by the region their

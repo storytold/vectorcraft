@@ -85,9 +85,6 @@ pub(crate) struct ArtBox {
     pub(crate) reshaped: Option<Rect>,
     /// The box and stroke reach of [`unclipped_reach`], for Outline view.
     unclipped: Option<(Rect, f64)>,
-    /// Whether the art, or the art of a symbol an instance in it shows, holds a layer whose
-    /// Preview is off, which draws in outline in Preview too. Template layers don't count.
-    pub(crate) outlined: bool,
 }
 
 impl ArtBox {
@@ -114,6 +111,9 @@ pub struct SymbolBoxes<'a> {
     /// How deep symbols nest in the art of each symbol checked so far, by symbol name
     /// ([`Self::depth`]).
     depths: RefCell<HashMap<String, Option<usize>>>,
+    /// Whether the art of each symbol checked so far shows a layer whose Preview is off, by symbol
+    /// name ([`Self::outlines_a_layer`]).
+    outlined_layers: RefCell<HashMap<String, bool>>,
     /// Set while symbol art or a click's box is measured, and always in boxes made by
     /// [`Self::quick`]: instances are then measured by their art boxes alone
     /// ([`Self::placed_visual`] returns `None`).
@@ -318,6 +318,7 @@ impl Document {
             names: OnceCell::new(),
             measured: RefCell::default(),
             depths: RefCell::default(),
+            outlined_layers: RefCell::default(),
             quick: Cell::new(false),
             exact_geometry: false,
             brush_art: Cell::new(false),
@@ -981,6 +982,32 @@ impl<'a> SymbolBoxes<'a> {
         self.depth(name).is_some()
     }
 
+    /// Does the art of the symbol named `name`, or the art of a symbol an instance in it shows,
+    /// hold a layer whose Preview is off, which draws in outline in Preview too? Template layers
+    /// don't count. Never when the art can't be placed ([`Self::places_art`]).
+    pub(crate) fn outlines_a_layer(&self, name: &str) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+        if !self.places_art(name) {
+            return false;
+        }
+        if let Some(known) = self.outlined_layers.borrow().get(name) {
+            return *known;
+        }
+        let holds = self.symbol_art(name).is_some_and(|art| {
+            art.try_walk(&mut |n| {
+                let outlined = match &n.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => self.outlines_a_layer(symbol),
+                    NodeKind::Layer { preview, .. } => !preview && !n.is_template(),
+                    _ => false,
+                };
+                if outlined { Break(()) } else { Continue(()) }
+            })
+            .is_break()
+        });
+        self.outlined_layers.borrow_mut().insert(name.to_string(), holds);
+        holds
+    }
+
     /// How deep symbols nest in the art of the symbol named `name`: 0 when the art holds no
     /// instance of a symbol in the document, 1 when the symbols its instances show hold none, and
     /// so on. Returns `None` when the document has no such symbol, when the symbol or a symbol
@@ -1374,9 +1401,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     let mut uniform_minimum: f64 = 0.0;
     let mut legacy_corners = false;
     let mut scales_art_strokes = false;
-    let mut outlined = false;
     art.walk(&mut |n| {
-        outlined |= matches!(n.kind, NodeKind::Layer { preview: false, .. }) && !n.is_template();
         if has_rebuilt_geometry(n) {
             rebuilds_when_scaled = true;
             uniform_minimum = uniform_minimum.max(minimum_uniform_scale(n));
@@ -1411,7 +1436,6 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
             if let Some(nested) = symbols.art(symbol) {
                 scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
-                outlined |= nested.outlined;
                 if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
                     brush = Some(brush.map_or(w, |b| b.max(w)));
                 }
@@ -1450,7 +1474,6 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         sliced,
         reshaped,
         unclipped: unclipped_reach(art, symbols).and_then(|(b, r)| Some((b.filter(finite)?, r))),
-        outlined,
     })
 }
 
