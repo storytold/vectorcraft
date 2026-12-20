@@ -110,9 +110,12 @@ pub(crate) fn busy() -> &'static str {
     tl!("A file dialog is open: choose there first")
 }
 
+/// The English text of [`closed`].
+const CLOSED: &str = tl_later!("The document was closed while its file dialog was open");
+
 /// What the status bar says when the document a file dialog was asked for closed before it answered.
 pub(crate) fn closed() -> &'static str {
-    tl!("The document was closed while its file dialog was open")
+    tl!(CLOSED)
 }
 
 /// Run `f` as the continuation of a dialog automation opened (`automated`), or as a person's.
@@ -143,7 +146,9 @@ pub(crate) fn ask(
 }
 
 /// Like [`ask`], but delivers picker failures without checking or activating the owning drawing.
-/// An unavailable picker produces a localized `Picked::Failed` answer.
+/// An unavailable picker produces a localized `Picked::Failed` answer, and so does a document-owned
+/// request whose drawing was closed or reverted before the answer came: the answer carries the
+/// status bar's message.
 pub(crate) fn ask_with_picker_failures(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -316,10 +321,28 @@ pub(crate) fn open_params(picked: &Picked) -> Option<Map<String, Value>> {
     Some(params)
 }
 
+/// The English text of [`reverted`].
+const REVERTED: &str = tl_later!("The drawing was reverted while its file dialog was open");
+
+/// What the status bar says when the drawing a file dialog was asked for was reverted before it answered.
+pub(crate) fn reverted() -> &'static str {
+    tl!(REVERTED)
+}
+
+/// Why a request for drawing `uid` at revert count `reverts` can no longer receive its answer, in English: the
+/// drawing is closed or was reverted since. `None` while it is still open at that revert count.
+fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str> {
+    match app.session.documents().iter().find(|d| d.uid == uid) {
+        None => Some(CLOSED),
+        Some(d) if d.reverts != reverts => Some(REVERTED),
+        Some(_) => None,
+    }
+}
+
 /// Make the original drawing active before running a continuation. The status bar explains why
 /// a closed drawing or a different loaded generation cannot receive the result.
 fn on_document(app: &mut VectorcraftApp, uid: u64, generation: Option<u64>) -> bool {
-    back_to(app, uid, generation, closed(), tl!("The drawing was reverted while its file dialog was open"))
+    back_to(app, uid, generation, closed(), reverted())
 }
 
 /// Makes drawing `uid` active again, at its revert count `generation` when one is given. When the
@@ -369,7 +392,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         if w.current.is_some_and(|current| !current(app)) {
             continue;
         }
-        let picked = match picked {
+        let mut picked = match picked {
             Picked::Cancelled => continue,
             Picked::Failed(error) if matches!(w.reply, PickReply::Save) => {
                 // The file service already had the bytes. It can report a failure without a drawing.
@@ -388,12 +411,28 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             }
             picked => picked,
         };
-        let report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        let mut report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        let mut retired_by = None;
+        if !report_failure
+            && matches!(w.reply, PickReply::OpenWithPickerFailures)
+            && let Some(why) = w.doc.and_then(|(uid, reverts)| retired(app, uid, reverts))
+        {
+            // A requester that takes picker failures also hears why its drawing retired the request, so it can show it.
+            // It gets the English text, which it translates where it draws it.
+            picked = Picked::Failed(why.into());
+            retired_by = Some(why);
+            report_failure = true;
+        }
         if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
             continue;
         }
         let Waiting { scope, automated, then, .. } = w;
         let result = scope.run(|| as_automated(app, automated, |app| then(app, picked)));
+        // The status bar has no message row for this text, so it takes the translation, as `on_document` gives it.
+        let result = match retired_by {
+            Some(why) => result.map_err(|error| if error == why { tl!(why).into() } else { error }),
+            None => result,
+        };
         report(app, result);
     }
 }

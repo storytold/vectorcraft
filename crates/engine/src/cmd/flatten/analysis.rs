@@ -817,7 +817,32 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
     };
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
     let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
-    Some(b.inflate(fx, fx))
+    let b = b.inflate(fx, fx);
+    // Baking leaves the copies of a distorted Repeater past the export's allowance to be drawn
+    // with the boundary's geometry effects. Its symbol instances are placed as art already.
+    if !effects::has_geometry(&n.appearance.effects) {
+        return Some(b);
+    }
+    let no_symbols = Document::new(0.0, 0.0);
+    craft_geom::union_opt(Some(b), vectorcraft_render::effect_bounds(&no_symbols.symbol_boxes(), n))
+}
+
+/// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
+/// `shown`. `bounds` is where `n` paints without its effects. A shadow is also cast by the effects
+/// before it in the list, and the effects of `n` apply to what its fills and strokes paint with
+/// theirs.
+pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect) -> Rect {
+    let before = |shown: Rect, fx: &[Effect]| {
+        effects::raster_effects(fx).iter().rev().fold(shown, |shown, fx| {
+            shown.union(match fx {
+                effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
+                fx => shown.inflate(fx.outset(bounds), fx.outset(bounds)),
+            })
+        })
+    };
+    let shown = before(shown, &n.appearance.effects);
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    rows.map(|i| before(shown, i.effects())).fold(shown, |a, b| a.union(b))
 }
 
 /// Where `n` can paint: where it paints ([`painted`]) and a margin of 1 pt for antialiasing,
