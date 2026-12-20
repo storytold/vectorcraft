@@ -857,9 +857,15 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         Default::default()
     } else {
         // The job goes to the printer the options were checked for, even if the default changes before it's sent.
-        printer = printer.or_else(|| default_printer(service.as_mut()));
-        let name = printer.as_deref().ok_or("Choose a printer before applying driver options.")?;
-        checked_options(name, &service.printer_options(name), &chosen)?
+        // A service that names no printers (the browser) has no options to check them against: it prints without them.
+        let listed = if printer.is_none() { service.printers() } else { Vec::new() };
+        let unnamed = printer.is_none() && listed.is_empty();
+        printer = printer.or_else(|| marked_default(listed));
+        match printer.as_deref() {
+            Some(name) => checked_options(name, &service.printer_options(name), &chosen)?,
+            None if unnamed => checked_options("", &[], &chosen)?,
+            None => return Err("Choose a printer before applying driver options.".into()),
+        }
     };
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();

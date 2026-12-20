@@ -16671,7 +16671,9 @@ documents every field:
   current choice: on macOS and Linux from its PPD and saved defaults; the web lists none, and Windows lists none (Setup… shows the driver's own dialog there). A choice the
   printer's option doesn't have is an error that names its choices; an option the printer doesn't offer (a preset made
   for another printer) is left out, and the reply names it in `ignoredPrinterOptions`; `""` leaves an option to the
-  printer. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
+  printer. On the web, which names no printers, every option is left out. A job sent in the background replies
+  `background: true` and `printed: false` before its options are checked; the status line then shows the result or the
+  error. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
   `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
   options in its Printer Options section and lists them again when the printer changes.
 - `output: {mode: composite|separations, emulsion: up|down, image: positive|negative, spotsToProcess, overprintBlack,

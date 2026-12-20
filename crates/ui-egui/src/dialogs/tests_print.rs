@@ -2436,6 +2436,37 @@ fn driver_options_do_not_select_an_arbitrary_printer_if_the_default_is_missing()
     assert_eq!(&*jobs.borrow(), &[(None, vec![])]);
 }
 
+/// A print service that names no printers, as the browser's.
+struct UnnamedPrinters(OptionJobs);
+
+impl PrintService for UnnamedPrinters {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push((job.printer.map(str::to_string), job.options.to_vec()));
+        Ok("Printing".into())
+    }
+}
+
+#[test]
+fn a_service_that_names_no_printers_prints_without_the_saved_driver_options() {
+    let (mut app, jobs) = driver_app();
+    app.services.print = Some(Box::new(UnnamedPrinters(jobs.clone())));
+    app.run("print.setup", json!({"settings": {"printerOptions": {"InputSlot": "Tray2"}}})).unwrap();
+    // From the Print dialog, then without it.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    assert!(app.ui.status.contains("InputSlot"), "{}", app.ui.status);
+    let receipt = app.run("file.print", json!({"printerOptions": {"MediaType": "Glossy"}})).unwrap();
+    assert_eq!(receipt["ignoredPrinterOptions"], json!(["InputSlot", "MediaType"]));
+    assert_eq!(receipt["printer"], Value::Null);
+    assert_eq!(&*jobs.borrow(), &[(None, vec![]), (None, vec![])]);
+}
+
 #[test]
 fn a_pending_options_lookup_never_displays_another_printers_choices() {
     let (mut app, jobs) = driver_app();
