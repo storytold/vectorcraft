@@ -266,22 +266,31 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
         }
     });
     if changed {
-        // Source grayscale on opaque images is not newly generated vector black.
-        restore_opaque_sources(&mut made, art);
+        // Opaque images and Bitmap inputs retain their source colors until the pixels are made.
+        restore_raster_sources(&mut made, art);
         Arc::new(made)
     } else {
         art.clone()
     }
 }
 
-/// Restore image source paints after mapping generated art without changing its structure.
-fn restore_opaque_sources(mapped: &mut Node, source: &Node) {
+/// Restore image and Bitmap source paints after mapping generated art without changing its structure.
+fn restore_raster_sources(mapped: &mut Node, source: &Node) {
+    if crate::fx::draws_transparent_bitmap(&source.appearance.effects) {
+        *mapped = source.clone();
+        return;
+    }
     if source.colorize_opaque() {
         mapped.extras_mut().colorize = source.extras().colorize.clone();
     }
+    for (mapped, source) in mapped.appearance.items.iter_mut().zip(&source.appearance.items) {
+        if crate::fx::draws_transparent_bitmap(source.effects()) {
+            *mapped = source.clone();
+        }
+    }
     if let (Some(mapped), Some(source)) = (mapped.children_mut(), source.children()) {
         for (mapped, source) in mapped.iter_mut().zip(source) {
-            restore_opaque_sources(Arc::make_mut(mapped), source);
+            restore_raster_sources(Arc::make_mut(mapped), source);
         }
     }
 }

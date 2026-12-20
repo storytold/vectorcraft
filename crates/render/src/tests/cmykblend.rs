@@ -366,8 +366,8 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
         placement: Default::default(), pixels: None,
     })));
     add(&mut frozen, n);
-    for (source, alpha) in [(light_cyan, 0), (dark_red, 255)] {
-        for placement in ["object", "fill", "group", "symbol"] {
+    for (source, alpha) in [(light_cyan, 0), (dark_red, 255), (Color::gray(1.0), 255)] {
+        for placement in ["object", "fill", "group", "symbol", "nested group"] {
             let mut document = doc(ColorMode::Cmyk, None, source, Blend::Normal, 1.0);
             let layer = document.layers[0].id;
             match placement {
@@ -376,6 +376,15 @@ fn transparent_bitmap_cutoff_is_independent_of_visible_separations() {
                     let members = std::mem::take(document.children_mut(Some(layer)).unwrap());
                     let mut group = Node::group(document.alloc_id(), members);
                     group.appearance.effects.push(transparent_bitmap());
+                    add(&mut document, group);
+                }
+                "nested group" => {
+                    let mut art = document.children_mut(Some(layer)).unwrap().pop().unwrap();
+                    Arc::make_mut(&mut art).appearance.effects.push(transparent_bitmap());
+                    let mut group = Node::group(document.alloc_id(), vec![art]);
+                    group.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "blur.gaussian".into(), visible: true, params: serde_json::json!({"radius": 0.1}),
+                    });
                     add(&mut document, group);
                 }
                 "symbol" => {
