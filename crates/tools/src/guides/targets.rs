@@ -1,7 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 use std::sync::OnceLock;
+
+use vectorcraft_doc::hit::{drawn_transform, placed_keys, placed_within};
 
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
@@ -82,8 +85,9 @@ pub struct Targets {
     pub(super) xs: Vec<(f64, Point, Kind)>,
     pub(super) ys: Vec<(f64, Point, Kind)>,
     /// Path segments and their control bounds, which a point lands on ("path"): gathered only for
-    /// dragged anchors ([`Self::for_anchor_drag`]) and selections moved by an anchor
-    /// ([`Self::for_move_by_anchor`]).
+    /// dragged anchors ([`Self::for_anchor_drag`]), drawn points ([`Self::for_drawing`]), selections
+    /// moved by an anchor ([`Self::for_move_by_anchor`]) and a transform tool's reference point
+    /// ([`Self::near`], [`Self::for_reference_point`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
     /// Artwork lines for angle guides, retaining whether each is a guide path.
     pub(super) angle_segments: Vec<(Line, bool)>,
@@ -216,25 +220,48 @@ pub(super) fn line_visible(line: Line, rect: Rect) -> bool {
     enter <= leave
 }
 
-/// Visit `nodes` and everything inside them, but the nodes in `skip`, the hidden nodes and
-/// everything inside those: one pass, however many are skipped. A Shaper Group's original
-/// shapes, its first child, are not shown and are skipped too.
-pub(super) fn walk_but<'a>(nodes: &'a [Arc<Node>], skip: &HashSet<NodeId>, f: &mut impl FnMut(&'a Node)) {
-    for n in nodes.iter().filter(|n| n.visible && !skip.contains(&n.id)) {
-        f(n);
-        if let Some(ch) = n.children() {
-            walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), skip, f);
-        }
+/// Pass the children of `n` to `f` where the canvas draws them when `n` is drawn where it stands:
+/// the keys of a blend where the blend draws them ([`placed_keys`]). A Shaper Group's original
+/// shapes, its first child, are not shown and are left out. Nothing for a node without children.
+fn with_drawn_children(n: &Node, f: impl FnOnce(&[Arc<Node>])) {
+    let placed = placed_keys(n);
+    if let Some(ch) = placed.as_deref().unwrap_or(n).children() {
+        f(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default());
     }
 }
 
-/// [`walk_but`] in reverse paint order: the topmost node first.
-fn walk_but_topmost_first<'a>(nodes: &'a [Arc<Node>], skip: &HashSet<NodeId>, f: &mut impl FnMut(&'a Node)) {
-    for n in nodes.iter().rev().filter(|n| n.visible && !skip.contains(&n.id)) {
-        if let Some(ch) = n.children() {
-            walk_but_topmost_first(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), skip, f);
-        }
+/// Visit `nodes` and everything inside them where the canvas draws it ([`with_drawn_children`]),
+/// but the nodes in `skip`, the hidden nodes and everything inside those: one pass, however many
+/// are skipped.
+pub(super) fn walk_but<F: FnMut(&Node)>(nodes: &[Arc<Node>], skip: &HashSet<NodeId>, f: &mut F) {
+    for n in nodes.iter().filter(|n| n.visible && !skip.contains(&n.id)) {
         f(n);
+        with_drawn_children(n, |ch| walk_but(ch, skip, f));
+    }
+}
+
+/// A node of a walk where the canvas draws it, and the containers the walk came through.
+struct Visited<'a> {
+    node: &'a Node,
+    holder: Option<&'a Visited<'a>>,
+}
+
+impl Visited<'_> {
+    /// The containers that hold the node, the layer first, and the node itself.
+    fn lineage(&self) -> Vec<&Node> {
+        let mut nodes: Vec<&Node> = std::iter::successors(Some(self), |v| v.holder).map(|v| v.node).collect();
+        nodes.reverse();
+        nodes
+    }
+}
+
+/// [`walk_but`] in reverse paint order, the topmost node first, from the children of `holder`
+/// (`None` for the layers).
+fn walk_but_topmost_first<F: FnMut(&Visited)>(nodes: &[Arc<Node>], holder: Option<&Visited>, skip: &HashSet<NodeId>, f: &mut F) {
+    for n in nodes.iter().rev().filter(|n| n.visible && !skip.contains(&n.id)) {
+        let visited = Visited { node: n, holder };
+        with_drawn_children(n, |ch| walk_but_topmost_first(ch, Some(&visited), skip, f));
+        f(&visited);
     }
 }
 
@@ -368,8 +395,9 @@ fn resize_moves_min_edge(handle: Handle, x: bool) -> Option<bool> {
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
 /// visible object on a layer as a whole (a group too), and inside a group holding some of the
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
-/// With `skip_guides`, guide objects are left out, and an object that holds some is measured without
-/// them ([`ArtWithoutGuides`]).
+/// The keys of a blend count where the blend draws them, also in a group ([`placed_within`]). With
+/// `skip_guides`, guide objects are left out, and an object that holds some is measured without them
+/// ([`ArtWithoutGuides`]).
 pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool) -> Vec<Rect> {
     fn push(nodes: &[Arc<Node>], moving: &HashSet<NodeId>, holders: &HashSet<NodeId>, mut art: Option<&mut ArtWithoutGuides>, out: &mut Vec<Rect>) {
         for n in nodes.iter().filter(|n| n.visible && !moving.contains(&n.id)) {
@@ -380,13 +408,14 @@ pub(super) fn object_boxes(doc: &Document, moving: &[NodeId], skip_guides: bool)
                 return;
             }
             match n.children() {
-                Some(ch) if n.is_layer() || holders.contains(&n.id) => {
-                    push(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), moving, holders, art.as_deref_mut(), out)
+                Some(_) if n.is_layer() || holders.contains(&n.id) => {
+                    with_drawn_children(n, |ch| push(ch, moving, holders, art.as_deref_mut(), out));
                 }
-                _ => match art.as_deref_mut().and_then(|art| art.of(n)) {
-                    Some(art) => out.extend(art.geometric_bounds()),
-                    None => out.extend(n.geometric_bounds()),
-                },
+                _ => {
+                    let without_guides = art.as_deref_mut().and_then(|art| art.of(n));
+                    let shown = without_guides.as_ref().unwrap_or(n);
+                    out.extend(placed_within(shown).as_ref().unwrap_or(shown).geometric_bounds());
+                }
             }
         }
     }
@@ -482,6 +511,14 @@ fn glyph_box(g: &vectorcraft_text::PositionedGlyph, bb: &Rect) -> [Point; 4] {
         return corners(*bb);
     }
     corners(local).map(|p| g.xf * p)
+}
+
+/// Segment `seg` of `sp` as a target ([`Targets::segments`]): its control bounds, and a straight
+/// one as a line, so a point lands on it exactly.
+fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
+    let c = sp.segment(seg);
+    let bounds = Rect::from_points(c.p0, c.p1).union_pt(c.p2).union_pt(c.p3);
+    (bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) })
 }
 
 impl Targets {
@@ -640,7 +677,7 @@ impl Targets {
     /// when `segments`: at most [`BUDGET`] of each.
     fn push_paths(&mut self, doc: &Document, ids: &[NodeId], segments: bool) {
         let (mut anchors, mut segment_budget) = (BUDGET, if segments { BUDGET } else { 0 });
-        for path in ids.iter().filter_map(|id| doc.node(*id)?.path_data()) {
+        for path in ids.iter().filter_map(|id| crate::drawn::path(doc, *id)) {
             for sp in &path.subpaths {
                 for a in sp.anchors.iter().take(anchors) {
                     self.push_anchor(a.p);
@@ -843,7 +880,7 @@ impl Targets {
         let selected: HashSet<NodeId> = sel.objects.iter().copied().collect();
         let inside_selected = |id: NodeId| doc.ancestry(id).is_some_and(|a| a.iter().rev().skip(1).any(|p| selected.contains(p)));
         for (id, set) in sel.anchors.iter().filter(|(id, _)| !inside_selected(**id)) {
-            let Some(path) = doc.node(*id).and_then(|n| n.path_data()) else { continue };
+            let Some(path) = crate::drawn::path(doc, *id) else { continue };
             for (si, sp) in path.subpaths.iter().enumerate() {
                 let moving = |ai: usize| set.contains(&(si, ai));
                 for a in sp.anchors.iter().enumerate().filter(|(ai, _)| !moving(*ai)).map(|(_, a)| a.p).take(anchors) {
@@ -886,10 +923,7 @@ impl Targets {
             if moving(seg) || moving((seg + 1) % n) {
                 continue;
             }
-            let c = sp.segment(seg);
-            let bounds = Rect::from_points(c.p0, c.p1).union_pt(c.p2).union_pt(c.p3);
-            // A straight one as a line, so the point lands on it exactly.
-            self.segments.push((bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) }));
+            self.segments.push(segment_target(sp, seg));
             *budget -= 1;
         }
     }
@@ -929,7 +963,8 @@ impl Targets {
         let mut from_guides: Vec<[Range<usize>; 4]> = vec![];
         // Topmost first, so when the budgets run out the objects in front, the newest, keep
         // their anchors, edges and centre (#8531).
-        walk_but_topmost_first(&doc.layers, &exclude.iter().copied().collect(), &mut |n| {
+        walk_but_topmost_first(&doc.layers, None, &exclude.iter().copied().collect(), &mut |visited| {
+            let n = visited.node;
             let (budget, segment_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
             if *budget == 0 || n.is_container() || !n.visible {
                 return;
@@ -953,7 +988,7 @@ impl Targets {
                 }
                 if gather != Gather::Bounds && *segment_budget != 0 {
                     let clips = matches!(gather, Gather::AngleEdges | Gather::Drawing)
-                        .then(|| vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options));
+                        .then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(&visited.lineage(), hit_options));
                     for sp in &path.subpaths {
                         let start = t.segments.len();
                         t.push_segments(sp, |_| false, segment_budget);
@@ -1117,28 +1152,66 @@ impl Targets {
         t.index()
     }
 
+    /// Targets for a transform tool's dragged reference point: all the art, the selection included
+    /// (it stays where it is), its path segments too, and the ruler guides. Guide objects count
+    /// unless the guides are hidden, and art on template layers unless the templates are hidden.
+    pub(crate) fn for_reference_point(cx: &ToolContext) -> Self {
+        let mut hidden = vec![];
+        if cx.hide_templates || !cx.guides_visible {
+            let left_out = |n: &Node| n.hidden_by_view(cx.hide_templates, !cx.guides_visible);
+            walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| hidden.extend(left_out(n).then_some(n.id)));
+        }
+        Self::collect_inner(cx.doc, &hidden, None, None, Gather::Segments, HitOptions::default()).with_rulers(cx)
+    }
+
     /// Anchors and centres of the visible leaves under `roots` (the roots included) whose bounds
-    /// reach into `near`. Nothing inside a hidden group or layer counts.
-    pub(super) fn points_near(doc: &Document, roots: &[NodeId], near: Rect) -> Self {
+    /// reach into `near`, and with `segments` the path segments that may reach into it. A leaf
+    /// under two of the roots counts once, so its segments do not cross themselves. Nothing inside
+    /// a hidden group or layer counts, nor with `skip_guides` the guide objects, nor with
+    /// `skip_templates` anything on a template layer.
+    pub(super) fn near(doc: &Document, roots: &[NodeId], near: Rect, segments: bool, skip_guides: bool, skip_templates: bool) -> Self {
+        let mut templates = HashSet::new();
+        let mut layers: Vec<_> = if skip_templates { doc.layers.iter().collect() } else { vec![] };
+        while let Some(l) = layers.pop() {
+            if l.is_template() {
+                templates.insert(l.id);
+            } else {
+                layers.extend(l.children().into_iter().flatten().filter(|c| c.is_layer()));
+            }
+        }
+        let on_template = |id: NodeId| !templates.is_empty() && doc.ancestry(id).is_some_and(|a| a.iter().any(|l| templates.contains(l)));
         let mut t = Targets::default();
+        let mut seen = HashSet::new();
+        let reaches = |b: &Rect| b.x0 <= near.x1 && b.x1 >= near.x0 && b.y0 <= near.y1 && b.y1 >= near.y0;
         let mut push = |c: &Node| {
-            if c.is_container() {
+            if c.is_container() || (skip_guides && c.is_guide()) || !seen.insert(c.id) {
                 return;
             }
             let Some(b) = c.geometric_bounds() else { return };
-            if b.x0 > near.x1 || b.x1 < near.x0 || b.y0 > near.y1 || b.y1 < near.y0 {
+            if !reaches(&b) {
                 return;
             }
             if let NodeKind::Path { path, .. } = &c.kind {
                 t.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)));
+                if segments {
+                    for sp in &path.subpaths {
+                        t.segments.extend((0..sp.segment_count()).map(|seg| segment_target(sp, seg)).filter(|(b, _)| reaches(b)));
+                    }
+                }
             }
             t.points.push((b.center(), Kind::Center));
         };
-        for n in roots.iter().filter_map(|id| doc.node(*id)).filter(|n| n.visible) {
-            push(n);
-            if let Some(ch) = n.children() {
-                walk_but(ch.get(usize::from(n.extras().shaper.is_some())..).unwrap_or_default(), &HashSet::new(), &mut push);
-            }
+        for n in roots.iter().filter(|id| doc.is_visible(**id) && !on_template(**id)).filter_map(|id| doc.node(*id)) {
+            let m = drawn_transform(doc, n.id);
+            let root = if m == Affine::IDENTITY {
+                Cow::Borrowed(n)
+            } else {
+                let mut root = n.clone();
+                root.transform(m, false);
+                Cow::Owned(root)
+            };
+            push(&root);
+            with_drawn_children(&root, |ch| walk_but(ch, &templates, &mut push));
         }
         t.index()
     }

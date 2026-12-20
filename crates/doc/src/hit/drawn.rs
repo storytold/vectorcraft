@@ -1,0 +1,156 @@
+//! Where blends draw the objects inside their keys: the objects as the canvas shows them, and the
+//! placement an edit of a key keeps.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use craft_geom::{Affine, Point, Vec2};
+
+use super::{PlacedBlend, placed_chain, placed_key_transform, placed_keys};
+use crate::{Document, Node, NodeId, NodeKind};
+
+/// Whether `n` is a blend that can draw its keys away from where they are stored: one with a stored
+/// spine, or with Align to Path.
+pub(super) fn places_keys(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Blend { spec, .. }
+        if (spec.spine.is_some() && !spec.no_spine) || spec.orientation == crate::live::BlendOrientation::AlignToPath)
+}
+
+/// Object `id` of `doc` and the containers that hold it, the layer first.
+pub(super) fn lineage(doc: &Document, id: NodeId) -> Option<Vec<&Node>> {
+    let path = doc.index_path(id)?;
+    let (first, rest) = path.split_first()?;
+    let mut nodes: Vec<&Node> = vec![doc.layers.get(*first)?];
+    for &i in rest {
+        let next = nodes.last()?.children()?.get(i)?;
+        nodes.push(next);
+    }
+    Some(nodes)
+}
+
+/// `n` with the keys of every blend in it, itself included, where the blends draw them: `None` when
+/// no key moves. A blend's generated steps and an envelope's contents are not part of it. `n` itself
+/// is taken to stand where it is drawn ([`drawn_object`] places it by the blends that hold it).
+pub fn placed_within(n: &Node) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Envelope { .. }) {
+        return None;
+    }
+    let own = placed_keys(n);
+    let here = own.as_deref().unwrap_or(n);
+    let moved: Vec<(usize, Node)> = here.children()?.iter().enumerate().filter_map(|(i, c)| Some((i, placed_within(c)?))).collect();
+    if moved.is_empty() {
+        return own.map(|placed| (*placed).clone());
+    }
+    let mut out = here.clone();
+    let children = out.children_mut()?;
+    for (i, c) in moved {
+        if let Some(slot) = children.get_mut(i) {
+            *slot = Arc::new(c);
+        }
+    }
+    Some(out)
+}
+
+/// Object `id` of `doc` as the canvas shows it: where the blends that hold it draw it
+/// ([`super::drawn_transform`]), with the keys of the blends inside it where those draw them. The
+/// ids stay. `None` for an id `doc` does not hold.
+pub fn drawn_object(doc: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
+    let nodes = lineage(doc, id)?;
+    let (node, holders) = nodes.split_last()?;
+    let here = if holders.iter().any(|n| places_keys(n)) { placed_chain(&nodes).pop()?.0 } else { Cow::Borrowed(*node) };
+    Some(placed_within(&here).map_or(here, Cow::Owned))
+}
+
+/// A blend's key as the blend drew it before an edit of what the key holds.
+struct HeldKey {
+    id: NodeId,
+    /// How many containers hold the key.
+    depth: usize,
+    /// From where the key is stored to where the blends around its own blend draw it.
+    outer: Affine,
+    /// How its own blend turns it.
+    turn: Affine,
+    /// The center the blend turned it about, as `outer` draws it.
+    center: Point,
+}
+
+/// The turned keys that hold some objects, with the turns their blends gave them. A blend turns a
+/// key about the key's center, so an edit that moves that center also moves every other point of
+/// the key as drawn. [`HeldKeys::hold`] takes that move back, so the edited art stays where the
+/// turns from before the edit draw it.
+pub struct HeldKeys(Vec<HeldKey>);
+
+impl HeldKeys {
+    /// The turned keys of `doc` that hold the objects `ids`, or are them.
+    pub fn of(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Self {
+        let mut seen = HashSet::new();
+        let mut keys = vec![];
+        for id in ids {
+            let Some(nodes) = lineage(doc, id) else { continue };
+            if !nodes.split_last().is_some_and(|(_, holders)| holders.iter().any(|n| places_keys(n))) {
+                continue;
+            }
+            let mut outer = Affine::IDENTITY;
+            for (at, pair) in placed_chain(&nodes).windows(2).enumerate() {
+                let [(blend, placement), (key, _)] = pair else { continue };
+                let Some(t) = placement.as_deref().and_then(|p: &PlacedBlend| placed_key_transform(blend, p, key.id)) else { continue };
+                let turn = linear(t);
+                if turn != Affine::IDENTITY
+                    && seen.insert(key.id)
+                    && let Some(center) = blend.children().and_then(|c| c.iter().find(|c| c.id == key.id)).and_then(|stored| center(stored))
+                {
+                    keys.push(HeldKey { id: key.id, depth: at + 1, outer, turn, center });
+                }
+                outer = t * outer;
+            }
+        }
+        // A key inside another one settles first: it moves the bounds of the key around it.
+        keys.sort_by_key(|k| std::cmp::Reverse(k.depth));
+        Self(keys)
+    }
+
+    /// Whether no key is turned, so [`HeldKeys::hold`] changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Moves each key in `doc`, whose art an edit changed, so that the turn the blend gave it
+    /// before the edit draws every point of it where that turn drew it about the center from before.
+    /// Returns the ids of the keys and of every object inside the ones that moved.
+    pub fn hold(&self, doc: &mut Document) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self.0.iter().map(|key| key.id).collect();
+        for key in &self.0 {
+            let Some(now) = doc.node(key.id).and_then(|n| {
+                if key.outer == Affine::IDENTITY {
+                    return center(n);
+                }
+                let mut n = n.clone();
+                n.transform(key.outer, false);
+                center(&n)
+            }) else {
+                continue;
+            };
+            let moved = (now - key.center).to_point();
+            let by = linear(key.outer).inverse() * (key.turn * moved - moved).to_point();
+            if by.is_finite()
+                && by.to_vec2().hypot() > 1e-9
+                && let Some(n) = doc.node_mut(key.id)
+            {
+                n.transform(Affine::translate(by.to_vec2()), false);
+                n.walk(&mut |inside| ids.push(inside.id));
+            }
+        }
+        ids
+    }
+}
+
+/// The turn and scale of `m`, without its move.
+fn linear(m: Affine) -> Affine {
+    m.with_translation(Vec2::ZERO)
+}
+
+/// The point a blend places `n` by and turns it about.
+fn center(n: &Node) -> Option<Point> {
+    n.geometric_bounds().map(|b| b.center())
+}
