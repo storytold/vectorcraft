@@ -201,6 +201,7 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     let steps = undo_steps(&s);
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
     let direct = draw(&s);
+    assert!(apart(&before, &direct) <= 1, "Object Expand preserves the original placement");
     assert_eq!(undo_steps(&s), steps + 1);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(apart(&before, &draw(&s)), 0);
@@ -224,5 +225,7 @@ fn object_expand_places_nested_radial_grid_like_staged_repeat_expand() {
     assert_eq!(apart(&before, &draw(&s)), 0, "staged Repeat Expand preserves placement");
     select(&mut s, &[outer]);
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
-    assert!(apart(&direct, &draw(&s)) <= 1, "Object Expand must match the staged placement");
+    let staged = draw(&s);
+    assert!(apart(&before, &staged) <= 1, "Object Expand after staged Repeat Expand preserves the original placement");
+    assert!(apart(&direct, &staged) <= 1, "Object Expand must match the staged placement");
 }
