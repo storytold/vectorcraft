@@ -4953,6 +4953,8 @@ mod tests {
         let last = "Reset metrics T";
         panel.focus("Edit kerning pairs");
         panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert!(panel.focused("Linked glyph metrics"), "Shift+Tab visits the linked metrics section");
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
         // Both scrolls run their animations to the end.
         for _ in 0..30 {
             panel.advance(0.1);
