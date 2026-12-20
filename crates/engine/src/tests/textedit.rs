@@ -3415,12 +3415,49 @@ fn a_previewed_transform_while_typing_keeps_the_typing() {
     assert!((left(&s, id) - 400.0).abs() < 1e-6);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing is applied when its session
-/// ends. Ending it for another edit applies it first, as a step of its own: a dialog or a panel
-/// beginning its preview, the font menus ([`Session::keep_typing`]), a paint for the selected
-/// characters.
+/// #12824: with Performance › Real-time Drawing and Editing off, the text edited changes with each
+/// character typed, deleted or composed, in one undo step. The canvas used to show the old text,
+/// with the outlines of the new text over it, until the typing ended.
 #[test]
-fn ending_deferred_typing_for_another_edit_keeps_the_typing() {
+fn typing_changes_the_text_with_real_time_drawing_off() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let v = ViewInfo::default();
+    let id = text(&mut s, "Hello");
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 5}));
+    let steps = undo_labels(&s).len();
+    let shows = |s: &mut Session, text: &str| {
+        assert_eq!(obj(s, id).plain_text(), text);
+        let outlined = s.overlays(v).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { .. }));
+        assert!(!outlined, "{text}: no outlines stand for the text");
+    };
+    s.tool_text("A", v).unwrap();
+    shows(&mut s, "A");
+    s.tool_text("b", v).unwrap();
+    shows(&mut s, "Ab");
+    key(&mut s, ToolKey::Backspace, Mods::default());
+    shows(&mut s, "A");
+    s.tool_preedit("か", None, v).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Aか", "marked text shows as it is composed");
+    s.tool_preedit("", None, v).unwrap();
+    shows(&mut s, "A");
+    s.tool_preedit("かな", None, v).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Aかな");
+    s.tool_text("か", v).unwrap();
+    shows(&mut s, "Aか");
+    key(&mut s, ToolKey::Escape, Mods::default());
+    shows(&mut s, "Aか");
+    assert_eq!(undo_labels(&s)[steps..], ["Typing"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(obj(&s, id).plain_text(), "Hello");
+}
+
+/// Ending the typing for another edit keeps it first, as a step of its own, with Performance ›
+/// Real-time Drawing and Editing off too: a dialog or a panel beginning its preview, the font
+/// menus ([`Session::keep_typing`]), a paint for the selected characters.
+#[test]
+fn ending_typing_for_another_edit_keeps_the_typing() {
     let typed = |end: &dyn Fn(&mut Session)| {
         let mut s = session();
         s.prefs.real_time_drawing = false;
@@ -3430,7 +3467,6 @@ fn ending_deferred_typing_for_another_edit_keeps_the_typing() {
         let b = s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
         click(&mut s, b.x1 - 1.0, b.center().y);
         s.tool_text(" world", v).unwrap();
-        assert_eq!(obj(&s, id).plain_text(), "Hello", "the typing waits for its session to end");
         let steps = undo_labels(&s).len();
         end(&mut s);
         assert_eq!(obj(&s, id).plain_text(), "Hello world");
@@ -3450,10 +3486,10 @@ fn ending_deferred_typing_for_another_edit_keeps_the_typing() {
     });
 }
 
-/// An effect applied while typing waits for its session to end keeps the typing as its own step
-/// first, and the effect's own step still keeps the effect it applied.
+/// An effect applied while typing keeps the typing as its own step first, and the effect's own
+/// step still keeps the effect it applied.
 #[test]
-fn an_effect_applied_while_typing_waits_keeps_its_effect_on_its_step() {
+fn an_effect_applied_while_typing_keeps_its_effect_on_its_step() {
     let mut s = session();
     s.prefs.real_time_drawing = false;
     let v = ViewInfo::default();
@@ -4441,9 +4477,9 @@ fn edit_range_paragraphs_follow_normalized_offsets() {
     }
 }
 
-/// With deferred drawing, a same-text paste retains its semantic attributes on the next edit.
+/// A same-text paste retains its semantic attributes on the next edit.
 #[test]
-fn deferred_same_text_paste_keeps_paragraphs_and_ruby() {
+fn same_text_paste_keeps_paragraphs_and_ruby() {
     for realtime in [false, true] {
         let mut s = session();
         s.prefs.real_time_drawing = realtime;
@@ -4457,6 +4493,7 @@ fn deferred_same_text_paste_keeps_paragraphs_and_ruby() {
         s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": 1}));
         s.set_tool_option("copy", &json!(f));
         s.tool_text("a", v).unwrap();
+        assert_eq!(obj(&s, id).ruby, std::slice::from_ref(&ruby), "real time {realtime}: the paste shows at once");
         s.set_tool_option("copy", &json!([]));
         s.tool_text("!", v).unwrap();
         s.keep_typing().unwrap();
@@ -4483,8 +4520,9 @@ fn ordinary_same_text_edit_updates_paragraphs() {
         s.select_tool("type", view).unwrap();
         s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 2}));
         s.tool_text("\n", view).unwrap();
-        s.keep_typing().unwrap();
         let after = obj(&s, id);
+        s.keep_typing().unwrap();
+        assert_eq!(obj(&s, id), after, "real time {realtime}: the edit shows before the typing ends");
         assert_eq!(after.plain_text(), before.plain_text());
         assert_eq!(after.para_at(0), after.para_at(1));
         s.execute("edit.undo", &json!({})).unwrap();
@@ -4492,16 +4530,17 @@ fn ordinary_same_text_edit_updates_paragraphs() {
     }
 }
 
+/// Typing whose edit is not in the document and can't be applied is canceled when it is settled.
 #[test]
-fn failed_deferred_typing_is_canceled_when_settled() {
+fn typing_that_cannot_be_applied_is_canceled_when_settled() {
     let mut s = session();
     let id = text(&mut s, "Original");
     let before = obj(&s, id);
-    s.prefs.real_time_drawing = false;
     let view = ViewInfo::default();
     s.select_tool("type", view).unwrap();
     s.set_tool_option("textSelection", &json!({"id": id.0, "start": 0, "end": before.plain_text().len()}));
     s.tool_text("Pending", view).unwrap();
+    super::unapply_typing(&mut s);
     s.active_mut().unwrap().interaction.as_mut().unwrap().preview.as_mut().unwrap().1["ruby"] = json!("invalid");
     s.keep_typing().unwrap();
     assert_eq!(obj(&s, id), before);

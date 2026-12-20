@@ -1,8 +1,10 @@
 //! General › Transform Again Follows Undo History (`transformAgainFollowsHistory`). With it on, Undo
 //! and Redo put back what Object › Transform › Transform Again repeats as it was on the side of the
-//! step they go to. Off (the default), Transform Again repeats the last transformation made.
+//! step they go to. Off (the default), Transform Again repeats the last transformation made. On or
+//! off, a canceled undo group or scope puts back the repeat that its journal plays back to.
 
 use serde_json::{Value, json};
+use vectorcraft_tools::distort::perspective::PerspectiveGrid;
 
 use super::{rect, session};
 use crate::*;
@@ -460,6 +462,424 @@ fn on_canceling_a_scope_inside_an_undo_group_brings_back_what_transform_again_re
     s.end_undo_scope(scope, true);
     assert_eq!(top_left(&s, id), (110.0, 100.0), "the scope's move down is taken back");
     assert_eq!(again_moves(&mut s, id), (10.0, 0.0));
+}
+
+/// Where the object `id` is, and how far Transform Again moves it (`None`: nothing to repeat).
+fn place_and_repeat(s: &mut Session, id: NodeId) -> ((f64, f64), Option<(f64, f64)>) {
+    let (x0, y0) = top_left(s, id);
+    let repeated = s.execute("object.transformAgain", &json!({})).is_ok();
+    let (x1, y1) = top_left(s, id);
+    ((x0, y0), repeated.then_some((x1 - x0, y1 - y0)))
+}
+
+/// Run `steps` on a square at (100, 100) with the preference `on`, then check that the square and what
+/// Transform Again repeats end as `expected`, both live and when the journal plays back. `Begin`
+/// and `Cancel` open and cancel an undo scope, as a panel's scrubbed field does.
+fn ends_live_and_played_back_as(on: bool, steps: &[Step], expected: ((f64, f64), Option<(f64, f64)>)) {
+    let mut s = session();
+    follow(&mut s, on);
+    let id = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let start = s.journal.len();
+    let mut scopes = vec![];
+    for step in steps {
+        match step {
+            Step::Begin => scopes.push(s.begin_undo_scope().unwrap()),
+            Step::Cancel => s.end_undo_scope(scopes.pop().unwrap(), true),
+            Step::Run(cmd, p) => {
+                s.execute(cmd, p).unwrap();
+            }
+        }
+    }
+    let entries = s.journal.since(start).to_vec();
+    let mut played = session();
+    let played_id = rect(&mut played, 100.0, 100.0, 50.0, 50.0);
+    for (cmd, p) in &entries {
+        played.replay(cmd, p).unwrap();
+    }
+    assert_eq!(place_and_repeat(&mut s, id), expected, "live, with the setting {on}: {steps:?}");
+    assert_eq!(place_and_repeat(&mut played, played_id), expected, "played back, with the setting {on}: {entries:?}");
+}
+
+#[derive(Debug)]
+enum Step {
+    Begin,
+    Cancel,
+    Run(&'static str, Value),
+}
+
+fn moves(dx: i32, dy: i32) -> Step {
+    Step::Run("object.move", json!({"dx": dx, "dy": dy}))
+}
+
+fn undo(follow: bool) -> Step {
+    Step::Run("edit.undo", json!({"transformAgainFollowsHistory": follow}))
+}
+
+fn redo(follow: bool) -> Step {
+    Step::Run("edit.redo", json!({"transformAgainFollowsHistory": follow}))
+}
+
+fn begin_group() -> Step {
+    Step::Run("edit.undoGroup.begin", json!({}))
+}
+
+fn cancel_group() -> Step {
+    Step::Run("edit.undoGroup.end", json!({"cancel": true}))
+}
+
+#[test]
+fn a_canceled_move_is_not_repeated_with_the_setting_on_or_off() {
+    for on in [false, true] {
+        let right = ((110.0, 100.0), Some((10.0, 0.0)));
+        ends_live_and_played_back_as(on, &[moves(10, 0), begin_group(), moves(0, 20), cancel_group()], right);
+        ends_live_and_played_back_as(on, &[moves(10, 0), Step::Begin, moves(0, 20), Step::Cancel], right);
+        ends_live_and_played_back_as(on, &[moves(10, 0), begin_group(), Step::Begin, moves(0, 20), Step::Cancel], right);
+        let in_group = [moves(10, 0), begin_group(), moves(3, 0), Step::Begin, moves(0, 20), Step::Cancel];
+        ends_live_and_played_back_as(on, &in_group, ((113.0, 100.0), Some((3.0, 0.0))));
+        ends_live_and_played_back_as(on, &[Step::Begin, moves(0, 20), Step::Cancel], ((100.0, 100.0), None));
+    }
+}
+
+#[test]
+fn a_canceled_scope_repeats_what_an_undo_and_redo_of_an_older_step_in_it_left() {
+    for on in [false, true] {
+        let steps = [moves(10, 0), begin_group(), Step::Begin, undo(true), redo(false), moves(0, 20), Step::Cancel];
+        ends_live_and_played_back_as(on, &steps, ((110.0, 100.0), None));
+        // The history state before the group repeats the move right, not the move by 0 made after it.
+        let steps = [moves(10, 0), moves(0, 0), begin_group(), Step::Begin, undo(false), redo(true), moves(0, 20), Step::Cancel];
+        ends_live_and_played_back_as(on, &steps, ((110.0, 100.0), Some((10.0, 0.0))));
+        // An Undo and Redo before the scope have already changed what it puts back.
+        let steps = [moves(10, 0), begin_group(), undo(true), redo(false), moves(0, 0), Step::Begin, moves(0, 20), Step::Cancel];
+        ends_live_and_played_back_as(on, &steps, ((110.0, 100.0), Some((0.0, 0.0))));
+    }
+}
+
+#[test]
+fn a_canceled_scope_keeps_an_older_step_undone_in_it() {
+    for on in [false, true] {
+        let steps = |follow| [moves(10, 0), moves(3, 0), begin_group(), Step::Begin, undo(follow), moves(0, 20), Step::Cancel];
+        ends_live_and_played_back_as(on, &steps(true), ((110.0, 100.0), Some((10.0, 0.0))));
+        ends_live_and_played_back_as(on, &steps(false), ((110.0, 100.0), Some((3.0, 0.0))));
+        let batch = Step::Run(
+            "command.batch",
+            json!({"commands": [
+                {"command": "edit.undo", "params": {"transformAgainFollowsHistory": true}},
+                {"command": "object.move", "params": {"dx": 0, "dy": 20}},
+            ]}),
+        );
+        let steps = [moves(10, 0), moves(3, 0), begin_group(), Step::Begin, batch, Step::Cancel];
+        ends_live_and_played_back_as(on, &steps, ((110.0, 100.0), Some((10.0, 0.0))));
+    }
+}
+
+#[test]
+fn a_canceled_scope_selects_what_the_undo_and_redo_it_keeps_play_back_to() {
+    let setup = || {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+        let b = rect(&mut s, 300.0, 100.0, 50.0, 50.0);
+        for dx in [10, 10] {
+            s.execute("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+        }
+        (s, a, b)
+    };
+    // What the scope does before its canceled move, where `None` selects the other object, and how far
+    // its Undos and Redos leave the second object moved.
+    let (undo, redo) = (Some("edit.undo"), Some("edit.redo"));
+    let scopes: [(&[Option<&str>], f64); 6] = [
+        (&[undo, None], 10.0),
+        (&[None, undo], 10.0),
+        (&[None, undo, redo], 20.0),
+        (&[undo, None, undo, redo], 10.0),
+        (&[undo, undo, None, redo], 10.0),
+        (&[undo, undo, redo, None, undo, redo, redo], 20.0),
+    ];
+    for (commands, left) in scopes {
+        let (mut s, a, b) = setup();
+        let start = s.journal.len();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        let scope = s.begin_undo_scope().unwrap();
+        for cmd in commands {
+            match cmd {
+                Some(cmd) => s.execute(cmd, &json!({})).unwrap(),
+                None => s.execute("select.set", &json!({"ids": [a.0]})).unwrap(),
+            };
+        }
+        s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+        s.end_undo_scope(scope, true);
+        let entries = s.journal.since(start).to_vec();
+
+        let (mut played, ..) = setup();
+        for (cmd, p) in &entries {
+            played.replay(cmd, p).unwrap();
+        }
+        for mut s in [s, played] {
+            assert_eq!(s.doc().unwrap().selection.objects, [b], "{entries:?}");
+            // The steps on both sides select it as well.
+            for (there, back) in [("edit.undo", "edit.redo"), ("edit.redo", "edit.undo")] {
+                if s.execute(there, &json!({})).is_ok() {
+                    assert_eq!(s.doc().unwrap().selection.objects, [b], "{there}: {entries:?}");
+                    s.execute(back, &json!({})).unwrap();
+                }
+            }
+            s.execute("object.transformAgain", &json!({})).unwrap();
+            assert_eq!((top_left(&s, a), top_left(&s, b)), ((100.0, 100.0), (310.0 + left, 100.0)), "{entries:?}");
+        }
+    }
+}
+
+#[test]
+fn a_canceled_scope_drops_an_undo_and_redo_that_went_past_the_groups_own_step() {
+    for on in [false, true] {
+        let past = |cancel_all: bool| {
+            let mut steps = vec![moves(10, 0), begin_group(), moves(3, 0), Step::Begin];
+            steps.extend([undo(true), undo(true), redo(false), redo(false), moves(0, 20), Step::Cancel]);
+            if cancel_all {
+                steps.push(cancel_group());
+            }
+            steps
+        };
+        ends_live_and_played_back_as(on, &past(false), ((113.0, 100.0), Some((3.0, 0.0))));
+        ends_live_and_played_back_as(on, &past(true), ((110.0, 100.0), Some((10.0, 0.0))));
+        // The same Undo and Redo of the older step as steps of a batch.
+        let batch = Step::Run(
+            "command.batch",
+            json!({"commands": [
+                {"command": "edit.undo", "params": {"transformAgainFollowsHistory": true}},
+                {"command": "edit.redo", "params": {"transformAgainFollowsHistory": false}},
+            ]}),
+        );
+        let steps = [moves(10, 0), begin_group(), moves(3, 0), Step::Begin, undo(true), batch, redo(false), moves(0, 20), Step::Cancel];
+        ends_live_and_played_back_as(on, &steps, ((113.0, 100.0), Some((3.0, 0.0))));
+    }
+}
+
+#[test]
+fn a_canceled_scope_drops_what_it_changed_without_an_undo_step() {
+    let shown = |s: &Session| PerspectiveGrid::current(&s.doc().unwrap().doc).visible;
+    for toggled_at in 0..3 {
+        let mut s = session();
+        follow(&mut s, true);
+        let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+        for dx in [10, 3] {
+            s.execute("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+        }
+        let before = shown(&s);
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        let scope = s.begin_undo_scope().unwrap();
+        for step in 0..3 {
+            if step == toggled_at {
+                s.execute("perspective.grid.show", &json!({})).unwrap();
+            }
+            if step < 2 {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
+        s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+        s.end_undo_scope(scope, true);
+        assert_eq!((shown(&s), top_left(&s, a)), (before, (100.0, 100.0)), "toggled before step {toggled_at}");
+    }
+    // The Undo takes back a step that showed the grid, which the scope has hidden already.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("perspective.grid.preset", &json!({"kind": 1})).unwrap();
+    assert_eq!((shown(&s), s.doc().unwrap().history.undo.len()), (true, steps + 1));
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!((shown(&s), top_left(&s, a)), (false, (100.0, 100.0)));
+}
+
+/// The first Undo goes to a document without the current brush, so none stays current, also when the
+/// next Undo brings back a brush of that name.
+#[test]
+fn a_canceled_scope_leaves_the_current_brush_that_its_undos_left() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let ink = json!({"type": "calligraphic", "name": "Ink"});
+    s.execute("brush.new", &ink).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": null})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("brush.delete", &json!({"name": "Ink"})).unwrap();
+    s.execute("brush.new", &ink).unwrap();
+    s.execute("brush.setCurrent", &json!({"name": "Ink"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "the deletion and the new brush are the steps");
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    assert_eq!(current(&mut s), json!("Ink"));
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    for _ in 0..2 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(current(&mut s), Value::Null);
+    s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!((current(&mut s), top_left(&s, a)), (Value::Null, (100.0, 100.0)));
+}
+
+#[test]
+fn an_undo_group_keeps_what_undos_left_only_while_a_joined_scope_is_open() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let kept = |s: &Session| s.doc().unwrap().undo_group.as_ref().map(|g| g.moved_states.len());
+    let undo_redo = |s: &mut Session| {
+        for cmd in ["edit.undo", "edit.redo"] {
+            s.execute(cmd, &json!({})).unwrap();
+        }
+    };
+    undo_redo(&mut s);
+    assert_eq!(kept(&s), Some(0), "no scope is open");
+    let outer = s.begin_undo_scope().unwrap();
+    undo_redo(&mut s);
+    let inner = s.begin_undo_scope().unwrap();
+    undo_redo(&mut s);
+    s.end_undo_scope(inner, true);
+    assert_eq!(kept(&s), Some(4), "the outer scope can still be canceled");
+    s.end_undo_scope(outer, false);
+    assert_eq!(kept(&s), Some(0), "no scope is open any more");
+    undo_redo(&mut s);
+    assert_eq!(kept(&s), Some(0));
+}
+
+#[test]
+fn ending_a_scope_leaves_a_later_undo_group_alone() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    let old = s.begin_undo_scope().unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.end_undo_scope(old, true);
+    assert_eq!(top_left(&s, a), (113.0, 100.0), "the old scope's group has closed");
+    let scopes = s.doc().unwrap().undo_group.as_ref().map(|g| g.joined_scopes.len());
+    assert_eq!(scopes, Some(1), "the later group's own scope is still open");
+    s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!(top_left(&s, a), (113.0, 100.0));
+}
+
+#[test]
+fn ending_a_scope_that_opened_a_group_leaves_a_later_group_open() {
+    for cancel in [true, false] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+        let old = s.begin_undo_scope().unwrap();
+        s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+        s.end_undo_scope(old, cancel);
+        assert_eq!(top_left(&s, a), (113.0, 100.0), "the old scope's group has closed");
+        assert!(s.doc().unwrap().undo_group.is_some(), "the later group is still open");
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        assert_eq!(top_left(&s, a), (110.0, 100.0), "the later group cancels its own edit only");
+    }
+}
+
+#[test]
+fn a_canceled_scope_puts_back_the_selection_of_the_steps_it_undid_and_redid() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let b = rect(&mut s, 300.0, 100.0, 50.0, 50.0);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    // Redo keeps the selection it leaves in the step, here the other object.
+    for cmd in ["edit.undo", "edit.undo", "select", "edit.redo", "select", "edit.redo"] {
+        let (cmd, p) = if cmd == "select" { ("select.set", json!({"ids": [a.0]})) } else { (cmd, json!({})) };
+        s.execute(cmd, &p).unwrap();
+    }
+    s.execute("object.move", &json!({"dx": 0, "dy": 20})).unwrap();
+    s.end_undo_scope(scope, true);
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    for left in [310.0, 300.0] {
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((s.doc().unwrap().selection.objects.clone(), top_left(&s, b)), (vec![b], (left, 100.0)));
+    }
+}
+
+/// The other document's entries come first in the journal, so dropping them moves the scope's entries.
+#[test]
+fn a_canceled_scope_drops_its_undos_and_redos_after_another_document_cancels_its_own_scope() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    let other = s.begin_undo_scope().unwrap();
+    for _ in 0..2 {
+        s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+    }
+    s.execute("file.new", &json!({})).unwrap();
+    let b = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    s.begin_undo_group();
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    for cmd in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        s.execute(cmd, &json!({})).unwrap();
+    }
+    let entries = s.journal.len();
+    s.end_undo_scope(other, true);
+    assert_eq!(s.journal.len(), entries - 2, "the other document's moves left the journal");
+    s.end_undo_scope(scope, true);
+    s.end_undo_group(false);
+    assert_eq!(top_left(&s, b), (113.0, 100.0));
+    let left: Vec<_> = s.journal.since(0).iter().filter(|(cmd, _)| matches!(cmd.as_str(), "edit.undo" | "edit.redo")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_canceled_scope_keeps_the_tab_switch_of_a_batch_whose_undo_and_redo_it_drops() {
+    let setup = || {
+        let mut s = session();
+        follow(&mut s, true);
+        let a = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+        s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        s.execute("file.new", &json!({})).unwrap();
+        let b = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        (s, a, b)
+    };
+    let run = |s: &mut Session, steps: &[Step]| {
+        for step in steps {
+            let Step::Run(cmd, p) = step else { panic!("{step:?} is not a command") };
+            s.execute(cmd, p).unwrap();
+        }
+    };
+    let (mut s, a, b) = setup();
+    let start = s.journal.len();
+    run(&mut s, &[Step::Run("document.activate", json!({"index": 0})), begin_group(), moves(3, 0)]);
+    let scope = s.begin_undo_scope().unwrap();
+    // The batch undoes and redoes the older step, then leaves the other document active.
+    let batch = json!({"commands": [
+        {"command": "edit.undo", "params": {"transformAgainFollowsHistory": true}},
+        {"command": "edit.redo", "params": {"transformAgainFollowsHistory": false}},
+        {"command": "document.activate", "params": {"index": 1}},
+    ]});
+    run(&mut s, &[undo(true), Step::Run("command.batch", batch), moves(0, 7)]);
+    run(&mut s, &[Step::Run("document.activate", json!({"index": 0})), redo(false), moves(0, 20)]);
+    s.end_undo_scope(scope, true);
+    let entries = s.journal.since(start).to_vec();
+
+    let (mut played, played_a, played_b) = setup();
+    for (cmd, p) in &entries {
+        played.replay(cmd, p).unwrap();
+    }
+    for (mut s, a, b) in [(s, a, b), (played, played_a, played_b)] {
+        assert_eq!(s.active_index(), Some(0), "{entries:?}");
+        assert_eq!(place_and_repeat(&mut s, a), ((113.0, 100.0), Some((3.0, 0.0))), "{entries:?}");
+        s.execute("document.activate", &json!({"index": 1})).unwrap();
+        assert_eq!(place_and_repeat(&mut s, b), ((105.0, 107.0), Some((0.0, 7.0))), "{entries:?}");
+    }
+    assert!(entries.iter().all(|(cmd, _)| !matches!(cmd.as_str(), "edit.undo" | "edit.redo" | "command.batch")), "{entries:?}");
 }
 
 #[test]

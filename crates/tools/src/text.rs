@@ -195,6 +195,7 @@ struct HistoryState {
     known: Option<(NodeId, String)>,
     edits: Vec<OwnEdit>,
     stepped: bool,
+    preedit: Option<Preedit>,
 }
 
 /// How many undo steps [`TypeTool::edits`] keeps.
@@ -589,16 +590,14 @@ impl TypeTool {
             self.preedit = None;
         }
         let fresh = self.typing.is_none();
-        if fresh {
-            out.push(Action::Begin("Typing".into()));
-        }
-        let ty = self.typing.get_or_insert_with(|| Typing::new(t, others));
+        let mut ty = self.typing.take().unwrap_or_else(|| Typing::new(t, others));
         let len = edit::runs_len(&ty.cur);
         let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
         ty.touch(a, b, len);
         // The document may still hold the text from before a deferred preview.
         let mut after = t.clone();
         ty.apply_to(&mut after);
+        let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
@@ -610,11 +609,21 @@ impl TypeTool {
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
-        ty.keep(&after);
-        let (params, before, now) = ty.preview(id, &after);
         self.caret = caret;
         self.anchor = caret;
         self.goal_x = None;
+        // Replacing the selection with the same type edits nothing: no session begins, and a dialog's preview stays on
+        // show.
+        if unedited.is_some_and(|t| t == after) {
+            self.known = Some((id, after.plain_text()));
+            return out;
+        }
+        if fresh {
+            out.push(Action::Begin("Typing".into()));
+        }
+        ty.keep(&after);
+        let (params, before, now) = ty.preview(id, &after);
+        self.typing = Some(ty);
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out
@@ -771,6 +780,10 @@ impl TypeTool {
         if stepped || known == self.known {
             return;
         }
+        // Marked text with no typing session is a range of the text before the command.
+        if self.typing.is_none() {
+            self.preedit = None;
+        }
         self.edits.retain(|e| e.done);
         if let (Some((was, old)), Some((id, new))) = (&known, &self.known)
             && was == id
@@ -807,6 +820,8 @@ impl TypeTool {
     fn after_history_step(&mut self, cx: &ToolContext, undo: bool) {
         self.stepped = true;
         self.story.clear();
+        // The marked text of an IME was in the text before the step.
+        self.preedit = None;
         let Some(id) = self.editing else { return };
         let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
         match self.known.take() {
@@ -858,7 +873,12 @@ impl TypeTool {
         self.keep_story_offsets(story, selected);
         self.goal_x = None;
         if take_text && self.batches.is_empty() {
-            self.known = Some((id, text));
+            let now = Some((id, text));
+            // Marked text with no typing session is a range of the text before the layout.
+            if self.typing.is_none() && self.known != now {
+                self.preedit = None;
+            }
+            self.known = now;
         }
     }
 
@@ -875,6 +895,7 @@ impl TypeTool {
                 known: self.known.clone(),
                 edits: self.edits.clone(),
                 stepped: self.stepped,
+                preedit: self.preedit.clone(),
             }),
             "batch.end" => {
                 self.batches.pop();
@@ -884,7 +905,7 @@ impl TypeTool {
                     && s.editing == self.editing
                 {
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
-                    (self.known, self.edits, self.stepped) = (s.known, s.edits, s.stepped);
+                    (self.known, self.edits, self.stepped, self.preedit) = (s.known, s.edits, s.stepped, s.preedit);
                 }
             }
             _ => {}
