@@ -50,7 +50,9 @@ mod expand;
 mod mesh;
 mod warp;
 
-pub use blend_spec::{BlendDefaults, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, BlendSpineMode};
+pub use blend_spec::{
+    BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
+};
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};
 pub(crate) use envelope::type_ink_inputs;
@@ -62,8 +64,8 @@ pub use envelope::{
 pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
     expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_bounded, expanded_group_charged,
-    expanded_group_hooks, expanded_group_with_children, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image,
-    reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
+    expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes,
+    mesh_warp_cost, mesh_warp_image, reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
 };
 pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
 #[cfg(test)]

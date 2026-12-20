@@ -201,6 +201,8 @@ impl Session {
             pointer_held: false,
             holds_previews: false,
             sampled_preview: None,
+            tool_drag: None,
+            ended_gesture: false,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
@@ -664,7 +666,7 @@ impl Session {
         st.layers_open = old.layers_open.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
-            stash.push(old);
+            stash.docs.push(old);
         }
         if back {
             self.measure_back_document(index);
@@ -743,7 +745,7 @@ impl Session {
         }
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
-            stash.push(old);
+            stash.docs.push(old);
         }
         if let Some(uid) = front {
             self.active = self.docs.iter().position(|d| d.uid == uid);

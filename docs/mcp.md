@@ -1155,6 +1155,8 @@ dropped; the call reports uncertainty like any reply that never arrived whole.
 Closing an undo group with `edit.undoGroup.end {cancel: true}` restores the document and the Redo
 steps available before its edits. An internal edit scope that rolls back after a command fails
 also restores those steps. Accepting a group with edits replaces the previous Redo history.
+When a `command.batch` step cancels a group begun before the batch and a later step fails, the group
+is open again with its edits, and the session's journal again holds the commands that made them.
 
 `initialize` advertises:
 
@@ -3939,6 +3941,15 @@ and `amount` in `color.harmony`; `angle` in `paint.editGradient` and in the `gra
 `paint.freeform.splitLine`; `tolerance` and `gap` in `shapeBuilder.merge`; `gap` in `shapeBuilder.regions` and `shapeBuilder.copyRegion`; and
 `width` and `tolerance` in `livePaint.strokeEdge`. An explicit null is refused; omit the key to keep its default. A gradient stop that names a
 swatch refuses a `tint` that is not a number with `` stop 0: `tint` must be a number ``.
+The `gradient` of a command that takes a paint refuses a `kind`, a `swatch` or a freeform `mode` that is not a string,
+and `paint.editGradient` a `kind`, `mode` or `strokeMode`, with `` `kind` must be a string ``, naming the key; both refuse
+such a `swatch` in their `stops` list with `` stop 0: `swatch` must be a string ``. They change nothing. The freeform error
+starts with `freeform: `. In the `gradient` and its `stops`, a null `swatch` names no swatch; an explicit null for the other
+keys is refused, except in a saved step, where it reads as the key left out. A `gradient` and its `angle` are checked only
+when the command uses that gradient. A `none` of true is used before a `swatch` name, the `swatch` name before the
+`gradient`, and the `gradient` before a `color`. `swatch.new` uses `colors` and a `pattern` name before all four, and
+`swatch.edit` a `pattern` name in its `paint`. These keys get no error in a `gradient` given along with one that is used
+before it.
 `shape.flare` takes the rings' end point as both `x2` and `y2` or neither: given only one of them, with the other left
 out or null, it answers `` missing number `y2` `` (or `` missing number `x2` ``), draws nothing and adds no undo step.
 With neither, `pathLength` and `direction` place the end point.
@@ -11782,8 +11793,11 @@ move that anchor again: a grabbed arc end can finish away from a snap target, an
 anchor away from `(x, y)`. When the recut changes the anchor layout, all selected anchors of that path are remapped
 through their uncut outline anchors and its selected segments are cleared. An unchanged layout keeps the selection.
 A corner that a move straightens draws no arc but keeps its radius, so a later move that bends it again rounds it again.
-Anchor edits instead make the shape a plain path when no corner has a radius, when a live rectangle is sheared or
-unevenly scaled, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
+A sheared live rectangle's corners are cut on its sheared outline, so an anchor edit gives circular corners to one that
+an earlier version saved with skewed ones.
+Anchor edits instead make the shape a plain path when no corner has a radius, when a file kept an uneven scale in a live
+rectangle's transform, when a live rectangle is flattened, when one saved with skewed corners is sheared so far that its
+outline has no corner left to cut, when an arrow-key nudge's selected curved segments bend or hold their anchors, or when a transform of
 direct-selected anchors is other than a move. A nudge that changes nothing, including one that the pixel-grid snap of a
 pixel-aligned path takes back (objects selected whole beside the anchors included), records no undo step and leaves Live Corners as they are: a live rectangle stays a live
 rectangle. These fallbacks edit the drawn anchors rather than recutting the uncut outline.
@@ -13584,9 +13598,17 @@ order. Before each redirected export runs, Batch tries the unnumbered name, then
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
 names without case. It skips names reserved for saves
 or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
-linked images and image maps. An export that writes one file compares only that file's name, so after an export that
-wrote only artboard files it can take the unnumbered name. A step that keeps its recorded path, such as
-`document.exportPdf`, reserves no name, so a later redirected export that writes to the same file replaces it. For numbered
+linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
+URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
+for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
+sets, or for an export after any step other than `document.save`, `file.saveAs`, `document.export`,
+`document.exportSelection`, `document.exportFont`, `document.exportFontSpecimen`, `document.exportForScreens` and
+`assets.export`, even when that step changes no art (`select.all`, `document.exportPdf`). An export that writes
+one file compares only that file's name, so after an export that
+wrote only artboard files it can take the unnumbered name. It also skips the names of files that any other step wrote
+directly in the destination folder earlier in the batch, at a path of its own, such as a `document.exportPdf` or
+`file.print` step with a `path` there or a save of a document whose file is there; a later source file or data set
+whose stem would write such a name moves to the next free suffix. For numbered
 names, Batch also skips candidates whose files already exist in the destination folder. A font or specimen export also
 skips the names of the original input file and both files of every open drawing (its own file and the file it was read
 from) when those files are in the destination folder. Batch estimates output names
@@ -14643,7 +14665,9 @@ returns `{changed}`, false when the next object would look the same.
 
 A linear or radial gradient on a stroke lies within it (placed on the page like a fill's gradient: the default), along
 it (from the start of each subpath to its end) or across it (from the stroke's left edge to its right edge, left of the
-path's direction; an inside or outside stroke spans the side it shows on). `paint.editGradient {stroke: true,
+path's direction; an inside or outside stroke spans the side it shows on). Across, the colors turn a corner as the
+stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
+start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
 as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
@@ -16119,7 +16143,8 @@ only during the picture read and the text still matches, Paste accepts the pictu
 supplied it on demand. When Paste relies on text comparison, it checks the text again after the bitmap transfer.
 Different, empty or missing text can reveal a new copy. Identical text can hide one. If the text transfer fails,
 Paste can report a read error instead of a clipboard change.
-On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
+On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image).
+A picture or file pasted into the page while a modal dialog or a menu is open does not change the document. A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
 
@@ -16680,6 +16705,18 @@ documents every field:
   them all.
 - `marks` and `bleed` as `document.exportPdf` takes them (the bleed is the document's unless `useDocument: false`),
   drawn around the artboard at the paper's scale; the page information adds the tile and the ink with its screen.
+- `printerOptions: {InputSlot: "Tray2", MediaType: "Glossy"}` (none by default): the printer driver's own job options,
+  keyword → choice, such as the paper tray and the media type (#9236). The settings and print presets keep them; the
+  PDF doesn't change, and the desktop app's `file.print` sends them with the job (`lp -o InputSlot=Tray2 -o
+  MediaType=Glossy`). `print.printerOptions {printer?}` lists a printer's options with their choices and the printer's
+  current choice: on macOS and Linux from its PPD and saved defaults; the web lists none, and Windows lists none (Setup… shows the driver's own dialog there). A choice the
+  printer's option doesn't have is an error that names its choices; an option the printer doesn't offer (a preset made
+  for another printer) is left out, and the reply names it in `ignoredPrinterOptions`; `""` leaves an option to the
+  printer. On the web, which names no printers, every option is left out. A job sent in the background replies
+  `background: true` and `printed: false` before its options are checked; the status line then shows the result or the
+  error. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
+  `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
+  options in its Printer Options section and lists them again when the printer changes.
 - `output: {mode: composite|separations, emulsion: up|down, image: positive|negative, spotsToProcess, overprintBlack,
   inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in the gray of its
   coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on every plate;
@@ -21795,13 +21832,23 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 {"name":"run_command","arguments":{"command":"object.blend.setEasing","params":{"id":40,"ramp":35}}}
 ```
 
-How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors. When both
-keys consist entirely of open contours, each key runs one way as a whole: a picked end sets its key's direction,
+How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
+`object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
+segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
+changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
+or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
+stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
+on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
+matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
+Closed contours with a picked start keep the segments they were split along too. When both keys consist entirely
+of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
 paired contours, which pairs the ends with the
 smaller sum of squared distances. Automatic turning leaves the original direction unchanged when a key with both
-arrowheads has fewer contours and its heads cannot both remain at the ends of the flattened contour order.
+arrowheads has fewer contours and its heads cannot both remain at the ends of the flattened contour order, or when
+the end heads of a key's strokes are on different contours (a picked end that turns such a key puts them on one contour).
 These safeguards apply only to the key that would turn automatically, even when the other key has a picked end.
 Automatic turning also keeps a key's original direction when its exact dashes cannot share the computed offset
 after reversal, including when floating-point rounding makes those offsets disagree. Equal contour lengths and
@@ -21810,9 +21857,10 @@ corners allow turning too. An explicitly picked end still sets its key's directi
 A turned key's contours all reverse. A step takes its arrowheads from the first key until
 halfway through the color transition and from the second after it, except that a front key's stroke with a color
 or gradient against a stroke with no paint brings its own arrowheads to every step, and lists its contours so that each head stays
-on the contour of that key it was drawn on when the contour order can place both heads: a turned key's in reverse
+on the contour of that key it was drawn on: a turned key's in reverse
 order, and contours added to match the other key's extra ones before its last contour when it has an end head.
-When both heads belong to a key's only contour, the start head stays on it.
+When both heads belong to one contour of the key, the step lists that contour first and its strokes keep the end
+head on it instead of on the last contour.
 When a path or compound path is blended to a single point, every step lists its contours by the path's, so the heads stay on its contours throughout.
 Strokes interpolate weight, dashes (a solid stroke counts as the dashed one with its gaps closed), miter limit, arrowhead scale,
 width profiles and the pen pressure, tilt, bearing, rotation and wheel recorded with the Paintbrush (a stroke without
@@ -23208,8 +23256,10 @@ Swatch choice lists the document's global and spot swatches.
 
 ### SVG Source
 
-Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or the `d` attribute of
-an ordinary path that shows its native geometry update the canvas after a brief pause. Restoring the draft to
+Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
+an ordinary path that shows its native geometry update the canvas after a brief pause. Opacity is the transparency
+of the whole object or group. Enter a number from 0 to 1 or a percentage from 0% to 100%, or remove the
+attribute to restore full opacity. The marked element must show the object's native opacity. Restoring the draft to
 the original source cancels its pending edit and clears its error. Saving applies a pending valid draft first.
 If the draft cannot be applied, the save warns that it used the last valid artwork.
 During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns
@@ -23254,6 +23304,11 @@ The command refuses a draft or Action if propagation would overwrite an explicit
 differences of up to half a unit in the seventh decimal place. The command checks drafts before pixel alignment.
 For drafts and Actions, it checks outlines after geometry updates, including pixel alignment, Objects on Path placement, and connector routing.
 Independent path edits in matching groups can also be applied together.
+Opacity edits retain the submitted native value even when the projected SVG rounds it to three decimal places.
+Changing only the spelling of the displayed number (such as `0.375` to `37.5%`) preserves the existing native
+precision. To set exactly that displayed number, first apply an opacity that displays as a different number,
+then enter the desired value.
+An Action replay checks the exact recorded opacity of edited objects and existing objects changed by Global Edit.
 
 ### Smart Connectors
 
