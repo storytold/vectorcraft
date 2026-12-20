@@ -3,7 +3,8 @@
 //! - **Paths** are matched anchor by anchor ([`PathPair`]): subpaths paired in order (a missing
 //!   one grows out of a point), resampled to equal anchor counts, closed ones turned to the same
 //!   winding and to the start points that keep them from twisting, or to the anchors the Blend
-//!   tool clicked. An open subpath paired with a closed one runs along itself and back as a
+//!   tool clicked. Two closed subpaths with different anchor counts are each split where the other
+//!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one runs along itself and back as a
 //!   closed one; a key that is a single point takes the other key's open or closed state.
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
@@ -38,6 +39,8 @@ use crate::appearance::{
 use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
 use crate::node::{LiveShape, Node, NodeId, NodeKind};
 use crate::text::TextObject;
+
+mod contours;
 
 // =====================================================================================
 // Colour / paint interpolation
@@ -1848,7 +1851,8 @@ fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
 
 /// How the closed contours of two keys are matched, in the order the contours pair: as a stored
 /// match ([`BlendSpec::matches`]) says while its picked starts, anchor counts, drawn winding,
-/// normalization, and fold hold, else by [`grow_by`] and [`best_rotation`]. Every match used is recorded in `used`.
+/// normalization, and fold hold, else by [`contours::match_contours`] when their anchor counts differ and neither
+/// was folded, and by [`grow_by`] and [`best_rotation`] otherwise. Every match used is recorded in `used`.
 #[derive(Debug, Default)]
 struct Matcher<'a> {
     stored: BTreeMap<u32, &'a BlendMatch>,
@@ -2013,13 +2017,28 @@ impl PathPair {
             }
             let drawn = [sa.anchors.len(), sb.anchors.len()];
             let m = drawn[0].max(drawn[1]);
-            // Closed contours gain anchors as their stored match says, and the parts they are split
-            // into go with the match. A picked start stays first, so only its parts are stored.
+            // Closed contours gain anchors as their stored match says, and the splits or parts go
+            // with the match. A picked start stays first, so only its splits or parts are stored.
             let matched = align_closed && !explicit;
             let anchors = match_counts(drawn);
             let picked = [ka, kb].map(|k| k.map(|k| u32::try_from(k).unwrap_or(u32::MAX)));
             let stored = if align_closed { matcher.next(at, picked, anchors, winding, reversed, fold) } else { None };
+            // Two closed contours with different counts are matched by position, and each is split
+            // where the other has an anchor. A stored match without splits, made before contours
+            // were matched this way, does not fit and is matched again.
+            let by_position = (align_closed && fold.is_none() && drawn[0] != drawn[1])
+                .then(|| {
+                    let kept = stored.map(|s| contours::ContourMatch { splits: s.splits.clone(), start: s.start as usize });
+                    kept.filter(|m| contours::fits(&m.splits, m.start, drawn) && (matched || m.start == 0))
+                        .or_else(|| contours::match_contours(&sa, &sb, explicit))
+                })
+                .flatten();
             let given = stored.map(|s| s.parts.as_slice());
+            if let Some(m) = &by_position {
+                contours::split_contour(&mut sa, &m.splits[0]);
+                contours::split_contour(&mut sb, &m.splits[1]);
+            }
+            let m = if by_position.is_some() { sa.anchors.len() } else { m };
             let parts = (grow_by(&mut sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(&mut sb, m, given.filter(|_| drawn[1] < drawn[0])));
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
             // length at its end, so that pairing the anchors drops none of the other side's.
@@ -2046,10 +2065,13 @@ impl PathPair {
                 (None, None) => {}
             }
             let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
-            if matched || (align_closed && !parts.is_empty()) {
+            if matched || by_position.is_some() || (align_closed && !parts.is_empty()) {
                 // A stored start indexes the anchors after its stored splits.
-                let stored = stored.filter(|m| matched && m.parts == parts && (drawn[0] == drawn[1] || !parts.is_empty()));
-                let r = if matched {
+                let unsplit = |m: &BlendMatch| m.splits.iter().all(Vec::is_empty);
+                let stored = stored.filter(|m| matched && m.parts == parts && unsplit(m) && (drawn[0] == drawn[1] || !parts.is_empty()));
+                let r = if let Some(m) = &by_position {
+                    m.start
+                } else if matched {
                     stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb))
                 } else {
                     0
@@ -2063,6 +2085,7 @@ impl PathPair {
                     winding: Some(winding),
                     fold,
                     parts,
+                    splits: by_position.map(|m| m.splits).unwrap_or_default(),
                 });
                 if r != 0 && (ob.closed || ob.fold.is_some()) {
                     ob.rotate(arc_fraction(&sb, r));
@@ -4749,6 +4772,7 @@ mod tests {
 
     use super::*;
     use crate::appearance::Arrowhead;
+    use crate::live::BlendSplit;
     use craft_geom::{Rect, shapes};
 
     #[test]
@@ -5747,7 +5771,8 @@ mod tests {
         let layout = |k: f64| {
             let xf = Affine::scale(k);
             let pair = PathPair::new(&star.transformed(xf), &circle.transformed(xf), (None, None));
-            assert_eq!(pair.b[0].anchors.len(), 10, "scale {k}");
+            // The circle's top and bottom anchors lie at points of the star, and its sides between them.
+            assert_eq!((pair.a[0].anchors.len(), pair.b[0].anchors.len()), (12, 12), "scale {k}");
             let step = pair.at(0.5);
             (normalised(&pair.b[0]), normalised(&step.subpaths[0]))
         };
@@ -5790,10 +5815,8 @@ mod tests {
     }
 
     /// The star-to-circle blend, with the star turned 17 degrees, made at its drawn size keeps the
-    /// start match it was made with when it is stretched more one way than the other, though a
-    /// blend made at the stretched size would start one anchor on. Its step, stretched back, lies
-    /// on the made step: the new anchors on the stretched circle split its quarters by length, so
-    /// they sit a little apart from the made ones, but no anchor moves a whole place round.
+    /// start match it was made with when it is stretched more one way than the other, and its step
+    /// is the made step stretched.
     #[test]
     fn a_non_uniform_resize_keeps_the_start_match_the_blend_was_made_with() {
         let turn = 17f64.to_radians();
@@ -5803,25 +5826,21 @@ mod tests {
         assert_eq!(spec.matches[0].keys, [NodeId(1), NodeId(2)]);
         assert_eq!(spec.matches[0].contours.len(), 1, "one pair of closed contours");
         assert_eq!(spec.matches[0].contours[0].anchors, [10, 4]);
-        assert_eq!(spec.matches[0].contours[0].parts.iter().sum::<u32>(), 10, "the circle's 4 segments split into 10 parts");
+        let splits = spec.matches[0].contours[0].splits.each_ref().map(Vec::len);
+        assert_eq!(10 + splits[0], 4 + splits[1], "both contours end with the same anchor count");
         let made = middle_step(&keys, &spec);
         let c = Point::new(1403.15, 866.14);
-        let mut rematched = 0;
         for (sx, sy) in [(2.0, 1.0), (3.0, 1.0), (1.0, 2.5), (0.4, 1.7), (1.0, 0.3)] {
             let xf = Affine::translate(c.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-c.to_vec2());
             let resized = star_and_circle_keys(turn, xf);
-            rematched += usize::from(blend_matches(&resized, &BlendSpec::default()) != spec.matches);
             assert_eq!(blend_matches(&resized, &spec), spec.matches, "({sx}, {sy}): the stored match is kept");
             let back = middle_step(&resized, &spec).transformed(xf.inverse());
             let (got, want) = (&back.subpaths[0].anchors, &made.subpaths[0].anchors);
             assert_eq!(got.len(), want.len(), "({sx}, {sy})");
-            // Neighboring anchors of the made step are at least this far apart.
-            let gap = (0..want.len()).map(|j| (want[j].p - want[(j + 1) % want.len()].p).hypot()).fold(f64::INFINITY, f64::min);
             for (g, w) in got.iter().zip(want) {
-                assert!((g.p - w.p).hypot() < gap / 2.0, "({sx}, {sy}): the step twisted: {:?} against {:?}", g.p, w.p);
+                assert!((g.p - w.p).hypot() < 1e-6, "({sx}, {sy}): the step changed: {:?} against {:?}", g.p, w.p);
             }
         }
-        assert!(rematched > 0, "a blend made at one of these sizes would start elsewhere");
     }
 
     fn triangle_blend_keys() -> Vec<Arc<Node>> {
@@ -6200,75 +6219,137 @@ mod tests {
         assert_eq!(middle_step(children, spec), middle_step(children, &plain));
     }
 
-    /// A square (4 anchors) blended to a hexagon gains 2 anchors, on its first two sides when it
-    /// is made. Stretched to twice its width, its top and bottom sides are the longest, and a
-    /// blend made at that size would split those instead. The stretched blend splits the sides it
-    /// was made with, so its step is the made step stretched.
-    #[test]
-    fn a_non_uniform_resize_keeps_the_sides_that_gained_anchors() {
+    /// A hexagon slanted up and down, and a square, as the keys of a blend.
+    fn hexagon_and_square_keys(slant: f64) -> Vec<Arc<Node>> {
         let hexagon: Vec<Point> = (0..6).map(|i| Point::new(80.0 * (i as f64 * PI / 3.0).cos(), 80.0 * (i as f64 * PI / 3.0).sin())).collect();
-        let key = |id: u64, path: PathData, xf: Affine| Arc::new(Node::path(NodeId(id), path.transformed(xf), Appearance::default_art()));
-        let keys_at = |xf: Affine| {
-            vec![key(1, PathData::single(SubPath::polyline(&hexagon, true)), xf), key(2, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), xf)]
-        };
-        let keys = keys_at(Affine::IDENTITY);
-        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
-        let made = middle_step(&keys, &spec);
-        let wide = Affine::scale_non_uniform(2.0, 1.0);
-        let stretched = keys_at(wide);
-        let fresh = blend_matches(&stretched, &BlendSpec::default());
-        assert_ne!(fresh[0].contours[0].parts, spec.matches[0].contours[0].parts, "a blend made stretched splits other sides");
-        assert_eq!(blend_matches(&stretched, &spec), spec.matches, "the stored match is kept");
-        let (got, want) = (middle_step(&stretched, &spec), made.transformed(wide));
-        assert_eq!(got.subpaths[0].anchors.len(), want.subpaths[0].anchors.len());
-        for (g, w) in got.subpaths[0].anchors.iter().zip(&want.subpaths[0].anchors) {
-            assert!((g.p - w.p).hypot() < 1e-6, "the step changed: {:?} against {:?}", g.p, w.p);
-        }
+        let hexagon = PathData::single(SubPath::polyline(&hexagon, true)).transformed(Affine::new([1.0, slant, 0.0, 1.0, 0.0, 0.0]));
+        [hexagon, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0))]
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| Arc::new(Node::path(NodeId(i as u64 + 1), path, Appearance::default_art())))
+            .collect()
     }
 
-    /// With a start picked on either key or both, the stretched blend still splits the sides it was
-    /// made with. The picked anchors stay paired, and another pick splits the sides again.
+    /// Whether two paths of one contour have the same anchors from left to right, in order.
+    fn same_places_across(a: &PathData, b: &PathData) -> bool {
+        let xs = |p: &PathData| p.subpaths[0].anchors.iter().map(|a| a.p.x).collect::<Vec<_>>();
+        let (a, b) = (xs(a), xs(b));
+        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6)
+    }
+
+    /// A square (4 anchors) blended to a hexagon gains 2 anchors where the hexagon's other two
+    /// corners face it. Slanting the hexagon moves those corners up and down, and a blend made
+    /// then would split the square elsewhere. The edited blend splits the sides where it was made
+    /// to, so its step moves up and down only.
     #[test]
-    fn a_non_uniform_resize_keeps_the_sides_that_gained_anchors_with_a_picked_start() {
-        let hexagon: Vec<Point> = (0..6).map(|i| Point::new(80.0 * (i as f64 * PI / 3.0).cos(), 80.0 * (i as f64 * PI / 3.0).sin())).collect();
-        let key = |id: u64, path: PathData, xf: Affine| Arc::new(Node::path(NodeId(id), path.transformed(xf), Appearance::default_art()));
-        let keys_at = |xf: Affine| {
-            vec![key(1, PathData::single(SubPath::polyline(&hexagon, true)), xf), key(2, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), xf)]
-        };
-        let keys = keys_at(Affine::IDENTITY);
-        let wide = Affine::scale_non_uniform(2.0, 1.0);
-        let stretched = keys_at(wide);
+    fn slanting_a_key_keeps_the_places_that_gained_anchors() {
+        let (keys, slanted) = (hexagon_and_square_keys(0.0), hexagon_and_square_keys(0.3));
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        let fresh = blend_matches(&slanted, &BlendSpec::default());
+        assert!(!fresh[0].same_steps(&spec.matches[0]), "a blend made slanted splits other places");
+        assert_eq!(blend_matches(&slanted, &spec), spec.matches, "the stored match is kept");
+        assert!(same_places_across(&middle_step(&slanted, &spec), &middle_step(&keys, &spec)));
+    }
+
+    /// With a start picked on either key or both, the edited blend still splits the sides where it
+    /// was made to. The picked anchors stay paired, and another pick splits the sides again.
+    #[test]
+    fn slanting_a_key_keeps_the_places_that_gained_anchors_with_a_picked_start() {
+        let (keys, slanted) = (hexagon_and_square_keys(0.0), hexagon_and_square_keys(0.3));
         for starts in [vec![None, Some(0)], vec![Some(2), None], vec![Some(4), Some(2)]] {
             let plain = BlendSpec { starts: starts.clone(), ..Default::default() };
             let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
             let stored = &spec.matches[0].contours[0];
             assert_eq!((stored.picked, stored.start), ([starts[0], starts[1]], 0));
-            let fresh = blend_matches(&stretched, &plain);
-            assert_ne!(fresh[0].contours[0].parts, stored.parts, "{starts:?}: a blend made stretched splits other sides");
-            assert_eq!(blend_matches(&stretched, &spec), spec.matches, "{starts:?}: the stored splits are kept");
-            let (got, want) = (middle_step(&stretched, &spec), middle_step(&keys, &spec).transformed(wide));
-            assert_eq!(got.subpaths[0].anchors.len(), want.subpaths[0].anchors.len());
-            for (g, w) in got.subpaths[0].anchors.iter().zip(&want.subpaths[0].anchors) {
-                assert!((g.p - w.p).hypot() < 1e-6, "{starts:?}: the step changed: {:?} against {:?}", g.p, w.p);
-            }
+            let fresh = blend_matches(&slanted, &plain);
+            assert!(!fresh[0].same_steps(&spec.matches[0]), "{starts:?}: a blend made slanted splits other places");
+            assert_eq!(blend_matches(&slanted, &spec), spec.matches, "{starts:?}: the stored splits are kept");
+            assert!(same_places_across(&middle_step(&slanted, &spec), &middle_step(&keys, &spec)), "{starts:?}");
             let other = BlendSpec { starts: vec![Some(3), Some(3)], ..plain };
             let moved = BlendSpec { matches: spec.matches, ..other.clone() };
-            assert_eq!(blend_matches(&stretched, &moved), blend_matches(&stretched, &other), "{starts:?}: another pick splits again");
+            assert_eq!(blend_matches(&slanted, &moved), blend_matches(&slanted, &other), "{starts:?}: another pick splits again");
         }
     }
 
-    /// When stored parts do not fit the contour, the blend recomputes the splits and start.
+    /// A folded line blended to a square keeps the parts it was split into only when they fit it.
     #[test]
     fn stored_parts_that_do_not_fit_are_not_used() {
-        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 10.0)], false));
+        let keys = [line, shapes::rectangle(Rect::new(0.0, 50.0, 80.0, 130.0))]
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| Arc::new(Node::path(NodeId(i as u64 + 1), path, Appearance::default_art())))
+            .collect::<Vec<_>>();
         let fresh = blend_matches(&keys, &BlendSpec::default());
-        for parts in [vec![3, 3, 2], vec![0, 4, 4, 2], vec![3, 3, 3, 3], vec![u32::MAX, 1, 1, 1]] {
+        assert_eq!(fresh[0].contours[0].anchors, [2, 4]);
+        for (parts, used) in [(vec![3, 1], true), (vec![4], false), (vec![0, 4], false), (vec![3, 3], false), (vec![u32::MAX, 1], false)] {
             let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
             let stored = &mut spec.matches[0].contours[0];
-            stored.start = (stored.start + 1) % stored.anchors[0].max(stored.anchors[1]);
+            stored.start = (stored.start + 1) % 4;
             stored.parts = parts.clone();
-            assert_eq!(blend_matches(&keys, &spec), fresh, "{parts:?}");
+            let want = if used { &spec.matches } else { &fresh };
+            assert_eq!(&blend_matches(&keys, &spec), want, "{parts:?}");
         }
+    }
+
+    /// A match with parts, as files kept for two closed contours before those were matched by
+    /// position, is matched again, and so is one whose splits do not fit the contours.
+    #[test]
+    fn stored_splits_that_do_not_fit_are_not_used() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let plain = BlendSpec::default();
+        let fresh = blend_matches(&keys, &plain);
+        let best = fresh[0].contours[0].clone();
+        let stored = |change: &dyn Fn(&mut BlendMatch)| {
+            let mut spec = BlendSpec { matches: fresh.clone(), ..plain.clone() };
+            let m = &mut spec.matches[0].contours[0];
+            m.start = (best.start + 1) % 12;
+            change(m);
+            let used = blend_matches(&keys, &spec) == spec.matches;
+            assert!(used || blend_matches(&keys, &spec) == fresh, "another match is worked out from scratch");
+            used
+        };
+        assert!(stored(&|_| ()), "the splits fit");
+        let damages: [(&str, &dyn Fn(&mut BlendMatch)); 6] = [
+            ("parts and no splits", &|m| (m.parts, m.splits) = (vec![3, 3, 2, 2], Default::default())),
+            ("a missing split", &|m| m.splits[1].truncate(1)),
+            ("a segment past the last", &|m| m.splits[1][0].segment = 4),
+            ("a parameter past the end", &|m| m.splits[1][0].at = 1.5),
+            ("splits out of order", &|m| m.splits[1].reverse()),
+            ("a start past the last anchor", &|m| m.start = 12),
+        ];
+        for (name, damage) in damages {
+            assert!(!stored(damage), "{name}");
+        }
+    }
+
+    /// Splits a rounding error apart draw the same steps. Another place, segment, count or start
+    /// does not.
+    #[test]
+    fn matches_a_rounding_error_apart_draw_the_same_steps() {
+        let best = blend_matches(&star_and_circle_keys(0.0, Affine::IDENTITY), &BlendSpec::default())[0].clone();
+        let same_after = |change: &dyn Fn(&mut BlendMatch)| {
+            let mut other = best.clone();
+            change(&mut other.contours[0]);
+            best.same_steps(&other)
+        };
+        assert!(same_after(&|m| m.splits[1][0].at += 1e-9));
+        assert!(!same_after(&|m| m.splits[1][0].at += 1e-3));
+        assert!(!same_after(&|m| m.splits[1][0].segment += 1));
+        assert!(!same_after(&|m| m.splits[1].truncate(1)));
+        assert!(!same_after(&|m| m.start += 1));
+    }
+
+    /// With a start picked, stored splits that start the second contour elsewhere are not used.
+    #[test]
+    fn a_picked_start_ignores_a_stored_start() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let plain = BlendSpec { starts: vec![Some(2), Some(1)], ..Default::default() };
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(fresh[0].contours[0].start, 0);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..plain };
+        spec.matches[0].contours[0].start = 1;
+        assert_eq!(blend_matches(&keys, &spec), fresh);
     }
 
     #[test]
@@ -6528,6 +6609,7 @@ mod tests {
             winding: Some([1, 1]),
             fold: None,
             parts: vec![],
+            splits: Default::default(),
         };
         let contours = vec![matched(1, 3), matched(0, 2), matched(1, 1)];
         let pair = BlendPairMatches { keys: [NodeId(1), NodeId(2)], layout: vec![[4, 4]; 2], members: vec![], contours };
@@ -6605,7 +6687,8 @@ mod tests {
         let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
         let fresh = blend_matches(&keys, &BlendSpec::default());
         let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
-        spec.matches[0].contours[0].start = 10;
+        let stored = &mut spec.matches[0].contours[0];
+        stored.start = 10 + stored.splits[0].len() as u32;
         assert_eq!(blend_matches(&keys, &spec), fresh);
     }
 
@@ -6622,6 +6705,7 @@ mod tests {
             winding: Some([1, -1]),
             fold: None,
             parts: vec![3, 2, 3, 2],
+            splits: [vec![], vec![BlendSplit { segment: 1, at: 0.1 + 0.2 }, BlendSplit { segment: 3, at: 1.0 }]],
         };
         let spec = BlendSpec {
             spacing: BlendSpacing::Steps(5),
@@ -6634,7 +6718,9 @@ mod tests {
         let mut legacy = json.clone();
         legacy["matches"][1].as_object_mut().unwrap().remove("layout");
         legacy["matches"][1]["contours"][0].as_object_mut().unwrap().remove("reversed");
+        assert!(legacy["matches"][1]["contours"][0].as_object_mut().unwrap().remove("splits").is_some());
         let read = serde_json::from_value::<BlendSpec>(legacy).unwrap();
+        assert!(read.matches[1].contours[0].splits.iter().all(Vec::is_empty));
         assert!(read.matches[1].layout.is_empty());
         assert!(!read.matches[1].contours[0].reversed);
         assert_eq!(read.matches[1].contours[0].winding, Some([1, -1]));

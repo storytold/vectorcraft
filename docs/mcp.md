@@ -21810,15 +21810,23 @@ step, and `press_key` Escape or a switch to another tool during it puts the valu
 ```
 
 How blends interpolate: closed shapes start where they twist least unless `starts` picks the anchors.
+Two closed contours with different anchor counts are matched by position, which is VectorCraft's own rule: each is split
+where the other has an anchor in the same direction from its centroid, so a pie blended to a circle keeps its mouth where
+it is and a star blended to a circle does not turn. Corners of both contours up to a quarter turn apart pair with each
+other, nearest first. A contour that turns back as it goes round its centroid, as a letter C does, is matched by length
+along both outlines instead. With a picked start, positions count from the picked anchors. A step of such a pair can have
+as many anchors as both contours together. A contour with more than 20,000 anchors, and an open contour paired with a
+closed one, gain anchors spread along the longest segments.
 `object.blend.make` stores, for each pair of keys, the start each pair of closed contours is matched to and the
-segments the contour with fewer anchors is split along. The blend keeps them when it is resized, repeated or
+places contours are split to gain anchors. The blend keeps them when it is resized, repeated or
 expanded from a repeat, or when a key's anchors move. Reflecting a whole blend keeps its matches unless it
 changes which end an open contour folds from. Adding or removing a contour, changing a contour's anchor count,
 or reordering the members of a group or compound path key matches the whole pair of keys again, and the edit
 stores the new match so later resizes keep it. A contour pair whose direction or fold changes,
 on either key, is matched again. Making a blend of blends keeps each blend's matches. Reverse Front to Back
 matches every pair again, and a start picked in `object.blend.options` matches the two pairs that key is in again.
-Closed contours with a picked start keep the segments they were split along too. When both keys consist entirely
+Closed contours with a picked start keep the places they were split at too. Closed contours with different anchor counts
+whose stored match comes from a file written before they were matched by position are matched again. When both keys consist entirely
 of open contours, each key runs one way as a whole: a picked end sets its key's direction,
 the other key turns to match unless its end was picked too or its stroke prevents automatic turning. With no
 picked end, a key turns when its contours' chords (start to end) run against the other key's, summed over the
