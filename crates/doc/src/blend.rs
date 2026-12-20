@@ -2558,11 +2558,15 @@ fn point_paint_pairs(point: &Appearance, shape: &Appearance) -> impl Iterator<It
 /// in stroked steps and none of them gains the point's fill. Where both keys paint fills (or
 /// strokes), the point's painted ones replace `shape`'s painted ones in order (its first painted
 /// stroke the first painted stroke of `shape`, and so on), so their colors and weights still
-/// interpolate.
+/// interpolate. A replaced stroke's end arrowhead goes on the subpath that `shape`'s stroke names,
+/// because the steps have `shape`'s contours.
 fn paint_like(point: &mut Appearance, shape: &Appearance) {
     let mut items = shape.items.clone();
     for (slot, index) in point_paint_pairs(point, shape) {
         items[slot] = point.items[index].clone();
+        if let (AppearanceItem::Stroke(own), AppearanceItem::Stroke(replaced)) = (&mut items[slot], &shape.items[slot]) {
+            own.end_arrow_subpath = replaced.end_arrow_subpath;
+        }
     }
     point.items = items;
 }
@@ -2692,7 +2696,6 @@ impl Lerp {
                     if closure.0 == StrokeClosure::Open {
                         clear_profile_start(&mut a.appearance);
                     }
-                    clear_end_arrow_subpath(&mut a.appearance);
                     paint_like(&mut a.appearance, &b.appearance);
                     closure.0 = closure.1;
                     rules.0 = rules.1;
@@ -2702,7 +2705,6 @@ impl Lerp {
                     if closure.1 == StrokeClosure::Open {
                         clear_profile_start(&mut b.appearance);
                     }
-                    clear_end_arrow_subpath(&mut b.appearance);
                     paint_like(&mut b.appearance, &a.appearance);
                     closure.1 = closure.0;
                     rules.1 = rules.0;
@@ -5066,6 +5068,24 @@ mod tests {
         // The head stays on the line that starts at y 20, past halfway as before it.
         let subpaths = &step.path_data().unwrap().subpaths;
         assert!(subpaths.last().unwrap().anchors[0].p.y > subpaths[0].anchors[0].p.y, "{subpaths:?}");
+    }
+
+    /// The steps between a point and a key whose stroke names the contour of its end arrowhead keep
+    /// the head there on both sides of halfway, also where the point's own stroke is drawn.
+    #[test]
+    fn a_point_keys_stroke_draws_the_end_arrowhead_on_the_contour_the_other_key_names() {
+        let both = || arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+        let mut named = both();
+        named.stroke_mut().unwrap().end_arrow_subpath = Some(0);
+        let shape = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), named);
+        // The point is level with the named line, so that line stays at y = 0 on every step.
+        let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)), both());
+        for (a, b) in [(&shape, &point), (&point, &shape)] {
+            for t in [0.25, 0.75] {
+                let heads = arrowheads(&Lerp::new(a, b, (None, None)).at(t));
+                assert!(heads.len() == 2 && heads.iter().all(|h| h.1.y.abs() < 1e-9), "at {t}: {heads:?}");
+            }
+        }
     }
 
     #[test]
