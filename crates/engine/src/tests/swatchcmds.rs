@@ -274,6 +274,139 @@ fn add_used_colors_global_leaves_registration_links_alone() {
     assert_eq!(fill(&s, plain), Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(name), tint: 1.0 });
 }
 
+/// A `swatch` that is neither a string nor null is an error in the commands that take a paint and in
+/// `library.add`, also when another paint or an edit is given with it. The document, its undo
+/// history and the paint for new art stay as they were.
+#[test]
+fn a_swatch_that_is_not_a_string_is_refused_next_to_another_paint() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Plain", "color": "#123456"}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let live = run(&mut s, "livePaint.make", json!({"ids": [a.0]}))["id"].clone();
+    let plain = rect_filled(&mut s, json!({"color": "#123456"}));
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let calls = [
+        ("paint.setFill", json!({"swatch": 5, "color": "#ff0000"})),
+        ("paint.setFill", json!({"swatch": ["Plain"], "none": true})),
+        ("paint.setStroke", json!({"swatch": {}, "gradient": {}})),
+        ("paint.setStroke", json!({"swatch": false, "opacity": 40})),
+        ("appearance.setItem", json!({"index": 0, "swatch": 5, "opacity": 40})),
+        ("livePaint.fill", json!({"group": live, "point": [5, 5], "swatch": 5})),
+        ("livePaint.strokeEdge", json!({"group": live, "point": [5, 0], "swatch": 5, "width": 3})),
+        ("swatch.new", json!({"name": "New", "swatch": 5})),
+        ("swatch.new", json!({"colors": ["#ff0000"], "swatch": 5})),
+        ("swatch.new", json!({"name": "New", "pattern": dots, "swatch": 5})),
+        ("swatch.edit", json!({"name": "Plain", "paint": {"swatch": 5, "color": "#ff0000"}})),
+        ("swatch.edit", json!({"name": dots, "paint": {"swatch": 5, "pattern": dots}})),
+        ("shapeBuilder.merge", json!({"ids": [plain.0, b.0], "points": [[2, 5], [8, 5]], "fill": {"swatch": 5, "color": "#ff0000"}})),
+        ("library.add", json!({"kind": "fillColor", "swatch": 5, "color": "#ff0000"})),
+        ("library.add", json!({"kind": "fillColor", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "graphic", "ids": [plain.0], "swatch": 5})),
+        ("library.add", json!({"kind": "fillGradient", "swatch": 5})),
+        ("library.add", json!({"kind": "fillPattern", "ids": [tiled.0], "swatch": 5})),
+    ]
+    .map(|(cmd, p)| (cmd.to_string(), p, "`swatch` must be a string".to_string()));
+    let before = s.paint.clone();
+    let wrong = crate::tests::not_refused(&mut s, &calls);
+    assert!(wrong.is_empty(), "not refused: {wrong:#?}");
+    assert_eq!(s.paint, before);
+    assert_eq!(run(&mut s, "library.list", json!({}))["libraries"], json!([]), "no library was made for a refused item");
+}
+
+/// A null `swatch` is treated as omitted. A placed gradient keeps its vector, and `span` places
+/// a gradient. `paint.setFill` refuses a `tint` without a swatch, and `swatch.new` applies the
+/// `tint` to the swatch linked by the current fill when it has one.
+#[test]
+fn a_null_swatch_reads_as_one_left_out() {
+    let mut s = session();
+    run(&mut s, "swatch.edit", json!({"name": "Teal", "global": true}));
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let points = json!([{"at": [2, 3], "color": "#ff0000"}, {"at": [8, 4], "color": "#0000ff"}]);
+    for params in [
+        json!({"gradient": {"start": [2, 3], "end": [8, 4]}}),
+        json!({"gradient": {}, "span": "selection"}),
+        json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}}),
+    ] {
+        run(&mut s, "paint.setFill", params.clone());
+        let want = fill(&s, a);
+        assert!(matches!(&want, Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some()), "{params} places the gradient");
+        run(&mut s, "edit.undo", json!({}));
+        let mut with_null = params;
+        with_null["swatch"] = Value::Null;
+        run(&mut s, "paint.setFill", with_null);
+        assert_eq!(fill(&s, a), want);
+    }
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"swatch": null, "tint": 50, "color": "#ff0000"})).is_err(), "a tint without a swatch");
+    assert!(s.execute("swatch.new", &json!({"swatch": null, "tint": 50})).is_err(), "a tint of a gradient fill");
+    let shape = json!({"ids": [a.0], "points": [[2, 5]], "fill": {"swatch": null}});
+    assert!(s.execute("shapeBuilder.merge", &shape).is_err(), "a fill that gives no paint");
+    let span = s.execute("paint.setFill", &json!({"swatch": "Sunset", "span": "selection"}));
+    assert!(span.is_err_and(|e| e.to_string().contains("not a swatch")), "a gradient swatch has no span");
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"swatch": "Teal"}));
+    let name = run(&mut s, "swatch.new", json!({"swatch": null, "tint": 50}))["name"].as_str().unwrap().to_string();
+    assert!(matches!(&doc(&s).swatch(&name).unwrap().paint, Paint::Solid { swatch: Some(l), tint, .. } if l == "Teal" && *tint == 0.5));
+}
+
+/// With a null `swatch`, `library.add` adds the same selected paint or explicit color as when
+/// `swatch` is omitted.
+#[test]
+fn library_add_with_a_null_swatch_adds_the_same_paint() {
+    let mut s = session();
+    let b = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [b.0], "edit": false}))["name"].clone();
+    let solid = rect_filled(&mut s, json!({"color": "#123456"}));
+    let ramp = rect_filled(&mut s, json!({"gradient": {"kind": "linear"}}));
+    let tiled = rect_filled(&mut s, json!({"swatch": dots}));
+    let library = |s: &mut Session, p: Value| {
+        run(s, "library.add", p);
+        let got = run(s, "library.get", json!({}));
+        run(s, "library.delete", json!({}));
+        got
+    };
+    for params in [
+        json!({"kind": "fillColor", "ids": [solid.0]}),
+        json!({"kind": "fillGradient", "ids": [ramp.0]}),
+        json!({"kind": "fillPattern", "ids": [tiled.0]}),
+        json!({"kind": "fillColor", "color": "#abcdef"}),
+    ] {
+        let want = library(&mut s, params.clone());
+        let mut with_null = params.clone();
+        with_null["swatch"] = Value::Null;
+        assert_eq!(library(&mut s, with_null), want, "{params}");
+    }
+}
+
+/// A saved step plays with a null `tint` read as left out, also next to a null `swatch`. A direct
+/// call refuses the null `tint`.
+#[test]
+fn a_saved_paint_step_with_a_null_swatch_and_tint_still_plays() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#000000"}));
+    let step = json!({"ids": [a.0], "color": "#ff0000", "swatch": null, "tint": null});
+    assert!(s.execute("paint.setFill", &step).is_err());
+    s.replay("paint.setFill", &step).unwrap();
+    assert_eq!(fill(&s, a), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+}
+
+/// A pattern has no tints, with or without an entry in the Swatches panel.
+#[test]
+fn a_tint_of_a_pattern_without_a_swatch_entry_is_refused() {
+    let mut s = session();
+    let a = rect_filled(&mut s, json!({"color": "#654321"}));
+    let dots = run(&mut s, "object.pattern.make", json!({"ids": [a.0], "edit": false}))["name"].as_str().unwrap().to_string();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove_swatch(&dots);
+    let before = (doc(&s).clone(), undo_len(&s));
+    assert!(s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": dots, "tint": 50})).is_err());
+    assert_eq!((doc(&s).clone(), undo_len(&s)), before);
+    run(&mut s, "paint.setFill", json!({"ids": [a.0], "swatch": dots}));
+    assert!(matches!(fill(&s, a), Paint::Pattern { pattern, .. } if pattern == dots));
+}
+
 #[test]
 fn unused_matches_links_tints_colors_gradients_and_patterns_exactly() {
     let mut s = session();

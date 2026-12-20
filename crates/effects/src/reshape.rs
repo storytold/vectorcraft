@@ -1329,7 +1329,10 @@ pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
     }
-    let o = outline_text_with_frame(t, false)?;
+    let mut o = outline_text_with_frame(t, false)?;
+    if let Some(h) = t.projection() {
+        project_leaves(&mut o, &h, None);
+    }
     Some(Node { visible: t.visible, ..o })
 }
 

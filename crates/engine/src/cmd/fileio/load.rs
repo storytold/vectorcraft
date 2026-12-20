@@ -1263,12 +1263,19 @@ struct Rest {
     color_mode: Option<vectorcraft_doc::ColorMode>,
 }
 
-/// Import reads linked placeholders before resolving their files. Keep the notice only while
-/// a picture still shows such a placeholder, after the linked files have been read.
-fn clear_resolved_placeholder_warning(loaded: &mut Loaded) {
-    if loaded.warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PLACEHOLDERS) && !crate::cmd::links::shows_linked_placeholder(&loaded.doc) {
-        loaded.warnings.retain(|w| w != vectorcraft_eps::LINKED_PLACEHOLDERS);
+/// Import reads linked previews and placeholders before resolving their files. Keep each notice
+/// only while some linked artwork still shows that kind of preview, after the files have been read.
+fn clear_resolved_link_warnings(loaded: &mut Loaded) {
+    use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
+    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+        return;
     }
+    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
+    loaded.warnings.retain(|w| match w.as_str() {
+        LINKED_PLACEHOLDERS => shows_placeholder,
+        LINKED_PREVIEWS => shows_preview,
+        _ => true,
+    });
 }
 
 /// Edit › Color Settings: the color management policies keep, take off or convert from the
@@ -1451,7 +1458,7 @@ impl ReadFile {
         }
         self.loaded.doc = doc;
         self.links = links;
-        clear_resolved_placeholder_warning(&mut self.loaded);
+        clear_resolved_link_warnings(&mut self.loaded);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1578,7 +1585,7 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     let base = crate::cmd::links::LinkBase::file(path);
     let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
     vectorcraft_doc::cancel::check()?;
-    clear_resolved_placeholder_warning(&mut loaded);
+    clear_resolved_link_warnings(&mut loaded);
     open_loaded(s, loaded, links, path.map(str::to_string), &opts, true, policy_changed)
 }
 

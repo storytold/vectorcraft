@@ -538,6 +538,20 @@ fn slices_cover_an_arrowhead_on_a_long_straight_leg() {
     }
 }
 
+/// The slices cover an end arrowhead on the subpath its stroke names instead of the last one.
+#[test]
+fn slices_cover_an_end_arrowhead_on_a_named_subpath() {
+    let mut two = poly(&[(0.0, 0.0), (60.0, 40.0)], false);
+    two.extend(poly(&[(0.0, 200.0), (60.0, 240.0)], false));
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        let mut st = stroke(12.0, mode);
+        st.end_arrow = Some(Arrowhead::Triangle);
+        st.arrow_align = ArrowAlign::Extend;
+        st.end_arrow_subpath = Some(0);
+        assert_covered(&two, &st);
+    }
+}
+
 /// Does the last slice holding `p` (the one filled last there) lay its gradient piece on a part of
 /// the path running across the page (left or right), for a gradient in `mode`? Along, the piece
 /// runs the way the path does; across, square to it.

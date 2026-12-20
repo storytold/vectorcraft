@@ -6,12 +6,73 @@ use std::sync::OnceLock;
 
 type GlyphOutline = (Range<usize>, BezPath);
 
+#[cfg(test)]
+std::thread_local! {
+    static RUN_ITEM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many items this thread has read from [`RunItems`]: those compared to find a run's, and
+/// those given.
+#[cfg(test)]
+pub(crate) fn run_item_reads() -> usize {
+    RUN_ITEM_READS.with(std::cell::Cell::get)
+}
+
+/// Parts of a text's geometry, each with the run that draws it, in the order of the runs and in
+/// the layout's order within a run. A run's items are found by binary search, so drawing every run of type
+/// with many runs doesn't go through all the items for each.
+pub(crate) struct RunItems<T>(Vec<(usize, T)>);
+
+impl<T> RunItems<T> {
+    /// `items`, in the layout's order, each with its run.
+    pub(crate) fn new(mut items: Vec<(usize, T)>) -> Self {
+        items.sort_by_key(|(run, _)| *run);
+        Self(items)
+    }
+
+    /// The items run `run` draws, in the layout's order; none for a run that has none.
+    pub(crate) fn of(&self, run: usize) -> impl Iterator<Item = &T> {
+        let from = &self.0[self.0.partition_point(|(r, _)| Self::read(*r) < run)..];
+        Self::items(&from[..from.partition_point(|(r, _)| Self::read(*r) == run)])
+    }
+
+    /// The items of the entries `of`, without their runs.
+    fn items(of: &[(usize, T)]) -> impl Iterator<Item = &T> {
+        of.iter().map(|(run, item)| {
+            Self::read(*run);
+            item
+        })
+    }
+
+    /// `run`, the run of an item that is being read; tests count these reads.
+    fn read(run: usize) -> usize {
+        #[cfg(test)]
+        RUN_ITEM_READS.with(|n| n.set(n.get() + 1));
+        run
+    }
+
+    /// Whether no run has an item.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every item, in the order of the runs.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        Self::items(&self.0)
+    }
+
+    /// Heap bytes of the list itself, without what its items hold.
+    fn bytes(&self) -> usize {
+        self.0.len() * size_of::<(usize, T)>()
+    }
+}
+
 /// The whole text's glyph outlines as one path, and which of them each run draws.
 pub(crate) struct TextGeom {
     pub(crate) all: BezPath,
-    /// Spans of `all`'s elements drawn by a run, in order: (run, start, end). Outlines of runs
-    /// the text doesn't have are in `all` only.
-    spans: Vec<(usize, usize, usize)>,
+    /// Spans of `all`'s elements drawn by each run. Outlines of runs the text doesn't have are in
+    /// `all` only.
+    spans: RunItems<Range<usize>>,
     /// Glyphs with several contours, indexed in `all`. A stroke may need their outside boundary.
     stroke_candidates: Vec<Range<usize>>,
     stroke_outlines: OnceLock<Vec<GlyphOutline>>,
@@ -30,10 +91,10 @@ pub(crate) struct TextGeom {
     alternate_glyphs: std::sync::OnceLock<BezPath>,
     /// Inline graphics placed by the layout.
     pub(crate) inlines: Vec<vectorcraft_text::InlineGlyph>,
-    /// Colour bitmap glyphs: (run, image, its pixels → text space), in text order.
-    pub(crate) images: Vec<(usize, Arc<vectorcraft_text::GlyphImage>, Affine)>,
-    /// COLR colour glyphs: (run, their layers placed in text space), in text order.
-    pub(crate) colours: Vec<(usize, Arc<Node>)>,
+    /// Colour bitmap glyphs: (image, its pixels → text space).
+    pub(crate) images: RunItems<(Arc<vectorcraft_text::GlyphImage>, Affine)>,
+    /// COLR colour glyphs: their layers placed in text space.
+    pub(crate) colours: RunItems<Arc<Node>>,
 }
 
 impl TextGeom {
@@ -41,15 +102,12 @@ impl TextGeom {
     /// than per run as well, which held every outline twice.
     pub(crate) fn run(&self, i: usize) -> std::borrow::Cow<'_, BezPath> {
         let els = self.all.elements();
-        if let [(r, 0, end)] = self.spans[..]
-            && r == i
-            && end == els.len()
-        {
-            return std::borrow::Cow::Borrowed(&self.all);
-        }
         let mut p = BezPath::new();
-        for &(_, start, end) in self.spans.iter().filter(|s| s.0 == i) {
-            p.extend(els.get(start..end).unwrap_or_default().iter().copied());
+        for span in self.spans.of(i) {
+            if *span == (0..els.len()) {
+                return std::borrow::Cow::Borrowed(&self.all);
+            }
+            p.extend(els.get(span.clone()).unwrap_or_default().iter().copied());
         }
         std::borrow::Cow::Owned(p)
     }
@@ -76,8 +134,8 @@ impl TextGeom {
             return run.map_or_else(|| Cow::Borrowed(&self.all), |i| self.run(i));
         }
         if let Some(i) = run
-            && !self.spans.iter().any(|&(r, start, end)| {
-                r == i && outlines.get(outlines.partition_point(|(glyph, _)| glyph.end <= start)).is_some_and(|(glyph, _)| glyph.end <= end)
+            && !self.spans.of(i).any(|span| {
+                outlines.get(outlines.partition_point(|(glyph, _)| glyph.end <= span.start)).is_some_and(|(glyph, _)| glyph.end <= span.end)
             })
         {
             return self.run(i);
@@ -94,8 +152,8 @@ impl TextGeom {
             path.extend(elements[start..range.end].iter().copied());
         };
         if let Some(i) = run {
-            for &(_, start, end) in self.spans.iter().filter(|span| span.0 == i) {
-                append(start..end);
+            for span in self.spans.of(i) {
+                append(span.clone());
             }
         } else {
             append(0..elements.len());
@@ -141,15 +199,15 @@ impl TextGeom {
             + [&self.all, &self.substituted_fonts, &self.substituted_glyphs].into_iter().map(lru::path_bytes).sum::<usize>()
             + self.alternate_candidates.iter().map(|c| size_of::<AlternateCandidate>() + lru::path_bytes(&c.cell)).sum::<usize>()
             + self.alternate_glyphs.get().map_or(0, lru::path_bytes)
-            + self.spans.len() * size_of::<(usize, usize, usize)>()
+            + self.spans.bytes()
             + self.stroke_candidates.len() * size_of::<Range<usize>>()
             + self
                 .stroke_outlines
                 .get()
                 .map_or(0, |glyphs| glyphs.iter().map(|(_, path)| size_of::<GlyphOutline>() + lru::path_bytes(path)).sum::<usize>())
             + self.inlines.len() * size_of::<vectorcraft_text::InlineGlyph>()
-            + self.images.len() * size_of::<(usize, Arc<vectorcraft_text::GlyphImage>, Affine)>()
-            + self.colours.iter().map(|(_, art)| lru::node_bytes(art)).sum::<usize>()
+            + self.images.bytes()
+            + self.colours.iter().map(|art| lru::node_bytes(art)).sum::<usize>()
     }
 }
 
@@ -245,7 +303,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         Arc::make_mut(&mut layout).snap_to_pixels(xf);
     }
     let mut all = BezPath::new();
-    let mut spans: Vec<(usize, usize, usize)> = vec![];
+    let mut spans: Vec<(usize, Range<usize>)> = vec![];
     let mut stroke_candidates = Vec::new();
     // Append `outline` to `all`, drawn by `run` when the text has that run.
     let mut push = |all: &mut BezPath, run: usize, outline: &BezPath| {
@@ -259,8 +317,8 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
             return;
         }
         match spans.last_mut() {
-            Some((r, _, e)) if *r == run && *e == start => *e = end,
-            _ => spans.push((run, start, end)),
+            Some((r, span)) if *r == run && span.end == start => span.end = end,
+            _ => spans.push((run, start..end)),
         }
     };
     // Per run: is its family missing, and the face its glyphs should come from. A run drawn in a
@@ -288,7 +346,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
     for g in layout.glyphs.iter().filter(|g| !g.off_path) {
         push(&mut all, g.run, &g.outline);
         if let Some((image, xf)) = g.placed_image() {
-            images.push((g.run, image.clone(), xf));
+            images.push((g.run, (image.clone(), xf)));
         }
         if let Some(art) = g.placed_colour(Affine::IDENTITY) {
             colours.push((g.run, Arc::new(art)));
@@ -331,7 +389,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
     }
     TextGeom {
         all,
-        spans,
+        spans: RunItems::new(spans),
         stroke_candidates,
         stroke_outlines: OnceLock::new(),
         bounds: layout.bounds,
@@ -340,8 +398,8 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         alternate_candidates,
         alternate_glyphs: std::sync::OnceLock::new(),
         inlines: layout.inlines.clone(),
-        images,
-        colours,
+        images: RunItems::new(images),
+        colours: RunItems::new(colours),
     }
 }
 
@@ -359,6 +417,16 @@ mod tests {
             path.subpaths.extend(part.subpaths);
         }
         path.to_bezpath()
+    }
+
+    /// A run's items are found where they come out of the runs' order and between those of others.
+    #[test]
+    fn a_runs_items_are_found_in_the_layouts_order() {
+        let items = RunItems::new(vec![(2, 'a'), (0, 'b'), (2, 'c'), (5, 'd'), (0, 'e')]);
+        let of = |run| items.of(run).copied().collect::<String>();
+        assert_eq!([0, 2, 5].map(of), ["be", "ac", "d"]);
+        assert_eq!([1, 6].map(of), ["", ""], "runs with no items, between others and past the last");
+        assert_eq!(items.iter().collect::<String>(), "beacd", "all of them, run by run");
     }
 
     #[test]
