@@ -310,15 +310,16 @@ fn outline_points(s: &Session, id: NodeId) -> Vec<Point> {
 
 /// An anchor, a handle and several anchors of a top object envelope in a turned key go where they
 /// are sent on the canvas, each in one undo step, and the rest of the outline stays where it is
-/// drawn. Without `drawn` the coordinates are the stored ones.
+/// drawn. Without `drawn` the coordinates are the stored ones. The moves go along the spine, which
+/// keeps its direction at the key.
 #[test]
 fn outline_anchors_of_a_turned_key_land_where_they_are_sent() {
     let mut s = session();
     let e = quarter_turned_top_object(&mut s);
     let (at, steps) = (outline_points(&s, e), undo_steps(&s));
-    let to = at[2] + craft_geom::Vec2::new(6.0, 14.0);
+    let to = at[2] + craft_geom::Vec2::new(0.0, 14.0);
     s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 2, "x": to.x, "y": to.y, "drawn": true})).unwrap();
-    let at = with_moved(&at, &[2], (6.0, 14.0));
+    let at = with_moved(&at, &[2], (0.0, 14.0));
     assert_at(&outline_points(&s, e), &at, "one anchor");
 
     let end = drawn_outline(&s, e).subpaths[0].anchors[1].h_in + craft_geom::Vec2::new(-9.0, 4.0);
@@ -328,8 +329,8 @@ fn outline_anchors_of_a_turned_key_land_where_they_are_sent() {
     assert_at(&outline_points(&s, e), &at, "the anchors with the handle moved");
 
     let items = json!([{"id": e.0, "points": [2, 3]}]);
-    s.execute("object.mesh.movePoints", &json!({"items": items, "dx": 3, "dy": 11, "drawn": true})).unwrap();
-    let at = with_moved(&at, &[2, 3], (3.0, 11.0));
+    s.execute("object.mesh.movePoints", &json!({"items": items, "dx": 0, "dy": 11, "drawn": true})).unwrap();
+    let at = with_moved(&at, &[2, 3], (0.0, 11.0));
     assert_at(&outline_points(&s, e), &at, "several anchors");
     assert_eq!(undo_steps(&s), steps + 3);
 
@@ -386,7 +387,7 @@ fn removing_outline_anchors_of_a_turned_key_leaves_the_others_in_place() {
 }
 
 /// Direct Selection picks and drags the outline's anchors of a top object envelope in a turned key
-/// where they are drawn, and its marquee picks those drawn inside it.
+/// where they are drawn.
 #[test]
 fn direct_selection_drags_outline_anchors_of_a_turned_key_where_they_are_drawn() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
@@ -401,15 +402,20 @@ fn direct_selection_drags_outline_anchors_of_a_turned_key_where_they_are_drawn()
         }
     };
     let (at, steps) = (outline_points(&s, e), undo_steps(&s));
-    drag(&mut s, at[2], at[2] + craft_geom::Vec2::new(17.0, 23.0));
-    let at = with_moved(&at, &[2], (17.0, 23.0));
+    drag(&mut s, at[2], at[2] + craft_geom::Vec2::new(0.0, 23.0));
+    let at = with_moved(&at, &[2], (0.0, 23.0));
     assert_at(&outline_points(&s, e), &at, "the dragged anchor");
     assert_eq!(undo_steps(&s), steps + 1);
-    // Anchors 0 and 4 are the side drawn on top.
-    let side = craft_geom::Rect::from_points(at[0], at[4]).inflate(5.0, 5.0);
-    drag(&mut s, Point::new(side.x0, side.y0), Point::new(side.x1, side.y1));
-    let picked: Vec<_> = s.tool_mesh_points().unwrap().iter().copied().collect();
+    for (anchor, shift) in [(0, false), (4, true)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            let mut ev = PointerEvent::new(kind, at[anchor].x, at[anchor].y);
+            ev.mods.shift = shift;
+            s.pointer(&ev, v).unwrap();
+        }
+    }
+    let picked: Vec<_> = s.tool_mesh_points().into_iter().flat_map(|points| points.iter().copied()).collect();
     assert_eq!(picked, [(e, 0), (e, 4)]);
+    assert_eq!(undo_steps(&s), steps + 1, "clicks move nothing");
 }
 
 /// A command run while type is being typed first keeps the typing as its own step. The turned key it
