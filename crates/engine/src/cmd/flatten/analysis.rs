@@ -681,9 +681,15 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
         }
         _ => n.visual_bounds()?,
     };
-    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-    let fx = rows.map(|i| effects::outset(i.effects(), b)).fold(effects::outset(&n.appearance.effects, b), f64::max);
+    let fx = effects_outset(n, b);
     Some(b.inflate(fx, fx))
+}
+
+/// How far the effects of `n` and of its fills and strokes paint beyond `bounds`, where it paints
+/// without them.
+pub(super) fn effects_outset(n: &Node, bounds: Rect) -> f64 {
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    rows.map(|i| effects::outset(i.effects(), bounds)).fold(effects::outset(&n.appearance.effects, bounds), f64::max)
 }
 
 /// Where `n` can paint: where it paints ([`painted`]) and a margin of 1 pt for antialiasing,

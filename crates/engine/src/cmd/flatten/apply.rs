@@ -5,8 +5,8 @@ use vectorcraft_doc::coverage;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    OutlineOutput, Scratch, finite, flatten_groups, has_effects, masked, outlined_text, outlined_text_as_drawn, outlined_text_in_place, overlapping,
-    painted, reach, shows_transparent_tiles,
+    OutlineOutput, Scratch, effects_outset, finite, flatten_groups, has_effects, masked, outlined_text, outlined_text_as_drawn,
+    outlined_text_in_place, overlapping, painted, reach, shows_transparent_tiles,
 };
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
@@ -1549,8 +1549,7 @@ struct ClippedPage {
     bounds: Rect,
     /// The outline of that part within `bounds`; `None` when it fills them.
     outline: Option<Arc<PathData>>,
-    /// A container around the object has effects. They can paint outside the clipping paths inside
-    /// it and carry art it holds into the clipping paths around it, so only `bounds` count.
+    /// A container around the object has effects ([`Self::under_effects`]), so only `bounds` count.
     effects: bool,
 }
 
@@ -1565,6 +1564,13 @@ impl ClippedPage {
 
     fn within(&self, bounds: Rect) -> Self {
         Self { bounds: self.bounds.intersect(bounds), ..self.clone() }
+    }
+
+    /// Where art in a container can lie whose effects, which paint up to `outset` beyond it, show
+    /// on this part of the page. Effects can paint outside the clipping paths inside the container
+    /// and carry its art into the clipping paths around it.
+    fn under_effects(&self, outset: f64) -> Self {
+        Self { bounds: self.bounds.inflate(outset, outset), outline: None, effects: true }
     }
 
     /// Clipped by `path`: by its bounding box when effects can paint outside it, or when the
@@ -1630,10 +1636,6 @@ pub(crate) fn mask_drops_on<'a>(
         }
         f(n, clip, font_doc)?;
         let mut clip = clip.clone();
-        if has_effects(n) {
-            clip.effects = true;
-            clip.outline = None;
-        }
         if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && m.clip && !m.invert)
             && let Some(bounds) = vectorcraft_render::painted_bounds_with(symbols, &mask.art).filter(finite)
         {
@@ -1641,6 +1643,9 @@ pub(crate) fn mask_drops_on<'a>(
         }
         if clip.is_empty() {
             return Continue(());
+        }
+        if has_effects(n) {
+            clip = clip.under_effects(n.visual_bounds_with(symbols).filter(finite).map_or(0.0, |bounds| effects_outset(n, bounds)));
         }
         let placed = matches!(n.kind, NodeKind::PlacedDocument(_));
         let inline = matches!(n.kind, NodeKind::Text(_));

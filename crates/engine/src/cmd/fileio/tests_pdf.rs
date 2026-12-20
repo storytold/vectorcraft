@@ -1122,6 +1122,39 @@ fn printing_notes_a_damaged_opacity_mask_whose_shadow_falls_inside_the_clipping_
     assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
 }
 
+/// A masked rectangle on tiles 2 and 4 casts a shadow on all four, in a placed document. Tile 1
+/// shows only the shadow and gets the warning.
+#[test]
+fn printing_notes_a_damaged_opacity_mask_on_a_tile_that_shows_only_the_shadow_of_its_art() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut source = session(1);
+    let board = source.doc().unwrap().doc.artboards[0].rect;
+    let rect = json!({"x": board.x0 + 63.0, "y": board.y0 + 5.0, "width": 34, "height": 70});
+    let art = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    source.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+    let white = source.execute("shape.rectangle", &rect).unwrap()["id"].clone();
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut source, 6, 6);
+    let at = source.doc().unwrap().doc.node(cut).and_then(|n| n.geometric_bounds()).unwrap();
+    source.execute("object.move", &json!({"ids": [cut.0], "dx": board.x0 + 90.0 - at.x0, "dy": board.y0 + 68.0 - at.y0})).unwrap();
+    let mask = source.execute("object.group", &json!({"ids": [white, cut.0]})).unwrap()["id"].clone();
+    source.execute("transparency.makeOpacityMask", &json!({"ids": [art, mask]})).unwrap();
+    let shadowed = source.execute("object.group", &json!({"ids": [art]})).unwrap()["id"].clone();
+    source.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [shadowed], "params": {"x": -20, "y": 0, "blur": 0}})).unwrap();
+    let dir = crate::tests_links::Folder::new("print-placed-shadow-alone");
+    let path = dir.file("shadowed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
+
+    let mut s = session(1);
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    s.execute("file.place", &json!({"path": path, "link": true, "at": [board.center().x, board.center().y]})).unwrap();
+    // At 3200 ppi the shadow is too large to draw whole, so the draw of tile 1 leaves the damaged
+    // image out of it.
+    let p = json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true, "bitmapResolution": 3200}, "media": "custom",
+        "width": 60, "height": 50, "scaling": "tileFull", "tileRange": "1"}});
+    let v = s.execute("file.print", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    assert_eq!(warnings(&v).iter().filter(|w| *w == NOTE).count(), 1, "{}", v["warnings"]);
+}
+
 /// With artboards ignored, the sheets follow the art: a damaged image the flattener or Print as
 /// Bitmap draws into an image gets the warning once.
 #[test]
