@@ -760,6 +760,10 @@ fn outline_parts(
             let region = clips && i == 0;
             let outlines = if region { None } else { outline(d, c) };
             let mut piece = Node { visible: text.visible, locked: text.locked, ..d.reid(outlines.as_ref().unwrap_or(c)) };
+            // Lay out the text piece as part of the original paragraph.
+            if let (NodeKind::Text(source), NodeKind::Text(t)) = (&c.kind, &mut piece.kind) {
+                t.first_para_continues = source.first_para_continues;
+            }
             if region {
                 out.id = piece.id;
             } else {

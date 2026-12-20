@@ -352,15 +352,15 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
     let effects = [
         ("distort.transform", json!({"moveH": 30.0, "scaleV": 120.0})),
         ("distort.transform", json!({"moveH": 60.0, "moveV": 60.0, "random": true})),
+        ("distort.roughen", json!({"size": 12.0, "relative": false, "detail": 10.0})),
         ("stylize.dropShadow", json!({"x": 12.0, "y": 12.0, "blur": 0.0})),
         ("threeD.extrude", json!({"depth": 20.0})),
     ];
     let mut wrong = vec![];
     for (effect, params) in effects {
-        // Outlines of painted type with a 3D effect look different from the type even where it does
-        // not clip: only the region is compared.
-        let solid = effect.starts_with("threeD");
-        let clips = |c: &TypeClip| c.name.contains("in None") && (!solid || c.name.starts_with("bars"));
+        // Roughen and 3D can change painted type when outlined, so compare only their regions.
+        let region_only = effect == "distort.roughen" || effect.starts_with("threeD");
+        let clips = |c: &TypeClip| c.name.contains("in None") && (!region_only || c.name.starts_with("bars"));
         for TypeClip { name, session: mut s, mask } in type_clips().into_iter().filter(clips) {
             let text = the_type(&s.doc().unwrap().doc);
             s.execute("effect.apply", &json!({"ids": [text.0], "effect": effect, "params": params, "item": null})).unwrap();
@@ -454,6 +454,35 @@ fn creating_outlines_of_a_threaded_frame_that_clips_leaves_the_thread() {
     assert!(outlined(s.doc().unwrap().doc.node(mask).unwrap()));
     assert_eq!(text(&s), flowed);
     assert!(s.doc().unwrap().doc.text_threads.is_empty(), "{:?}", s.doc().unwrap().doc.text_threads);
+}
+
+/// Outlining the second frame of a thread that clips preserves its continued paragraph's layout.
+#[test]
+fn creating_outlines_of_a_continued_paragraph_that_clips_keeps_its_layout() {
+    let _fonts = adding_fonts();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running past the first frame. ".repeat(3);
+    let a = id(s.execute("text.create", &json!({"x": 400, "y": 250, "text": story, "size": 18, "area": {"width": 150, "height": 60}})).unwrap());
+    let art = id(s.execute("shape.rectangle", &json!({"x": 520, "y": 330, "width": 180, "height": 170})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [art]})).unwrap();
+    let b = id(s.execute("shape.rectangle", &json!({"x": 400, "y": 330, "width": 300, "height": 170})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "firstLineIndent": 40})).unwrap();
+    let mask = NodeId(id(s.execute("object.clippingMask.make", &json!({"ids": [art, b]})).unwrap()));
+    let clip = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+    assert_eq!(clip, NodeId(b));
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [clip.0]})).unwrap();
+    let NodeKind::Text(t) = &s.doc().unwrap().doc.node(clip).unwrap().kind else { panic!("the second frame") };
+    assert!(t.first_para_continues && !t.plain_text().is_empty());
+    let before = picture(&s.doc().unwrap().doc);
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(outlined(doc.node(mask).unwrap()));
+    same_look("continued paragraph", &before, &picture(doc)).unwrap();
 }
 
 /// Underlined clipping type becomes a clipping path with a path per letter, the letters unpainted,

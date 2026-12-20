@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone, what it paints (bars, strokes and frame included) becoming art of that group or layer, and a live object in a clipping path that holds type becomes a path of the region it clips to; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects, by the region those effects make of its letters and bars, what it paints (bars, strokes and frame included) becoming art of that group or layer, and a live object in a clipping path that holds type becomes a path of the region it clips to; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -808,8 +808,8 @@ fn region_path(n: &Node, id: NodeId) -> Node {
     path
 }
 
-/// Type `n` as a clipping path that paints nothing: without its fills and strokes, those of its
-/// characters and its frame, its transparency and its effects.
+/// Clear the fills, strokes, frame paint, transparency and effects of clipping type `n`,
+/// including its characters' fills and strokes.
 fn without_paint(n: &Node) -> Node {
     let mut m = Node { opacity: 1.0, blend: Default::default(), isolate: false, knockout_shape: false, appearance: Default::default(), ..n.clone() };
     m.extras_mut().mask = None;
@@ -1052,10 +1052,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
-            // Type without letters goes on hiding what it clips. Outlines that stay off the type's
-            // plane, or take a random Transform effect by an id of their own, would clip elsewhere.
-            let random = n.appearance.effects.iter().any(super::expand::seeded);
-            let region = clipping && (children.is_empty() || (!on_plane && (random || n.projection().is_some())));
+            // Preserve the clipping region when glyph paths would change its geometry.
+            let region = clipping && (children.is_empty() || (!on_plane && (reshaped || n.projection().is_some())));
             if children.is_empty() && !region {
                 continue;
             }
