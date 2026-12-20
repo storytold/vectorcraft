@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_color::{Color, cms};
 
 use crate::ImageBlob;
@@ -46,6 +47,9 @@ pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool)
 /// An image's width, height, darkness and alpha, one byte a pixel each; the alpha is `None` when
 /// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
 pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
+/// Raw samples with the embedded ICC and decoded pixel model.
+pub type ProfiledSamples<T> = (T, Option<Vec<u8>>, ProfileKind);
 
 /// Straight RGBA mesh samples in 0 to 1, the embedded ICC profile, and the decoded pixel model.
 pub type ProfiledGrid = (Vec<([f32; 3], f32)>, Option<Vec<u8>>, vectorcraft_color::cms::ProfileKind);
@@ -250,7 +254,14 @@ impl ImageBlob {
     /// units) are given, and the function is called once for each pixel sampled. The image is
     /// decoded once for all the picks. `None` when it can't be decoded within [`MAX_RASTER_ALLOC`].
     pub fn sample_pixels(&self, picks: &[PixelPick<'_>]) -> Option<Vec<Vec<[u8; 4]>>> {
-        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        self.sample_pixels_with_profile(picks).map(|(pixels, _, _)| pixels)
+    }
+
+    /// Sample raw RGBA8 pixels and return their source profile and model from the same decode.
+    pub fn sample_pixels_with_profile(&self, picks: &[PixelPick<'_>]) -> Option<ProfiledSamples<Vec<Vec<[u8; 4]>>>> {
+        let (image, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+        let model = if image.color().has_color() { ProfileKind::Rgb } else { ProfileKind::Gray };
+        let img = image.into_rgba8();
         let (w, h) = img.dimensions();
         let (fw, fh) = (f64::from(w), f64::from(h));
         let span = |a: f64, b: f64, n: f64| {
@@ -283,7 +294,7 @@ impl ImageBlob {
             }
             out
         };
-        Some(picks.iter().map(|(area, budget, keep)| sample(*area, *budget, *keep)).collect())
+        Some((picks.iter().map(|(area, budget, keep)| sample(*area, *budget, *keep)).collect(), profile, model))
     }
 
     /// The image as a grayscale PNG: `f` gives each pixel's gray level from its (straight) RGB, and
@@ -457,6 +468,15 @@ impl ImageBlob {
         rgb_grid(&img, rows, cols)
     }
 
+    /// As [`Self::grid_samples`], retaining its RGBA8 rounding and the source profile.
+    pub fn grid_samples_rgb8_with_profile(&self, rows: u32, cols: u32) -> Option<ProfiledSamples<Vec<[u8; 4]>>> {
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        Some((rgb_grid(&img, rows, cols)?, profile.as_deref().cloned(), model))
+    }
+
     /// As [`Self::grid_samples`], with the embedded ICC profile from the same decode, when present.
     pub fn grid_samples_with_profile(&self, rows: u32, cols: u32) -> Option<ProfiledGrid> {
         use vectorcraft_color::cms::ProfileKind;
@@ -488,7 +508,11 @@ impl ImageBlob {
 
     /// The decoded pixels (the last image decoded is kept for the next sample).
     fn decoded(&self, srgb: bool) -> Option<Arc<image::RgbaImage>> {
-        type CachedPixels = ((String, bool), Arc<image::RgbaImage>);
+        self.decoded_with_profile(srgb).map(|(img, _, _)| img)
+    }
+
+    fn decoded_with_profile(&self, srgb: bool) -> Option<CachedImage> {
+        type CachedPixels = ((String, bool), CachedImage);
         thread_local! {
             static LAST: std::cell::RefCell<Option<CachedPixels>> = const { std::cell::RefCell::new(None) };
         }
@@ -496,14 +520,20 @@ impl ImageBlob {
         LAST.with_borrow_mut(|last| match last {
             Some((k, img)) if *k == key => Some(img.clone()),
             _ => {
-                let read = if srgb { srgb_rgba_within } else { rgba_within };
-                let img = Arc::new(read(&self.bytes, MAX_RASTER_ALLOC)?);
+                let (img, profile) = crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC).ok()??;
+                let model = if img.color().has_color() { ProfileKind::Rgb } else { ProfileKind::Gray };
+                let img = if srgb { crate::source_icc::in_srgb(img, profile.as_deref()) } else { img };
+                // Only raw samples need the ICC in the cache. Keep its existing validation bound.
+                let profile = profile.filter(|bytes| !srgb && bytes.len() <= crate::cmyk::MAX_ICC).map(Arc::new);
+                let img = (Arc::new(img.into_rgba8()), profile, model);
                 *last = Some((key, img.clone()));
                 Some(img)
             }
         })
     }
 }
+
+type CachedImage = (Arc<image::RgbaImage>, Option<Arc<Vec<u8>>>, ProfileKind);
 
 fn sample_object_pixels(img: &image::RgbaImage, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
     let scale = |n: u32, of: u32| f64::from(n) / f64::from(of.max(1));

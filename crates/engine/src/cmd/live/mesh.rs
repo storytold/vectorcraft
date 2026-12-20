@@ -960,9 +960,10 @@ fn image_mesh_samples(
         return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
     }
     if d.color_mode == ColorMode::Rgb {
-        let grid = blob.grid_samples(rows, cols).ok_or(UNREADABLE)?;
+        let (grid, profile, model) = blob.grid_samples_rgb8_with_profile(rows, cols).ok_or(UNREADABLE)?;
+        let space = super::super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), model == ProfileKind::Rgb);
         return Ok((
-            grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(),
+            grid.into_iter().map(|[r, g, b, alpha]| (space.color([r, g, b].map(unit)), unit(alpha))).collect(),
             recovered.then_some(RECOVERED).into_iter().collect(),
         ));
     }
@@ -2035,6 +2036,86 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// Making a mesh from untagged pixels keeps their displayed color and opacity,
+    /// even when the document stores RGB colors in a wider working space.
+    #[test]
+    fn image_mesh_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        let png = vectorcraft_trace::Raster::from_fn(4, 4, |_, _| [200, 60, 40, 128]).encode_png();
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+                run(&mut s, "edit.assignProfile", json!({"rgb": profile}));
+                run(&mut s, "file.place", json!({"name": "mesh.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+                let before = s.doc().unwrap();
+                let id = before.selection.objects[0];
+                let n = before.doc.node(id).unwrap();
+                let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
+                assert!(before.doc.images[&im.key].grid_samples_with_profile(1, 1).unwrap().1.is_none(), "untagged source");
+                let bounds = n.geometric_bounds().unwrap();
+                let undo = before.history.undo.len();
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb(want[0], want[1], want[2]).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0));
+                }
+                run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+                let after = s.doc().unwrap();
+                assert_eq!(after.history.undo.len(), undo + 1);
+                let n = after.doc.node(id).unwrap();
+                assert_eq!(n.geometric_bounds().unwrap(), bounds);
+                let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+                assert_eq!(mesh.points.len(), 4);
+                for point in &mesh.points {
+                    assert!((point.opacity - 128.0 / 255.0).abs() < 1e-6);
+                    let shown = point.color.to_rgb();
+                    assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                }
+                run(&mut s, "edit.undo", json!({}));
+                assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Image(_)));
+                run(&mut s, "edit.redo", json!({}));
+                assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Mesh(_)));
+            });
+        }
+    }
+
+    #[test]
+    fn image_mesh_preserves_tagged_working_rgb() {
+        use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+            run(&mut s, "edit.assignProfile", json!({"rgb": cms::PROPHOTO_RGB}));
+            run(&mut s, "file.place", json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+            let before = s.doc().unwrap();
+            let id = before.selection.objects[0];
+            let n = before.doc.node(id).unwrap();
+            let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
+            let expected = tagged_working_display(&before.doc.images[&im.key]);
+            let bounds = n.geometric_bounds().unwrap();
+            let undo = before.history.undo.len();
+            run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+            let after = s.doc().unwrap();
+            assert_eq!(after.history.undo.len(), undo + 1);
+            let n = after.doc.node(id).unwrap();
+            assert_eq!(n.geometric_bounds().unwrap(), bounds);
+            let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+            assert_eq!(mesh.points.len(), 4);
+            for point in &mesh.points {
+                assert!((point.opacity - 128.0 / 255.0).abs() < 1e-6);
+                assert_tagged_ink(point.color, expected);
+            }
+        });
     }
 
     /// A selected 2 × 2 gradient mesh on a 40 pt square at `x`, its points shading across both sides.

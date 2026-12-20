@@ -594,6 +594,9 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
                     let g = expanded.unwrap_or_else(|| {
                         vectorcraft_doc::symbol_overrides::with_source_inks(|| {

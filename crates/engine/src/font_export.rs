@@ -12,7 +12,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Range, RangeInclusive};
-use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, MAX_COORD, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{ARTBOARD_GAP, Appearance, ArtboardSide, Document, Node, NodeKind, SymbolBoxes};
 use write_fonts::tables::glyf::SimpleGlyph;
 
 pub const KEY: &str = "vectorcraftFontDesign";
@@ -587,7 +587,7 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
     // Check the rectangle reconstructed by artboard.new from the supplied width.
     let adjusted = Rect::new(rect.x0, rect.y0, rect.x0 + width, rect.y1);
     let adjusted_advance = rounded_advance(adjusted.width(), adjusted.height());
-    if !side_in_range(width) || !side_in_range(adjusted.width()) || adjusted.x1 > MAX_COORD || adjusted_advance != target {
+    if !side_in_range(width) || !side_in_range(adjusted.width()) || adjusted.x1 > doc.coord_limit() || adjusted_advance != target {
         return source_width;
     }
     if adjusted.x1 > rect.x1
@@ -602,7 +602,8 @@ fn glyph_copy_width(doc: &Document, source: Rect, rect: Rect, artwork_bounds: &[
 fn glyph_artwork_bounds(doc: &Document) -> Vec<Rect> {
     let mut obstacles = Vec::new();
     let mut container_bounds = Vec::new();
-    let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
+    let limit = doc.coord_limit();
+    let canvas = Rect::new(-limit, -limit, limit, limit);
     let symbols = doc.symbol_boxes();
     let sources = outline_sources(
         doc,
@@ -644,7 +645,8 @@ fn glyph_artboard_room(doc: &Document, source: Rect, artwork_bounds: &[Rect]) ->
     }
     let at = |x, y| Rect::new(x, y, x + width, y + height);
     let mut obstacles: Vec<_> = doc.artboards.iter().map(|board| board.rect).collect();
-    let canvas = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
+    let limit = doc.coord_limit();
+    let canvas = Rect::new(-limit, -limit, limit, limit);
     obstacles.extend_from_slice(artwork_bounds);
     let usable = |r: Rect| {
         r.x0 >= canvas.x0 && r.y0 >= canvas.y0 && r.x1 <= canvas.x1 && r.y1 <= canvas.y1 && side_in_range(r.width()) && side_in_range(r.height())
@@ -2879,6 +2881,7 @@ fn check_fitted_advances(doc: &Document, baseline: u16, margin: u16, features: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::MAX_COORD;
 
     #[test]
     fn assignment_checks_new_mapping_even_when_name_is_unchanged() -> crate::Result<()> {
@@ -5551,7 +5554,7 @@ mod tests {
 
     #[test]
     fn glyph_artboard_uses_a_gap_narrower_than_regular_spacing() {
-        use vectorcraft_doc::{Artboard, MAX_COORD};
+        use vectorcraft_doc::Artboard;
 
         let mut doc = Document::new(275., 275.);
         let template = doc.artboards[0].clone();
@@ -6090,6 +6093,23 @@ mod tests {
     #[test]
     fn font_advance_keeps_the_lower_limit_in_a_neighbor_slot() -> Result<(), String> {
         check_added_glyph_advance(0.05, Rect::new(131_072., 0., MAX_COORD, 100.), Point::new(131_072., -100. - ARTBOARD_GAP), 1)
+    }
+
+    #[test]
+    fn add_glyph_artboard_uses_nearby_space_on_an_infinite_canvas() {
+        let mut doc = Document::new(100., 100.);
+        doc.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        let source = Rect::new(8_000_000., 0., 8_000_100., 100.);
+        doc.artboards[0].rect = source;
+        doc.artboards[0].name = "A".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+
+        let result = session.execute("document.addGlyphArtboard", &json!({"character": "B"})).unwrap();
+        let index = result["index"].as_u64().unwrap() as usize;
+        let placed = session.doc().unwrap().doc.artboards[index].rect;
+        assert!(placed.x0 > source.x1 && placed.x0 < source.x1 + source.width(), "{placed:?} is beside {source:?}");
+        assert!(placed.y0 < source.y1 && placed.y1 > source.y0, "{placed:?} shares a row with {source:?}");
     }
 
     #[test]

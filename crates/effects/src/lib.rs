@@ -71,9 +71,11 @@ pub use adjust::{
     ADJUSTMENTS, CHANNELS, ColorMap, ImageHook, adjust, adjust_in_document, color_map, curve_at, curve_points, has_adjustment, is_adjustment,
     is_channel,
 };
+#[doc(hidden)]
+pub use bake::with_repeater_allowance;
 pub use bake::{
-    StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
-    fresh_ids, fresh_ids_with, needs_bake, try_bake_appearance,
+    REPEATER_UNDISTORTED, StrokeArt, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols,
+    bake_type_appearance, expand_art, expand_leaf, fresh_ids, fresh_ids_with, holds_distorted_repeater, needs_bake, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,

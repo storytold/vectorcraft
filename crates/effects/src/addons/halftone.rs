@@ -1324,8 +1324,7 @@ impl Halftone {
 
 /// The color [`Samples::cell_color`] gives as `rgb`.
 fn art_color(rgb: [u8; 3]) -> Color {
-    let [r, g, b] = rgb.map(|v| (f64::from(v) / COLOR_LEVELS) as f32);
-    Color::rgb(r, g, b)
+    Color::from_display_rgb(rgb.map(|v| (f64::from(v) / COLOR_LEVELS) as f32))
 }
 
 /// Which sample points of a screen's cells lie inside an outline: the outline turned into screen
@@ -3204,6 +3203,44 @@ mod tests {
         let cells = HYBRID_WINDOW.area() / (h.cell() * h.cell());
         let dots = cyan.subpaths.iter().filter(|sp| HYBRID_WINDOW.contains(sp.anchors[0].p)).count() as f64;
         assert!(dots < 0.8 * cells, "cyan has {dots} dots for {cells} cells");
+    }
+
+    #[test]
+    fn halftone_from_art_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+        // Multiples of 17 lie exactly on the 15-step color quantization grid.
+        let rgb = [204u8, 68, 34];
+        let want = rgb.map(|v| f32::from(v) / 255.0);
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb8(rgb[0], rgb[1], rgb[2]).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+                }
+                let h = Halftone { mono: true, from_art: true, screening: Screening::Am, ..spot_screen(DotShape::Circle, 0.0, true) };
+                let b = Rect::new(0.0, 0.0, 48.0, 48.0);
+                let (region, scale) = h.plan(b).unwrap();
+                let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+                let samples = Samples::new([rgb[0], rgb[1], rgb[2], 255].repeat(w * hh), (w, hh), region, scale, true, false).unwrap();
+                let outline = (shapes::rectangle(b).to_bezpath(), FillRule::NonZero);
+                let (layers, count) = h.layers(&samples, b, Some(&outline));
+                assert!(count > 0);
+                assert_eq!(layers.len(), 1);
+                let (path, color) = &layers[0];
+                assert!(!path.is_empty());
+                assert!(matches!(color, Color::Rgb { .. }));
+                let shown = color.to_rgb();
+                assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                let fixed_color = h.color;
+                let (fixed, fixed_count) = Halftone { from_art: false, ..h }.layers(&samples, b, Some(&outline));
+                assert_eq!(fixed_count, count);
+                assert_eq!(fixed.len(), 1);
+                assert_eq!(fixed[0].1, fixed_color);
+                let area = dark_in(path, b);
+                assert!(area > 0.0 && (area - dark_in(&fixed[0].0, b)).abs() < 1e-6 * b.area());
+            });
+        }
     }
 
     #[test]
