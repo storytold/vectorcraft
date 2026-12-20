@@ -365,10 +365,10 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let steps = p.get("commands").and_then(Value::as_array).filter(|steps| !steps.is_empty());
     let steps = steps.ok_or_else(|| bad("command.batch", "`discard: true` requires a nonempty `commands`"))?;
-    // `prefs.import` and the undo group commands neither preview nor run inside a preview, and a step
+    // Bookmark changes, `prefs.import` and undo group commands cannot run in a discarded batch, and a step
     // is no batch. A shape trail and a panel event end a preview they run in, which keeps it, so the
     // journal never records one as dropped; they are refused before they run.
-    let unpreviewed = |id: &str| id == "prefs.import" || id.starts_with("edit.undoGroup.");
+    let unpreviewed = |id: &str| id == "prefs.import" || id.starts_with("edit.undoGroup.") || super::super::bookmarks::changes_bookmarks(id);
     let refused = |id: &str| matches!(id, "command.batch" | "shape.drawTrail" | "plugin.panelEvent") || unpreviewed(id);
     // An unknown command fails before the batch ends a preview that is open, unless a `plugin.*`
     // command runs before it, which may add a plug-in's commands.
@@ -728,7 +728,10 @@ fn run_steps(
         s.restoring_selection = false;
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let (v, noted) = match step {
-            Ok(done) => done,
+            Ok(done) => {
+                s.follow_bookmarks();
+                done
+            }
             Err(e) => match restored.then(|| skipped_restoration(&e)).flatten() {
                 Some(skipped) => (skipped, params),
                 None => return Err(step_error(&e.to_string())),
