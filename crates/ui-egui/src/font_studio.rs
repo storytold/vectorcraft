@@ -801,20 +801,20 @@ impl Studio {
 /// The English name the panel gives the export that the action `ext` saves.
 fn export_name(ext: &str) -> &'static str {
     match ext {
-        "ttf" => "TTF font",
-        "otf" => "OTF font",
-        "woff" => "WOFF font",
-        "woff2" => "WOFF2 font",
-        "svg" => "SVG font",
-        "ufoz" => "UFOZ font source",
-        "png" => "PNG proof",
-        "csv" => "CSV spacing proof",
-        "pdf" => "PDF specimen",
-        "web" => "Web font package",
-        "ttc" => "TTC collection",
-        "otc" => "OTC collection",
-        "fea" => "OpenType features",
-        _ => "Font",
+        "ttf" => tl_later!("TTF font"),
+        "otf" => tl_later!("OTF font"),
+        "woff" => tl_later!("WOFF font"),
+        "woff2" => tl_later!("WOFF2 font"),
+        "svg" => tl_later!("SVG font"),
+        "ufoz" => tl_later!("UFOZ font source"),
+        "png" => tl_later!("PNG proof"),
+        "csv" => tl_later!("CSV spacing proof"),
+        "pdf" => tl_later!("PDF specimen"),
+        "web" => tl_later!("Web font package"),
+        "ttc" => tl_later!("TTC collection"),
+        "otc" => tl_later!("OTC collection"),
+        "fea" => tl_later!("OpenType features"),
+        _ => tl_later!("Font"),
     }
 }
 
@@ -851,7 +851,8 @@ fn panel_error_text(lang: crate::i18n::Lang, export: Option<&str>, error: &str) 
     let error = error_text(lang, error);
     match export {
         Some(export) => {
-            crate::i18n::tr(lang, "{export} export failed: {error}").replace("{export}", crate::i18n::tr(lang, export)).replace("{error}", &error)
+            let template = crate::i18n::tr(lang, tl_later!("{export} export failed: {error}"));
+            template.replace("{export}", crate::i18n::tr(lang, export)).replace("{error}", &error)
         }
         None => error,
     }
@@ -4252,9 +4253,14 @@ mod tests {
     }
 
     /// A desktop save whose drawing was closed or reverted while its save dialog was open shows why in the panel,
-    /// with the status bar hidden, and exports nothing.
+    /// with the status bar hidden, and exports nothing. The panel keeps the English text, which it translates each time
+    /// it draws, so a later change of language changes the reason too.
     #[test]
     fn retired_desktop_save_shows_why_in_the_panel() -> Result<(), String> {
+        use crate::i18n::LangExt;
+
+        let swedish = crate::i18n::Lang::from_code("sv").ok_or("Missing Swedish")?;
+        crate::i18n::set_current(swedish);
         for close in [true, false] {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
             let other = app.session.add_document(Document::new(100., 100.), None);
@@ -4269,10 +4275,10 @@ mod tests {
             let why = if close {
                 app.run("document.activate", serde_json::json!({ "index": other }))?;
                 assert!(app.session.close_document(original));
-                file_asks::closed()
+                "The document was closed while its file dialog was open"
             } else {
                 app.session.active_mut().ok_or("Missing font drawing")?.reverts += 1;
-                file_asks::reverted()
+                "The drawing was reverted while its file dialog was open"
             };
             let dir = vectorcraft_testkit::TempDir::new("font-retired-save");
             let path = dir.join("Poster-specimen.pdf");
@@ -4281,7 +4287,8 @@ mod tests {
             assert_eq!(app.ui.font_import_error.as_deref(), Some(why), "close={close}");
             assert_eq!(app.ui.font_import_error_export, Some("PDF specimen"), "close={close}");
             assert!(app.ui.scroll_to_font_import_error, "close={close}");
-            assert_eq!(app.ui.status, why, "close={close}");
+            assert_eq!(app.ui.status, crate::i18n::tr(swedish, why), "close={close}");
+            assert_ne!(app.ui.status, why, "close={close}: the status bar's text is translated");
             assert!(!path.exists(), "close={close}");
         }
         Ok(())

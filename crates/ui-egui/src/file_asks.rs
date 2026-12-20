@@ -110,9 +110,12 @@ pub(crate) fn busy() -> &'static str {
     tl!("A file dialog is open: choose there first")
 }
 
+/// The English text of [`closed`].
+const CLOSED: &str = tl_later!("The document was closed while its file dialog was open");
+
 /// What the status bar says when the document a file dialog was asked for closed before it answered.
 pub(crate) fn closed() -> &'static str {
-    tl!("The document was closed while its file dialog was open")
+    tl!(CLOSED)
 }
 
 /// Run `f` as the continuation of a dialog automation opened (`automated`), or as a person's.
@@ -318,17 +321,20 @@ pub(crate) fn open_params(picked: &Picked) -> Option<Map<String, Value>> {
     Some(params)
 }
 
+/// The English text of [`reverted`].
+const REVERTED: &str = tl_later!("The drawing was reverted while its file dialog was open");
+
 /// What the status bar says when the drawing a file dialog was asked for was reverted before it answered.
 pub(crate) fn reverted() -> &'static str {
-    tl!("The drawing was reverted while its file dialog was open")
+    tl!(REVERTED)
 }
 
-/// Why a request for drawing `uid` at revert count `reverts` can no longer receive its answer: the
+/// Why a request for drawing `uid` at revert count `reverts` can no longer receive its answer, in English: the
 /// drawing is closed or was reverted since. `None` while it is still open at that revert count.
 fn retired(app: &VectorcraftApp, uid: u64, reverts: u64) -> Option<&'static str> {
     match app.session.documents().iter().find(|d| d.uid == uid) {
-        None => Some(closed()),
-        Some(d) if d.reverts != reverts => Some(reverted()),
+        None => Some(CLOSED),
+        Some(d) if d.reverts != reverts => Some(REVERTED),
         Some(_) => None,
     }
 }
@@ -406,12 +412,15 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
             picked => picked,
         };
         let mut report_failure = matches!((w.reply, &picked), (PickReply::OpenWithPickerFailures | PickReply::SaveWithFailures, Picked::Failed(_)));
+        let mut retired_by = None;
         if !report_failure
             && matches!(w.reply, PickReply::OpenWithPickerFailures)
             && let Some(why) = w.doc.and_then(|(uid, reverts)| retired(app, uid, reverts))
         {
             // A requester that takes picker failures also hears why its drawing retired the request, so it can show it.
+            // It gets the English text, which it translates where it draws it.
             picked = Picked::Failed(why.into());
+            retired_by = Some(why);
             report_failure = true;
         }
         if !report_failure && w.doc.is_some_and(|(uid, reverts)| !on_document(app, uid, Some(reverts))) {
@@ -419,6 +428,11 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
         }
         let Waiting { scope, automated, then, .. } = w;
         let result = scope.run(|| as_automated(app, automated, |app| then(app, picked)));
+        // The status bar has no message row for this text, so it takes the translation, as `on_document` gives it.
+        let result = match retired_by {
+            Some(why) => result.map_err(|error| if error == why { tl!(why).into() } else { error }),
+            None => result,
+        };
         report(app, result);
     }
 }
