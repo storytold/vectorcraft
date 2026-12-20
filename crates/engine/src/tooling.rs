@@ -1918,8 +1918,11 @@ impl Session {
     }
 
     /// Unpick every mesh point the active tool and the one lending it hold, for a command that
-    /// selects objects whole.
+    /// selects objects whole. Canceling an open preview does not pick them again.
     pub(crate) fn unpick_mesh_points(&mut self) {
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.mesh_picks_before_drop = [None, None];
+        }
         for tool in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
             tool.keep_mesh_points(Default::default());
         }

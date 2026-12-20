@@ -493,6 +493,28 @@ fn select_all_unpicks_the_points_of_the_tool_that_lends_the_selection_tool() {
     assert!(s.doc().unwrap().doc.node(m).is_none());
 }
 
+/// Select All while a preview that dropped the picked points is open leaves them unpicked when the
+/// preview is canceled, so Delete then deletes the mesh.
+#[test]
+fn select_all_during_a_preview_keeps_the_points_unpicked_after_cancel() {
+    let (mut s, m) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    for select_all in [false, true] {
+        press(&mut s, m, 4, Mods::default());
+        s.begin_interaction("Delete Point").unwrap();
+        s.preview("object.mesh.deletePoint", &json!({"id": m.0, "index": 4})).unwrap();
+        assert!(s.tool_mesh_points().is_none(), "the preview drops the pick");
+        if select_all {
+            s.execute("select.all", &json!({})).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.tool_mesh_points().is_none(), select_all);
+    }
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(m).is_none());
+}
+
 /// Delete leaves the points picked on a mesh that is no longer selected alone.
 #[test]
 fn delete_leaves_picked_points_of_meshes_outside_the_selection() {

@@ -22062,7 +22062,7 @@ style, orientation, bend and distortions (or the mesh's rows and columns), Reset
 Envelope Options.
 
 ```json
-{"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":true}}}
+{"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":false}}}
 {"name":"run_command","arguments":{"command":"object.mesh.movePoint","params":{"id":12,"index":4,"x":220,"y":140,"handle":0}}}
 ```
 
