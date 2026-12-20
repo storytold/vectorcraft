@@ -1549,6 +1549,37 @@ mod tests {
         }
     }
 
+    /// A click takes a locked object under the pointer as a target, as a drag of the point does: a
+    /// path, a guide object, or one on a locked layer. The object it covers stays a target.
+    #[test]
+    fn the_reference_point_snaps_to_locked_art() {
+        use vectorcraft_doc::{Appearance, Node};
+        let (d, s) = doc_with_paths_and_guides();
+        let p = paint();
+        let (line, guide_object) = ((Point::new(331.0, 129.0), Point::new(330.0, 130.0)), (Point::new(350.0, 471.0), Point::new(350.0, 470.0)));
+        let art: Vec<NodeId> = d.layers[0].children().into_iter().flatten().filter(|n| !n.is_ruler_guide()).map(|n| n.id).collect();
+        for locked in [art, vec![d.layers[0].id]] {
+            let mut d = d.clone();
+            for id in locked {
+                d.node_mut(id).unwrap().locked = true;
+            }
+            let cx = cx(&d, &s, &p);
+            for (at, want) in [line, guide_object] {
+                for q in [clicked(TransformKind::Rotate, &cx, at), dragged(TransformKind::Rotate, &cx, at).0] {
+                    assert!(q.distance(want) < 1e-6, "{at:?}: {q:?}");
+                }
+            }
+        }
+        // A locked rectangle over the line.
+        let mut d = d.clone();
+        let mut cover = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(280.0, 80.0, 420.0, 220.0)), Appearance::default_art());
+        cover.locked = true;
+        d.insert(Some(d.layers[0].id), usize::MAX, cover).unwrap();
+        let cx = cx(&d, &s, &p);
+        assert!(clicked(TransformKind::Rotate, &cx, line.0).distance(line.1) < 1e-6);
+        assert!(clicked(TransformKind::Rotate, &cx, Point::new(281.0, 170.0)).distance(Point::new(280.0, 170.0)) < 1e-6);
+    }
+
     /// A transform drag pressed beside an edge or a ruler guide still starts from the pressed
     /// point: only an anchor or a center takes hold of it.
     #[test]

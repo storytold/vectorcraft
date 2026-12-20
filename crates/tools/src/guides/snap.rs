@@ -1,3 +1,5 @@
+use vectorcraft_doc::hit::hit_test_visible;
+
 use super::targets::{Targets, span};
 use super::{
     Affine, GlyphSnap, GuideStyle, Handle, HitOptions, Line, NodeId, OrientedBox, Overlay, ParamCurve, ParamCurveDeriv, ParamCurveNearest, PathSeg,
@@ -735,28 +737,33 @@ impl HandleSnap {
 /// centre of the selection or of the object under the pointer, when Snap to Point or Smart Guides
 /// is on.
 pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
-    snap_near(cx, p, false, |t| t)
+    snap_near(cx, p, false, false, |t| t)
 }
 
-/// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, else to the
-/// ruler guides (shown, with Lock Guides off; one locked on its own counts) and, with Smart Guides
-/// on, to the path segments of the same objects. An anchor or a centre in reach wins, then a
-/// crossing, then a path.
+/// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, also to the
+/// visible object under the pointer when it is locked, else to the ruler guides (shown, with Lock
+/// Guides off; one locked on its own counts) and, with Smart Guides on, to the path segments of the
+/// same objects. An anchor or a centre in reach wins, then a crossing, then a path.
 pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
-    snap_near(cx, p, cx.smart_guides, |t| t.with_rulers(cx))
+    snap_near(cx, p, true, cx.smart_guides, |t| t.with_rulers(cx))
 }
 
 /// Snap `p` to the anchors and centres (with `segments`, the path segments too) of the selection
-/// and of the object under the pointer, and to what `add` adds to those targets, when Snap to
-/// Point or Smart Guides is on. Guide objects count unless the guides are hidden.
-fn snap_near(cx: &ToolContext, p: Point, segments: bool, add: impl FnOnce(Targets) -> Targets) -> (Point, Vec<Overlay>) {
+/// and of the object under the pointer (with `locked`, the topmost visible one too, which need not
+/// be editable), and to what `add` adds to those targets, when Snap to Point or Smart Guides is
+/// on. Guide objects count unless the guides are hidden.
+fn snap_near(cx: &ToolContext, p: Point, locked: bool, segments: bool, add: impl FnOnce(Targets) -> Targets) -> (Point, Vec<Overlay>) {
     if !(cx.snap_to_point || cx.smart_guides) {
         return (p, vec![]);
     }
     let tol = if cx.smart_guides { cx.snap_tol() } else { cx.tol(cx.snap_tolerance) };
     let skip_guides = !cx.guides_visible;
     let mut roots = cx.selection.objects.clone();
-    roots.extend(hit_test(cx.doc, p, HitOptions { tol, skip_guides, ..cx.hit_options() }).map(|h| h.leaf));
+    let opt = HitOptions { tol, skip_guides, ..cx.hit_options() };
+    roots.extend(hit_test(cx.doc, p, opt).map(|h| h.leaf));
+    if locked {
+        roots.extend(hit_test_visible(cx.doc, p, opt).map(|h| h.leaf));
+    }
     let near = Rect::new(p.x - tol, p.y - tol, p.x + tol, p.y + tol);
     add(Targets::near(cx.doc, &roots, near, segments, skip_guides)).styled(cx).snap_point(p, tol)
 }
