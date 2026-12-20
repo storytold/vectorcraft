@@ -710,6 +710,50 @@ mod tests {
         (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
     }
 
+    /// A gradient draft commits in place as one swatch edit, and cancelling another draft keeps it unchanged.
+    #[test]
+    fn gradient_swatch_options_commit_and_cancel_a_gradient_draft() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ramp", "gradient": {
+            "kind": "radial", "angle": 27, "stops": [
+                {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+            ]
+        }})).unwrap();
+        let gradient = |app: &VectorcraftApp| {
+            match &app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint {
+                Paint::Gradient(g) => g.as_ref().clone(),
+                _ => panic!("expected a gradient swatch"),
+            }
+        };
+        let original = gradient(&app);
+        let mut draft = original.clone();
+        draft.gradient.stops[0].opacity = 0.4;
+        let id = dialog_id(KIND);
+        for commit in [false, true] {
+            open(&mut app, "Ramp").unwrap();
+            set(&app, &ctx, &[("preview", json!(false))]);
+            with_dialog(&app, id, |dialog| {
+                assert!(dialog.fields().contains("gradient"), "the gradient is an editable draft");
+                dialog.set_field("gradient", FieldValue::Json(json!(draft)));
+            }).unwrap();
+            assert_eq!(gradient(&app), original, "drafting does not change the swatch before OK");
+            let undo = app.session.active().unwrap().history.undo.len();
+            let host = app.dialogs().unwrap();
+            host.with(|dialogs| {
+                if commit {
+                    dialogs.confirm_by_id(&ctx, id);
+                } else {
+                    dialogs.cancel_by_id(&ctx, id);
+                }
+            });
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(gradient(&app), if commit { draft.clone() } else { original.clone() });
+            assert_eq!(app.session.active().unwrap().history.undo.len(), undo + usize::from(commit));
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(gradient(&app), original);
+    }
+
     /// Draws Swatch Options open on a swatch of `gradient` (`swatch.new`'s parameter), and returns the window and the
     /// vertices of the preview.
     fn gradient_preview(gradient: Value) -> (Fixture, Vec<egui::epaint::Vertex>) {
