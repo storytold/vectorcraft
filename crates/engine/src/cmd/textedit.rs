@@ -15,6 +15,7 @@ use super::{
     CommandSpec, EngineError, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, finite_numbers, has_doc, has_selection,
     index, number_or, object_param, str_param, switch_or, targets, text_param,
 };
+use crate::session::EditValidation;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -1284,7 +1285,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     let protect = s.prefs.missing_glyph_protection && sets_font;
     // The fonts the styled characters are set in, for the warning.
     let mut set = std::collections::BTreeSet::new();
-    let n = s.edit("Character", |d, _| {
+    let changed = std::cell::Cell::new(false);
+    let style = |d: &mut vectorcraft_doc::Document, _: &mut _| {
         let mut n = 0;
         for (f, change, a, b) in &parts {
             let (a, b) = (*a, *b);
@@ -1294,9 +1296,9 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 n = if *f == id { t.runs.len() } else { n };
                 continue;
             }
-            let before = protect.then(|| t.runs.clone());
+            let before = t.clone();
             edit::style_range(&mut t.runs, a, b, |st| change.apply(st));
-            let kept = before.map(|before| protect_missing_glyphs(&before, &mut t.runs)).unwrap_or_default();
+            let kept = if protect { protect_missing_glyphs(&before.runs, &mut t.runs) } else { vec![] };
             if sets_font {
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
@@ -1307,9 +1309,17 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 Some((at, l)) => super::typecmd::refresh_with_leading(t, at, l),
                 None => refresh_bounds(t),
             }
+            changed.set(changed.get() || *t != before);
             n = if *f == id { t.runs.len() } else { n };
         }
         Ok(n)
+    };
+    // Text that already has the attributes takes no undo step, as with `text.setFormat`.
+    let n = s.edit_validated("Character", style, |stage| {
+        if let EditValidation::BeforeCommit { commit, .. } = stage {
+            *commit = changed.get();
+        }
+        Ok(())
     })?;
     let mut out = json!({"id": id.0, "runs": n});
     if let Some(w) = super::fonts::set_font_warning(set) {

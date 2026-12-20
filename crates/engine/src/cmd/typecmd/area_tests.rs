@@ -2084,6 +2084,13 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
     let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
     let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
     assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (2, 3), (1, 1)]);
+    // Counts no byte holds in a saved run: the file opens, with the nearest ends of the range.
+    let file = String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let damaged =
+        file.replace("\"warichuCharsBefore\":2", "\"warichuCharsBefore\":-1").replace("\"warichuCharsAfter\":3", "\"warichuCharsAfter\":256");
+    let back = vectorcraft_format::load(damaged.as_bytes()).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (1, 10), (1, 1)]);
     let attrs = super::super::textstyles::char_attrs(&runs(&s)[1].style);
     assert_eq!((attrs["warichuCharsBefore"].clone(), attrs["warichuCharsAfter"].clone()), (json!(2), json!(3)));
 
@@ -2096,6 +2103,21 @@ fn warichu_line_breaking_options_are_set_saved_and_checked() {
     s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5})).unwrap();
     assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(5, 4), (2, 4), (1, 4)]);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    // The values the range already has: no undo step, and Redo still has its step.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 6})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    for p in [
+        json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5}),
+        json!({"id": id, "start": 3, "end": 7, "warichuCharsBefore": 2, "warichuCharsAfter": 4}),
+        json!({"id": id, "warichuCharsAfter": 4}),
+    ] {
+        let out = s.execute("text.setRangeStyle", &p).unwrap();
+        assert_eq!(out, json!({"id": id, "runs": 3}), "{p}");
+        assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len()), (undo, redo), "{p}");
+    }
+    assert_eq!((redo, breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()), (1, vec![(5, 4), (2, 4), (1, 4)]));
 
     let before = s.doc().unwrap().doc.clone();
     for (cmd, p, want) in [

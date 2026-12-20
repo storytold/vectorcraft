@@ -19320,7 +19320,7 @@ carry them (`charStyle.new`, `charStyle.setAttrs` and `charStyle.edit` refuse a 
 outside its range is refused with `` `warichuLines` must be a whole number from 1 to 6 ``,
 `` `warichuCharsBefore` must be a whole number from 1 to 10 `` or
 `` `warichuScale` must be from 10 to 100 ``, naming the key, and an unknown alignment with the list of the values. One
-undo step; a `text.setFormat` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
+undo step; a `text.setFormat` or `text.setRangeStyle` call that changes nothing records none. `ui.warichuSettings` opens the Warichu Settings dialog on the
 values the selected characters share, a blank field where they differ; OK sends the values that changed and leaves a
 blank field's value alone. Alignment is a row of icon buttons, one per `warichuAlign` value, with the Paragraph panel's
 icons for the alignments it shares; the dialog opens with none pressed when the characters differ. The row's automation

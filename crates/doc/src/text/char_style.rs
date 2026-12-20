@@ -180,7 +180,7 @@ pub struct CharStyle {
     pub warichu: bool,
     /// Warichu Settings › Lines: how many lines a warichu block is stacked on, within
     /// [`WARICHU_LINES`]. Saved only when not 2.
-    #[serde(default = "two", rename = "warichuLines", skip_serializing_if = "is_two")]
+    #[serde(default = "two", rename = "warichuLines", skip_serializing_if = "is_two", deserialize_with = "nearest_count")]
     pub warichu_lines: u8,
     /// Warichu Settings › Line Gap, in points from 0 to [`MAX_WARICHU_GAP`]: the space between the
     /// lines of a warichu block. Saved only when not 0.
@@ -196,12 +196,12 @@ pub struct CharStyle {
     /// Warichu Settings › Line Breaking Options › Characters Before Break: the fewest characters
     /// a warichu line holds before the text breaks to the block's next line, within
     /// [`WARICHU_BREAK_CHARS`]. Saved only when not 1.
-    #[serde(default = "one", rename = "warichuCharsBefore", skip_serializing_if = "is_one")]
+    #[serde(default = "one", rename = "warichuCharsBefore", skip_serializing_if = "is_one", deserialize_with = "nearest_count")]
     pub warichu_chars_before: u8,
     /// Warichu Settings › Line Breaking Options › Characters After Break: the fewest characters a
     /// warichu line holds after the text breaks to it from the line before, within
     /// [`WARICHU_BREAK_CHARS`]. Saved only when not 1.
-    #[serde(default = "one", rename = "warichuCharsAfter", skip_serializing_if = "is_one")]
+    #[serde(default = "one", rename = "warichuCharsAfter", skip_serializing_if = "is_one", deserialize_with = "nearest_count")]
     pub warichu_chars_after: u8,
     /// Digits (Character panel menu, Middle Eastern options): the numeral system the digits of
     /// these characters are drawn in, whatever digits were typed.
@@ -608,6 +608,19 @@ pub const WARICHU_SCALE: std::ops::RangeInclusive<f64> = 10.0..=100.0;
 /// The Warichu Settings Line Breaking Options range ([`CharStyle::warichu_chars_before`] and
 /// [`CharStyle::warichu_chars_after`]), in characters.
 pub const WARICHU_BREAK_CHARS: std::ops::RangeInclusive<u8> = 1..=10;
+
+/// Reads a whole number a byte may not hold as the nearest one it does: 0 for a negative number,
+/// 255 for one above it. Both ends are outside the ranges of the Warichu Settings counts, so
+/// [`CharStyle::keep_dimensions_in_range`] takes them into range when a file opens and
+/// [`CharStyle::check_ranges`] refuses them in a command. A fraction is refused.
+fn nearest_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let v = f64::deserialize(d)?;
+    if v.fract() != 0.0 {
+        return Err(serde::de::Error::invalid_value(serde::de::Unexpected::Float(v), &"a whole number"));
+    }
+    // A whole number within the u8 bounds after the clamp, so the cast keeps the value.
+    Ok(v.clamp(0.0, f64::from(u8::MAX)) as u8)
+}
 
 fn one() -> u8 {
     1

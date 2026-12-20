@@ -239,6 +239,31 @@ fn warichu_break_chars_are_saved_only_when_set_and_kept_in_range() {
     assert_eq!((kept("warichuCharsBefore"), kept("warichuCharsAfter"), kept("warichuLines")), (Some(3), Some(10), Some(1)));
 }
 
+/// A saved Warichu Lines or Line Breaking Option that a byte can't hold reads, and is then kept
+/// within the option's range; a fraction or a value that is not a number is refused.
+#[test]
+fn warichu_counts_too_large_for_a_byte_or_negative_are_read_and_kept_in_range() {
+    let read = |key: &str, value: serde_json::Value| {
+        let mut saved = serde_json::to_value(CharStyle::default()).unwrap();
+        saved[key] = value;
+        serde_json::from_str::<CharStyle>(&saved.to_string())
+    };
+    let counts = |s: &CharStyle| [s.warichu_lines, s.warichu_chars_before, s.warichu_chars_after];
+    for (i, (key, hi)) in [("warichuLines", 6), ("warichuCharsBefore", 10), ("warichuCharsAfter", 10)].into_iter().enumerate() {
+        for (value, want) in [(-1i64, 1), (i64::MIN, 1), (0, 1), (3, 3), (256, hi), (257, hi), (i64::MAX, hi)] {
+            let mut style = read(key, value.into()).unwrap();
+            // Out of range until it is kept in range, so the style commands can refuse it.
+            let unchanged = (1..=i64::from(hi)).contains(&value);
+            assert_eq!(style.check_ranges(|k| k == key).is_ok(), unchanged, "{key} {value}");
+            style.keep_dimensions_in_range();
+            assert_eq!(counts(&style)[i], want, "{key} {value}");
+        }
+        for value in [serde_json::json!(2.5), serde_json::json!(-0.5), serde_json::json!("3"), serde_json::Value::Null] {
+            assert!(read(key, value.clone()).is_err(), "{key} {value}");
+        }
+    }
+}
+
 /// Each Indic numeral system draws 0–9 (and the Arabic-Indic sets) as the ten digits of its
 /// script's block; every system saves under its id, which reads back, and other names are refused.
 #[test]
