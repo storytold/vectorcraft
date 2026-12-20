@@ -651,6 +651,10 @@ fn type_objects_take_the_vector_on_their_runs_in_text_space() {
     s.execute("paint.setFill", &json!({"gradient": {"start": [90, 200], "end": [90, 100]}})).unwrap();
     let (_, doc) = node(&s, id).proxy_gradient(false, None).unwrap();
     assert!(doc.end.distance(Point::new(90.0, 100.0)) < 1e-9, "{doc:?}");
+    // A null `swatch` next to it names no swatch, so the vector still moves into text space.
+    s.execute("paint.setFill", &json!({"gradient": {"start": [90, 200], "end": [90, 50]}, "swatch": null})).unwrap();
+    let (_, doc) = node(&s, id).proxy_gradient(false, None).unwrap();
+    assert!(doc.end.distance(Point::new(90.0, 50.0)) < 1e-9, "{doc:?}");
 }
 
 #[test]

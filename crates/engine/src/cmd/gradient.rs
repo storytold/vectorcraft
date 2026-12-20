@@ -1009,7 +1009,7 @@ pub(crate) fn unplaced(paint: &Paint) -> Paint {
 
 /// Is `p` applying a swatch (whose gradient placement belongs to the art it was saved from)?
 fn applies_swatch(p: &Value) -> bool {
-    p.get("swatch").is_some()
+    super::paint::names_swatch(p)
 }
 
 /// `paint` as applied to an object with `bounds`: a gradient given an `aspect` but no vector is
