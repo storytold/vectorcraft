@@ -1932,6 +1932,10 @@ impl Session {
         self.tool.mesh_point_selection().filter(|points| !points.is_empty())
     }
 
+    pub(crate) fn tool_held_mesh_points(&self) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+        self.tool.held_mesh_points().filter(|points| !points.is_empty())
+    }
+
     /// Unpick every mesh point the active tool and the one lending it hold, for a command that
     /// selects objects whole. Canceling an open preview, also one set aside for the command, does
     /// not pick them again.

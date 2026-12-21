@@ -8413,7 +8413,7 @@ already walks Image Trace. Short agent entry points:
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 8, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 9, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -22582,7 +22582,7 @@ picked, as when a 1×1 mesh has its four corners picked, Delete deletes the obje
 line to remove, so with only corners picked Delete is an error that changes nothing. An object named in `points` of
 `edit.clear` is never deleted. An empty list, `points: []`, names no object: the picked mesh points are ignored, so a
 selected mesh or envelope is deleted, and the rest of the selection is deleted as usual. Delete returns an error if a
-picked point index is outside the object's current mesh or outline.
+picked point index is outside the object's current mesh or outline. Delete also uses points held by the Eyedropper.
 
 While a selected, editable mesh has
 points picked, an Eyedropper click or Shift-click on an image or other art samples the color under the pointer into

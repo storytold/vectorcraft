@@ -698,14 +698,18 @@ fn delete_removes_the_mesh_lines_through_the_picked_points() {
     let lined = sliding_mesh(&s, m);
     let undo = |s: &Session| s.doc().unwrap().history.undo.len();
     let n = undo(&s);
-    for tool in ["directSelection", "mesh"] {
-        s.select_tool(tool, ViewInfo::default()).unwrap();
+    for tool in ["directSelection", "mesh", "eyedropper"] {
+        let picking_tool = if tool == "eyedropper" { "mesh" } else { tool };
+        s.select_tool(picking_tool, ViewInfo::default()).unwrap();
         press(&mut s, m, 4, Mods::default());
+        if tool != picking_tool {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+        }
         s.execute("edit.clear", &json!({})).unwrap();
         assert_eq!((sliding_mesh(&s, m).rows, sliding_mesh(&s, m).cols), (1, 1), "{tool}");
         assert_eq!(colors(&s, m), plain.points.iter().map(|q| q.color).collect::<Vec<_>>());
         assert_eq!((undo(&s), &s.doc().unwrap().selection.objects), (n + 1, &vec![m]));
-        assert!(s.tool_mesh_points().is_none());
+        assert!(s.tool_held_mesh_points().is_none());
         let after = sliding_mesh(&s, m);
         let (cmd, params) = s.journal.last().unwrap().clone();
         s.execute("edit.undo", &json!({})).unwrap();
@@ -714,6 +718,7 @@ fn delete_removes_the_mesh_lines_through_the_picked_points() {
         assert_eq!(sliding_mesh(&s, m), after, "the journal repeats it with nothing picked");
         s.execute("edit.undo", &json!({})).unwrap();
     }
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
     // A point on the top edge has only its column, and a corner picked with it has nothing to add.
     press(&mut s, m, 1, Mods::default());
     press(&mut s, m, 8, Mods { shift: true, ..Default::default() });
