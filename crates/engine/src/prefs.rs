@@ -295,6 +295,7 @@ pub struct Prefs {
     /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
     /// is read in points (on by default; the reference app dims it unless a unit is Picas).
     pub numbers_without_units_are_points: bool,
+    pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
     pub guide_color: String,
@@ -878,6 +879,7 @@ impl Default for Prefs {
             units_type: s("points"),
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
+            dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
             guide_style: s("lines"),

@@ -268,6 +268,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "unitsAsianType",
         "Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.",
     ),
+    ("dimensionOptionsPerDocument", "Save measurement units, precision, and scale with the active document."),
     ("numbersWithoutUnitsArePoints", "When on, a number typed without a unit into a field in picas is read in points."),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid

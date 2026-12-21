@@ -604,6 +604,9 @@ impl Session {
     pub(crate) fn make_tool(&self, id: &str) -> Box<dyn Tool> {
         let mut t = vectorcraft_tools::create(id);
         Self::restore_tool_settings(&self.prefs, t.as_mut());
+        if id == "dimension" && self.prefs.dimension_options_per_document {
+            t.set_option("style", &self.effective_dimension_style());
+        }
         // General › Corner Radius is the Rounded Rectangle tool's radius (#394).
         if id == ROUNDED_RECTANGLE {
             t.set_option("cornerRadius", &Value::from(self.prefs.corner_radius));
@@ -643,8 +646,33 @@ impl Session {
         }
     }
 
+    fn effective_dimension_style(&self) -> Value {
+        use vectorcraft_doc::dimension::DimensionOptions;
+
+        let saved = self.prefs.tool_settings.get("dimension").and_then(|settings| settings.get("style"));
+        let mut style: DimensionOptions = saved.and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
+        if self.prefs.dimension_options_per_document
+            && let Some(measurement) = self.active().and_then(|state| state.doc.dimension_measurement.as_ref())
+        {
+            measurement.apply_to(&mut style);
+        }
+        serde_json::json!(style)
+    }
+
+    pub(crate) fn refresh_dimension_style(&mut self) {
+        if self.tool.id() != "dimension" && !self.lender.as_ref().is_some_and(|tool| tool.id() == "dimension") {
+            return;
+        }
+        let style = self.effective_dimension_style();
+        for tool in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+            if tool.id() == "dimension" {
+                tool.set_option("style", &style);
+            }
+        }
+    }
+
     /// Store the persistent options of `t` in `prefs` (so they are saved with them too).
-    fn store_tool_settings(prefs: &mut Prefs, t: &dyn Tool) {
+    fn store_tool_settings(prefs: &mut Prefs, t: &dyn Tool, preserve_dimension_measurement: bool) {
         let opts = t.options();
         // The radius ↑ and ↓ set while drawing a rounded rectangle (or `tool.setOption`) is the
         // Corner Radius preference from then on, as in the reference app
@@ -658,7 +686,15 @@ impl Session {
             let saved = prefs.tool_settings.entry(store.to_string()).or_default();
             for k in keys {
                 if let Some(v) = opts.get(*k) {
-                    saved.insert(k.to_string(), v.clone());
+                    let mut value = v.clone();
+                    if preserve_dimension_measurement && t.id() == "dimension" && *k == "style" {
+                        // Keep the application defaults when the tool shows document measurements.
+                        let defaults = serde_json::json!(vectorcraft_doc::dimension::DimensionOptions::default());
+                        for key in ["units", "precision", "scale"] {
+                            value[key] = saved.get("style").and_then(|style| style.get(key)).unwrap_or(&defaults[key]).clone();
+                        }
+                    }
+                    saved.insert(k.to_string(), value);
                 }
             }
         }
@@ -668,7 +704,8 @@ impl Session {
     /// Keep the active tool's persistent options for the next time it, or a tool sharing them, is
     /// made.
     pub(crate) fn keep_tool_settings(&mut self) {
-        Self::store_tool_settings(&mut self.prefs, self.tool.as_ref());
+        let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
+        Self::store_tool_settings(&mut self.prefs, self.tool.as_ref(), preserve_dimension_measurement);
     }
 
     pub(crate) fn with_tool_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn vectorcraft_tools::Tool, &ToolContext) -> R) -> R
@@ -870,6 +907,9 @@ impl Session {
         let now = self.history_step();
         if self.tool_step.is_some_and(|seen| Some(seen) != now) {
             self.tool.history_moved();
+            if self.prefs.dimension_options_per_document {
+                self.refresh_dimension_style();
+            }
         }
         self.tool_step = now;
     }
@@ -1924,7 +1964,7 @@ impl Session {
     }
 
     pub fn tool_options(&self) -> Value {
-        self.tool.options()
+        self.tool_options_of(self.tool.id())
     }
 
     /// The active tool's mesh point selection, when any points are picked.
@@ -1974,14 +2014,18 @@ impl Session {
 
     /// The options of tool `id`: the active tool's, or those it would have if chosen now.
     pub fn tool_options_of(&self, id: &str) -> Value {
-        if id == self.tool.id() {
+        let mut options = if id == self.tool.id() {
             self.tool.options()
         } else if let Some(lender) = self.lender.as_deref().filter(|l| l.id() == id) {
             // The tool that lent a selection tool for a Cmd-drag holds its options while it waits.
             lender.options()
         } else {
             self.make_tool(id).options()
+        };
+        if id == "dimension" && self.prefs.dimension_options_per_document {
+            options["style"] = self.effective_dimension_style();
         }
+        options
     }
 
     /// Set options of tool `id` (default: the active tool). Another tool's persistent options are
@@ -2004,14 +2048,18 @@ impl Session {
         // kind puts the shape's other numbers back to that kind's, and those given with it are its.
         let first = |k: &str| k == "queue" || k == "kind";
         let ordered = || values.iter().filter(|(k, _)| first(k)).chain(values.iter().filter(|(k, _)| !first(k)));
+        let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
         let mut other = (!active).then(|| self.make_tool(id.unwrap_or_default()));
         let t = other.as_deref_mut().unwrap_or(self.tool.as_mut());
         for (k, v) in ordered() {
             t.set_option(k, v);
         }
-        Self::store_tool_settings(&mut self.prefs, t);
+        Self::store_tool_settings(&mut self.prefs, t, preserve_dimension_measurement);
         let mut out = t.options();
         if let Some(other) = other {
+            let lender_dimension_style = (self.prefs.dimension_options_per_document
+                && self.lender.as_ref().is_some_and(|lender| lender.id() == "dimension"))
+            .then(|| self.effective_dimension_style());
             // The tool that lent a selection tool for a Cmd-drag is kept aside, not made again when
             // it is back: when it is the tool set, it takes the writes too (the Rounded Rectangle's
             // radius stays the Corner Radius preference it just set) and what it shares, like the
@@ -2023,6 +2071,9 @@ impl Session {
                     }
                 }
                 Self::restore_tool_settings(&self.prefs, lender);
+                if let Some(style) = lender_dimension_style {
+                    lender.set_option("style", &style);
+                }
                 if lender.id() == other.id() {
                     out = lender.options();
                 }
@@ -2197,7 +2248,20 @@ impl Session {
         if active {
             self.finish_tool_edit_later().map_err(|e| e.to_string())?;
         }
-        Ok(self.set_tool_options(Some(id), &values))
+        if self.prefs.dimension_options_per_document
+            && self.active().is_some()
+            && id == "dimension"
+            && let Some(style) = values.get("style")
+        {
+            let options = vectorcraft_doc::dimension::DimensionOptions::from_params(style.clone())?;
+            self.save_dimension_measurement(&options).map_err(|e| e.to_string())?;
+        }
+        let result = self.set_tool_options(Some(id), &values);
+        if id == "dimension" && self.prefs.dimension_options_per_document {
+            self.refresh_dimension_style();
+            return Ok(self.tool_options_of("dimension"));
+        }
+        Ok(result)
     }
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):

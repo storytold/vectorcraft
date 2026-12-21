@@ -178,11 +178,12 @@ pub(crate) struct DimensionDialog {
     filters: FontFilters,
     requests: HostRequests,
     held: HeldAnswer<DimensionOptions>,
+    document: Option<(u64, u64)>,
 }
 
 impl DimensionDialog {
     /// The dialog over `style`, with the family picker's settings as the app holds them.
-    fn new(style: DimensionOptions, font: FontPickerSettings) -> Self {
+    fn new(style: DimensionOptions, font: FontPickerSettings, document: Option<(u64, u64)>) -> Self {
         DimensionDialog {
             id: dialog_id(KIND),
             draft: style.clone(),
@@ -192,6 +193,7 @@ impl DimensionDialog {
             filters: FontFilters::default(),
             requests: HostRequests::new(),
             held: HeldAnswer::new(),
+            document,
         }
     }
 
@@ -322,7 +324,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let style = app.session.tool_options_of("dimension")["style"].clone();
     let o: DimensionOptions = serde_json::from_value(style).unwrap_or_default();
-    let dialog = DimensionDialog::new(o, picker_settings(app));
+    let document = app.session.active().map(|state| (state.uid, state.reverts));
+    let dialog = DimensionDialog::new(o, picker_settings(app), document);
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|host| host.open(dialog));
     Ok(json!({"dialog":KIND}))
@@ -334,14 +337,22 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let id = dialog_id(KIND);
     let (filed, font) = dialogs.with(|host| match host.get_mut_by_id::<DimensionDialog>(id) {
-        Some(dialog) => (dialog.held.take(), dialog.font_change()),
+        Some(dialog) => {
+            let document = dialog.document;
+            (dialog.held.take().map(|style| (style, document)), dialog.font_change())
+        }
         None => (None, None),
     });
     if let Some((before, after)) = font {
         store_picker_settings(app, &before, after);
     }
-    if let Some(style) = filed {
-        let answer = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from);
+    if let Some((style, document)) = filed {
+        let active = app.session.active().map(|state| (state.uid, state.reverts));
+        let answer = if app.session.prefs.dimension_options_per_document && document != active {
+            Err(Label::from("The active document changed. Reopen Dimension Tool Options to save its measurements."))
+        } else {
+            app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from)
+        };
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<DimensionDialog>(id) {
                 dialog.held.answer(answer);
@@ -816,6 +827,22 @@ mod tests {
 
     fn saved_style(app: &Rc<RefCell<VectorcraftApp>>) -> DimensionOptions {
         serde_json::from_value(app.borrow().session.tool_options_of("dimension")["style"].clone()).unwrap()
+    }
+
+    #[test]
+    fn dimension_tool_options_refuse_to_save_into_another_open_document() {
+        let (app, fx) = driven();
+        {
+            let mut app = app.borrow_mut();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("prefs.set", json!({"key": "dimensionOptionsPerDocument", "value": true})).unwrap();
+        }
+        let host = WindowDialogs::of(fx.ctx(), &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.get_mut_by_id::<DimensionDialog>(id).unwrap().draft.precision = 4);
+        app.borrow_mut().session.add_document(vectorcraft_doc::Document::new(200.0, 200.0), None);
+        assert!(!save(&app, &host, fx.ctx(), id));
+        assert!(app.borrow().session.documents().iter().all(|state| state.doc.dimension_measurement.is_none()));
     }
 
     #[test]

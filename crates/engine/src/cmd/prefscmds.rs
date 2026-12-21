@@ -277,6 +277,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsType", "Units", "", "Type", choice(TYPE_UNITS)),
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
+    p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with each document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
     p!("guideColor", "Guides & Grid", "Guides", "Guide Color", color),
@@ -852,7 +853,11 @@ impl Session {
             self.trace_preset_changes.replaced();
         }
         self.note_export_presets(&p);
+        let dimension_defaults_changed = self.prefs.dimension_options_per_document != p.dimension_options_per_document;
         self.prefs = p;
+        if dimension_defaults_changed {
+            self.refresh_dimension_style();
+        }
         // A shape a drag previews with Real-time Drawing off can depend on preferences its params
         // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
         // measured again.

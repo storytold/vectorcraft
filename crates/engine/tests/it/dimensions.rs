@@ -2067,6 +2067,46 @@ fn dimension_options_are_persistent_and_invalid_updates_report_errors() {
 }
 
 #[test]
+fn dimension_measurement_defaults_can_follow_each_saved_document() {
+    let mut s = session();
+    let set = |session: &mut Session, units, precision, scale| {
+        session.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":precision,"scale":scale}}})).unwrap();
+    };
+    let measure = |s: &Session| {
+        let style = &s.tool_options_of("dimension")["style"];
+        (style["units"].clone(), style["precision"].clone(), style["scale"].clone())
+    };
+    set(&mut s, "pt", 2, "1:1");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    set(&mut s, "mm", 3, "1:10");
+    let first = measure(&s);
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"mode":"angular"}})).unwrap();
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    run(&mut s, "file.new", json!({"width":600,"height":500}));
+    assert_eq!(measure(&s), (json!("pt"), json!(2), json!("1:1")));
+    set(&mut s, "in", 1, "2:1");
+    let second = measure(&s);
+    assert!(s.set_active(0));
+    assert_eq!(measure(&s), first);
+    assert!(s.set_active(1));
+    assert_eq!(measure(&s), second);
+    s.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+    assert_eq!(measure(&s), first);
+    let dim = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[172,100]}));
+    assert_eq!(dim["label"], "254.000 mm");
+
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":false}));
+    set(&mut s, "cm", 4, "1:5");
+    let global = measure(&s);
+    assert!(s.set_active(0));
+    assert_eq!(measure(&s), global);
+    assert!(s.set_active(1));
+    assert_eq!(measure(&s), global);
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    assert_eq!(measure(&s), second);
+}
+
+#[test]
 fn dimension_unlinked_geometry_scales_and_updates_its_label() {
     let mut s = session();
     let id = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[172,100],"options":{"units":"in","precision":0}}))["id"].as_u64().unwrap();

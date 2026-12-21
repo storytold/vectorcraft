@@ -227,6 +227,28 @@ pub struct DimensionOptions {
     pub text_offset: f64,
 }
 
+/// The Dimension Tool Options that can be stored with a document.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DimensionMeasurement {
+    pub units: LengthUnit,
+    pub precision: usize,
+    pub scale: String,
+}
+
+impl DimensionMeasurement {
+    pub fn from_options(options: &DimensionOptions) -> Self {
+        Self { units: options.units, precision: options.precision, scale: options.scale.clone() }
+    }
+
+    /// Keep using application defaults if a file has invalid measurement settings.
+    pub fn apply_to(&self, options: &mut DimensionOptions) {
+        let candidate = DimensionOptions { units: self.units, precision: self.precision, scale: self.scale.clone(), ..options.clone() };
+        if candidate.validate().is_ok() {
+            *options = candidate;
+        }
+    }
+}
+
 impl Default for DimensionOptions {
     fn default() -> Self {
         // The document's own type defaults: a font every build has, black, in points.
