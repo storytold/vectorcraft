@@ -1042,6 +1042,16 @@ fn a_pristine_new_document_starts_art_in_its_own_color_mode() {
 }
 
 #[test]
+fn a_changed_stroke_weight_keeps_its_weight_and_adopts_default_print_colors() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(look(&s, id), (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(3.0)));
+}
+
+#[test]
 fn a_new_document_keeps_even_an_explicit_choice_of_the_shipped_rgb_paints() {
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     let rgb = vectorcraft_tools::PaintDefaults::default();
@@ -1092,6 +1102,28 @@ fn the_normal_character_style_starts_with_process_black_unless_its_fill_was_chos
     s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
     let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Screen"})).unwrap();
     assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+}
+
+#[test]
+fn legacy_print_documents_keep_their_original_normal_character_baseline() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = Session::new();
+    let legacy = vectorcraft_doc::Document::new_with_mode(200.0, 200.0, ColorMode::Cmyk);
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save_file(&legacy)).unwrap();
+    s.add_document(reopened, None);
+    let inherited = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+    assert_eq!(first_run(&s, &inherited).fill, Paint::solid(Color::BLACK));
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+    assert_eq!(first_run(&s, &inherited).fill, cyan);
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
+    assert_eq!(first_run(&s, &inherited).fill, Paint::solid(Color::BLACK));
+
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save_file(&s.doc().unwrap().doc)).unwrap();
+    s.add_document(reopened, None);
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Print"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
 }
 
 #[test]

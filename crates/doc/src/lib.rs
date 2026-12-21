@@ -308,6 +308,10 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// New documents use the document color mode for the implicit Normal character fill.
+    /// Older documents retain their original RGB black so inherited styles remain recognizable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normal_char_black_in_document_mode: bool,
     /// A standard canvas or an infinite one. Not written for a standard canvas, so its files are
     /// as before.
     #[serde(default, skip_serializing_if = "skip::is_default")]

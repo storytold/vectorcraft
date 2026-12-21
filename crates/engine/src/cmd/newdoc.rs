@@ -466,6 +466,7 @@ impl DocSettings {
     /// document of the Film & Video profile and hidden in the others.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
+        d.normal_char_black_in_document_mode = true;
         d.units = self.units;
         d.raster_effects_ppi = self.raster_effects_ppi;
         d.setup.bleed = self.bleed;

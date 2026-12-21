@@ -722,7 +722,17 @@ pub(crate) fn initialize_for_new_document(s: &mut Session) {
     let mode = st.doc.color_mode;
     if redefined_default_style(&st.doc).is_some() {
         reset(s);
-    } else if !s.paint.patterns.has_choices() && (s.paint == default_paints(ColorMode::Rgb) || s.paint == default_paints(ColorMode::Cmyk)) {
+    } else if !s.paint.patterns.has_choices()
+        && !s.paint.inherited
+        && s.paint.style.is_none()
+        && s.paint.opacity == 1.0
+        && s.paint.blend == BlendMode::Normal
+        && s.paint.appearance.as_ref().is_none_or(Appearance::is_basic)
+        && [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| {
+            let defaults = default_paints(mode);
+            s.paint.fill == defaults.fill && s.paint.stroke == defaults.stroke
+        })
+    {
         let defaults = default_paints(mode);
         s.paint.fill = defaults.fill;
         s.paint.stroke = defaults.stroke;

@@ -276,6 +276,7 @@ impl Document {
             rulers: RulerMode::Artboard,
             artboard_ruler_origins: BTreeMap::new(),
             color_mode: mode,
+            normal_char_black_in_document_mode: false,
             canvas: CanvasKind::Standard,
             artboards: vec![Artboard {
                 id: 1,
