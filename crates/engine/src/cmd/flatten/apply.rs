@@ -2489,16 +2489,18 @@ impl<'a> SymbolScan<'a> {
                 self.collect_pattern(item.paint());
                 if let AppearanceItem::Stroke(s) = item
                     && let Some(name) = &s.brush
+                    && let Some(brush) = self.brushes.stroke(self.doc, s)
                 {
                     // Only skip end tiles when the stroke follows known closed geometry.
                     // Effects can change that geometry, so their tiles remain conservative.
-                    let closed = n.appearance.effects.is_empty()
+                    let closed = matches!(&brush.kind, vectorcraft_brush::BrushKind::Pattern(p) if p.start.is_some() || p.end.is_some())
+                        && n.extras().mounted_stroke_path.is_none()
+                        && n.appearance.effects.is_empty()
                         && item.effects().is_empty()
                         && s.dash.is_none()
-                        && matches!(&n.kind, NodeKind::Path { path, .. } if !path.subpaths.is_empty() && path.subpaths.iter().all(|sub| sub.closed));
-                    if self.brushes_seen.insert((name.clone(), s.brush_placement.clone(), closed))
-                        && let Some(brush) = self.brushes.stroke(self.doc, s)
-                    {
+                        && matches!(&n.kind, NodeKind::Path { path, .. } if !path.subpaths.is_empty() && path.subpaths.iter().all(|sub| sub.closed))
+                        && n.stroke_path().is_some_and(|path| !vectorcraft_brush::pattern_has_open_tracks(&path));
+                    if self.brushes_seen.insert((name.clone(), s.brush_placement.clone(), closed)) {
                         self.brushes_pending.push((brush, closed));
                     }
                 }
@@ -3385,8 +3387,15 @@ mod tests {
         d.insert(Some(layer), 0, path).unwrap();
         let options = FlattenOptions::default();
         assert!(!symbol_art_shows_transparency(&d, &options), "closed paths do not draw start tiles");
+        let mut two_points = shapes::line((0.0, 10.0).into(), (60.0, 10.0).into());
+        two_points.subpaths[0].closed = true;
+        let degenerate = Node::path(d.alloc_id(), two_points, appearance.clone());
+        let degenerate_id = degenerate.id;
+        d.insert(Some(layer), 1, degenerate).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "a closed two-point path still has an open brush track");
+        d.node_mut(degenerate_id).unwrap().visible = false;
         let path = Node::path(d.alloc_id(), shapes::line((0.0, 20.0).into(), (60.0, 20.0).into()), appearance);
-        d.insert(Some(layer), 1, path).unwrap();
+        d.insert(Some(layer), 2, path).unwrap();
         assert!(symbol_art_shows_transparency(&d, &options), "open paths still consult start tiles");
     }
 
