@@ -438,10 +438,18 @@ impl MeshTool {
                 rest.push(n.id);
             }
         });
-        for id in rest.into_iter().rev() {
-            if !v.contains(&id) {
-                v.push(id);
+        // Keep the direct scan for small lists. Large lists keep their ordering in `v` while
+        // membership checks use a set instead of scanning all earlier mesh candidates.
+        if v.len() + rest.len() <= 32 {
+            for id in rest.into_iter().rev() {
+                if !v.contains(&id) {
+                    v.push(id);
+                }
             }
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(v.len() + rest.len());
+            seen.extend(v.iter().copied());
+            v.extend(rest.into_iter().rev().filter(|id| seen.insert(*id)));
         }
         let editable = cx.editable_in_isolation();
         v.retain(|id| editable(*id));
@@ -1360,5 +1368,31 @@ mod tests {
             acts,
             vec![Action::Exec("object.mesh.create".into(), json!({"ids": [a.0], "at": [150.0, 160.0], "tolerance": c.hit_options().tol}))]
         );
+    }
+
+    #[test]
+    fn mesh_candidates_keep_selected_first_and_topmost_order() {
+        for count in [4, 40] {
+            let mut d = Document::new(500.0, 500.0);
+            let layer = d.layers[0].id;
+            let grid = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| {
+                vectorcraft_color::Color::WHITE
+            });
+            let mut ids = Vec::new();
+            for _ in 0..count {
+                let id = d.alloc_id();
+                d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Mesh(grid.clone()))).unwrap();
+                ids.push(id);
+            }
+            let selected = [ids[1], ids[0]];
+            let locked = ids[2];
+            d.node_mut(locked).unwrap().locked = true;
+            let mut s = Selection::default();
+            s.set(selected);
+            let p = paint();
+            let c = cx(&d, &s, &p);
+            let expected: Vec<_> = selected.into_iter().chain(ids.into_iter().rev().filter(|id| !selected.contains(id) && *id != locked)).collect();
+            assert_eq!(MeshTool::meshes(&c), expected);
+        }
     }
 }
