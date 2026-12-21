@@ -1676,3 +1676,28 @@ fn the_panel_looks_its_target_up_once_per_document_revision() {
     panel.frame();
     assert!(Arc::ptr_eq(&kept(&panel), &moved), "once");
 }
+
+#[test]
+fn image_trace_preset_labels_follow_the_interface_language() {
+    use crate::i18n::{Lang, LangExt as _, set_current};
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("imageTrace.presets.save", &json!({"name": "My Outline", "preset": "Outline"})).unwrap();
+    set_current(Lang::EN);
+    let english = presets(&mut app);
+    set_current(Lang::from_code("fr").unwrap());
+    let french = presets(&mut app);
+    let unchanged = presets(&mut app);
+    set_current(Lang::EN);
+    let restored = presets(&mut app);
+    // The shown text of the entry whose value is `name`.
+    let label =
+        |list: &PresetList, name: &str| list.entries.iter().find(|e| e.value().is_some_and(|v| v == name)).map(|e| e.label().as_str().to_owned());
+
+    assert_eq!(label(&english, "Outline").as_deref(), Some("Outline"));
+    assert_eq!(label(&french, "Outline").as_deref(), Some("Contour"));
+    assert_eq!(label(&french, "My Outline").as_deref(), Some("My Outline"));
+    assert_eq!(french.presets, english.presets);
+    assert!(Arc::ptr_eq(&french, &unchanged));
+    assert_eq!(restored.entries, english.entries);
+}
