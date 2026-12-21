@@ -4044,10 +4044,13 @@ mod tests {
         assert_eq!(copies.len(), 2);
         let mut independent = reference.doc().unwrap().doc.clone();
         let root_ids: Vec<_> = copies.iter().copied().map(NodeId).collect();
-        let parents: Vec<_> = root_ids.iter().map(|id| {
-            let ancestors = independent.ancestry(*id).unwrap();
-            ancestors[ancestors.len() - 2]
-        }).collect();
+        let parents: Vec<_> = root_ids
+            .iter()
+            .map(|id| {
+                let ancestors = independent.ancestry(*id).unwrap();
+                ancestors[ancestors.len() - 2]
+            })
+            .collect();
         assert_ne!(parents[0], parents[1]);
         for parent in parents {
             independent.node_mut(parent).unwrap().opacity = 0.5;
