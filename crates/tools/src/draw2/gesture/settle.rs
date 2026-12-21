@@ -78,17 +78,16 @@ pub(super) fn settle_ends(pts: &[Point], by: Settle) -> Vec<(usize, Point)> {
         parts.push((part, lower_bound.map(|from| from.saturating_sub(at))));
         lower_bound = corner;
     }
-    parts.push((rest, lower_bound));
-    let mut out: Vec<(usize, Point)> = Vec::with_capacity(pts.len());
-    let split = parts.len() > 1;
+    let split = !parts.is_empty();
+    // The first part retains the original stroke buffer's capacity. It also settles its start.
+    let mut out = rest;
+    settle_last(&mut out, by, lower_bound, split);
+    out.reverse();
+    settle_last(&mut out, by, None, false);
+    out.reverse();
+    // A part after a split starts at the turn the pointer went on from, which stays.
     for (mut part, lower_bound) in parts.into_iter().rev() {
         settle_last(&mut part, by, lower_bound, split);
-        // A part after a split starts at the turn the pointer went on from, which stays.
-        if out.is_empty() {
-            part.reverse();
-            settle_last(&mut part, by, None, false);
-            part.reverse();
-        }
         let joined = out.last().zip(part.first()).is_some_and(|(a, b)| a.0 == b.0);
         out.extend(part.into_iter().skip(usize::from(joined)));
     }
