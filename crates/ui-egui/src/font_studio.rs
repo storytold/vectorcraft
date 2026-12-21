@@ -1720,7 +1720,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 ui.label(tr("Composed glyphs use the first component's advance and metrics."));
             });
             for (caption, field) in [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs)] {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let label = ui.label(tr(caption));
                     changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
                 });
@@ -1791,7 +1791,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
                     ("X-height", &mut metrics.x_height, 500, 1..=16000),
                 ] {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let mut enabled = field.is_some();
                         let toggle = ui.checkbox(&mut enabled, tr(caption));
                         if toggle.changed() {
@@ -1803,11 +1803,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                         }
                     });
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let label = ui.label(tr("Line gap"));
                     changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let label = ui.label(tr("Space advance"));
                     changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
                 });
@@ -1836,7 +1836,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     changed = true;
                 }
                 if matches!(style, Style::Italic | Style::BoldItalic) {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let label = ui.label(tr("Italic angle in degrees"));
                         changed |= ui.add(egui::DragValue::new(&mut s.features.italic_angle).range(-45..=45)).labelled_by(label.id).changed();
                     });
@@ -1844,7 +1844,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 if !s.features.weight_masters.is_empty() || !s.features.intermediate_masters.is_empty() {
                     ui.label(tr("Named weight instances"));
                     let weight = s.instance_weight.get_or_insert(700);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let weight_label = ui.label(tr("Weight"));
                         ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
                         let name_label = ui.label(tr("Style name"));
@@ -1872,7 +1872,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 }
                 let mut remove = None;
                 for (weight, name) in &s.features.weight_instances {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(format!("{weight} {name}"));
                         if ui.button(format!("{} {weight} {name}", tr("Remove instance"))).clicked() {
                             remove = Some(*weight);
@@ -1885,7 +1885,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 }
                 let mut remove_master = None;
                 for (weight, rules) in &s.features.intermediate_masters {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(format!("{weight} {rules}"));
                         if ui.button(format!("{} {weight}", tr("Remove master"))).clicked() {
                             remove_master = Some(*weight);
@@ -1938,7 +1938,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
                     for (ch, metrics) in &mut s.features.glyph_metrics {
                         ui.push_id(*ch, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(ch.to_string());
                                 let advance = ui.label(format!("{} {ch}", tr("Advance")));
                                 let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
@@ -1991,7 +1991,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             (jump, add) = coverage_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("OpenType features"), |ui| {
                 ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(tr("Import Feature File…")).clicked() {
                         action = Some("fea-import");
                     }
@@ -2071,7 +2071,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 s.audit = None;
                 s.clear_specimen_notice();
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button(tr("Save Settings")).clicked() {
                     action = Some("settings");
                 }
@@ -4902,6 +4902,22 @@ mod tests {
             reset.interact_rect.expand(0.5).contains_rect(reset.rect) && reset.rect.expand(0.5).contains_rect(reset.interact_rect),
             "the Reset metrics interaction rect matches the unclipped rect within 0.5 points"
         );
+    }
+
+    /// In a constrained window, the primary actions stay keyboard reachable and uncut.
+    #[test]
+    fn create_font_actions_fit_in_a_narrow_window() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.frame();
+
+        panel.focus("Save Settings");
+        panel.frame();
+        assert!(focused_shows_whole(&panel), "Save Settings fits inside the narrow scroll view");
+        panel.focus("Validate TTF");
+        panel.frame();
+        assert!(focused_shows_whole(&panel), "Validate TTF fits inside the narrow scroll view");
+        assert!(panel.rect("Validate TTF").top() > panel.rect("Save Settings").top(), "the action row wraps");
     }
 
     /// The body stops scrolling to a focused control that a clip keeps cutting off, at the side or at the bottom.
