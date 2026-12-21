@@ -11,6 +11,22 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();

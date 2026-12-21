@@ -33,7 +33,7 @@ pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Grid::new(&HALVES).show(ui, |ui, _| {
             // PLAN: assumed `crate::place::LinkAction::{shown(linked) -> &'static [LinkAction], label(self), run(self, app, id, &name)}` (files-w14, fl.A18)
             for action in actions {
-                if Button::new(action.label()).sizing(Sizing::FillWidth).show(ui).clicked() {
+                if Button::new(action.label()).enabled(action.enabled(app, id)).sizing(Sizing::FillWidth).show(ui).clicked() {
                     action.run(app, id, &name);
                 }
             }

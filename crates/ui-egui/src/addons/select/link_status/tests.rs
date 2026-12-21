@@ -134,6 +134,36 @@ fn linked_files_are_still_rechecked_when_the_drawing_does_not_change() {
 }
 
 #[test]
+fn edit_original_tracks_a_missing_link_until_its_file_returns() {
+    let dir = Folder::new("edit-original-link-availability");
+    let (mut app, healthy, missing, _) = app(&dir);
+    refresh(&mut app, 1.0);
+
+    app.run("select.set", json!({"ids": [healthy]})).unwrap();
+    assert!(menus::enabled(&app, "links.editOriginal"));
+    refresh(&mut app, 1.0);
+    assert!(menus::enabled(&app, "links.editOriginal"));
+    app.run("select.set", json!({"ids": [missing]})).unwrap();
+    assert!(!menus::enabled(&app, "links.editOriginal"));
+    refresh(&mut app, 1.0);
+    assert!(!menus::enabled(&app, "links.editOriginal"));
+    let error = app.run("links.editOriginal", json!({"id": missing})).unwrap_err();
+    assert!(error.contains("relink it first"), "{error}");
+
+    let replacement = dir.file("replacement.png", &png(30, 20));
+    app.run("links.relink", json!({"ids": [missing], "path": replacement})).unwrap();
+    refresh(&mut app, 1.1);
+    assert!(menus::enabled(&app, "links.editOriginal"));
+    app.run("edit.undo", json!({})).unwrap();
+    refresh(&mut app, 1.2);
+    assert!(!menus::enabled(&app, "links.editOriginal"));
+
+    dir.file("harbour.png", &png(30, 20));
+    refresh(&mut app, 5.0);
+    assert!(menus::enabled(&app, "links.editOriginal"));
+}
+
+#[test]
 fn links_menu_refreshes_when_tabs_switch_and_when_undo_restores_art() {
     let dir = Folder::new("cached-tabs-undo");
     let (mut app, _, harbour, _) = app(&dir);

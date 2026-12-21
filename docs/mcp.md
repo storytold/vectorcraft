@@ -16653,7 +16653,8 @@ Undo, Redo, a canceled edit that put back an earlier state, or a revert in the d
 `ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
 `bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 The UI commands `links.editOriginal` and
-`links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original runs only from the app's window,
+`links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original is unavailable for missing links.
+Relink the file to make the action available. Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
 File Handling › Use System Defaults for Edit Original, on by default) off, Edit Original opens a raster image in the app
 that made it, PhotoCraft, where it is installed, and anything else in the system's default app (#5236).
@@ -24344,7 +24345,8 @@ image shows its preview (embed or relink it first), an image would need more tha
 worked on (2 GiB, or 512 MiB in the web app, counted from the file's header before it is decoded), an image is
 grayscale and colorized with a process color (the result has an alpha channel, and only a spot color, black or white
 colorizes a grayscale image with transparency, as `paint.setFill` requires), or every pixel of an image would be
-cleared. Remove Background… opens the command's dialog with Preview off; with Preview on, the canvas shows the result
+cleared. The interface disables or omits Remove Background when the selected image is CMYK, has missing pixels, or uses a linked preview.
+Remove Background… opens the command's dialog with Preview off; with Preview on, the canvas shows the result
 for the values in the dialog, and Cancel puts the image back. While a dialog previews the command,
 the session keeps the decoded pixels of the images it changes (at most 128 MiB, or 32 MiB in the web app), so the next
 preview step does not decode them again; it releases them when the dialog closes with OK or Cancel. A run that is not
