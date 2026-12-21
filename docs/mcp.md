@@ -10922,6 +10922,10 @@ the changed one without a source to place.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
+`object.repeater.make` takes a geometry packet as `data`: the new Repeater starts from its settings, and the options in
+the call apply over them. Without `data`, the preference `repeaterLastSettings` decides whether it starts from the
+settings of the Repeater made, changed or released last, or from the defaults. A make that a plug-in calls starts from
+the defaults.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
@@ -14375,6 +14379,22 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   limit's error. The make clears the steps to redo as any edit does, and Cancel does not bring them back. A recording
   started after the make records Cancel's Undo as it records Edit › Undo, and the make
   stays available to redo.
+- `repeaterLastSettings` (General › Repeat › Start New Repeaters from the Last Settings, off by default): on,
+  `object.repeater.make` without `data` starts from the settings of the Repeater made, changed or released last in the
+  session, in any open document, and applies the options it is given over them. When those settings have the Template
+  geometry and the call gives no `geometry` or `templateId`, a make whose shapes match none of the template's areas
+  uses the Grid geometry with the other settings. The settings are those Copy Repeater Geometry copies. A Repeater
+  counts as made or changed when `object.repeater.make`, `object.repeater.options`, `object.repeater.geometry.paste` or
+  `object.repeater.geometry.apply` makes or changes it, and as released when `object.repeat.release` takes it apart.
+  A command that runs as a preview, or inside a preview or drag that is open, counts once the preview or drag is
+  committed. It does not count when the preview or drag is canceled, or when it is a step of a `command.batch` with
+  `discard: true`. While the last Repeater is still a Repeater, its current settings are used, so an Undo counts too.
+  Once a command or a batch step deletes it, undoes its make, or closes or reverts its document, the settings it had
+  before that command or step are used. When an open preview or drag deletes it after changing it only with commands
+  that do not count, the settings it had before the preview or drag are used. The journal records the starting
+  settings as `data`. Saved steps that play take their settings from `data` only. A make that a plug-in calls starts
+  from the defaults. A failed `command.batch`, script or plug-in run puts back the Repeater the settings come from.
+  The settings are not saved. Off, a new Repeater starts from its default settings.
 - `repeatPreviewRadialMirror` (General › Repeat › Preview in Radial and Mirror Repeat Options, off by default): on,
   Repeat Options for a radial or mirror repeat has a Preview checkbox, as Grid Repeat Options does: while it is on the
   repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one undo

@@ -219,6 +219,8 @@ impl Session {
         let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
+        // The Repeater new Repeaters start from keeps the settings it has before the command.
+        cmd::repeater::last::refresh(self);
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.

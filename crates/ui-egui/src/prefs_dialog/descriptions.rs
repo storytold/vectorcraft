@@ -102,6 +102,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "repeatOptionsOnMake",
         "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
     ),
+    (
+        "repeaterLastSettings",
+        "A new Repeater starts with the settings of the Repeater you made, changed or released last. When off, it starts with the default settings.",
+    ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
         "holdToolKeys",

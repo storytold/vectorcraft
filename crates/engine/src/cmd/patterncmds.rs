@@ -1074,6 +1074,8 @@ fn repeat_mirror(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     let reps = repeat_targets(s, p, "object.repeat.release")?;
+    // The last Repeater released, with its settings as they are before the edit takes it apart.
+    let remembered = super::repeater::last::of(s, &reps);
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &reps);
@@ -1088,6 +1090,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(out.iter().copied());
         Ok(out)
     })?;
+    super::repeater::last::remember(s, remembered);
     Ok(ids_json(&ids))
 }
 

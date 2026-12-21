@@ -1,0 +1,141 @@
+//! General › Repeat › Start New Repeaters from the Last Settings: `object.repeater.make` starts from
+//! the settings of the Repeater made, changed or released last in the session.
+
+use std::sync::{Arc, Weak};
+
+use serde_json::Value;
+use vectorcraft_doc::repeater::RepeaterGrid;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
+
+use super::super::{Result, Session};
+use super::stores::{copied, geometry_packet, packet_geometry};
+
+/// The Repeater made, changed or released last ([`crate::Prefs::repeater_last_settings`]).
+/// During a preview, and for a command run directly inside an open interaction other than a
+/// batch's own, the interaction keeps its own last Repeater until it is committed or canceled.
+#[derive(Clone, Debug)]
+pub(crate) struct LastRepeater {
+    /// The document's uid, its revert count, and the Repeater's id. The binding ends when the
+    /// document is closed or reverted, or when an Undo frees the id for reuse.
+    node: Option<(u64, u64, NodeId)>,
+    /// Its settings in Copy Repeater Geometry form, captured by [`of`] and kept current by
+    /// [`refresh`] while it is still bound to a Repeater in the document being read.
+    geometry: Box<RepeaterGrid>,
+    /// The node `geometry` was read from. [`follow`] does not copy the settings again while the
+    /// document still holds this node.
+    settings_node: Weak<Node>,
+}
+
+impl PartialEq for LastRepeater {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.geometry == other.geometry
+    }
+}
+
+/// The settings of a Repeater node, as Copy Repeater Geometry copies them.
+fn settings(node: &Node) -> Option<RepeaterGrid> {
+    match &node.kind {
+        NodeKind::Repeat(spec) => match &spec.kind {
+            RepeatKind::Repeater(grid) => Some(copied(grid.as_ref().clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The last Repeater of `ids` in the active document, with its settings now.
+pub(crate) fn of(s: &Session, ids: &[NodeId]) -> Option<LastRepeater> {
+    let st = s.active()?;
+    ids.iter().rev().find_map(|id| {
+        let node = st.doc.node_arc(*id)?;
+        Some(LastRepeater { node: Some((st.uid, st.reverts, *id)), geometry: Box::new(settings(node)?), settings_node: Arc::downgrade(node) })
+    })
+}
+
+/// Remember `last`, the Repeater a command made, changed or released. A preview, or a command run
+/// directly inside an open interaction, keeps it on the interaction
+/// ([`crate::Interaction::repeater_last`]) until the interaction is committed; a cancel drops it.
+/// A step of a batch that is not a preview remembers it in the session, and a failed batch puts
+/// that back.
+pub(crate) fn remember(s: &mut Session, last: Option<LastRepeater>) {
+    let Some(last) = last else { return };
+    let tentative = s.previewing || s.batch_stash.is_none();
+    if tentative && let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+        it.repeater_last = Some(last);
+    } else {
+        s.repeater_last = Some(last);
+    }
+}
+
+/// Take `last`'s settings from `doc` while its id is a Repeater there. When it is not, and `doc`
+/// can give the id to a new object, unbind `last` from it; otherwise keep the settings.
+fn follow(last: &mut LastRepeater, doc: &Document) {
+    let Some((_, _, id)) = last.node else { return };
+    if let Some(node) = doc.node_arc(id) {
+        if std::ptr::eq(Weak::as_ptr(&last.settings_node), Arc::as_ptr(node)) {
+            return;
+        }
+        if let Some(now) = settings(node) {
+            *last.geometry = now;
+            last.settings_node = Arc::downgrade(node);
+            return;
+        }
+    }
+    if id.0 >= doc.peek_next_id() {
+        last.node = None;
+    }
+}
+
+/// Update the session's remembered settings from the current history row of the document holding
+/// the Repeater. In a batch that is not a preview, read that document as the earlier steps left it.
+/// For the active interaction's remembered Repeater, read the document the interaction shows,
+/// including its preview. This runs before each command and before a document is closed or
+/// reverted, so a later deletion, close or revert keeps the latest settings. A close, a revert,
+/// or an Undo that frees the id for reuse ends the binding.
+pub(crate) fn refresh(s: &mut Session) {
+    if let Some(last) = &mut s.repeater_last
+        && let Some((uid, reverts, _)) = last.node
+    {
+        if let Some(st) = s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts) {
+            let doc = if s.batch_stash.is_some() && !s.previewing { &st.doc } else { st.history_document() };
+            follow(last, doc);
+        } else {
+            last.node = None;
+        }
+    }
+    if let Some(st) = s.active_mut()
+        && let Some(last) = st.interaction.as_mut().and_then(|it| it.repeater_last.as_mut())
+    {
+        follow(last, &st.doc);
+    }
+}
+
+/// The settings `object.repeater.make` starts from (`None`: the defaults). Given `data` wins.
+/// With [`crate::Prefs::repeater_last_settings`] on, the make starts from the session's remembered
+/// Repeater. The interaction's remembered Repeater takes precedence when available during a
+/// preview or a command run directly in the interaction. The make reads its current settings from
+/// the document as it stands during the command, or uses the stored settings if the Repeater is
+/// unavailable. The journal entry records the settings as `data`. Saved steps that play take
+/// their settings from `data` only. A make run inside another command, such as a plug-in's call,
+/// starts from the defaults when no `data` is given and the journal cannot record its settings.
+pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
+    if let Some(packet) = p.get("data") {
+        return Ok(Some(copied(packet_geometry(packet, command)?)));
+    }
+    if !s.prefs.repeater_last_settings || s.replaying() || s.depth != s.note_depth {
+        return Ok(None);
+    }
+    let tentative = if s.previewing || s.batch_stash.is_none() {
+        s.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.repeater_last.as_ref())
+    } else {
+        None
+    };
+    let Some(last) = tentative.or(s.repeater_last.as_ref()) else { return Ok(None) };
+    let geometry = last
+        .node
+        .and_then(|(uid, reverts, id)| s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts)?.doc.node(id))
+        .and_then(settings)
+        .unwrap_or_else(|| last.geometry.as_ref().clone());
+    s.note_journal("data", geometry_packet(&geometry));
+    Ok(Some(geometry))
+}

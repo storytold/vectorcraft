@@ -1,0 +1,576 @@
+//! General › Repeat › Start New Repeaters from the Last Settings (`repeaterLastSettings`).
+
+use super::*;
+
+fn last_settings(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "repeaterLastSettings", "value": on})).unwrap();
+}
+
+/// A 50 point boundary and a 5 point square. The square is selected.
+fn other_shapes(s: &mut Session) -> (NodeId, NodeId) {
+    (rect(s, 0.0, 0.0, 50.0, 50.0), rect(s, 0.0, 0.0, 5.0, 5.0))
+}
+
+#[test]
+fn release_then_make_keeps_the_settings_only_with_the_preference_on() {
+    for on in [false, true] {
+        let mut s = session();
+        last_settings(&mut s, on);
+        let (boundary, square) = shapes(&mut s);
+        s.execute("object.repeater.make", &json!({})).unwrap();
+        assert_eq!(info(&mut s)["spaceX"], json!(2.5), "no Repeater to start from yet, preference {on}");
+        s.execute("object.repeater.options", &json!({"spaceX": 7, "angle": 30, "shiftX": 50, "flipRowsVertical": true})).unwrap();
+        s.execute("object.repeat.release", &json!({})).unwrap();
+        select(&mut s, &[boundary, square]);
+        s.execute("object.repeater.make", &json!({"content": 80})).unwrap();
+        let i = info(&mut s);
+        let carried = (i["spaceX"].clone(), i["angle"].clone(), i["shiftX"].clone(), i["flipRowsVertical"].clone());
+        let expected = if on { (json!(7.0), json!(30.0), json!(50.0), json!(true)) } else { (json!(2.5), json!(0.0), json!(0.0), json!(false)) };
+        assert_eq!(carried, expected, "preference {on}");
+        assert_eq!(i["content"], json!(80.0), "the make's own option applies over them, preference {on}");
+    }
+}
+
+/// Release makes the released Repeater the one new Repeaters start from, and the Repeaters made
+/// while the preference is off count once it is turned on.
+#[test]
+fn releasing_an_older_repeater_makes_its_settings_the_last() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let (b, sq) = other_shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).unwrap();
+    s.execute("object.repeat.release", &json!({"ids": [older.0]})).unwrap();
+    last_settings(&mut s, true);
+    select(&mut s, &[boundary, square]);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0));
+}
+
+/// While the last Repeater is still a Repeater its settings now count, also from another document.
+/// Once a command deletes it or closes its document, the settings it had before that command,
+/// an Undo included.
+#[test]
+fn a_new_repeater_takes_the_last_repeaters_current_settings() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX": 9})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    shapes(&mut s);
+    let second = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the undone change does not count");
+    s.execute("object.repeater.options", &json!({"spaceX": 4})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [second.0]})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the deleted Repeater's settings after the Undo");
+    s.execute("object.repeater.options", &json!({"spaceX": 5})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX": 6})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(5.0), "the closed document's Repeater's settings after the Undo");
+}
+
+/// After a revert, a new Repeater starts from the settings the last Repeater had just before it, an
+/// Undo included, not from the reverted document's Repeater with the same id.
+#[test]
+fn reverting_a_document_keeps_the_repeaters_previous_settings() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    s.execute("object.repeater.options", &json!({"spaceX": 9})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut replacement = s.doc().unwrap().doc.as_ref().clone();
+    let NodeKind::Repeat(spec) = &mut replacement.node_mut(made).unwrap().kind else { panic!("expected a Repeat") };
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+    grid.space_x = 3.0;
+    assert!(s.replace_document(s.active_index().unwrap(), replacement), "the active document was replaced");
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the spacing after Undo survives the revert");
+}
+
+/// After its document is closed, a new Repeater starts from the settings the last Repeater had just
+/// before the close, an Undo included.
+#[test]
+fn closing_a_document_directly_keeps_the_repeaters_settings_after_undo() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX": 9})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.close_document(s.active_index().unwrap()), "the active document was closed");
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the spacing after Undo survives the close");
+}
+
+/// Closing or reverting the active document first commits an open transform that is kept on a
+/// document switch, and a new Repeater then starts from the transformed spacing.
+#[test]
+fn closing_or_reverting_a_document_keeps_spacing_from_a_committed_transform() {
+    for revert in [false, true] {
+        let mut s = session();
+        last_settings(&mut s, true);
+        shapes(&mut s);
+        s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+        let replacement = s.doc().unwrap().doc.as_ref().clone();
+        s.begin_interaction("Transform").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().keep_on_switch = true;
+        s.preview("object.transform", &json!({"matrix": [2, 0, 0, 2, 0, 0]})).unwrap();
+        let index = s.active_index().unwrap();
+        if revert {
+            assert!(s.replace_document(index, replacement), "the active document was reverted");
+        } else {
+            assert!(s.close_document(index), "the active document was closed");
+            s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        }
+        shapes(&mut s);
+        s.execute("object.repeater.make", &json!({})).unwrap();
+        assert_eq!(info(&mut s)["spaceX"], json!(14.0), "the committed transform supplies the spacing, revert {revert}");
+    }
+}
+
+/// Options count for the Repeaters they change, not for a given one that already had the values.
+#[test]
+fn options_count_for_the_repeaters_they_change() {
+    let mut s = session();
+    let (b, sq) = other_shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 7, "angle": 30})).unwrap());
+    shapes(&mut s);
+    let newer = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+    s.execute("object.repeater.options", &json!({"ids": [newer.0, older.0], "spaceX": 7})).unwrap();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let i = info(&mut s);
+    assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(0.0)), "the changed Repeater, not the one given last");
+}
+
+/// Pasted geometry counts for the Repeater it changes.
+#[test]
+fn pasted_geometry_counts_for_the_repeater_it_changes() {
+    let mut s = session();
+    let (b, sq) = other_shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).unwrap());
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    let mut packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    packet["geometry"]["angle"] = json!(45);
+    s.execute("object.repeater.geometry.paste", &json!({"id": older.0, "data": packet})).unwrap();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let i = info(&mut s);
+    assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(45.0)), "the Repeater the geometry was pasted on");
+}
+
+/// Each step of a batch takes the settings from before it: a batch that undoes a change and then
+/// deletes the Repeater leaves the settings from after the Undo.
+#[test]
+fn a_batch_step_takes_the_settings_from_before_it() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    s.execute("object.repeater.options", &json!({"spaceX": 9})).unwrap();
+    let steps = json!([{"command": "edit.undo"}, {"command": "edit.clear", "params": {"ids": [made.0]}}]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0));
+}
+
+/// A make step of a batch starts from the settings an earlier step of the same batch changed.
+#[test]
+fn a_batch_make_uses_settings_changed_by_an_earlier_step() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let (b, sq) = other_shapes(&mut s);
+    let steps = json!([
+        {"command": "object.repeater.options", "params": {"ids": [made.0], "spaceX": 9}},
+        {"command": "object.repeater.make", "params": {"ids": [b.0, sq.0]}}
+    ]);
+    let result = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    let second = id_of(&result["results"][1]);
+    let i = info(&mut s);
+    assert_eq!(i["id"], json!(second.0), "the second Repeater is selected");
+    assert_eq!(i["spaceX"], json!(9.0), "the options step supplies the spacing");
+}
+
+/// A Repeater whose make is undone keeps its settings, and a copy that then takes its id does not
+/// count.
+#[test]
+fn a_copy_that_takes_an_undone_repeaters_id_does_not_count() {
+    let mut s = session();
+    let (b, sq) = other_shapes(&mut s);
+    let first = id_of(&s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).unwrap());
+    shapes(&mut s);
+    let second = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    s.execute("edit.undo", &json!({})).unwrap();
+    let copy = s.execute("edit.duplicate", &json!({"ids": [first.0]})).unwrap();
+    assert_eq!(copy["ids"][0], json!(second.0), "the copy takes the id of the Repeater whose make was undone");
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the undone Repeater's settings, not the copy's");
+}
+
+/// The journal records the settings the preference supplied as `data`; saved steps take theirs
+/// from `data` only, with the preference on or off.
+#[test]
+fn the_journal_records_the_settings_the_preference_supplied() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let (boundary, square) = shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.execute("object.repeat.release", &json!({})).unwrap();
+    select(&mut s, &[boundary, square]);
+    s.execute("object.repeater.make", &json!({"angle": 10})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(command, "object.repeater.make");
+    assert_eq!((params["data"]["geometry"]["spaceX"].clone(), params["angle"].clone()), (json!(7.0), json!(10)), "{params}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    last_settings(&mut s, false);
+    select(&mut s, &[boundary, square]);
+    s.replay(&command, &params).unwrap();
+    let i = info(&mut s);
+    assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(10.0)), "the entry replays with the preference off");
+    s.execute("edit.undo", &json!({})).unwrap();
+    last_settings(&mut s, true);
+    select(&mut s, &[boundary, square]);
+    s.replay("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(2.5), "a saved step without data starts from the defaults");
+}
+
+/// Given `data` wins over the remembered Repeater, and a packet that is not copied geometry or holds
+/// settings the layout does not take is refused without an edit.
+#[test]
+fn make_starts_from_given_data_and_refuses_a_bad_packet() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7, "angle": 30})).unwrap();
+    let packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    s.execute("object.repeater.options", &json!({"spaceX": 9})).unwrap();
+    s.execute("object.repeat.release", &json!({})).unwrap();
+    last_settings(&mut s, true);
+    select(&mut s, &[boundary, square]);
+    let steps = undo_steps(&s);
+    let other = json!({"format": "other", "geometry": packet["geometry"]});
+    let mut shrunk = packet.clone();
+    shrunk["geometry"]["extentW"] = json!(-5);
+    for (data, named) in [(other, "copied Repeater geometry"), (shrunk, "extentW")] {
+        let err = s.execute("object.repeater.make", &json!({"data": data})).unwrap_err().to_string();
+        assert!(err.contains(named), "{err}");
+        assert_eq!(undo_steps(&s), steps, "{err}");
+    }
+    s.execute("object.repeater.make", &json!({"data": packet, "angle": 10})).unwrap();
+    let i = info(&mut s);
+    assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(10.0)));
+}
+
+/// When the last Repeater has the Template geometry, a make whose shapes match none of the
+/// template's areas uses the Grid geometry with the other settings and records those as `data`.
+/// The same settings given as `data` are refused.
+#[test]
+fn a_make_whose_shapes_match_no_template_area_uses_the_grid_geometry() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let (boundary, source) = shapes(&mut s);
+    let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+    s.edit("Name template fixture", |doc, _| {
+        for id in [source, area] {
+            doc.node_mut(id).unwrap().name = Some("Tile".into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let params = json!({"ids": [boundary.0, source.0], "geometry": "template", "templateId": template.0, "spaceX": 7});
+    s.execute("object.repeater.make", &params).unwrap();
+    let packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    let (boundary, square) = shapes(&mut s);
+    let error = s.execute("object.repeater.make", &json!({"data": packet})).unwrap_err().to_string();
+    assert!(error.contains("match a template area"), "{error}");
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    let i = info(&mut s);
+    assert_eq!((i["geometry"].clone(), i["spaceX"].clone()), (json!("grid"), json!(7.0)), "the make falls back to Grid");
+    s.execute("edit.undo", &json!({})).unwrap();
+    last_settings(&mut s, false);
+    select(&mut s, &[boundary, square]);
+    s.replay(&command, &params).expect("the entry replays with the preference off");
+    let i = info(&mut s);
+    assert_eq!((i["geometry"].clone(), i["spaceX"].clone()), (json!("grid"), json!(7.0)), "the replay uses the recorded Grid settings");
+}
+
+/// A preview counts once it is committed. A canceled one leaves the Repeater new ones start from
+/// as it was.
+#[test]
+fn a_preview_counts_once_it_is_committed() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let (b, sq) = other_shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).unwrap());
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.begin_interaction("Repeater Options").unwrap();
+    s.preview("object.repeater.options", &json!({"ids": [older.0], "angle": 45})).unwrap();
+    s.cancel_interaction().unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the canceled preview");
+    s.begin_interaction("Repeater Options").unwrap();
+    s.preview("object.repeater.options", &json!({"ids": [older.0], "angle": 45})).unwrap();
+    s.commit_interaction().unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let i = info(&mut s);
+    assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(3.0), json!(45.0)), "the committed preview");
+}
+
+/// A make run inside an interaction counts on commit. Canceling the interaction or discarding
+/// a batch leaves the last Repeater's settings as they were.
+#[test]
+fn a_make_inside_an_interaction_counts_once_it_is_committed() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    let (b, sq) = other_shapes(&mut s);
+    let params = json!({"ids": [b.0, sq.0], "spaceX": 3});
+    s.begin_interaction("Repeater").unwrap();
+    s.execute("object.repeater.make", &params).unwrap();
+    s.cancel_interaction().unwrap();
+    let steps = json!([{"command": "object.repeater.make", "params": &params}]);
+    s.execute("command.batch", &json!({"discard": true, "commands": steps})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the canceled interaction and discarded batch leave the spacing at 7");
+
+    s.begin_interaction("Repeater").unwrap();
+    s.execute("object.repeater.make", &params).unwrap();
+    s.commit_interaction().unwrap();
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let i = info(&mut s);
+    assert_eq!(i["id"], json!(made.0), "the new Repeater is selected");
+    assert_eq!(i["spaceX"], json!(3.0), "the committed interaction supplies the spacing");
+}
+
+/// Playing back a batch recorded as a discarded preview leaves the Repeater new ones start from as
+/// it was.
+#[test]
+fn replaying_a_discarded_preview_preserves_the_last_repeater() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    let (b, sq) = other_shapes(&mut s);
+    let steps = json!([{"command": "object.repeater.make", "params": {"ids": [b.0, sq.0], "spaceX": 3}}]);
+    s.replay("command.batch", &json!({"discardedPreview": true, "commands": steps})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(7.0), "the discarded preview leaves the spacing at 7");
+}
+
+/// In a previewed batch, a make uses the spacing of the Repeater an earlier step scaled.
+#[test]
+fn a_batch_preview_uses_the_scaled_repeaters_spacing() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let (b, sq) = shapes(&mut s);
+    let (other_b, other_sq) = other_shapes(&mut s);
+    let batch = json!({"commands": [
+        {"command": "object.repeater.make", "params": {"ids": [b.0, sq.0], "spaceX": 7}},
+        {"command": "object.transform", "params": {"matrix": [2, 0, 0, 2, 0, 0]}},
+        {"command": "object.repeater.make", "params": {"ids": [other_b.0, other_sq.0]}}
+    ]});
+    s.begin_interaction("Make Repeaters").unwrap();
+    let result = s.preview("command.batch", &batch).unwrap();
+    let second = id_of(&result["results"][2]);
+    s.commit_interaction().unwrap();
+    let made = info(&mut s);
+    assert_eq!(made["id"], json!(second.0), "the second Repeater is selected");
+    assert_eq!(made["spaceX"], json!(14.0), "the second Repeater inherits the scaled spacing");
+}
+
+/// In a previewed batch, a make uses the scaled spacing of a Repeater remembered before the batch.
+#[test]
+fn a_batch_preview_uses_the_scaled_session_repeaters_spacing() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let first = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let (b, sq) = other_shapes(&mut s);
+    select(&mut s, &[first]);
+    let batch = json!({"commands": [
+        {"command": "object.transform", "params": {"matrix": [2, 0, 0, 2, 0, 0]}},
+        {"command": "object.repeater.make", "params": {"ids": [b.0, sq.0]}}
+    ]});
+    s.begin_interaction("Scale and Make Repeaters").unwrap();
+    let result = s.preview("command.batch", &batch).unwrap();
+    let second = id_of(&result["results"][1]);
+    s.commit_interaction().unwrap();
+    let made = info(&mut s);
+    assert_eq!(made["id"], json!(second.0), "the second Repeater is selected");
+    assert_eq!(made["spaceX"], json!(14.0), "the second Repeater inherits the scaled spacing");
+}
+
+/// In a previewed batch, a make takes the settings of the Repeater an earlier step made, and the
+/// journal records them as the make's `data`.
+#[test]
+fn a_batch_preview_carries_settings_between_steps() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap();
+    let (b, sq) = shapes(&mut s);
+    let (other_b, other_sq) = other_shapes(&mut s);
+    let batch = json!({"commands": [
+        {"command": "object.repeater.make", "params": {"ids": [b.0, sq.0], "spaceX": 7}},
+        {"command": "object.repeater.make", "params": {"ids": [other_b.0, other_sq.0]}}
+    ]});
+    s.begin_interaction("Make Repeaters").unwrap();
+    let result = s.preview("command.batch", &batch).unwrap();
+    let second = id_of(&result["results"][1]);
+    s.commit_interaction().unwrap();
+    let made = info(&mut s);
+    assert_eq!(made["id"], json!(second.0), "the second Repeater is selected");
+    assert_eq!(made["spaceX"], json!(7.0), "the first step supplies the spacing");
+    let (_, params) = s.journal.last().unwrap();
+    assert_eq!(params["commands"][1]["params"]["data"]["geometry"]["spaceX"], json!(7.0), "the journal records the inherited spacing");
+}
+
+/// A make from outside a dialog starts from the settings the last Repeater has without the
+/// dialog's preview.
+#[test]
+fn a_make_outside_a_dialog_uses_committed_spacing() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let (b, sq) = other_shapes(&mut s);
+    select(&mut s, &[made]);
+    s.begin_interaction("Repeater Adjustment").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.repeater.options", &json!({"ids": [made.0], "spaceX": 9})).unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    assert_eq!(info(&mut s)["spaceX"], json!(9.0), "the dialog shows the tentative spacing");
+    let new = id_of(&s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0]})).unwrap());
+    let result = s.execute("object.repeater.info", &json!({"ids": [new.0]})).unwrap();
+    assert_eq!(result["repeaters"][0]["spaceX"], json!(7.0), "the outside make uses the committed spacing");
+    s.cancel_interaction().unwrap();
+}
+
+/// A Repeater made in a plug-in run counts once the run succeeds.
+#[test]
+fn a_make_inside_a_plugin_transaction_counts_once_it_succeeds() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    shapes(&mut s);
+    crate::cmd::plugin_call::transaction(&mut s, "Make Repeater", |s| s.execute("object.repeater.make", &json!({"spaceX": 3}))).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(3.0), "the successful transaction supplies the spacing");
+}
+
+/// Installs a filter `id` that calls `object.repeater.make` with `args` and then returns no
+/// objects, so it removes the objects it was given.
+fn install_make_repeater_then_remove(s: &mut Session, id: &str, args: &Value) {
+    use vectorcraft_plugins::wat as tpl;
+
+    s.allow_plugin_grants_from_requests();
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let command = "object.repeater.make";
+    let manifest = json!({
+        "id": id,
+        "name": format!("Test {id}"),
+        "kind": "filter",
+        "api": 2,
+        "permissions": &grant,
+        "commandAllowlist": [command]
+    });
+    let args = args.to_string();
+    let imports = format!(
+        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "{command}")
+  (data (i32.const 0x2100) "{}")"#,
+        tpl::string(&args),
+    );
+    let first = format!("(drop (call $vc_call (i32.const 0x2000) (i32.const {}) (i32.const 0x2100) (i32.const {})))", command.len(), args.len());
+    let wasm = wat::parse_str(tpl::with_imports(&manifest.to_string(), &imports, &first, r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+}
+
+/// A make that a plug-in run calls starts from the defaults, in the run and when its journal entry
+/// plays back.
+#[test]
+fn a_make_called_by_a_plugin_uses_defaults_live_and_on_replay() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let (boundary, square) = shapes(&mut s);
+    let input = rect(&mut s, 20.0, 20.0, 5.0, 5.0);
+    select(&mut s, &[input]);
+    let id = "test.engine.repeaterlastsettings";
+    install_make_repeater_then_remove(&mut s, id, &json!({"ids": [boundary.0, square.0]}));
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(command, "plugin.run", "the journal records the filter run");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(2.5), "the live filter run uses default spacing");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[input]);
+    s.replay(&command, &params).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(2.5), "the replayed filter run uses default spacing");
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// A failed `command.batch`, with `discard` or without, a failed script run and a plug-in run that
+/// is put back each leave the Repeater new ones start from as it was before them.
+#[test]
+fn a_run_that_is_put_back_leaves_the_repeater_new_ones_start_from() {
+    let mut s = session();
+    shapes(&mut s);
+    let made = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let before = s.repeater_last.clone();
+    assert!(before.is_some());
+    let (b, sq) = other_shapes(&mut s);
+    select(&mut s, &[b, sq]);
+    let make = json!({"command": "object.repeater.make", "params": {"ids": [b.0, sq.0], "spaceX": 3}});
+    let refused = json!({"command": "object.repeater.options", "params": {"extentW": 0}});
+    assert!(s.execute("command.batch", &json!({"commands": [make, refused]})).is_err());
+    assert_eq!(s.repeater_last, before, "the failed batch");
+    let turn = json!({"command": "object.repeater.options", "params": {"ids": [made.0], "angle": 45}});
+    assert!(s.execute("command.batch", &json!({"discard": true, "commands": [turn, refused]})).is_err());
+    assert_eq!(s.repeater_last, before, "the failed batch with discard");
+    let source = format!("vc.run('object.repeater.make', {{ids: [{}, {}], spaceX: 3}}); throw new Error('stop');", b.0, sq.0);
+    assert!(s.execute("script.run", &json!({"source": source, "name": "t.js"})).is_err());
+    assert_eq!(s.repeater_last, before, "the failed script run");
+    let before_doc = s.doc().unwrap().doc.clone();
+    let run = crate::cmd::plugin_call::transaction(&mut s, "Make Repeater", |s| {
+        s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).expect("the make succeeds before rollback");
+        Err(EngineError::Other("stop".into()))
+    });
+    assert!(run.is_err(), "the plug-in run fails");
+    assert_eq!(s.repeater_last, before, "the plug-in run's put-back");
+    assert!(std::sync::Arc::ptr_eq(&before_doc, &s.doc().unwrap().doc), "the plug-in run restores the document");
+}

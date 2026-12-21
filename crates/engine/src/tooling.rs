@@ -2662,6 +2662,7 @@ impl Session {
                 it.preview_queued,
                 it.preview_selection_changed,
                 it.preview_warn_on_snap,
+                it.repeater_last.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -2694,6 +2695,7 @@ impl Session {
                 it.preview_queued = interaction_fields.5;
                 it.preview_selection_changed = interaction_fields.6;
                 it.preview_warn_on_snap = interaction_fields.7;
+                it.repeater_last = interaction_fields.8;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);
