@@ -677,22 +677,29 @@ fn text_fonts_list_and_assign_fonts_by_name() {
     let db = vectorcraft_text::FontDb::global();
     let listed: Vec<(String, String)> = db.menu_family_list().iter().flat_map(|f| db.styles(f).into_iter().map(move |st| (f.clone(), st))).collect();
     let covers = |(f, st): &&(String, String)| db.face(f, st).is_some_and(|face| "abc".chars().all(|c| face.covers(c)));
-    let Some((pos, (family, style))) = listed.iter().enumerate().rev().find(|(_, fs)| covers(fs)) else {
+    let Some((family, style)) = listed.iter().rev().find(covers) else {
         return; // No installed font draws "abc".
     };
     let (mut s, id) = doc_with("abc");
+    // The script snapshots the catalog at the start of its run. Other tests can add fonts
+    // between the Rust catalog lookup above and that snapshot, changing numeric indices.
+    let name = json!(format!("{family} {style}"));
     let out = log(
         &mut s,
         &format!(
             "var f = app.textFonts, m = '';\
              try {{ f.getByName('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
              m = ''; try {{ f.index('No Such Font Anywhere'); }} catch (e) {{ m = e.message; }} vc.log(m);\
-             vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f[{pos}];\
+             vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f.getByName({name});\
              vc.log([k.family, k.style]); r.textFont = k; vc.log(r.textFont.family === k.family && r.textFont.style === k.style);\
-             vc.log(f.getByName(k.family + ' ' + k.style).family === k.family); vc.log(f[f.length] === undefined);"
+             vc.log(f.index({name}).family === k.family && f.index({name}).style === k.style);\
+             vc.log(f[0].family === f.index(0).family && f[0].style === f.index(0).style); vc.log(f[f.length] === undefined);"
         ),
     );
-    assert_eq!(out, vec![json!("Not found"), json!("Not found"), json!(true), json!([family, style]), json!(true), json!(true), json!(true)]);
+    assert_eq!(
+        out,
+        vec![json!("Not found"), json!("Not found"), json!(true), json!([family, style]), json!(true), json!(true), json!(true), json!(true)]
+    );
     let set = match &s.active().unwrap().doc.node(id).unwrap().kind {
         NodeKind::Text(t) => (t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
         _ => panic!("not text"),
