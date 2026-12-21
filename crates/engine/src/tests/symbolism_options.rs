@@ -1005,8 +1005,9 @@ fn random_alt_with_the_styler_reduces_each_instance_by_its_share() {
         .iter()
         .map(|a| {
             let f = fills(&s, *a);
-            assert!(f.iter().all(|(p, _)| *p == sunshine), "{f:?}");
-            f.first().map_or(0.0, |(_, o)| *o)
+            assert_eq!(f.len(), 1, "{f:?}");
+            assert_eq!(f[0].0, sunshine);
+            f[0].1
         })
         .collect();
     assert!(amounts.iter().all(|a| *a >= 0.5 - 1e-6 && *a <= 1.0 + 1e-6), "{amounts:?}");
