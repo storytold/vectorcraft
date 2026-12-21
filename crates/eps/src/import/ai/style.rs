@@ -233,7 +233,7 @@ pub(super) struct ArtStyle {
     /// A style that is one paint: its fill and stroke, bottom first, each there when its
     /// `stroke fill Xd` turns it on (none when neither is on). `Err` when it turns on a fill or
     /// stroke whose paint isn't read here (a gradient that names no swatch or isn't in a gradient
-    /// instance, a pattern stroke, a color that isn't read) or has
+    /// instance, a pattern that names none, a color that isn't read) or has
     /// no `Xd`. `None` for a style with filters, whose paint is [`Self::items`].
     pub one_paint: Option<Result<Vec<StyleItem>, ()>>,
 }
@@ -525,6 +525,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                 }
                 st.named.extend(one.paint.named.iter().cloned());
                 st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
+                st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);
@@ -908,15 +909,17 @@ impl OnePaint {
             "Bb" => self.instance = Some(vals.iter().filter_map(V::num).next_back() == Some(1.0)),
             "BB" => self.instance = None,
             "Bg" => match self.instance {
-                Some(true) => self.stroke_unread = true,
+                Some(true) => (self.stroke_unread, self.paint.stroke_pattern) = (true, None),
                 Some(false) => (self.fill_unread, self.fill_pattern) = (true, None),
-                None => (self.fill_unread, self.stroke_unread, self.fill_pattern) = (true, true, None),
+                None => (self.fill_unread, self.stroke_unread, self.fill_pattern, self.paint.stroke_pattern) = (true, true, None, None),
             },
             // A color replaces what came before it; one that isn't read leaves none.
             "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz" => {
                 (self.fill_unread, self.paint.fill, self.fill_pattern) = (false, None, None);
             }
-            "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" => (self.stroke_unread, self.paint.stroke) = (false, None),
+            "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" => {
+                (self.stroke_unread, self.paint.stroke, self.paint.stroke_pattern) = (false, None, None)
+            }
             _ => {}
         }
         paint_op(&mut self.paint, op, vals, names);
@@ -939,7 +942,7 @@ impl OnePaint {
     /// Its fill and stroke ([`ArtStyle::one_paint`]). A gradient fill is its [`StyleItem::Gradient`];
     /// a gradient stroke's paint is a gradient that only names its swatch (`swatch`) at its angle,
     /// with default stops: `read::ops`' `appearance_from_art_style` gives it the file's gradient of
-    /// that name.
+    /// that name. A pattern stroke names its swatch as a stroke filter's does ([`stroke_item`]).
     fn items(&self) -> Result<Vec<StyleItem>, ()> {
         let f = &self.paint;
         if !self.xd {
@@ -963,7 +966,9 @@ impl OnePaint {
                     ..vectorcraft_color::gradient::GradientPaint::new(vectorcraft_color::gradient::Gradient::default())
                 }))
             });
-            match named.as_ref().or(f.stroke.as_ref().filter(|_| !self.stroke_unread)) {
+            let pattern = f.stroke_pattern.clone().filter(|_| self.stroke_unread && named.is_none());
+            let patterned = pattern.as_ref().map(|(name, ..)| Paint::Pattern { pattern: name.clone(), xf: kurbo::Affine::IDENTITY });
+            match named.as_ref().or(patterned.as_ref()).or(f.stroke.as_ref().filter(|_| !self.stroke_unread)) {
                 Some(p) => items.push(StyleItem::Stroke {
                     paint: p.clone(),
                     width: f.width,
@@ -975,7 +980,7 @@ impl OnePaint {
                     align: StrokeAlign::Center,
                     brush: None,
                     arrows: None,
-                    pattern: None,
+                    pattern,
                 }),
                 _ => return Err(()),
             }

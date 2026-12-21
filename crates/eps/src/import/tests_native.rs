@@ -1847,21 +1847,30 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
 #[test]
 fn a_graphic_style_with_a_pattern_stroke_comes_in_with_it_or_with_a_note() {
     // GUARDS: a graphic style's pattern stroke left the style out, and one whose stroke isn't read
-    // (here a gradient before the pattern) was left out without the pattern styles' note.
+    // (here a gradient before the pattern, or a style of one paint without its `Xd`) was left out
+    // without the pattern styles' note. Each is checked as filters and as one paint.
     use vectorcraft_color::Paint;
     let tile = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
     let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
     let styled = |name: &str, paint: &str| stroke_art_style(name, 2.0, "").replace("0 0 0 0 0 0 1 XA", paint);
+    let one_paint = |name: &str, xd: &str| format!("/KnownStyle :\n({name}) /Name ,\n/SimpleStyle :\n0 R\n{pattern}\n2 w\n{xd}/Paint ;\n/Def ;\n");
     let styles = format!(
-        "%AI9_BeginArtStyles\n{}{}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Dotted)\n(Blended)\n%AI9_EndArtStyleList\n",
+        "%AI9_BeginArtStyles\n{}{}{}{}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Dotted)\n(Blended)\n(One Dotted)\n(One Loose)\n%AI9_EndArtStyleList\n",
         styled("Dotted", pattern),
-        styled("Blended", &format!("(G) 0 0 0 0 1 0 0 1 0 0 Bg\n{pattern}"))
+        styled("Blended", &format!("(G) 0 0 0 0 1 0 0 1 0 0 Bg\n{pattern}")),
+        one_paint("One Dotted", "1 0 Xd\n"),
+        one_paint("One Loose", "")
     );
     let (d, warnings, _) = crate::layered_ai(&private(&native(&format!("{tile}{styles}"))), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
-    let dotted = d.graphic_style("Dotted").unwrap_or_else(|| panic!("{warnings:?}"));
-    assert!(matches!(dotted.appearance.stroke_paint(), Paint::Pattern { .. }), "{:?}", dotted.appearance);
-    assert!(d.graphic_style("Blended").is_none(), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.starts_with(crate::import::GRAPHIC_STYLE_LOOK_UNREAD) && w.contains("`Blended`")), "{warnings:?}");
+    for read in ["Dotted", "One Dotted"] {
+        let dotted = d.graphic_style(read).unwrap_or_else(|| panic!("{read}: {warnings:?}"));
+        assert!(matches!(dotted.appearance.stroke_paint(), Paint::Pattern { .. }), "{read}: {:?}", dotted.appearance);
+    }
+    for unread in ["Blended", "One Loose"] {
+        assert!(d.graphic_style(unread).is_none(), "{unread}: {warnings:?}");
+        let noted = |w: &String| w.starts_with(crate::import::GRAPHIC_STYLE_LOOK_UNREAD) && w.contains(&format!("`{unread}`"));
+        assert!(warnings.iter().any(noted), "{unread}: {warnings:?}");
+    }
 }
 
 /// A style that paints with a pattern whose tile uses Ink at half tint.
