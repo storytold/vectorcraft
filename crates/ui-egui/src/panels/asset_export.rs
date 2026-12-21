@@ -187,28 +187,19 @@ pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, 
 }
 
 /// The document's assets as the tile grid's items.
-struct Assets {
-    ids: Vec<u64>,
-    names: Vec<String>,
-}
+struct Assets<'a>(&'a [ExportAsset]);
 
-impl Assets {
-    fn of(st: &DocState) -> Self {
-        Assets { ids: st.doc.assets.iter().map(|a| a.id).collect(), names: st.doc.assets.iter().map(|a| a.name.clone()).collect() }
-    }
-}
-
-impl DisplayOrder<u64> for Assets {
+impl DisplayOrder<u64> for Assets<'_> {
     fn len(&self) -> usize {
-        self.ids.len()
+        self.0.len()
     }
 
     fn key(&self, at: usize) -> u64 {
-        self.ids.get(at).copied().unwrap_or_default()
+        self.0.get(at).map_or(0, |asset| asset.id)
     }
 
     fn text(&self, at: usize) -> Option<std::borrow::Cow<'_, str>> {
-        self.names.get(at).map(|name| std::borrow::Cow::Borrowed(name.as_str()))
+        self.0.get(at).map(|asset| std::borrow::Cow::Borrowed(asset.name.as_str()))
     }
 }
 
@@ -668,7 +659,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         let zone = footed.show(ui, |ui, _| {
             drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
-                let items = Assets::of(st);
+                let items = Assets(&st.doc.assets);
                 let grid =
                     TileGrid::<u64>::new(tl!("Assets")).id(grid_id).select(SelectMode::Multi).selection(Bind::bound(&mut *selection)).rename(true);
                 let out = grid.show_items(ui, &items, &mut |id, _| tile(st, *id));
