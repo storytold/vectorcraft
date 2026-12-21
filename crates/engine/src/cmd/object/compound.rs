@@ -251,7 +251,7 @@ fn mark_clipping_path(c: &mut Node) {
     c.set_clipping_path(true);
 }
 
-fn is_clipping_path_kind(n: &Node) -> bool {
+pub(in super::super) fn is_clipping_path_kind(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
 }
 

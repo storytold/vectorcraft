@@ -5,7 +5,12 @@ use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
 };
-use vectorcraft_doc::TextWrap;
+use kurbo::Point;
+use vectorcraft_doc::{TextKind, TextObject, TextWrap};
+
+/// The note for a text frame whose transparency can't be kept apart from its text's.
+const FRAME_TRANSPARENCY: &str =
+    "the frame of some type has a transparency of its own that its fill and stroke can't keep beside the type's: it shows differently";
 
 impl<'a> Reader<'a> {
     // ---- frames ----------------------------------------------------------------------------
@@ -1089,6 +1094,45 @@ impl Reader<'_> {
         }
         let (drawn, scale) = (drawn.id, self.space_scale());
         self.typed_envelopes.push(crate::import::ai::envelope::TypedEnvelope { obj: p.obj, before: p.before, inner: p.inner, drawn, scale });
+    }
+}
+
+impl Reader<'_> {
+    /// The slot of each text object with a painted frame becomes an empty text object in that frame,
+    /// painted as its type path ([`TextObject::type_path_paint`]): the import gives the paint to the
+    /// type that fills the slot. The frame shows with the transparency the text object ends up with;
+    /// one that its own art sets differently goes on its fill and stroke.
+    pub(super) fn paint_slot_frames(&mut self) {
+        let mut frames = std::mem::take(&mut self.painted_frames);
+        if frames.is_empty() {
+            return;
+        }
+        let mut differs = false;
+        for (id, at) in self.doc.index_paths(frames.keys().copied()) {
+            let (Some((frame, own)), Some(slot)) = (frames.remove(&id), self.doc.node_mut_at(&at)) else { continue };
+            let NodeKind::Path { path, .. } = frame.kind else { continue };
+            let mut paint = (*frame.appearance).clone();
+            if own && (frame.opacity, frame.blend) != (slot.opacity, slot.blend) {
+                // A fill and a stroke that are see-through one by one show each other where they
+                // overlap, and in a text object that is see-through as a whole they can't be less so.
+                let opaque = (slot.opacity, slot.blend, slot.isolate, slot.knockout_shape) == (1.0, BlendMode::Normal, false, false);
+                differs |= !opaque || paint.items.len() > 1;
+                for item in paint.items.iter_mut().filter(|_| opaque) {
+                    let (opacity, blend) = match item {
+                        AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
+                        AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
+                    };
+                    (*opacity, *blend) = (*opacity * frame.opacity, frame.blend);
+                }
+            }
+            let mut text = TextObject::point(Point::ZERO, "", Default::default());
+            text.kind = TextKind::Area { frame: path };
+            text.type_path_paint = Some(Box::new(paint));
+            slot.kind = NodeKind::Text(Box::new(text));
+        }
+        if differs {
+            self.warn(FRAME_TRANSPARENCY);
+        }
     }
 }
 

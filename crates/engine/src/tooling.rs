@@ -2464,6 +2464,8 @@ impl Session {
                             crate::cmd::globaledit::follow_history(st);
                             st.take_freed_svg_source_targets(undone.peek_next_id());
                         }
+                        let uid = st.uid;
+                        self.restore_interaction_mesh_picks(uid);
                         self.sync_front_profiles();
                         crate::cmd::compositefonts::sync(self);
                         self.preview_count += 1;
@@ -2692,6 +2694,8 @@ impl Session {
                 it.preview_selection_changed = interaction_fields.6;
                 it.preview_warn_on_snap = interaction_fields.7;
             }
+            let uid = st.uid;
+            self.restore_interaction_mesh_picks(uid);
         }
         self.pending_paint = paint;
         // A measurement for canvas feedback leaves the preview count as it was.

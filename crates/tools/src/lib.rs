@@ -197,6 +197,12 @@ pub trait Tool: Send {
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
         None
     }
+    /// Mesh point picks held for use or transfer, including picks held without selecting points.
+    fn held_mesh_points(&self) -> Option<&meshedit::MeshPointSelection> {
+        self.mesh_point_selection()
+    }
+    /// Replace the picked mesh points after a command renumbered some, during a drag too.
+    fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
@@ -617,6 +623,29 @@ pub(crate) mod testutil {
         let m = vectorcraft_doc::hit::drawn_transform(d, key_id);
         assert!((m * Point::new(130.0, 100.0)).distance(Point::new(100.0, 130.0)) < 1e-6, "a quarter turn about (100, 100)");
         m
+    }
+
+    /// A group as a blend key drawn a quarter turn from where it is stored ([`add_turned_blend_key`]):
+    /// a one-patch gradient mesh at (70, 90)–(130, 110) and `count` paths, each a line across it from
+    /// x = 70 to x = 130 and a lone anchor at x = 80, the first of them at y = 90. A stored point
+    /// (x, y) is drawn at (200 - y, x). Returns the document, the group, the paths and the mesh.
+    pub fn doc_with_turned_rows(count: u32) -> (Document, NodeId, Vec<NodeId>, NodeId) {
+        use std::sync::Arc;
+        let mut d = Document::new(500.0, 500.0);
+        let (group, mesh) = (d.alloc_id(), d.alloc_id());
+        let rows: Vec<NodeId> = (0..count).map(|_| d.alloc_id()).collect();
+        let grid = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| Point::new(70.0 + 60.0 * u, 90.0 + 20.0 * v), &|_, _| {
+            vectorcraft_color::Color::WHITE
+        });
+        let mut art = vec![Arc::new(Node::new(mesh, vectorcraft_doc::NodeKind::Mesh(grid)))];
+        art.extend(rows.iter().zip(0..).map(|(&id, i)| {
+            let y = 90.0 + 20.0 * f64::from(i) / f64::from(count);
+            let part = |xs: &[f64]| craft_geom::SubPath::polyline(&xs.iter().map(|&x| Point::new(x, y)).collect::<Vec<_>>(), false);
+            let path = craft_geom::PathData { subpaths: vec![part(&[70.0, 130.0]), part(&[80.0])] };
+            Arc::new(Node::path(id, path, Appearance::default_art()))
+        }));
+        add_turned_blend_key(&mut d, Node::group(group, art));
+        (d, group, rows, mesh)
     }
 
     /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
