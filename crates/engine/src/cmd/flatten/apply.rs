@@ -2364,20 +2364,16 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     if doc.layers.iter().any(|l| scan.draws_transparent_symbol(l)) {
         return true;
     }
-    // The ordinary tile check sees only stored children, not symbol definitions. Prepare
-    // tile artwork using the same shared expansion limit as the flattening plan, then check
-    // only patterns the drawing actually paints. Unused translucent symbols must not count.
-    let mut has_tile_instances = false;
-    for tile in doc.patterns.iter().flat_map(|p| &p.art) {
-        tile.walk(&mut |n| has_tile_instances |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    // Walk only pattern tiles reached by the artwork or its symbol definitions. The same
+    // symbol scan, memoized definitions and shared node budget apply inside those tiles.
+    // Newly encountered pattern references are queued once, including nested patterns.
+    while let Some(name) = scan.patterns_pending.pop() {
+        let Some(pattern) = doc.patterns.iter().find(|p| p.name == name) else { continue };
+        if pattern.art.iter().any(|tile| o.shows_transparency(doc, tile) || o.draws_see_through_image(tile) || scan.draws_transparent_symbol(tile)) {
+            return true;
+        }
     }
-    if !has_tile_instances {
-        return false;
-    }
-    let mut scratch = Scratch::new(doc.clone(), o.clone());
-    scratch.prepare_patterns();
-    scratch.refresh_image_alpha();
-    doc.layers.iter().any(|layer| shows_transparent_tiles(&scratch.doc, layer, &scratch.o))
+    false
 }
 
 /// The state of one [`symbol_art_shows_transparency`] scan.
@@ -2388,6 +2384,9 @@ struct SymbolScan<'a> {
     o: &'a FlattenOptions,
     /// Results for unmodified symbol art, by symbol name.
     as_defined: HashMap<String, bool>,
+    /// Pattern tiles encountered in the visible artwork and its symbol definitions.
+    patterns_seen: HashSet<String>,
+    patterns_pending: Vec<String>,
     /// The enclosing symbols, to avoid recursive expansion and limit nesting depth.
     path: Vec<String>,
     /// How much more art the scan inspects on cache misses; art past it counts as possibly
@@ -2401,13 +2400,34 @@ struct SymbolScan<'a> {
 
 impl<'a> SymbolScan<'a> {
     fn new(doc: &'a Document, o: &'a FlattenOptions, nodes_left: u64) -> Self {
-        Self { doc, symbols: doc.symbol_boxes(), o, as_defined: HashMap::new(), path: vec![], nodes_left, cut: usize::MAX }
+        Self {
+            doc,
+            symbols: doc.symbol_boxes(),
+            o,
+            as_defined: HashMap::new(),
+            patterns_seen: HashSet::new(),
+            patterns_pending: vec![],
+            path: vec![],
+            nodes_left,
+            cut: usize::MAX,
+        }
     }
 
     /// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art.
     fn draws_transparent_symbol(&mut self, n: &Node) -> bool {
-        if !n.visible {
+        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
             return false;
+        }
+        if !self.doc.patterns.is_empty() {
+            for item in &n.appearance.items {
+                if item.visible()
+                    && !item.paint().is_none()
+                    && let Paint::Pattern { pattern, .. } = item.paint()
+                    && self.patterns_seen.insert(pattern.clone())
+                {
+                    self.patterns_pending.push(pattern.clone());
+                }
+            }
         }
         if self.path.len() >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             self.cut = 0;
@@ -3139,6 +3159,13 @@ mod tests {
         assert!(flatten_document(&d, &options).unwrap().is_some(), "the flattened export changes the transparent pattern");
         Arc::make_mut(&mut d.symbols[0].art).opacity = 1.0;
         assert!(!symbol_art_shows_transparency(&d, &options), "an opaque symbol tile does not need flattening");
+        Arc::make_mut(&mut d.symbols[0].art).opacity = 0.5;
+        let patterned = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+        d.symbols.push(Symbol { name: "Patterned shape".into(), art: patterned, dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Patterned shape".into(), xf: Affine::IDENTITY });
+        d.insert(Some(layer), 0, instance).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "pattern fills in visible symbol definitions also count");
+        assert!(flatten_document(&d, &options).unwrap().is_some(), "the patterned symbol triggers export flattening");
     }
 
     #[test]
