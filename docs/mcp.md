@@ -21162,12 +21162,16 @@ reads or writes files, uses the clipboard, changes preferences or the view, runs
 switches documents or undoes is never called; `plugin.install` refuses a manifest that lists one, and `plugin.inspect` lists such ids as
 `refusedCommands` and ids no command has as `unknownCommands`; `plugin.install` also lists the `unknownCommands`. A plug-in
 at API level 2 whose manifest lists the `events` permission and `events` (in its `plugin.list` entry) is given the events
-of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved`, `layer.changed` and `document.changed`,
-through `vc_event` once the change has finished. `document.changed` carries only the type and document UID.
+of the kinds its `events` list names, from `selection.changed`, `document.opened`, `document.saved`, `layer.changed`,
+`document.changed`, `document.activated` and `document.closed`, through `vc_event` once the change has finished.
+The three document change/lifecycle events carry only the type and document UID. Activation and closure compare
+settled identities after outer commands, batches and scripts; rolled-back transitions give no events.
+Selecting the same document or shifting its tab index does not activate it, and closing the last document gives
+no null activation. Closed events survive the document disappearing; pending activations expire when it closes.
 It coalesces persistent content changes in each open document, including content-changing Undo and Redo,
 according to `DocState::same_content`. Artwork, resources and document settings count; transient selection,
 view, active-layer state and save timestamps do not. Pending content events drop when the document closes.
-Older hosts refuse manifests naming the new event. Headless tool gestures deliver events after their actions finish.
+Older hosts refuse manifests naming events they lack. Headless tool gestures deliver events after their actions finish.
 An open drag, including one temporarily set aside by a command, holds events until it ends. Documents created or
 opened in a batch are compared with their state when added, and background plug-in loads record the event baseline
 when they install, or after the drag ends if one is open. Each UI frame calls at most four event handlers across
