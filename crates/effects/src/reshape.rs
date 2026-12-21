@@ -1346,6 +1346,17 @@ pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     Some(Node { visible: t.visible, ..o })
 }
 
+/// The type's flat outlines before its own geometry effects reshape its clipping region.
+pub fn clipping_text_runs(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if is_similarity(t.xf) {
+        return outline_text_with_frame(n, false);
+    }
+    let mut glyphs = n.clone();
+    clear_clipping_text_paint(&mut glyphs);
+    outline_text_with_frame(&glyphs, false)
+}
+
 /// Clipping path `clip` of a clip group as a clipping path of the region it clips to
 /// ([`crate::clip_outline`]), with its id, name and visibility. For type that paints, the geometry
 /// effects of its fills and strokes reshape what they paint and leave that region as it is.
@@ -1546,9 +1557,7 @@ pub(crate) fn knockout_inside(m: &mut Node, inner: &mut Node) {
     }
 }
 
-/// The inner glyph clip in a wrapper made by [`paint_type_clip`]: it keeps the container's id,
-/// while background frame artwork and character strokes keep the clipping text's id outside it.
-/// The inner region determines clipping geometry; the surrounding paint does not enlarge it.
+/// The inner glyph clip in a temporary wrapper whose pieces share IDs with their source.
 pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
     if n.clips() || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -1565,13 +1574,18 @@ pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
 /// outside the clip do not widen them.
 pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
     fn holds(n: &Node) -> bool {
-        painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+        n.clip_paint_bounds().is_some() || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
     }
     fn unwrap(n: &mut Node) {
         if let Some(inner) = painted_clip_inner(n) {
             let mut inner = inner.clone();
             inner.visible = n.visible;
             *n = inner;
+        }
+        if let Some(bounds) = n.clip_paint_bounds().cloned()
+            && let Some(children) = n.children_mut()
+        {
+            children.retain(|child| !bounds.excludes(child.id));
         }
         for c in n.children_mut().into_iter().flatten() {
             if holds(c) {
@@ -3218,7 +3232,10 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));
-    let original = Node::group(art.id, members);
+    let mut original = Node::group(art.id, members);
+    if let Some(bounds) = art.clip_paint_bounds() {
+        original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
+    }
     let mut made = copy_cost(&original);
     let mut nodes = original.count_with_masks();
     if !vectorcraft_doc::live::reserve_placement_work(|| nodes) {
@@ -3257,6 +3274,9 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     placements.extend(guides);
     if let Some(children) = art.children_mut() {
         *children = placements;
+    }
+    if let Some(extras) = art.extras_if_any() {
+        extras.clip_paint_bounds = None;
     }
     made
 }
@@ -4401,6 +4421,7 @@ fn group_marks(
             // A clip group whose clipping type's strokes paint around it is measured as that clip
             // group: the strokes outside the clip do not widen it ([`clip_bounds`]).
             let inner = painted_clip_inner(n);
+            let stored = n.clip_paint_bounds();
             let clip_index = inner.and_then(|inner| children.iter().position(|c| std::ptr::eq(&**c, inner))).or((*clip).then_some(0));
             let skip = children.len().saturating_sub(n.editing_children().len());
             let (mut bounds, mut held) = (None, false);
@@ -4412,7 +4433,11 @@ fn group_marks(
                 }
                 at.pop();
                 // Only members measured in the bounds hold the group's gradients in place.
-                let counts = if let Some(index) = clip_index { i == index } else { i >= skip && (c.visible || !layer) };
+                let counts = if let Some(index) = clip_index {
+                    i == index
+                } else {
+                    i >= skip && (c.visible || !layer) && stored.is_none_or(|bounds| !bounds.excludes(c.id))
+                };
                 if counts {
                     bounds = craft_geom::union_opt(bounds, b);
                     held |= h;
@@ -5074,6 +5099,26 @@ mod review11_marks {
         assert!(actual.unwrap().width() < 200.0);
         let empty = Node::group(NodeId(4), vec![]);
         assert!(group_marks(&empty, &mut vec![], &HashSet::new(), None, &mut vec![]).0.is_none());
+
+        let mut frame = Node::group(NodeId(5), vec![shape(10, Rect::new(0.0, 0.0, 200.0, 100.0))]);
+        frame.set_clips(true);
+        let frame = Arc::new(frame);
+        let paint = Arc::new(Node::group(NodeId(11), vec![Arc::clone(&frame)]));
+        let glyphs = shape(6, Rect::new(20.0, 20.0, 40.0, 60.0));
+        let mut inner = Node::group(NodeId(7), vec![glyphs]);
+        inner.set_clips(true);
+        let later_art = shape(8, Rect::new(50.0, 10.0, 80.0, 25.0));
+        let mut wrapper = Node::group(NodeId(9), vec![paint, Arc::new(inner), later_art]);
+        wrapper.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: NodeId(7), paint: vec![NodeId(11)] }));
+        let expected = Some(Rect::new(20.0, 10.0, 80.0, 60.0));
+        assert_eq!(clip_bounds(&wrapper), expected);
+        wrapper.children_mut().unwrap()[0] = frame;
+        wrapper.extras_mut().clip_paint_bounds.as_mut().unwrap().paint[0] = NodeId(5);
+        assert_eq!(clip_bounds(&wrapper), expected);
+        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, expected);
+        let shapes = crate::group::member_shapes(None, &wrapper);
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), expected);
     }
 }
 
