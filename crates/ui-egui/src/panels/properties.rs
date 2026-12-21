@@ -23,6 +23,8 @@ use crate::i18n::LangExt as _;
 pub struct PropertiesUi {
     /// The Global Edit Options popover is open.
     pub global_edit_open: bool,
+    /// The separate Quick Actions panel's Global Edit Options popover.
+    quick_actions_global_edit_open: bool,
     /// The panel's More Options popover is open.
     pub more_options_open: bool,
     /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
@@ -138,6 +140,40 @@ pub(crate) struct QuickAction {
     pub label: &'static str,
     /// The command the button runs.
     pub command: &'static str,
+}
+
+/// The independently dockable panel exposing the Properties Quick Actions.
+pub(crate) const QUICK_ACTIONS_ID: &str = "quickActions";
+
+/// Show just the actions for the current document, artboard or artwork, using the same buttons
+/// as Properties. User-customized actions stay shared while a popover belongs to its own panel.
+pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(st) = app.session.active() else {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        super::empty_state(ui, "dc-actions", tl!("No document open"), tl!("Open a document to see its quick actions."));
+        return;
+    };
+    let n_sel = st.selection.len();
+    let n_artboards = st.doc.artboards.len();
+    if app.session.tool_id() == "artboard" {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        artboard_sections::quick_actions_buttons(ui, n_artboards);
+    } else if let Some(first) = first_selected(app) {
+        if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
+            super::image_trace::trace_button(app, ui);
+        }
+        quick_action_buttons(app, ui);
+        let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
+        appearance_section::global_edit_row_with_flag(app, ui, &mut open);
+        app.ui.properties_panel.quick_actions_global_edit_open = open;
+    } else {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        if super::transform::selected_guides(app).is_some() {
+            super::empty_state(ui, "dc-actions", tl!("No Quick Actions"), tl!("Select artwork to see its quick actions."));
+        } else {
+            document_sections::quick_actions_buttons(ui);
+        }
+    }
 }
 
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
