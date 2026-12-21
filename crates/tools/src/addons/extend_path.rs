@@ -260,7 +260,8 @@ mod tests {
         assert_eq!(cmd, "addon.pathtools.extend");
         assert_eq!((params["id"].clone(), params["end"].clone(), params["mode"].clone()), (json!(id.0), json!("end"), json!("straight")));
         assert!((params["length"].as_f64().unwrap() - 40.0).abs() < 1e-6);
-        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.contains("Length: 140"))));
+        let expected = format!("Length: {}\nΔ: {}", cx.len(140.0), cx.len(40.0));
+        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &expected)));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 160.0, 100.0));
         assert!(matches!(up.as_slice(), [Action::Preview(_, p), Action::Commit] if (p["length"].as_f64().unwrap() + 40.0).abs() < 1e-6), "{up:?}");
         // The start end too, and Shift steps the length.
@@ -270,7 +271,8 @@ mod tests {
         let drag = t.pointer(&cx, &shifted);
         let Some(Action::Preview(_, params)) = drag.first() else { panic!("{drag:?}") };
         assert_eq!((params["end"].clone(), params["length"].clone()), (json!("start"), json!(13.0)));
-        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text.contains("Length: 113"))));
+        let expected = format!("Length: {}\nΔ: {}", cx.len(113.0), cx.len(13.0));
+        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &expected)));
         // Back on the end: nothing to keep.
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 100.0, 100.0)), vec![Action::Cancel]);
     }
