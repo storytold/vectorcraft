@@ -1,3 +1,6 @@
+use craft_geom::shapes::EllipseMode;
+use craft_geom::{Anchor, AnchorKind, SubPath, Vec2};
+
 use super::{Affine, CornerKind, Deserialize, PathData, Point, Rect, Serialize, cut_corners, shapes};
 
 /// Live shape parameters (Illustrator's "Live Shapes"). The node's path is regenerated from these
@@ -31,6 +34,10 @@ pub enum LiveShape {
         /// Pie start/end angles in degrees (0/360 = full ellipse).
         pie: (f64, f64),
         xf: Affine,
+        /// Anchors on the outline, 2–1000 ([`ellipse_arc_with_anchors`]); a file's count is
+        /// clamped when read. A file without one has an ellipse of 4, and 4 isn't written.
+        #[serde(default = "four_anchors", skip_serializing_if = "is_four", deserialize_with = "de_anchors")]
+        anchors: u32,
     },
     Polygon {
         radius: f64,
@@ -128,7 +135,9 @@ impl LiveShape {
                 let radii = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
                 shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), radii, *kinds).transformed(*xf)
             }
-            LiveShape::Ellipse { w, h, pie, xf } => shapes::ellipse_pie(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1).transformed(*xf),
+            LiveShape::Ellipse { w, h, pie, xf, anchors } => {
+                ellipse_arc_with_anchors(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, EllipseMode::Slice, *anchors).transformed(*xf)
+            }
             LiveShape::Polygon { radii, kinds, radii_relative, .. } | LiveShape::Star { radii, kinds, radii_relative, .. } => {
                 let outline = self.polygon_outline();
                 let radii = crate::corners::resolve_stored_radii(&outline, radii, *radii_relative);
@@ -447,6 +456,106 @@ fn de_sides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
 /// A star's point count read from a file, clamped as the commands clamp it (see [`de_sides`]).
 fn de_points<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     u32::deserialize(d).map(|n| n.clamp(2, 1000))
+}
+
+/// An ellipse's anchor count read from a file, clamped as `shape.ellipse` bounds it (see [`de_sides`]).
+fn de_anchors<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u32::deserialize(d).map(|n| n.clamp(2, 1000))
+}
+
+fn four_anchors() -> u32 {
+    4
+}
+
+fn is_four(n: &u32) -> bool {
+    *n == 4
+}
+
+/// The arc of the ellipse in `r` from `start` to `end` (degrees counterclockwise from the right),
+/// cut as `mode` says, with `n` anchors (2–1000; others are clamped). 4 draws what
+/// [`shapes::ellipse_arc`] draws: an anchor at each end of the arc and one between for every
+/// quarter turn it passes. Another count on a whole ellipse draws [`shapes::ellipse_with_anchors`];
+/// on an arc it puts `n` anchors on the arc, evenly by angle from one end to the other. An arc too
+/// wide for 2 or 3 anchors has one more, so that no curve turns more than one between anchors of
+/// the whole ellipse does. A slice's center anchor comes on top of the count, as does the second
+/// end of an open arc that runs all the way around. A non-finite angle draws the whole ellipse.
+pub fn ellipse_arc_with_anchors(r: Rect, start: f64, end: f64, mode: EllipseMode, n: u32) -> PathData {
+    let n = n.clamp(2, 1000);
+    if n == 4 {
+        return shapes::ellipse_arc(r, start, end, mode);
+    }
+    if mode == EllipseMode::Whole || !(start.is_finite() && end.is_finite()) {
+        return shapes::ellipse_with_anchors(r, n);
+    }
+    // Within one turn, so that the difference of two large angles neither overflows nor loses the
+    // steps between anchors.
+    let (start, end) = (start.rem_euclid(360.0), end.rem_euclid(360.0));
+    let raw_span = (end - start).rem_euclid(360.0);
+    let full = raw_span < 1e-9 || 360.0 - raw_span < 1e-9;
+    if full && mode != EllipseMode::Arc {
+        return shapes::ellipse_with_anchors(r, n);
+    }
+    let (span, pieces) = if full {
+        (360.0, n)
+    } else {
+        // The widest turn one curve takes: a quarter, or the whole ellipse's own for fewer anchors.
+        let widest = 360.0 / f64::from(n.min(4));
+        (raw_span, (n - 1).max((raw_span / widest - 1e-9).ceil() as u32))
+    };
+    let r = r.abs();
+    let c = r.center();
+    let (rx, ry) = (r.width() / 2.0, r.height() / 2.0);
+    let step = span / f64::from(pieces);
+    let k = 4.0 / 3.0 * (step.to_radians() / 4.0).tan();
+    let mut anchors = Vec::with_capacity(pieces as usize + 2);
+    if mode == EllipseMode::Slice {
+        anchors.push(Anchor::corner(c));
+    }
+    for i in 0..=pieces {
+        // The page's y runs down, so a counterclockwise angle goes up the page.
+        let (sin, cos) = (start + step * f64::from(i)).to_radians().sin_cos();
+        let p = Point::new(c.x + rx * cos, c.y - ry * sin);
+        let d = Vec2::new(-rx * sin, -ry * cos) * k;
+        let (first, last) = (i == 0, i == pieces);
+        anchors.push(Anchor {
+            p,
+            h_in: if first { p } else { p - d },
+            h_out: if last { p } else { p + d },
+            kind: if first || last { AnchorKind::Corner } else { AnchorKind::Smooth },
+        });
+    }
+    if n < 4 {
+        let bounds = r.inflate(r.width() * 1e-12, r.height() * 1e-12);
+        for i in usize::from(mode == EllipseMode::Slice)..anchors.len() - 1 {
+            let (left, right) = anchors.split_at_mut(i + 1);
+            fit_arc_handles(&mut left[i], &mut right[0], bounds);
+        }
+    }
+    PathData::single(SubPath::new(anchors, mode != EllipseMode::Arc))
+}
+
+/// Shorten tangent handles on wide arcs whose cubic bounds extend past the ellipse.
+fn fit_arc_handles(a: &mut Anchor, b: &mut Anchor, bounds: Rect) {
+    use craft_geom::kurbo::{CubicBez, ParamCurveExtrema as _};
+
+    let fits = |scale: f64| {
+        let c = CubicBez::new(a.p, a.p.lerp(a.h_out, scale), b.p.lerp(b.h_in, scale), b.p);
+        bounds.contains_rect(c.bounding_box())
+    };
+    if fits(1.0) {
+        return;
+    }
+    let (mut inside, mut outside) = (0.0, 1.0);
+    for _ in 0..24 {
+        let mid = (inside + outside) / 2.0;
+        if fits(mid) {
+            inside = mid;
+        } else {
+            outside = mid;
+        }
+    }
+    a.h_out = a.p.lerp(a.h_out, inside);
+    b.h_in = b.p.lerp(b.h_in, inside);
 }
 
 /// Give a corner list for `old` corners `n` entries: one value all `old` corners shared fills it;

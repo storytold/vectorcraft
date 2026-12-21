@@ -20,7 +20,7 @@ use vectorcraft_doc::live::{GradientMesh, lerp_color};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind, OpacityMask};
 
 use crate::import::{closed_subpaths, round3};
-use crate::import_color::{Colors, Native, Space};
+use crate::import_color::{Colors, Native, Space, Tints};
 use crate::import_mask::{contains, is_rectangle, luminance};
 
 /// The most mesh patches (or triangles) imported per shading: past it, the shading is a flat
@@ -35,39 +35,44 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
     };
     let m = sp.matrix;
     let cs = &sp.shading.color_space;
-    let at = |t: f32| function.eval(&smallvec::smallvec![domain[0] + (domain[1] - domain[0]) * t]);
-    let space = colors.shading_space(cs, at(0.0)?.len(), inks);
-    // RGB to decide which samples are stops; the stops keep the shading's model.
-    let sample = |t: f32| -> Option<Color> {
-        let [r, g, b, _] = cs.to_rgba(&at(t)?, 1.0, false).components();
-        Some(Color::rgb(round3(r), round3(g), round3(b)))
+    let [start, end] = *domain;
+    let input = |t: f32| if t == 1.0 { end } else { start + (end - start) * t };
+    let at = |t: f32| function.eval(&smallvec::smallvec![input(t)]);
+    let outputs = at(0.0)?.len();
+    let space = colors.shading_space(cs, outputs, inks);
+    // RGB and ink tints to decide which samples are stops; the stops keep the shading's model.
+    let sample = |t: f32| -> Option<Sample> {
+        let v = at(t)?;
+        let [r, g, b, _] = cs.to_rgba(&v, 1.0, false).components();
+        Some(Sample { offset: t, read: t, rgb: [round3(r), round3(g), round3(b)], tints: colors.ink_tints(space, &v) })
     };
     // Sample densely, halving each span between samples where its middle strays from the line
     // between them (so a sharp step between two colors, as repeated stops make, is found to
     // within [`EDGE_DEPTH`] halvings), then drop samples that linear interpolation reproduces.
     const N: usize = 64;
-    let mut pts: Vec<(f32, [f32; 3])> = Vec::with_capacity(N + 1);
+    let mut pts: Vec<Sample> = Vec::with_capacity(N + 1);
     for i in 0..=N {
-        let t = i as f32 / N as f32;
-        let rgb = sample(t)?.to_rgb();
-        if let Some(&(t0, c0)) = pts.last() {
-            refine(&sample, (t0, c0), (t, rgb), 0, &mut pts);
+        let s = sample(i as f32 / N as f32)?;
+        if let Some(last) = pts.last().cloned() {
+            refine(&sample, &last, &s, 0, &mut pts);
         }
-        pts.push((t, rgb));
+        pts.push(s);
     }
-    // An ink that paints only at samples dropped below is still a spot swatch.
-    for &(t, _) in &pts {
-        if let Some(v) = at(t) {
-            colors.mark_inks(space, &v);
-        }
+    let pieces = [pts];
+    let (kept, exact) = stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints));
+    colors.lost_tints |= !exact;
+    // An ink that paints only at samples dropped is still a spot swatch.
+    for s in pieces.iter().flatten() {
+        colors.mark_inks(space, &s.tints);
     }
-    let ts: Vec<f32> = linear_keep(&pts).iter().filter_map(|&k| pts.get(k)).map(|p| p.0).collect();
-    let mut stop_at =
-        |t: f32, offset: f32| -> GradientStop { shading_stop(colors, space, at(t).as_deref(), offset, sample(t).unwrap_or(Color::BLACK)) };
+    let mut stop_at = |s: &Sample, offset: f32| -> GradientStop {
+        let [r, g, b] = s.rgb;
+        shading_stop(colors, space, s.stop_components(at).as_deref(), offset, Color::rgb(r, g, b))
+    };
     let c = |x: f32, y: f32| m * Point::new(x as f64, y as f64);
     let (kind, geom, stops) = if *axial {
         let geom = GradientGeom { start: c(coords[0], coords[1]), end: c(coords[2], coords[3]), aspect: 1.0, focal: None };
-        (GradientKind::Linear, geom, ts.iter().map(|&t| stop_at(t, t)).collect::<Vec<_>>())
+        (GradientKind::Linear, geom, kept.iter().map(|s| stop_at(s, s.offset)).collect::<Vec<_>>())
     } else {
         let (r0, r1) = (coords[2].max(0.0), coords[5].max(1e-6));
         // The end circle, mapped (as an ellipse) into the page; a start circle off its centre
@@ -78,7 +83,7 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         geom.set_focal(Some(p(coords[0], coords[1])));
         geom.transform(m, GradientKind::Radial);
         // Offsets are relative to the outer radius; an inner radius shifts them outwards.
-        let stops = ts.iter().map(|&t| stop_at(t, (r0 + (r1 - r0) * t) / r1)).collect();
+        let stops = kept.iter().map(|s| stop_at(s, (r0 + (r1 - r0) * s.offset) / r1)).collect();
         (GradientKind::Radial, geom, stops)
     };
     let mut g = GradientPaint::new(Gradient::new(kind, stops));
@@ -111,43 +116,104 @@ const MAX_EDGE_SAMPLES: usize = 16_384;
 /// place in a step as the ends.
 const SECOND_LOOK: f32 = 0.381_966;
 
-/// Samples of `sample` between `a` and `b` (offset, RGB), pushed onto `out` in order: the span's
-/// middle where it, or the point [`SECOND_LOOK`] along the span, strays from the line between
-/// them by more than 1.5 levels, and the samples of each half the same way, at most
-/// [`EDGE_DEPTH`] halvings deep and [`MAX_EDGE_SAMPLES`] in all. The second look finds steps that
-/// repeat a whole number of times across the span, which put its ends and its middle at the same
-/// place in a step.
-fn refine(sample: &dyn Fn(f32) -> Option<Color>, a: (f32, [f32; 3]), b: (f32, [f32; 3]), depth: u32, out: &mut Vec<(f32, [f32; 3])>) {
+/// How far a component (an RGB number, or the tint of an ink) may be from another one that counts
+/// as the same, or from the line between two stops: 1.5 of the 255 levels.
+const LEVELS: f32 = 1.5 / 255.0;
+/// How far the tint of an ink may be from the line between the stops chosen for their look before
+/// the stops are chosen for their inks instead ([`stop_samples`]).
+const TINT_SLACK: f32 = 0.02;
+/// The most an RGB number steps between two neighboring CMYK colors, whose conversion works in
+/// whole levels: 4 of the 255.
+const RGB_STEP: f32 = 4.0 / 255.0;
+
+/// A sample of a shading along its axis.
+#[derive(Clone)]
+struct Sample {
+    /// Its offset along the axis (0..1).
+    offset: f32,
+    /// Where along the axis its color is read: just beside its offset at a hard color change.
+    read: f32,
+    rgb: [f32; 3],
+    /// The tint of each colorant in a space of readable inks, empty in any other space
+    /// ([`Colors::ink_tints`]).
+    tints: Tints,
+}
+
+impl Sample {
+    /// Components for a stop, using the saved ink tints when available to avoid another evaluation.
+    fn stop_components(&self, value: impl FnOnce(f32) -> Option<Tints>) -> Option<Tints> {
+        if self.tints.is_empty() { value(self.read) } else { Some(self.tints.clone()) }
+    }
+
+    /// Its RGB numbers, then its tints.
+    fn components(&self) -> impl Iterator<Item = f32> + '_ {
+        self.rgb.iter().chain(&self.tints).copied()
+    }
+
+    /// Whether it has the color and the ink tints of `other`, within [`LEVELS`].
+    fn same(&self, other: &Sample) -> bool {
+        self.components().zip(other.components()).all(|(a, b)| (a - b).abs() <= LEVELS)
+    }
+
+    /// Whether it has the color of `other`, within [`LEVELS`].
+    fn same_color(&self, other: &Sample) -> bool {
+        self.rgb.iter().zip(&other.rgb).all(|(a, b)| (a - b).abs() <= LEVELS)
+    }
+
+    /// Whether the change from it to `other`, just beside it, is a hard one. Where the ink tints
+    /// are the same, a small change of color is a step of the conversion to RGB ([`RGB_STEP`]).
+    fn jumps_to(&self, other: &Sample) -> bool {
+        let steps = !self.tints.is_empty() && same_tints(&self.tints, &other.tints);
+        !self.same(other) && !(steps && self.rgb.iter().zip(&other.rgb).all(|(a, b)| (a - b).abs() <= RGB_STEP))
+    }
+}
+
+/// Samples of `sample` between `a` and `b`, pushed onto `out` in order: the span's middle where
+/// the color or an ink's tint there, or at the point [`SECOND_LOOK`] along the span, strays from
+/// the line between them by more than [`LEVELS`], and the samples of each half the same way, at
+/// most [`EDGE_DEPTH`] halvings deep and [`MAX_EDGE_SAMPLES`] in all. The second look finds steps
+/// that repeat a whole number of times across the span, which put its ends and its middle at the
+/// same place in a step.
+fn refine(sample: &dyn Fn(f32) -> Option<Sample>, a: &Sample, b: &Sample, depth: u32, out: &mut Vec<Sample>) {
     if depth >= EDGE_DEPTH || out.len() >= MAX_EDGE_SAMPLES {
         return;
     }
-    let on_line = |u: f32, c: [f32; 3]| (0..3).all(|k| (a.1[k] + (b.1[k] - a.1[k]) * u - c[k]).abs() <= 1.5 / 255.0);
-    let t = (a.0 + b.0) / 2.0;
-    let Some(c) = sample(t).map(|c| c.to_rgb()) else { return };
-    if on_line(0.5, c) && sample(a.0 + (b.0 - a.0) * SECOND_LOOK).is_none_or(|p| on_line(SECOND_LOOK, p.to_rgb())) {
+    let on_line =
+        |u: f32, c: &Sample| a.components().zip(b.components()).zip(c.components()).all(|((a, b), c)| (a + (b - a) * u - c).abs() <= LEVELS);
+    let Some(c) = sample((a.offset + b.offset) / 2.0) else { return };
+    if on_line(0.5, &c) && sample(a.offset + (b.offset - a.offset) * SECOND_LOOK).is_none_or(|p| on_line(SECOND_LOOK, &p)) {
         return;
     }
-    refine(sample, a, (t, c), depth + 1, out);
-    out.push((t, c));
-    refine(sample, (t, c), b, depth + 1, out);
+    refine(sample, a, &c, depth + 1, out);
+    out.push(c.clone());
+    refine(sample, &c, b, depth + 1, out);
 }
 
-/// The samples of `pts` (offset, RGB; at least one) a gradient keeps as stops: the first, the
-/// last, and each one that linear interpolation between its neighbouring stops doesn't reproduce.
-fn linear_keep(pts: &[(f32, [f32; 3])]) -> Vec<usize> {
+/// The samples of `pts` (at least one) a gradient keeps as stops for the components `values`
+/// gives: the first, the last, and each one that linear interpolation between its neighbouring
+/// stops doesn't reproduce.
+fn linear_keep(pts: &[Sample], values: impl Fn(&Sample) -> &[f32]) -> Vec<usize> {
     let n = pts.len().saturating_sub(1);
+    let run = |a: &Sample, b: &Sample| f64::from(b.offset - a.offset).max(1e-9);
     // Every sample dropped since the last stop is checked against the line to the next one, not
     // just its neighbours: a gentle curve (an exponential's N) looks straight between neighbours.
+    // Each of them leaves a range of slopes the line may have in each component.
+    let any = (f64::NEG_INFINITY, f64::INFINITY);
+    let mut slopes = vec![any; pts.first().map_or(0, |p| values(p).len())];
     let mut keep = vec![0usize];
     for w in 1..n {
-        let (Some(&k), Some(b)) = (keep.last(), pts.get(w + 1)) else { continue };
-        let Some(a) = pts.get(k) else { continue };
-        let off = pts.get(k + 1..=w).unwrap_or_default().iter().fold(0.0f32, |worst, p| {
-            let u = (p.0 - a.0) / (b.0 - a.0).max(1e-6);
-            (0..3).map(|c| (a.1[c] + (b.1[c] - a.1[c]) * u - p.1[c]).abs()).fold(worst, f32::max)
-        });
-        if off > 1.5 / 255.0 {
+        let (Some(a), Some(p), Some(b)) = (keep.last().and_then(|&k| pts.get(k)), pts.get(w), pts.get(w + 1)) else { continue };
+        let mut bends = false;
+        for (((range, a0), p0), b0) in slopes.iter_mut().zip(values(a)).zip(values(p)).zip(values(b)) {
+            let rise = f64::from(p0 - a0);
+            range.0 = range.0.max((rise - f64::from(LEVELS)) / run(a, p));
+            range.1 = range.1.min((rise + f64::from(LEVELS)) / run(a, p));
+            let slope = f64::from(b0 - a0) / run(a, b);
+            bends |= slope < range.0 || slope > range.1;
+        }
+        if bends {
             keep.push(w);
+            slopes.fill(any);
         }
     }
     if n > 0 {
@@ -156,9 +222,163 @@ fn linear_keep(pts: &[(f32, [f32; 3])]) -> Vec<usize> {
     keep
 }
 
+/// Whether the tints of every sample of `pts` lie on the lines between `stops` (samples of the
+/// same piece of the axis, in order), within [`TINT_SLACK`].
+fn tints_follow(pts: &[Sample], stops: &[Sample]) -> bool {
+    let mut k = 0;
+    pts.iter().all(|p| {
+        while stops.get(k + 2).is_some() && stops.get(k + 1).is_some_and(|b| b.offset < p.offset) {
+            k += 1;
+        }
+        let (Some(a), Some(b)) = (stops.get(k), stops.get(k + 1)) else { return true };
+        let u = (p.offset - a.offset) / (b.offset - a.offset).max(1e-9);
+        a.tints.iter().zip(&b.tints).zip(&p.tints).all(|((a, b), p)| (a + (b - a) * u - p).abs() <= TINT_SLACK)
+    })
+}
+
+/// Checks for a color change between stops that have the same alternate color.
+fn keeps_visible_changes(samples: &[Sample], stops: &[Sample]) -> bool {
+    let mut samples = samples.iter().peekable();
+    for pair in stops.windows(2) {
+        let [a, b] = pair else { continue };
+        while let Some(sample) = samples.next_if(|sample| sample.offset < b.offset) {
+            if sample.offset > a.offset && a.same_color(b) {
+                let t = (sample.offset - a.offset) / (b.offset - a.offset);
+                if a.rgb.into_iter().zip(b.rgb).zip(sample.rgb).any(|((a, b), value)| (a + (b - a) * t - value).abs() > LEVELS) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// How far (in tint) a span may stray from a straight line in [`corner`].
+const STRAIGHT: f32 = 1e-4;
+
+/// The sample between `lo` and `hi` where the ink tints, straight on either side of it, turn:
+/// found by halving the span while one half of it is straight and the other is not. `None` when
+/// the tints are straight across the span, curve or turn more than once there, or don't `fit`
+/// one stop where they turn.
+fn corner(sample: &dyn Fn(f32) -> Option<Sample>, mut lo: Sample, mut hi: Sample, fits: &dyn Fn(&[f32]) -> bool) -> Option<Sample> {
+    let straight = |a: &Sample, b: &Sample| -> Option<bool> {
+        for u in [0.5, SECOND_LOOK] {
+            let p = sample(a.offset + (b.offset - a.offset) * u)?;
+            if a.tints.iter().zip(&b.tints).zip(&p.tints).any(|((a, b), p)| (a + (b - a) * u - p).abs() > STRAIGHT) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    // A straight bracket has no turn, even if one of its samples fits a stop.
+    if straight(&lo, &hi)? {
+        return None;
+    }
+    let mut mid = sample((lo.offset + hi.offset) / 2.0)?;
+    for _ in 0..2 * EDGE_DEPTH {
+        match (straight(&lo, &mid)?, straight(&mid, &hi)?) {
+            (false, true) => hi = mid,
+            (true, false) => lo = mid,
+            (true, true) => break,
+            (false, false) => return None,
+        }
+        mid = sample((lo.offset + hi.offset) / 2.0)?;
+    }
+    [mid, lo, hi].iter().find(|s| fits(&s.tints)).cloned()
+}
+
+/// The stops of one piece of an axis for its ink tints: the samples of `pts` its tints bend at,
+/// with each interior sample that doesn't `fit` one stop replaced by the
+/// [`corner`] beside it. Two neighboring samples can stand for one turn. `None` when an end
+/// doesn't fit, there is no such corner, or the tints stray from the lines between these stops.
+fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> Option<Vec<Sample>> {
+    let kept: Vec<&Sample> = linear_keep(pts, |s| &s.tints).into_iter().filter_map(|k| pts.get(k)).collect();
+    let mut out: Vec<Sample> = Vec::with_capacity(kept.len());
+    let mut i = 0usize;
+    // The start of the preceding bracket, when its stop stands for just one sample.
+    let mut previous_lo = None;
+    while let Some(&s) = kept.get(i) {
+        // An end has no turn beside it to search for.
+        if fits(&s.tints) {
+            out.push(s.clone());
+            previous_lo = i.checked_sub(1).and_then(|j| kept.get(j)).map(|before| (before.offset + s.offset) / 2.0);
+            i += 1;
+            continue;
+        }
+        // Try between the middles of the spans beside this sample first.
+        let (before, after) = (kept.get(i.checked_sub(1)?)?, kept.get(i + 1)?);
+        let (lo, hi) = (sample((before.offset + s.offset) / 2.0)?, sample((s.offset + after.offset) / 2.0)?);
+        let turn = corner(sample, lo.clone(), hi.clone(), fits);
+        // Widen the bracket if no turn was found, or if a neighbor already fits because it
+        // may be on the gentler side of the same turn.
+        let may_share =
+            |p: &Sample| turn.as_ref().is_none_or(|s| fits(&p.tints) && s.tints.iter().zip(&p.tints).all(|(a, b)| (a - b).abs() <= LEVELS));
+        let join = |lo: Sample, hi: Sample, a: &Sample, b: &Sample| {
+            let turn = corner(sample, lo.clone(), hi.clone(), fits)?;
+            // Both kept samples must lie on the lines through the recovered turn.
+            tints_follow(&[a.clone(), b.clone()], &[lo, turn.clone(), hi]).then_some(turn)
+        };
+        let turn = if may_share(after)
+            && let Some(next) = kept.get(i + 2)
+            && let Some(end) = sample((after.offset + next.offset) / 2.0)
+            && let Some(joined) = join(lo.clone(), end, s, after)
+        {
+            i += 1;
+            previous_lo = None;
+            joined
+        } else if may_share(before)
+            && let Some(start) = previous_lo.and_then(sample)
+            && let Some(joined) = join(start, hi, before, s)
+        {
+            // The preceding sample may already have found this turn. Replace its stop.
+            out.pop()?;
+            previous_lo = None;
+            joined
+        } else {
+            previous_lo = Some(lo.offset);
+            turn?
+        };
+        if out.last().is_some_and(|last| last.offset >= turn.offset) || kept.get(i + 1).is_some_and(|next| turn.offset >= next.offset) {
+            return None;
+        }
+        out.push(turn);
+        i += 1;
+    }
+    tints_follow(pts, &out).then_some(out)
+}
+
+/// The samples a gradient keeps as stops, chosen for each of the `pieces` of its axis between
+/// hard color changes (`sample` takes others), and whether they keep its inks or mark where they
+/// don't. In each piece, keep the samples its color bends at when each `fits` one stop and the
+/// ink tints run straight between them too. Otherwise keep those its ink tints bend at, when
+/// possible ([`ink_stops`]). When neither holds, keep the samples its color bends at: one that
+/// doesn't fit becomes an RGB stop, and when each fits, the tints between them are lost
+/// (the returned flag is false).
+fn stop_samples(pieces: &[Vec<Sample>], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> (Vec<Sample>, bool) {
+    let mut out = vec![];
+    let mut exact = true;
+    for piece in pieces {
+        let look: Vec<Sample> = linear_keep(piece, |s| &s.rgb).into_iter().filter_map(|k| piece.get(k).cloned()).collect();
+        let all_fit = look.iter().all(|s| fits(&s.tints));
+        if all_fit && tints_follow(piece, &look) {
+            out.extend(look);
+        } else if let Some(inks) = ink_stops(piece, sample, fits)
+            && keeps_visible_changes(piece, &inks)
+        {
+            out.extend(inks);
+        } else {
+            out.extend(look);
+            exact &= !all_fit;
+        }
+    }
+    (out, exact)
+}
+
 /// Samples along a function-based shading's axis; a colour change between two of them is found
 /// by halving the interval.
 const FUNCTION_SAMPLES: usize = 4096;
+/// How often an interval between two samples is halved to find the change in it.
+const HALVINGS: usize = 24;
 /// The most stops a function-based shading becomes: past it, it has no gradient.
 const MAX_FUNCTION_STOPS: usize = 2048;
 /// Grid points per side, sampling a function-based shading's domain (to tell along which axis its
@@ -170,6 +390,8 @@ const FUNCTION_ACROSS: usize = 256;
 /// The function evaluations function-based shadings may take in one import, together: a file
 /// can fill any number of paths with them, each a function of any length.
 pub(crate) const MAX_FUNCTION_EVALUATIONS: usize = 200_000;
+/// Optional tint searches can refine up to one gradient's worth of hard changes per import.
+const MAX_TINT_SEARCH_EVALUATIONS: usize = MAX_FUNCTION_STOPS / 2 * HALVINGS;
 /// What averaging a function-based shading takes ([`function_average`]).
 const AVERAGE_EVALUATIONS: usize = (FUNCTION_GRID + 1) * (FUNCTION_GRID + 1);
 
@@ -187,6 +409,7 @@ pub fn function_evaluation_limit() -> usize {
 /// What is left of one import's function evaluations ([`MAX_FUNCTION_EVALUATIONS`]).
 pub(crate) struct FunctionBudget {
     left: std::cell::Cell<usize>,
+    tint_search_left: std::cell::Cell<usize>,
     /// The evaluations taken (tests).
     #[cfg(any(test, feature = "read-count"))]
     taken: std::cell::Cell<usize>,
@@ -196,9 +419,19 @@ impl FunctionBudget {
     pub(crate) fn new() -> Self {
         Self {
             left: std::cell::Cell::new(MAX_FUNCTION_EVALUATIONS),
+            tint_search_left: std::cell::Cell::new(MAX_TINT_SEARCH_EVALUATIONS),
             #[cfg(any(test, feature = "read-count"))]
             taken: std::cell::Cell::new(0),
         }
+    }
+
+    fn reserve_tint_search(&self, evaluations: usize, reserve: usize) -> bool {
+        let Some(left) = self.tint_search_left.get().checked_sub(evaluations) else { return false };
+        if self.left.get() <= reserve + evaluations {
+            return false;
+        }
+        self.tint_search_left.set(left);
+        true
     }
 
     /// Take one evaluation, leaving at least `reserve`: `false` when there isn't one.
@@ -255,7 +488,7 @@ pub(crate) fn function_paint(
 
 /// RGB colours closer than this in every component are the same colour.
 fn same_rgb(a: [f32; 3], b: [f32; 3]) -> bool {
-    a.iter().zip(b).all(|(p, q)| (p - q).abs() <= 1.5 / 255.0)
+    a.iter().zip(b).all(|(p, q)| (p - q).abs() <= LEVELS)
 }
 
 /// A function-based shading's function and its domain (`[x0, x1, y0, y1]`, finite and not
@@ -279,17 +512,43 @@ fn function_rgb(sp: &ShadingPattern, function: &ShadingFunction, x: f32, y: f32,
     Some([r, g, b])
 }
 
+/// Whether two samples have the same ink tints, within [`LEVELS`].
+fn same_tints(a: &[f32], b: &[f32]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() <= LEVELS)
+}
+
+/// Read the color and ink tints at a point in the domain with one function evaluation.
+/// The first sample also identifies the color space.
+fn geometry_sample<'a>(
+    sp: &'a ShadingPattern,
+    function: &'a ShadingFunction,
+    colors: &'a mut Colors<'_>,
+    inks: Option<&'a [String]>,
+    budget: &'a FunctionBudget,
+) -> impl FnMut(f32, f32) -> Option<([f32; 3], Tints)> + 'a {
+    let cs = &sp.shading.color_space;
+    let mut space = None;
+    move |x, y| {
+        let v = function_value(function, x, y, budget, AVERAGE_EVALUATIONS)?;
+        let space = *space.get_or_insert_with(|| colors.find_space(cs, v.len(), inks));
+        let [r, g, b, _] = cs.to_rgba(&v, 1.0, false).components();
+        Some(([r, g, b], colors.ink_tints(space, &v)))
+    }
+}
+
 /// Where grid point `i` (of [`FUNCTION_GRID`] + 1) falls across a domain, 0..1: off round
 /// fractions, where a periodic function would line up with the grid.
 fn grid_at(i: usize) -> f32 {
     (i as f32 + 0.37) / (FUNCTION_GRID as f32 + 1.0)
 }
 
-/// A function-based shading (type 1) whose colour changes along one axis of its domain only (how
+/// A function-based shading (type 1) whose color changes along one axis of its domain only (how
 /// a browser writes a repeating linear gradient) as a linear gradient across its domain: stops
-/// sampled along that axis, each hard colour change two stops at one offset. `None` when the
-/// colour changes along both axes, would take more than [`MAX_FUNCTION_STOPS`] stops, or `budget`
-/// runs out (leaving [`AVERAGE_EVALUATIONS`] for [`function_average`]).
+/// sampled along that axis, each hard color change two stops at one offset. One color all over
+/// runs along the axis its ink tints change along ([`tint_axes`]). Ink tints that change across
+/// the chosen axis are noted as lost. `None` when the color changes along both axes, would take
+/// more than [`MAX_FUNCTION_STOPS`] stops, or `budget` runs out (leaving [`AVERAGE_EVALUATIONS`]
+/// for [`function_average`]).
 fn function_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String]>, budget: &FunctionBudget) -> Option<GradientPaint> {
     let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
     let (function, [x0, x1, y0, y1]) = function_domain(sp)?;
@@ -318,14 +577,22 @@ fn function_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<
     };
     let along_x = match (along_x, along_y) {
         (false, false) => return None,
-        (true, false) if steady(false)? => true,
-        (false, true) if steady(true)? => false,
-        (true, true) if steady(false)? => true,
-        (true, true) if steady(true)? => false,
+        (true, false) if steady(false)? => Some(true),
+        (false, true) if steady(true)? => Some(false),
+        (true, true) if steady(false)? => None,
+        (true, true) if steady(true)? => Some(false),
         _ => return None,
     };
+    let (tints_x, tints_y) = tint_axes(sp, colors, inks, budget)?;
+    // One color on the grid: choose the inks' axis if the color is steady across it too.
+    let along_x = match along_x {
+        Some(axis) => axis,
+        None if !tints_x && tints_y && steady(true)? => false,
+        None => true,
+    };
+    let lost_tints = if along_x { !tints_x } else { !tints_y };
     let point = |s: f32| if along_x { (lerp(x0, x1, s), lerp(y0, y1, 0.5)) } else { (lerp(x0, x1, 0.5), lerp(y0, y1, s)) };
-    let out = function_stops(sp, function, colors, inks, budget, &point)?;
+    let (out, stop_loss) = function_stops(sp, function, colors, inks, budget, &point, false)?;
     let p = |s: f32| {
         let (x, y) = point(s);
         Point::new(x as f64, y as f64)
@@ -335,7 +602,47 @@ fn function_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, out));
     g.geom = Some(geom);
     // It paints only over its domain ([`extend_clip`]).
+    colors.lost_tints |= lost_tints || stop_loss;
     Some(g)
+}
+
+/// Whether the ink tints of function-based shading `sp` can be described along the x and y axes
+/// respectively (constant across the other axis). Both are true for a space without readable
+/// inks. `None` when `budget` runs out (leaving [`AVERAGE_EVALUATIONS`]).
+fn tint_axes(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String]>, budget: &FunctionBudget) -> Option<(bool, bool)> {
+    let (function, [x0, x1, y0, y1]) = function_domain(sp)?;
+    let value = |x: f32, y: f32| function_value(function, x0 + (x1 - x0) * x, y0 + (y1 - y0) * y, budget, AVERAGE_EVALUATIONS);
+    let first_value = value(grid_at(0), grid_at(0))?;
+    let space = colors.find_space(&sp.shading.color_space, first_value.len(), inks);
+    if colors.ink_tints(space, &first_value).is_empty() {
+        return Some((true, true));
+    }
+    let tints = |x, y| Some(colors.ink_tints(space, &value(x, y)?));
+    let (mut along_x, mut along_y) = (true, true);
+    let mut first: Vec<Tints> = vec![];
+    for j in 0..=FUNCTION_GRID {
+        let row = (0..=FUNCTION_GRID).map(|i| tints(grid_at(i), grid_at(j))).collect::<Option<Vec<_>>>()?;
+        along_y &= row.first().is_some_and(|t0| row.iter().all(|t| same_tints(t, t0)));
+        along_x &= row.iter().zip(&first).all(|(a, b)| same_tints(a, b));
+        if j == 0 {
+            first = row;
+        }
+    }
+    // The grid can miss a periodic change. Check the middle of the domain densely too.
+    let steady = |x_axis: bool| -> Option<bool> {
+        let probe = |k: usize| {
+            let s = k as f32 / FUNCTION_ACROSS as f32;
+            if x_axis { tints(s, 0.5) } else { tints(0.5, s) }
+        };
+        let first = probe(0)?;
+        for k in 1..=FUNCTION_ACROSS {
+            if !same_tints(&probe(k)?, &first) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    Some((along_x && steady(false)?, along_y && steady(true)?))
 }
 
 /// A function-based shading (type 1) whose color turns around the origin of its space and stays
@@ -344,16 +651,16 @@ fn function_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<
 /// gradient, its vector along the space's x axis and its sweep towards its y axis: stops sampled
 /// around a circle about the origin, as [`function_stops`] samples them. When the origin lies
 /// outside the domain (a conic whose center is off the painted area), the stops are read across
-/// the turns the domain shows, and the colors there extend to the rest of the sweep. `None` when
-/// the color changes along a ray or doesn't change from ray to ray, the stops would be more than
-/// [`MAX_FUNCTION_STOPS`], or `budget` runs out (leaving [`AVERAGE_EVALUATIONS`] for
-/// [`function_average`]).
+/// the turns the domain shows, and the colors there extend to the rest of the sweep. Ink tints
+/// that change along a ray are noted as lost. `None` when the color changes along a ray or
+/// doesn't change from ray to ray, the stops would be more than [`MAX_FUNCTION_STOPS`], or
+/// `budget` runs out (leaving [`AVERAGE_EVALUATIONS`] for [`function_average`]).
 fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String]>, budget: &FunctionBudget) -> Option<GradientPaint> {
     use std::f32::consts::TAU;
     let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
     let (function, domain) = function_domain(sp)?;
     let [x0, x1, y0, y1] = domain;
-    let rgb = |x: f32, y: f32| function_rgb(sp, function, x, y, budget, AVERAGE_EVALUATIONS);
+    let mut sample = geometry_sample(sp, function, colors, inks, budget);
     let around = x0 < 0.0 && x1 > 0.0 && y0 < 0.0 && y1 > 0.0;
     // The angles the domain shows: once around, ending just before the seam (where the angle
     // starts again at 0), or those its corners span seen from outside it.
@@ -367,54 +674,67 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
     // origin when the domain's edge runs through it.
     let mut first = None;
     let mut turns = false;
+    let mut lost_tints = false;
     let enter = if around { 0.0 } else { 0.05 };
     for i in 0..=FUNCTION_GRID {
         let a = a0 + (a1 - a0) * grid_at(i);
         let (dx, dy) = (a.cos(), a.sin());
         let (near, far) = ray(a)?;
         let at = |f: f32| near + (far - near) * f;
-        let c = rgb(at(enter) * dx, at(enter) * dy)?;
+        let (c, tints) = sample(at(enter) * dx, at(enter) * dy)?;
         for r in [at(0.5), at(0.9)] {
-            if !same_rgb(rgb(r * dx, r * dy)?, c) {
+            let (rgb, other) = sample(r * dx, r * dy)?;
+            if !same_rgb(rgb, c) {
                 return None;
             }
+            lost_tints |= !same_tints(&tints, &other);
         }
         match first {
             None => first = Some(c),
             Some(f) => turns |= !same_rgb(f, c),
         }
     }
+    drop(sample);
     if !turns {
         return None;
     }
     // The stops of turns `from..to` (as fractions of a turn from the space's x axis; `angle` gives
-    // the angle of a turn), read where each ray enters the domain, or halfway through it outside.
-    let mut read = |from: f32, to: f32, angle: &dyn Fn(f32) -> f32| -> Option<Vec<GradientStop>> {
+    // the angle of a turn), read where each ray enters the domain, or halfway through it outside;
+    // `by_color` as for [`function_stops`].
+    let mut read = |from: f32, to: f32, angle: &dyn Fn(f32) -> f32, by_color: bool| -> Option<(Vec<GradientStop>, bool)> {
         let point = |s: f32| {
             let a = angle(from + (to - from) * s);
             let (near, far) = ray(a).unwrap_or((0.0, 0.0));
             let r = if around { near } else { (near + far) / 2.0 };
             (r * a.cos(), r * a.sin())
         };
-        let mut stops = function_stops(sp, function, colors, inks, budget, &point)?;
+        let (mut stops, loss) = function_stops(sp, function, colors, inks, budget, &point, by_color)?;
         for s in &mut stops {
             s.offset = from + (to - from) * s.offset;
         }
-        Some(stops)
+        Some((stops, loss))
     };
-    let out = if around {
-        read(0.0, 1.0 - SWEEP_SEAM, &|t| t * TAU)?
+    let (out, stop_loss) = if around {
+        read(0.0, 1.0 - SWEEP_SEAM, &|t| t * TAU, false)?
     } else {
         let t0 = (a0 / TAU).rem_euclid(1.0);
         let t1 = t0 + (a1 - a0) / TAU;
         let angle = |t: f32| a0 + (t - t0) * TAU;
         if t1 <= 1.0 {
-            read(t0, t1, &angle)?
+            read(t0, t1, &angle, false)?
         } else {
             // The turns it shows run on past the seam: those after it first, then those before.
-            let mut out = read(0.0, t1 - 1.0, &|t| angle(t + 1.0))?;
-            out.extend(read(t0, 1.0 - SWEEP_SEAM, &angle)?);
-            out
+            let (mut out, after_loss) = read(0.0, t1 - 1.0, &|t| angle(t + 1.0), false)?;
+            let (before, before_loss) = read(t0, 1.0 - SWEEP_SEAM, &angle, false)?;
+            out.extend(before);
+            if out.len() > MAX_FUNCTION_STOPS {
+                // Together they are too many: read both by color alone.
+                (out, _) = read(0.0, t1 - 1.0, &|t| angle(t + 1.0), true)?;
+                out.extend(read(t0, 1.0 - SWEEP_SEAM, &angle, true)?.0);
+                (out, true)
+            } else {
+                (out, after_loss || before_loss)
+            }
         }
     };
     if out.len() > MAX_FUNCTION_STOPS {
@@ -425,6 +745,7 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Conic, out));
     g.geom = Some(geom);
     // It paints only over its domain ([`extend_clip`]).
+    colors.lost_tints |= lost_tints || stop_loss;
     Some(g)
 }
 
@@ -433,10 +754,11 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
 /// abs(y)`, as a calculator function gives it, ISO 32000-1 7.10.5) as a diamond gradient, its
 /// vector along the space's x axis to the corner of the largest such square the domain reaches
 /// (through the domain's farthest corner): stops sampled from the origin out to that corner, as
-/// [`function_stops`] samples them. `None` when the domain does not hold the origin, the color
-/// differs between grid points on one square or doesn't change from square to square, the stops
-/// would be more than [`MAX_FUNCTION_STOPS`], or `budget` runs out (leaving
-/// [`AVERAGE_EVALUATIONS`] for [`function_average`]).
+/// [`function_stops`] samples them. Ink tints that change along a square are noted as lost.
+/// `None` when the domain does not hold the origin, the color differs between grid points on one
+/// square or doesn't change from square to square, the stops would be more than
+/// [`MAX_FUNCTION_STOPS`], or `budget` runs out (leaving [`AVERAGE_EVALUATIONS`] for
+/// [`function_average`]).
 fn function_diamond(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[String]>, budget: &FunctionBudget) -> Option<GradientPaint> {
     let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
     let (function, domain) = function_domain(sp)?;
@@ -444,7 +766,7 @@ fn function_diamond(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&
     if !(x0 < 0.0 && x1 > 0.0 && y0 < 0.0 && y1 > 0.0) {
         return None;
     }
-    let rgb = |x: f32, y: f32| function_rgb(sp, function, x, y, budget, AVERAGE_EVALUATIONS);
+    let mut sample = geometry_sample(sp, function, colors, inks, budget);
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     // The farthest corner of the domain, and a point on each square up to it inside the domain:
     // along the x axis toward that corner, then up its side.
@@ -457,27 +779,32 @@ fn function_diamond(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&
     // Each grid point has the color of that point on its square, and the color changes from
     // square to square.
     let mut turns = false;
-    let origin = rgb(0.0, 0.0)?;
+    let mut lost_tints = false;
+    let (origin, _) = sample(0.0, 0.0)?;
     for j in 0..=FUNCTION_GRID {
         for i in 0..=FUNCTION_GRID {
             let (x, y) = (lerp(x0, x1, grid_at(i)), lerp(y0, y1, grid_at(j)));
             let (sx, sy) = on_square(x.abs() + y.abs());
-            let on_path = rgb(sx, sy)?;
-            if !same_rgb(rgb(x, y)?, on_path) {
+            let (on_path, tints) = sample(sx, sy)?;
+            let (rgb, other) = sample(x, y)?;
+            if !same_rgb(rgb, on_path) {
                 return None;
             }
+            lost_tints |= !same_tints(&tints, &other);
             turns |= !same_rgb(on_path, origin);
         }
     }
+    drop(sample);
     if !turns {
         return None;
     }
-    let out = function_stops(sp, function, colors, inks, budget, &|s: f32| on_square(s * reach))?;
+    let (out, stop_loss) = function_stops(sp, function, colors, inks, budget, &|s: f32| on_square(s * reach), false)?;
     let mut geom = GradientGeom { start: Point::ZERO, end: Point::new(f64::from(reach), 0.0), aspect: 1.0, focal: None };
     geom.transform(sp.matrix * *matrix, GradientKind::Diamond);
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Diamond, out));
     g.geom = Some(geom);
     // It paints only over its domain ([`extend_clip`]).
+    colors.lost_tints |= lost_tints || stop_loss;
     Some(g)
 }
 
@@ -522,9 +849,11 @@ fn ray_in_domain(a: f32, [x0, x1, y0, y1]: [f32; 4]) -> Option<(f32, f32)> {
 
 /// The stops of a function-based shading's function `function` read along `point` (0..1 to a
 /// point of the domain): sampled at [`FUNCTION_SAMPLES`] even steps, each hard color change two
-/// stops at one offset, and stops between which the color runs straight left out. `None` when
-/// they would be more than [`MAX_FUNCTION_STOPS`], or `budget` runs out (leaving
-/// [`AVERAGE_EVALUATIONS`]).
+/// stops at one offset, and the samples between stops left out as [`stop_samples`] does. The
+/// flag says whether ink tints are lost between stops: the stops are chosen by color alone when
+/// the tints need more than [`MAX_FUNCTION_STOPS`] stops or more evaluations than there are
+/// (`by_color`: from the start). `None` when the color alone needs more stops, or `budget` runs
+/// out (leaving [`AVERAGE_EVALUATIONS`]).
 fn function_stops(
     sp: &ShadingPattern,
     function: &ShadingFunction,
@@ -532,63 +861,163 @@ fn function_stops(
     inks: Option<&[String]>,
     budget: &FunctionBudget,
     point: &dyn Fn(f32) -> (f32, f32),
-) -> Option<Vec<GradientStop>> {
-    let rgb = |x: f32, y: f32| function_rgb(sp, function, x, y, budget, AVERAGE_EVALUATIONS);
-    let color_of = |s: f32| {
-        let (x, y) = point(s);
-        rgb(x, y)
-    };
-    // Pieces of the axis between hard colour changes: (offset, where its colour is read, RGB).
-    let start = color_of(0.0)?;
-    let mut pieces: Vec<Vec<(f32, f32, [f32; 3])>> = vec![vec![(0.0, 0.0, start)]];
-    let mut stops = 1;
-    let mut last = (0.0, start);
-    for k in 1..=FUNCTION_SAMPLES {
-        let s = k as f32 / FUNCTION_SAMPLES as f32;
-        let c = color_of(s)?;
-        let (a, ca) = last;
-        if !same_rgb(ca, c) {
-            // Halve the interval while it holds the change: one that stays as it closes is a hard
-            // change (a smooth one fades out).
-            let (mut lo, mut hi, mut clo, mut chi) = (a, s, ca, c);
-            for _ in 0..24 {
-                let mid = (lo + hi) / 2.0;
-                let cm = color_of(mid)?;
-                if same_rgb(clo, cm) {
-                    (lo, clo) = (mid, cm);
-                } else {
-                    (hi, chi) = (mid, cm);
-                }
-            }
-            if !same_rgb(clo, chi) {
-                let edge = (lo + hi) / 2.0;
-                pieces.last_mut()?.push((edge, lo, clo));
-                pieces.push(vec![(edge, hi, chi)]);
-                stops += 2;
-            }
-        }
-        pieces.last_mut()?.push((s, s, c));
-        last = (s, c);
-        if stops > MAX_FUNCTION_STOPS {
-            return None;
-        }
-    }
-    // A stop's colour in the shading's own model (RGB when that can't be read).
+    by_color: bool,
+) -> Option<(Vec<GradientStop>, bool)> {
+    // A color in the shading's own model.
     let value = |s: f32| {
         let (x, y) = point(s);
         function_value(function, x, y, budget, AVERAGE_EVALUATIONS)
     };
-    let space = colors.shading_space(&sp.shading.color_space, value(0.0)?.len(), inks);
-    let mut out = vec![];
-    for piece in &pieces {
-        let pts: Vec<(f32, [f32; 3])> = piece.iter().map(|p| (p.0, p.2)).collect();
-        for k in linear_keep(&pts) {
-            let Some(&(offset, read, c)) = piece.get(k) else { continue };
-            let rgb = Color::rgb(round3(c[0]), round3(c[1]), round3(c[2]));
-            out.push(shading_stop(colors, space, value(read).as_deref(), offset, rgb));
+    let cs = &sp.shading.color_space;
+    let first = value(0.0)?;
+    let space = colors.find_space(cs, first.len(), inks);
+    let seen = std::cell::RefCell::new(colors.ink_tints(space, &first));
+    let readable_inks = !seen.borrow().is_empty();
+    let sample = |s: f32| -> Option<Sample> {
+        let v = value(s)?;
+        let [r, g, b, _] = cs.to_rgba(&v, 1.0, false).components();
+        let tints = colors.ink_tints(space, &v);
+        // Keep inks seen even at samples that do not become stops.
+        for (seen, tint) in seen.borrow_mut().iter_mut().zip(&tints) {
+            *seen = seen.max(*tint);
+        }
+        Some(Sample { offset: s, read: s, rgb: [r, g, b], tints })
+    };
+    let (pieces, mut lost_tints) = function_pieces(&sample, budget, by_color)?;
+    let mut kept = vec![];
+    if !lost_tints {
+        let exact;
+        let tint_sample = |s| budget.reserve_tint_search(1, AVERAGE_EVALUATIONS).then(|| sample(s)).flatten();
+        (kept, exact) = stop_samples(&pieces, &tint_sample, &|tints| colors.fits_one_stop(space, tints));
+        lost_tints = !exact;
+        if readable_inks && (kept.len() > MAX_FUNCTION_STOPS || budget.left.get() <= AVERAGE_EVALUATIONS) {
+            (kept, lost_tints) = (vec![], true);
         }
     }
-    (out.len() <= MAX_FUNCTION_STOPS).then_some(out)
+    if kept.is_empty() {
+        kept = color_samples(&pieces);
+    }
+    colors.mark_inks(space, &seen.borrow());
+    if kept.len() > MAX_FUNCTION_STOPS {
+        return None;
+    }
+    colors.count(space);
+    let stop = |s: &Sample| {
+        let [r, g, b] = s.rgb.map(round3);
+        shading_stop(colors, space, s.stop_components(value).as_deref(), s.offset, Color::rgb(r, g, b))
+    };
+    Some((kept.iter().map(stop).collect(), lost_tints))
+}
+
+/// The samples to keep of `pieces` for their color alone: pieces of one color where they meet are
+/// one, and each keeps the samples its color turns at.
+fn color_samples(pieces: &[Vec<Sample>]) -> Vec<Sample> {
+    let mut joined: Vec<Vec<Sample>> = vec![];
+    for piece in pieces {
+        match (joined.last_mut(), piece.split_first()) {
+            (Some(before), Some((first, rest))) if before.last().is_some_and(|s| s.same_color(first)) => before.extend_from_slice(rest),
+            _ => joined.push(piece.clone()),
+        }
+    }
+    joined.iter().flat_map(|piece| linear_keep(piece, |s| &s.rgb).into_iter().filter_map(|k| piece.get(k).cloned())).collect()
+}
+
+/// Halve the interval from `lo` to `hi` while it holds a change (of color only with `by_color`):
+/// one that stays as it closes is a hard change (a smooth one fades out).
+fn halve(sample: &dyn Fn(f32) -> Option<Sample>, lo: &Sample, hi: &Sample, by_color: bool) -> Option<(Sample, Sample)> {
+    let (mut lo, mut hi) = (lo.clone(), hi.clone());
+    for _ in 0..HALVINGS {
+        let mid = sample((lo.offset + hi.offset) / 2.0)?;
+        if if by_color { lo.same_color(&mid) } else { lo.same(&mid) } {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Read the pieces of an axis between hard changes of its color and, unless `by_color`, of its ink
+/// tints. Those of the tints alone are left out from where they are past the stop limit, or from
+/// where the budget cannot cover them alongside the remaining color samples; the flag says
+/// whether any may be. It stops early where the color alone passes the limit.
+fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>, budget: &FunctionBudget, mut by_color: bool) -> Option<(Vec<Vec<Sample>>, bool)> {
+    let mut last = sample(0.0)?;
+    let mut pieces: Vec<Vec<Sample>> = vec![vec![last.clone()]];
+    // The stops at hard changes of color, and at those of the tints alone.
+    let (mut stops, mut tint_stops) = (1, 0);
+    for k in 1..=FUNCTION_SAMPLES {
+        let s = sample(k as f32 / FUNCTION_SAMPLES as f32)?;
+        let color_changes = !last.same_color(&s);
+        let tint_changes = !same_tints(&last.tints, &s.tints);
+        let reserve = AVERAGE_EVALUATIONS + 2 * (FUNCTION_SAMPLES - k);
+        let spare = || stops + tint_stops <= MAX_FUNCTION_STOPS && budget.reserve_tint_search(HALVINGS, reserve + HALVINGS);
+        let mixed_near_limit = color_changes && !last.tints.is_empty() && budget.left.get() <= reserve + 2 * HALVINGS;
+        if mixed_near_limit || tint_changes && !by_color && !color_changes && !spare() {
+            by_color = true;
+        }
+        if color_changes || !by_color && tint_changes {
+            let (mut lo, mut hi) = halve(sample, &last, &s, by_color)?;
+            if color_changes && !by_color && lo.same_color(&hi) {
+                // A tint change can precede a visible edge. Keep the color search even if the
+                // allowance for separate tint searches runs out.
+                by_color = !spare();
+                let (a, b) = halve(sample, &last, &s, true)?;
+                if by_color || !a.same_color(&b) && a.jumps_to(&b) {
+                    (lo, hi) = (a, b);
+                }
+            }
+            if !(by_color && lo.same_color(&hi)) && lo.jumps_to(&hi) {
+                *(if lo.same_color(&hi) { &mut tint_stops } else { &mut stops }) += 2;
+                let edge = (lo.offset + hi.offset) / 2.0;
+                (lo.offset, hi.offset) = (edge, edge);
+                pieces.last_mut()?.push(lo);
+                pieces.push(vec![hi]);
+            }
+        }
+        pieces.last_mut()?.push(s.clone());
+        last = s;
+        if stops > MAX_FUNCTION_STOPS {
+            return Some((pieces, true));
+        }
+    }
+    Some((pieces, by_color || stops + tint_stops > MAX_FUNCTION_STOPS))
+}
+
+#[cfg(test)]
+#[test]
+fn visible_color_edges_do_not_use_the_tint_search_allowance() {
+    let sample = |offset: f32| {
+        let t = if offset >= 0.5 { 1.0 } else { 0.0 };
+        Some(Sample { offset, read: offset, rgb: [t; 3], tints: smallvec::smallvec![t, 1.0 - t] })
+    };
+    let budget = FunctionBudget::new();
+    budget.tint_search_left.set(0);
+    let (pieces, lost_tints) = function_pieces(&sample, &budget, false).unwrap();
+    assert_eq!(pieces.len(), 2);
+    assert!(!lost_tints);
+}
+
+#[cfg(test)]
+#[test]
+fn a_tight_budget_prioritizes_the_visible_edge_of_a_mixed_span() {
+    let tint_edge = 1.0 - 0.75 / FUNCTION_SAMPLES as f32;
+    let color_edge = 1.0 - 0.25 / FUNCTION_SAMPLES as f32;
+    for tint_returns in [false, true] {
+        let budget = FunctionBudget::new();
+        budget.left.set(AVERAGE_EVALUATIONS + FUNCTION_SAMPLES + HALVINGS + 2);
+        let sample = |offset: f32| {
+            if !budget.take(AVERAGE_EVALUATIONS) {
+                return None;
+            }
+            let tint = if offset >= tint_edge && (!tint_returns || offset < color_edge) { 1.0 } else { 0.0 };
+            let color = if offset >= color_edge { 1.0 } else { 0.0 };
+            Some(Sample { offset, read: offset, rgb: [color; 3], tints: smallvec::smallvec![tint, 1.0 - tint] })
+        };
+        let (pieces, lost_tints) = function_pieces(&sample, &budget, false).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert!(lost_tints);
+    }
 }
 
 /// The colour a function-based shading averages to over its domain, for one that has no gradient
@@ -760,7 +1189,8 @@ fn same_geom(a: &GradientGeom, b: &GradientGeom) -> bool {
 
 /// `content` (a path painting one gradient) drawn through `mask` (clipped, not inverted, the same
 /// gradient in shades of grey: how gradient stop opacity is written) as one gradient with the
-/// mask's luminance as stop opacity.
+/// mask's luminance as stop opacity. `None` too when the mask needs a stop where a gradient in
+/// spot inks has none: a stop there would be RGB, and the gradient would lose its inks.
 pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<Node> {
     if !mask.clip || mask.invert || mask.disabled || content.is_container() {
         return None;
@@ -772,25 +1202,47 @@ pub(crate) fn fold_stop_opacity(content: &Node, mask: &OpacityMask) -> Option<No
     if mg.gradient.kind != g.gradient.kind || !opaque(leaf) || !same_geom(g.geom.as_ref()?, mg.geom.as_ref()?) {
         return None;
     }
-    let mut offsets: Vec<f32> = g.gradient.stops.iter().chain(&mg.gradient.stops).map(|s| s.offset).collect();
-    offsets.sort_by(f32::total_cmp);
-    offsets.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-    let stops = offsets
-        .iter()
-        .map(|&t| {
-            let (mc, mo) = mg.gradient.sample(t);
-            let alpha = round3(luminance(&mc) * mo);
-            let mut s = match g.gradient.stops.iter().find(|s| (s.offset - t).abs() < 1e-4) {
-                Some(s) => s.clone(),
-                None => {
-                    let (c, o) = g.gradient.sample_with(t, lerp_color);
-                    GradientStop { opacity: o, ..GradientStop::new(t, c) }
+    // The mask's opacity just before and just after an offset: they differ at a hard change.
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let together = |a: f32, b: f32| (a - b).abs() < 1e-6;
+    let opacity = |t: f32| {
+        let mut at = mg.gradient.stops.iter().filter(|s| together(s.offset, t)).map(|s| round3(luminance(&s.color) * s.opacity));
+        let first = at.next().unwrap_or_else(|| {
+            let (c, o) = mg.gradient.sample(t);
+            round3(luminance(&c) * o)
+        });
+        (first, at.next_back().unwrap_or(first))
+    };
+    // Its own stops, both of two at a hard change, one where only the mask has any, and two where
+    // the mask changes hard.
+    let linked = g.gradient.stops.iter().any(|s| s.swatch.is_some());
+    let mut stops = g.gradient.stops.clone();
+    for t in mg.gradient.stops.iter().map(|s| s.offset) {
+        let mut here = stops.iter().filter(|s| near(s.offset, t));
+        let added = match (here.next(), here.next()) {
+            (None, _) if linked => return None,
+            (None, _) => {
+                let (c, o) = g.gradient.sample_with(t, lerp_color);
+                GradientStop { opacity: o, ..GradientStop::new(t, c) }
+            }
+            (Some(one), None) => {
+                let (before, after) = opacity(one.offset);
+                if before == after {
+                    continue;
                 }
-            };
-            s.opacity = round3(s.opacity * alpha);
-            s
-        })
-        .collect();
+                one.clone()
+            }
+            _ => continue,
+        };
+        stops.push(added);
+    }
+    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    let offsets: Vec<f32> = stops.iter().map(|s| s.offset).collect();
+    for (i, s) in stops.iter_mut().enumerate() {
+        let (before, after) = opacity(s.offset);
+        let more = offsets.get(i + 1).is_some_and(|&next| together(next, s.offset));
+        s.opacity = round3(s.opacity * if more { before } else { after });
+    }
     let mut out = content.clone();
     let mut paint = (*g).clone();
     paint.gradient.stops = stops;
