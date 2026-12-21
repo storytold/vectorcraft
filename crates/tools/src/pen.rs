@@ -117,18 +117,18 @@ pub(crate) fn active_path(cx: &ToolContext) -> Option<(NodeId, usize, Point, Poi
     let path_node = match &n.kind {
         NodeKind::Path { .. } => Some(n),
         NodeKind::Compound { children, .. } => {
-            let open: Vec<&vectorcraft_doc::Node> =
-                children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(|sp| !sp.closed))).map(|c| c.as_ref()).collect();
-            if open.len() == 1 { open.first().copied() } else { None }
+            let mut open = children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(|sp| !sp.closed)));
+            let only = open.next()?;
+            if open.next().is_some() { None } else { Some(only.as_ref()) }
         }
         _ => None,
     }?;
     let path = path_node.path_data()?;
-    let open_subs: Vec<(usize, &craft_geom::SubPath)> = path.subpaths.iter().enumerate().filter(|(_, s)| !s.closed).collect();
-    if open_subs.len() != 1 {
+    let mut open_subs = path.subpaths.iter().enumerate().filter(|(_, s)| !s.closed);
+    let (si, _) = open_subs.next()?;
+    if open_subs.next().is_some() {
         return None;
     }
-    let (si, _) = open_subs[0];
     let sp = crate::drawn::subpath(cx.doc, path_node.id, si)?;
     let first = sp.anchors.first()?.p;
     let last = sp.anchors.last()?;
