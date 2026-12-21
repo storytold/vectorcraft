@@ -260,7 +260,6 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
         time += 0.2;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-            modifiers: alt,
             events,
             time: Some(time),
             ..Default::default()
