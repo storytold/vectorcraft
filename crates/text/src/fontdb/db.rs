@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, Os, Source};
+use craft::font_catalog::{Catalog, FontEnv, FontFileError, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
@@ -361,14 +361,14 @@ impl FontDb {
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
         if cfg!(target_arch = "wasm32") {
-            return self.add_session_font(bytes);
+            return self.add_session_font(bytes).unwrap_or_default();
         }
         self.add_font_from(bytes, None, None)
     }
 
     /// Add user-supplied bytes for this session to both the catalog used by font pickers and
     /// the loaded faces used to draw documents. Both share the catalog's file data.
-    pub fn add_session_font(&self, bytes: Vec<u8>) -> usize {
+    pub fn add_session_font(&self, bytes: Vec<u8>) -> Result<usize, FontFileError> {
         let candidates = enumerate_faces(&bytes);
         #[cfg(any(test, feature = "test-fonts"))]
         let _change = (!candidates.is_empty()).then(crate::test_fonts::font_change);
@@ -384,10 +384,11 @@ impl FontDb {
                 })
         });
         if candidates.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        let Ok(entries) = catalog.add_bytes_with_color_bitmaps(bytes, Source::User, &craft::font_catalog::Limits::default()) else { return 0 };
-        let Some(data) = entries.first().and_then(|entry| catalog.load(entry).ok()) else { return 0 };
+        let entries = catalog.add_bytes_with_color_bitmaps(bytes, Source::User, &craft::font_catalog::Limits::default())?;
+        let Some(entry) = entries.first() else { return Ok(0) };
+        let data = catalog.load(entry)?;
         let before = faces.len();
         for (index, spec) in candidates {
             if let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None)
@@ -401,7 +402,7 @@ impl FontDb {
         let added = faces.len() - before;
         drop(faces);
         self.changed();
-        added
+        Ok(added)
     }
 
     /// [`FontDb::add_font`] for the bytes of the file at `path` (when known), with the file's size

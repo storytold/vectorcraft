@@ -81,6 +81,11 @@ Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (fo
 
 A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `VECTORCRAFT_EMBED_FONTS=1 cargo install --path apps/vectorcraft-cli --locked` (see [From a checkout](#from-a-checkout)) and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
 
+## Add fonts in the browser
+
+In the web app, `type.addSessionFonts` with `{}` opens **Type > Add Font Files**.
+Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser session.
+
 ## Create a font from artboards
 
 In an open window, `type.createFont` with `{}` opens **Type > Create Font**.

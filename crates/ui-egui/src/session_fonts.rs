@@ -21,6 +21,10 @@ pub fn check(name: &str, size: usize) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn picker_read_limit() -> usize {
+    MAX_FONT_BYTES.min(MAX_SESSION_BYTES.saturating_sub(RETAINED_BYTES.load(Ordering::Acquire)))
+}
+
 /// Register the supplied bytes in the document font database for this session.
 pub fn add(name: &str, bytes: Vec<u8>) -> Result<usize, String> {
     check(name, bytes.len())?;
@@ -28,12 +32,13 @@ pub fn add(name: &str, bytes: Vec<u8>) -> Result<usize, String> {
     RETAINED_BYTES
         .try_update(Ordering::AcqRel, Ordering::Acquire, |retained| retained.checked_add(len).filter(|sum| *sum <= MAX_SESSION_BYTES))
         .map_err(|_| "The session font byte limit has been reached.")?;
-    let added = vectorcraft_text::FontDb::global().add_session_font(bytes);
-    if added == 0 {
-        RETAINED_BYTES.fetch_sub(len, Ordering::AcqRel);
-        return Err("The file contains no new readable font faces.".into());
-    }
-    Ok(added)
+    let reason = match vectorcraft_text::FontDb::global().add_session_font(bytes) {
+        Ok(count) if count > 0 => return Ok(count),
+        Err(craft::font_catalog::FontFileError::TooManyFaces { .. }) => tl_later!("The catalog's added font face limit has been reached."),
+        _ => tl_later!("The file contains no new readable font faces."),
+    };
+    RETAINED_BYTES.fetch_sub(len, Ordering::AcqRel);
+    Err(reason.into())
 }
 
 #[cfg(test)]
@@ -71,6 +76,10 @@ mod tests {
 
     #[test]
     fn browser_picker_registers_a_font_without_opening_a_document() {
+        use std::sync::Arc;
+
+        use craft::host::{Picked, ScriptedFiles};
+
         if !crate::testing::in_own_process("session_fonts::tests::browser_picker_registers_a_font_without_opening_a_document") {
             return;
         }
@@ -80,11 +89,31 @@ mod tests {
             vectorcraft_engine::Session::new(),
             crate::Services { download: Some(Box::new(|_, _| Ok(()))), ..Default::default() },
         );
-        let picker = crate::tests::picks::scripted_browser(&mut app);
-        let ctx = app.ui_ctx.clone().unwrap();
+        let picker = Arc::new(ScriptedFiles::held().in_browser());
+        let files = Arc::new(crate::font_studio::ReadLimits::new(Arc::clone(&picker)));
+        let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+        app.host.with_files(files.clone()).install(&ctx);
+        let initial = RETAINED_BYTES.load(Ordering::Acquire);
+        let limit = bytes.len() - 1;
+        RETAINED_BYTES.store(MAX_SESSION_BYTES - limit, Ordering::Release);
+        app.run("type.addSessionFonts", serde_json::json!({})).unwrap();
+        assert_eq!(files.limits(), [Some(limit)]);
+        picker.answer(Picked::Failed(format!("Choose a file no larger than {limit} bytes. picked.ttf exceeds this limit.")));
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert!(!vectorcraft_text::FontDb::global().has_family(family));
+
+        RETAINED_BYTES.store(initial, Ordering::Release);
         app.run("type.addSessionFonts", serde_json::json!({})).unwrap();
         assert_eq!(picker.requests().last().unwrap().kind, craft::host::PickKind::OpenMany);
-        picker.answer_contents(&[("picked.ttf", &bytes)]);
+        RETAINED_BYTES.store(MAX_SESSION_BYTES, Ordering::Release);
+        picker.answer(Picked::Contents(vec![("picked.ttf".into(), bytes.clone())]));
+        crate::tests::picks::poll(&mut app, &ctx);
+        assert!(!vectorcraft_text::FontDb::global().has_family(family));
+        assert!(app.ui.status.contains("The session font byte limit has been reached."));
+
+        RETAINED_BYTES.store(initial, Ordering::Release);
+        app.run("type.addSessionFonts", serde_json::json!({})).unwrap();
+        picker.answer(Picked::Contents(vec![("picked.ttf".into(), bytes)]));
         crate::tests::picks::poll(&mut app, &ctx);
         assert!(vectorcraft_text::FontDb::global().catalog().families().iter().any(|name| name == family));
         assert!(app.session.documents().is_empty());

@@ -132,7 +132,7 @@ fn bitmap_only_font(sbix: bool) -> Vec<u8> {
 fn bitmap_only_session_fonts_are_listed_and_draw_their_glyph() {
     for sbix in [true, false] {
         let db = FontDb::with_font_dirs(vec![]);
-        assert_eq!(db.add_session_font(bitmap_only_font(sbix)), 1);
+        assert_eq!(db.add_session_font(bitmap_only_font(sbix)).unwrap(), 1);
         assert!(!db.catalog().styles(colour_bitmap_family(sbix)).is_empty());
         let layout = layout(&db, &TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style(sbix)));
         assert!(layout.glyphs[0].image.is_some(), "the registered bitmap glyph draws");

@@ -126,7 +126,12 @@ console.log(result.added);
 field containing the number of new faces. It throws an Error for an invalid
 file, a duplicate, or a file over the byte limit.
 Each font file is limited to 64 MiB, and fonts added through the picker and this
-method share a 256 MiB session budget. The app does not install them into the
+method share a 256 MiB session budget. The catalog accepts up to 1,000 added faces.
+The picker rejects the entire selection before reading if a file exceeds the
+per-file limit or the session budget remaining when the picker opened. The app
+checks the live budget as it adds each file and skips individual files that
+exceed it.
+The app does not install these fonts into the
 operating system.
 
 ## An example host
