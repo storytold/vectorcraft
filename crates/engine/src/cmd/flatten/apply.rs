@@ -2488,7 +2488,7 @@ impl<'a> SymbolScan<'a> {
         if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
             return false;
         }
-        if !self.doc.patterns.is_empty() && !n.is_clipping_path() {
+        if !self.doc.patterns.is_empty() {
             for item in &n.appearance.items {
                 if !item.visible() || item.paint().is_none() || matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0) {
                     continue;
@@ -3294,10 +3294,19 @@ mod tests {
         let mut clip = (*d.symbols[1].art).clone();
         clip.id = d.alloc_id();
         clip.set_clipping_path(true);
-        let opaque = Node::path(d.alloc_id(), shapes::rectangle(region), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        // The smaller clipped object leaves part of the clipping path's own pattern fill exposed.
+        let opaque = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
         let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(opaque)], clip: true });
         *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(clipped)];
-        assert!(!symbol_art_shows_transparency(&d, &options), "the clipping path's unused pattern paint does not count");
+        assert!(symbol_art_shows_transparency(&d, &options), "a clipping path's exposed pattern fill paints the translucent symbol");
+        let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+        clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        assert!(!symbol_art_shows_transparency(&d, &options), "an unpainted clipping path does not count");
     }
 
     #[test]
