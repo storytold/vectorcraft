@@ -102,7 +102,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
     Divider::horizontal().show(ui);
-    let view = app.ui.retype.clone();
+    let view = &app.ui.retype;
     if view.searched && view.truncated {
         Text::new(tl!("Shapes past the first 2,048, or more than 16 groups deep, were not compared.")).shade(Shade::Muted).show(ui);
     }
@@ -114,25 +114,27 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let sample = (!view.text.trim().is_empty()).then_some(view.text.as_str());
         let size = SIZES.iter().find(|s| s.0 == view.size).map_or(ThumbSize::Medium, |s| s.2);
         let on_white = app.session.prefs.font_samples_on_white;
-        let indexed: Vec<(usize, &Found)> = view.fonts.iter().enumerate().collect();
-        let source = keyed(&indexed, |(at, _)| *at);
         // The rows are keyed by place, so a list with other fonts, or another document, is another
         // list: a row's menu closes rather than act on the font that took its place.
         let document = app.session.active().map(|st| st.uid);
         // A click activates a row, so the same row chosen again sets its font again. A secondary
         // click selects its row and asks for the row's menu; it does not activate the row.
-        let list = List::<usize>::new(tl!("Matching fonts"))
-            .id(ui.scope_id().with(("matching-fonts", document, &view.fonts)))
-            .select(SelectMode::Single)
-            .activate(ActivateOn::Click)
-            .row_menu()
-            .show_items(ui, &source, &mut |key, row| {
-                let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
-                let sample = crate::font_menu::covered_sample(row, family, style, sample);
-                ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
-                    crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
+        let list = {
+            let indexed: Vec<(usize, &Found)> = view.fonts.iter().enumerate().collect();
+            let source = keyed(&indexed, |(at, _)| *at);
+            List::<usize>::new(tl!("Matching fonts"))
+                .id(ui.scope_id().with(("matching-fonts", document, &view.fonts)))
+                .select(SelectMode::Single)
+                .activate(ActivateOn::Click)
+                .row_menu()
+                .show_items(ui, &source, &mut |key, row| {
+                    let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
+                    let sample = crate::font_menu::covered_sample(row, family, style, sample);
+                    ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
+                        crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
+                    })
                 })
-            });
+        };
         let mut chosen = list.events.iter().find_map(|e| match e {
             CollectionEvent::Activate(at) => view.fonts.get(*at),
             _ => None,
@@ -158,14 +160,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             });
         }
-        if let Some(f) = chosen
+        let has_more = !view.rest.is_empty();
+        if let Some(f) = chosen.cloned()
             && live_text_selected(app)
         {
             // PLAN: ty.S4 gives `EditEvent::Set(family)`; the framework's `Set` is a struct variant, built with `EditEvent::set`.
             let event = EditEvent::set(Mixed::Mixed, f.family.clone(), f.family.as_str().into(), None);
             crate::font_menu::apply_family(app, event, Some(f.style.clone()));
         }
-        if !view.rest.is_empty() && Link::new(tl!("Find more font matches")).show(ui).clicked() {
+        if has_more && Link::new(tl!("Find more font matches")).show(ui).clicked() {
             run = Some(("retype.find", json!({ "more": true })));
         }
     }
