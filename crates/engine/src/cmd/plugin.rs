@@ -969,6 +969,7 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
         |label: &str| label_key(label) == key || SWITCHING_LABELS.contains(&label) && other_state(label).is_some_and(|o| label_key(&o) == key);
     if super::command_specs().iter().any(|s| s.menu == place.path && reads_like(s.label))
         || DESKTOP_MENU_ITEMS.iter().any(|(path, label)| *path == place.path && label_key(label) == key)
+        || cfg!(target_arch = "wasm32") && WEB_MENU_ITEMS.iter().any(|(path, label)| *path == place.path && label_key(label) == key)
     {
         return None;
     }
@@ -994,6 +995,9 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
     }
     Some(place.path)
 }
+
+/// Additional labels reserved by the browser's built-in menus.
+pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…")];
 
 /// The labels of the desktop app's own items (not engine commands) in the menus of
 /// [`vectorcraft_plugins::manifest::MENU_PLACES`], with both labels of an item that switches
