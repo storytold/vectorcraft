@@ -158,14 +158,13 @@ fn char_box(t: &TextObject, lay: &TextLayout, gi: usize) -> Option<CharBox> {
     // The corners of its glyphs' boxes in the first glyph's font units (y down). A list marker's
     // glyphs (length 0) stand for no character.
     let to_glyph = m.inverse();
-    let corners: Vec<Point> = lay
+    let corners = lay
         .glyphs
         .iter()
         .filter(|h| h.byte == g.byte && h.len > 0 && h.line == g.line && !h.off_path)
         .filter_map(glyph_quad)
         .flatten()
-        .map(|p| to_glyph * p)
-        .collect();
+        .map(|p| to_glyph * p);
     let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     for p in corners {
         (x0, x1, y0, y1) = (x0.min(p.x), x1.max(p.x), y0.min(p.y), y1.max(p.y));
@@ -180,7 +179,8 @@ fn char_box(t: &TextObject, lay: &TextLayout, gi: usize) -> Option<CharBox> {
     // way baseline shift moves the column's sideways glyphs.
     let up = unit(linear(m * g.unturned, Vec2::new(0.0, -1.0)));
     let up = if d.cross(up).abs() > 1e-6 { up } else { Vec2::new(d.y, -d.x) };
-    let style = edit::slice_runs(&t.runs, g.byte, g.byte + g.len).first().map(|r| r.style.clone())?;
+    let runs = edit::slice_runs(&t.runs, g.byte, g.byte + g.len);
+    let style = &runs.first()?.style;
     Some(CharBox {
         start: g.byte,
         quad,
@@ -191,7 +191,7 @@ fn char_box(t: &TextObject, lay: &TextLayout, gi: usize) -> Option<CharBox> {
         ex,
         ey,
         kerned: lay.glyphs.iter().any(|h| h.line == g.line && h.len > 0 && h.byte + h.len == g.byte && h.rtl == g.rtl),
-        style: t.effective_char_style(&style)?,
+        style: t.effective_char_style(style)?,
     })
 }
 
