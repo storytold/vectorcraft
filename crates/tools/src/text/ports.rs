@@ -33,18 +33,25 @@ pub enum PortState {
 /// sides by [`PORT_RISE_PX`] from the corners; type on a path's along its path, as far past its end
 /// bracket (out) or before its start bracket (in), clear of the brackets, which drag.
 pub fn port_centre(t: &TextObject, port: Port, px: f64) -> Option<Point> {
+    port_centres(t, [port], px).map(|[centre]| centre)
+}
+
+/// Compute the requested ports in order, sharing frame bounds or the path's arc table.
+fn port_centres<const N: usize>(t: &TextObject, ports: [Port; N], px: f64) -> Option<[Point; N]> {
     let rise = PORT_RISE_PX * px;
     match &t.kind {
         TextKind::Area { frame } => {
             let b = frame.bounds()?;
-            // The corner the port sits by, and the far end of the side it sits on.
-            let (corner, far) = match port {
-                Port::Out => (Point::new(b.x1, b.y1), Point::new(b.x1, b.y0)),
-                Port::In => (Point::new(b.x0, b.y0), Point::new(b.x0, b.y1)),
-            };
-            let (corner, side) = (t.xf * corner, t.xf * far - t.xf * corner);
-            let len = side.hypot();
-            Some(if len > 1e-9 && len.is_finite() { corner + side * (rise.min(len / 2.0) / len) } else { corner })
+            Some(ports.map(|port| {
+                // The corner the port sits by, and the far end of the side it sits on.
+                let (corner, far) = match port {
+                    Port::Out => (Point::new(b.x1, b.y1), Point::new(b.x1, b.y0)),
+                    Port::In => (Point::new(b.x0, b.y0), Point::new(b.x0, b.y1)),
+                };
+                let (corner, side) = (t.xf * corner, t.xf * far - t.xf * corner);
+                let len = side.hypot();
+                if len > 1e-9 && len.is_finite() { corner + side * (rise.min(len / 2.0) / len) } else { corner }
+            }))
         }
         TextKind::OnPath { path, .. } => {
             let arc = craft_geom::ArcPath::new(path);
@@ -52,14 +59,16 @@ pub fn port_centre(t: &TextObject, port: Port, px: f64) -> Option<Point> {
             if arc.is_empty() {
                 return None;
             }
-            let (at, away) = match port {
-                Port::Out => (end, rise),
-                Port::In => (start, -rise),
-            };
-            let (p, dir) = arc.at(at * arc.len());
-            let (at, ahead) = (t.xf * p, t.xf * (p + dir) - t.xf * p);
-            let len = ahead.hypot();
-            Some(if len > 1e-9 && len.is_finite() { at + ahead * (away / len) } else { at })
+            Some(ports.map(|port| {
+                let (at, away) = match port {
+                    Port::Out => (end, rise),
+                    Port::In => (start, -rise),
+                };
+                let (p, dir) = arc.at(at * arc.len());
+                let (at, ahead) = (t.xf * p, t.xf * (p + dir) - t.xf * p);
+                let len = ahead.hypot();
+                if len > 1e-9 && len.is_finite() { at + ahead * (away / len) } else { at }
+            }))
         }
         TextKind::Point => None,
     }
@@ -69,11 +78,10 @@ pub fn port_centre(t: &TextObject, port: Port, px: f64) -> Option<Point> {
 /// where a frame of its thread comes before (in) or after (out) it, else a red "+" in the out port
 /// of text that doesn't fit, else nothing.
 pub fn port_states(d: &vectorcraft_doc::Document, id: NodeId, overflow: bool) -> (PortState, PortState) {
-    let thread = d.text_threads.iter().find(|t| t.contains(&id));
-    let at = thread.and_then(|t| t.iter().position(|x| *x == id));
-    let input = if at.is_some_and(|i| i > 0) { PortState::Threaded } else { PortState::Empty };
-    let output = match (thread, at) {
-        (Some(t), Some(i)) if i + 1 < t.len() => PortState::Threaded,
+    let at = d.text_threads.iter().find_map(|t| t.iter().position(|x| *x == id).map(|i| (t, i)));
+    let input = if at.is_some_and(|(_, i)| i > 0) { PortState::Threaded } else { PortState::Empty };
+    let output = match at {
+        Some((t, i)) if i + 1 < t.len() => PortState::Threaded,
         _ if overflow => PortState::Overflow,
         _ => PortState::Empty,
     };
@@ -112,8 +120,8 @@ pub fn push_port(o: &mut Vec<Overlay>, c: Point, state: PortState, color: [u8; 3
 pub(super) fn ports(cx: &ToolContext, id: NodeId, t: &TextObject, overflow: bool, o: &mut Vec<Overlay>) {
     let (input, output) = port_states(cx.doc, id, overflow);
     let (color, px) = (cx.doc.layer_color(id), cx.tol(1.0));
-    for (port, state) in [(Port::In, input), (Port::Out, output)] {
-        if let Some(c) = port_centre(t, port, px) {
+    if let Some(centres) = port_centres(t, [Port::In, Port::Out], px) {
+        for (c, state) in centres.into_iter().zip([input, output]) {
             push_port(o, c, state, color, px);
         }
     }
@@ -159,8 +167,12 @@ pub(crate) fn port_near(cx: &ToolContext, p: Point) -> Option<(NodeId, Port, f64
     cx.selection
         .objects
         .iter()
-        .filter_map(|id| ported(cx.doc, *id).map(|t| (*id, t)))
-        .flat_map(|(id, t)| [Port::Out, Port::In].into_iter().filter_map(move |port| port_centre(t, port, cx.tol(1.0)).map(|c| (id, port, c))))
+        .filter_map(|id| {
+            let t = ported(cx.doc, *id)?;
+            let [out, input] = port_centres(t, [Port::Out, Port::In], cx.tol(1.0))?;
+            Some([(*id, Port::Out, out), (*id, Port::In, input)])
+        })
+        .flatten()
         .filter(|(_, _, c)| near(*c))
         .map(|(id, port, c)| (id, port, c.distance(p)))
         .min_by(|a, b| a.2.total_cmp(&b.2))
@@ -188,13 +200,40 @@ pub fn thread_ports(marks: &mut PortMarks, cx: &ToolContext) -> Vec<Overlay> {
     }
     for id in &cx.selection.objects {
         let Some(t) = ported(cx.doc, *id) else { continue };
-        let over = match marks.seen.remove(id) {
-            Some(((g, was), over)) if g == fonts && &was == t => over,
-            _ => vectorcraft_text::layout(FontDb::global(), t).overflow,
+        let entry = match marks.seen.remove(id) {
+            Some(((g, was), over)) if g == fonts && &was == t => ((g, was), over),
+            _ => ((fonts, t.clone()), vectorcraft_text::layout(FontDb::global(), t).overflow),
         };
-        ports(cx, *id, t, over, &mut o);
-        kept.insert(*id, ((fonts, t.clone()), over));
+        ports(cx, *id, t, entry.1, &mut o);
+        kept.insert(*id, entry);
     }
     marks.seen = kept;
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{cx, doc_with_area_type, doc_with_path_type, paint};
+    use vectorcraft_doc::Selection;
+
+    #[test]
+    fn paired_port_centres_preserve_single_port_order_and_hits() {
+        for (d, id) in [doc_with_area_type(), doc_with_path_type()] {
+            let t = ported(&d, id).unwrap();
+            for px in [0.5, 1.0] {
+                let [input, out] = port_centres(t, [Port::In, Port::Out], px).unwrap();
+                assert_eq!(Some(input), port_centre(t, Port::In, px));
+                assert_eq!(Some(out), port_centre(t, Port::Out, px));
+                assert_eq!(port_centres(t, [Port::Out, Port::In], px), Some([out, input]));
+            }
+            let mut s = Selection::default();
+            s.set([id]);
+            let p = paint();
+            let c = cx(&d, &s, &p);
+            let [input, out] = port_centres(t, [Port::In, Port::Out], c.tol(1.0)).unwrap();
+            assert_eq!(port_at(&c, input), Some((id, Port::In)));
+            assert_eq!(port_at(&c, out), Some((id, Port::Out)));
+        }
+    }
 }

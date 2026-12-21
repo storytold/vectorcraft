@@ -30,6 +30,8 @@
 //! name being typed to save a preset (absent when not saving).
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::Arc;
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
@@ -146,7 +148,7 @@ pub(crate) fn saved_rows(saved: &Map<String, Value>) -> (Vec<Value>, Option<&str
 /// Open the dialog on its Assets tab with `checked` assets checked (every asset when `None`).
 pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
     open(app);
-    let shown: Vec<u64> = active_doc(app).map(|doc| picture_assets(doc).iter().map(|a| a.id).collect()).unwrap_or_default();
+    let shown: Vec<u64> = active_doc(app).map(|doc| picture_assets(doc).map(|a| a.id).collect()).unwrap_or_default();
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
@@ -167,7 +169,7 @@ pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
 /// chosen instead.
 pub fn open(app: &mut VectorcraftApp) {
     let (n, saved, assets) = active_doc(app)
-        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), picture_assets(doc).iter().map(|a| a.id).collect::<Vec<_>>()))
+        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), picture_assets(doc).map(|a| a.id).collect::<Vec<_>>()))
         .unwrap_or_default();
     let get = |k: &str| saved.get(k).filter(|v| !v.is_null());
     let flag = |k: &str, default: bool| get(k).and_then(Value::as_bool).unwrap_or(default);
@@ -521,14 +523,14 @@ fn boards(n: usize, fields: &Map<String, Value>) -> Vec<bool> {
 
 /// The document's assets exported as pictures, in panel order: 3D assets export as mesh files from
 /// the Asset Export panel (`assets.export3D`).
-fn picture_assets(doc: &Document) -> Vec<&ExportAsset> {
-    doc.assets.iter().filter(|a| a.format_3d.is_none()).collect()
+fn picture_assets(doc: &Document) -> impl Iterator<Item = &ExportAsset> {
+    doc.assets.iter().filter(|a| a.format_3d.is_none())
 }
 
 /// The checked picture assets that are still in the document, in panel order.
 fn checked_assets(doc: Option<&Document>, fields: &Map<String, Value>) -> Vec<u64> {
-    let on: Vec<u64> = fields.get("assets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-    doc.map(|doc| picture_assets(doc).iter().map(|a| a.id).filter(|id| on.contains(id)).collect()).unwrap_or_default()
+    let on: HashSet<u64> = fields.get("assets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    doc.map(|doc| picture_assets(doc).map(|a| a.id).filter(|id| on.contains(id)).collect()).unwrap_or_default()
 }
 
 /// Renames the artboard with id `board` to `text` (trimmed); an empty or unchanged name does nothing.
@@ -875,7 +877,7 @@ impl ExportForScreensDialog {
                 self.items_focus == Some(id)
                     || self.items_view_rect.is_some_and(|rect| ui.ctx().read_response(id).is_some_and(|r| rect.contains(r.rect.center())))
             });
-        let titles = Items(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
+        let titles = Items::new(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
         let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
         if interrupted {
             strip = strip.request_focus(FocusRequest::Take);
@@ -939,8 +941,8 @@ impl ExportForScreensDialog {
         let Some(shown) = &self.doc else { return };
         let doc = &shown.doc;
         let mut on = boards(doc.artboards.len(), fields);
-        let items = Items(doc.artboards.iter().map(|a| (u64::from(a.id), a.name.clone())).collect());
-        let caption = |at: usize| format!("{}  {}", at + 1, items.0.get(at).map_or("", |(_, name)| name.as_str()));
+        let items = Items::new(doc.artboards.iter().map(|a| (u64::from(a.id), a.name.clone())).collect());
+        let caption = |at: usize| format!("{}  {}", at + 1, items.rows.get(at).map_or("", |(_, name)| name.as_str()));
         let thumbs = &self.thumbs;
         // The artboard keeps its proportions, centered in the tile or the row's thumbnail.
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| match thumbs.get(at).cloned().flatten() {
@@ -989,16 +991,17 @@ impl ExportForScreensDialog {
     fn asset_items(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let Some(shown) = &self.doc else { return };
         let (key, reverts, doc) = (shown.key, shown.reverts, &*shown.doc);
-        let assets = picture_assets(doc);
+        let assets: Vec<_> = picture_assets(doc).collect();
         let mut on = checked_assets(Some(doc), fields);
-        let items = Items(assets.iter().map(|a| (a.id, a.name.clone())).collect());
-        let caption = |at: usize| items.0.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
+        let checked_ids: HashSet<_> = on.iter().copied().collect();
+        let items = Items::new(assets.iter().map(|a| (a.id, a.name.clone())).collect());
+        let caption = |at: usize| items.rows.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| {
             if let Some(a) = assets.get(at) {
                 crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), doc, a, rect);
             }
         };
-        let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| on.contains(id));
+        let checked = |at: usize| items.rows.get(at).is_some_and(|(id, _)| checked_ids.contains(id));
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
         let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
@@ -1009,6 +1012,7 @@ impl ExportForScreensDialog {
         if let Some((id, name)) = picks.renamed {
             self.rename = Some((self.renaming_in.take().unwrap_or((key.0, reverts)), Renamed::Asset(id), name));
         }
+        let toggled = !picks.toggled.is_empty();
         for id in picks.toggled {
             if on.contains(&id) {
                 on.retain(|a| *a != id);
@@ -1018,7 +1022,7 @@ impl ExportForScreensDialog {
         }
         // The grid reveals the asset once; the request is then spent.
         fields.remove("__scrollTo");
-        if on != checked_assets(Some(doc), fields) {
+        if toggled && on != checked_assets(Some(doc), fields) {
             fields.insert("assets".into(), json!(on));
         }
     }
@@ -1479,31 +1483,42 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
 }
 
 /// Items keyed by `K`, with their names, in display order.
-struct Items<K>(Vec<(K, String)>);
+struct Items<K> {
+    rows: Vec<(K, String)>,
+    by_key: HashMap<K, usize>,
+}
 
-impl<K: Copy + PartialEq> Items<K> {
+impl<K: Copy + Eq + Hash> Items<K> {
+    fn new(rows: Vec<(K, String)>) -> Self {
+        let mut by_key = HashMap::with_capacity(rows.len());
+        for (at, (key, _)) in rows.iter().enumerate() {
+            by_key.entry(*key).or_insert(at);
+        }
+        Self { rows, by_key }
+    }
+
     /// The name of the item `key`, "" when there is none.
     fn name(&self, key: K) -> String {
-        self.0.iter().find(|(k, _)| *k == key).map(|(_, name)| name.clone()).unwrap_or_default()
+        self.by_key.get(&key).map(|&at| self.rows[at].1.clone()).unwrap_or_default()
     }
 }
 
-impl<K: Copy + PartialEq + Send + Sync + 'static> DisplayOrder<K> for Items<K> {
+impl<K: Copy + Eq + Hash + Send + Sync + 'static> DisplayOrder<K> for Items<K> {
     fn len(&self) -> usize {
-        self.0.len()
+        self.rows.len()
     }
 
     fn key(&self, at: usize) -> K {
-        self.0[at].0
+        self.rows[at].0
     }
 
     fn index_of(&self, key: &K) -> Option<usize> {
-        self.0.iter().position(|(k, _)| k == key)
+        self.by_key.get(key).copied()
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|(_, name)| Cow::Borrowed(name.as_str()))
+        self.rows.get(at).map(|(_, name)| Cow::Borrowed(name.as_str()))
     }
 }
 
-impl<K: Copy + PartialEq + Send + Sync + 'static> ItemSource<K> for Items<K> {}
+impl<K: Copy + Eq + Hash + Send + Sync + 'static> ItemSource<K> for Items<K> {}

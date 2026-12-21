@@ -159,14 +159,12 @@ fn opens(row: ListRow<'_>) -> ListRow<'_> {
 /// is kept.
 fn skill_list(app: &mut VectorcraftApp, ui: &mut Ui) {
     let progress = &app.ui.learn_progress;
-    let keys: Vec<&'static str> = catalog::SKILLS.iter().map(|s| s.id).collect();
     let rings: Vec<(&'static catalog::Skill, SkillRing)> =
         catalog::SKILLS.iter().map(|s| (s, SkillRing { done: progress.done(s), total: s.tutorials.len() })).collect();
-    let source = keyed(&keys, |key: &&'static str| *key);
+    let source = keyed(&rings, |(skill, _)| skill.id);
     // A few skills: the list is as tall as its rows, so Reset progress shows under them.
-    let out = List::new(tl!("Skills")).select(SelectMode::Single).natural_height(true).show_items(ui, &source, &mut |key, _| {
-        let row = ListRow::new(*key);
-        let Some((skill, ring)) = rings.iter().find(|(s, _)| s.id == *key) else { return row };
+    let out = List::new(tl!("Skills")).select(SelectMode::Single).natural_height(true).show_items(ui, &source, &mut |key, icx| {
+        let Some((skill, ring)) = rings.get(icx.at) else { return ListRow::new(*key) };
         let count = format!("{}/{}", ring.done, ring.total);
         let named = format!("{} {count}", tl!("Finished"));
         opens(ListRow::new(skill.title).icon(IconSpec::glyph(ring)).trailing_named(count, named))
@@ -184,13 +182,11 @@ fn skill_list(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn tutorial_list(app: &mut VectorcraftApp, ui: &mut Ui, skill: &'static catalog::Skill) {
     Text::new(skill.title).role(TypeRole::BodyStrong).show(ui);
     let progress = &app.ui.learn_progress;
-    let keys: Vec<&'static str> = skill.tutorials.iter().map(|t| t.id).collect();
     let checks: Vec<(&'static catalog::Tutorial, TutorialCheck)> =
         skill.tutorials.iter().map(|t| (t, TutorialCheck(progress.is_finished(t.id)))).collect();
-    let source = keyed(&keys, |key: &&'static str| *key);
-    let out = List::new(skill.title).select(SelectMode::Single).show_items(ui, &source, &mut |key, _| {
-        let row = ListRow::new(*key);
-        let Some((tutorial, check)) = checks.iter().find(|(t, _)| t.id == *key) else { return row };
+    let source = keyed(&checks, |(tutorial, _)| tutorial.id);
+    let out = List::new(skill.title).select(SelectMode::Single).show_items(ui, &source, &mut |key, icx| {
+        let Some((tutorial, check)) = checks.get(icx.at) else { return ListRow::new(*key) };
         let row = ListRow::new(tutorial.title).icon(IconSpec::glyph(check));
         opens(if check.0 { row.accessible_name(format!("{}, {}", tutorial.title, tl!("Finished"))) } else { row })
     });

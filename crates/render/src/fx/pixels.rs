@@ -1730,6 +1730,7 @@ impl Renderer {
             };
             let kept_geometry = keeps_geometry.then_some(&ig);
             let ig = &*ig;
+            let source = item;
             // The item with its gradient moved along with its own effects.
             let carried = (!carry.is_empty() && matches!(item.paint(), vectorcraft_color::Paint::Gradient(_))).then(|| {
                 let mut ap = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
@@ -1752,7 +1753,7 @@ impl Renderer {
                 if last {
                     break;
                 }
-                self.paint_item(ctx, f, n, item, ig, rule, ib, kept_geometry);
+                self.paint_item(ctx, f, n, source, item, ig, rule, ib, kept_geometry);
                 continue;
             }
             // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
@@ -1793,7 +1794,7 @@ impl Renderer {
                 bounds,
                 kept: None,
             };
-            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib, None));
+            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, source, item, ig, rule, ib, None));
             ctx.set_transform(Affine::IDENTITY);
             if last {
                 break;
@@ -1808,6 +1809,7 @@ impl Renderer {
         ctx: &mut RenderContext,
         f: &Frame,
         n: &Node,
+        source: &AppearanceItem,
         item: &AppearanceItem,
         ig: &BezPath,
         rule: FillRule,
@@ -1845,7 +1847,7 @@ impl Renderer {
                     return;
                 }
                 // Brushed strokes keep their brush art under effects (e.g. a glowing scatter brush).
-                if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st) {
+                if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st, source) {
                     return;
                 }
                 self.draw_effect_stroke(ctx, f, ig, rule, st, ib, kept_geometry);

@@ -1216,6 +1216,36 @@ fn document_panel_event_refuses_commands_before_state_or_document_changes() {
 }
 
 #[test]
+fn theme_panel_event_refuses_commands_before_state_or_document_changes() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    for (id, subscriptions) in [("test.events.panel_theme", r#"["theme"]"#), ("test.events.panel_theme_quiet", "[]")] {
+        let manifest = tpl::panel(id, r#"["shape.rectangle"]"#, subscriptions);
+        let src = tpl::when_given_else(
+            &manifest,
+            tpl::Given::Input,
+            r#""type":"theme""#,
+            r#"{"panel":{},"state":"changed","commands":[{"command":"shape.rectangle","params":{"x":20,"y":20,"width":10,"height":10}}]}"#,
+            r#"{"panel":{},"state":"initial"}"#,
+        );
+        let wasm = wat::parse_str(src).unwrap();
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant}));
+        run(&mut s, "plugin.panelEvent", json!({"id": id, "event": {"type": "open"}}));
+        let state = s.panel_states[id].clone();
+        let doc = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("plugin.panelEvent", &json!({"id": id, "event": {"type": "theme", "dark": false}})).unwrap_err().to_string();
+        let reason = if subscriptions == "[]" { "doesn't ask for theme events" } else { "may not run commands in answer to a theme event" };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(s.panel_states[id], state);
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
+#[test]
 fn content_events_coalesce_while_waiting_for_the_next_frame_and_drop_on_close() {
     let mut s = local_session();
     let r = rect(&mut s, 10.0);
