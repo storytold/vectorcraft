@@ -18990,12 +18990,14 @@ and strikethrough bars, its strokes and its frame do not widen the clip. When su
 art of that group or layer, outlined as other type is and drawn where the canvas drew it: the frame behind the clip
 group, the fills inside it behind the clipped art, the strokes over it. `ids` then lists those pieces too. With visible
 geometry effects of its own, the type becomes one path of the region those effects make of its letters and bars,
-except when it does not paint and is outlined on its plane. Type in a group that clips gives its letters alone or
-their reshaped region. When geometry effects on a group around the type in a clipping path, or on the clipping group
-or layer itself, reshape the type, its outlines are one path per run of characters, letters and bars together, and the
-effects stay live. Type in a live object that clips (a repeat) gives a path of the region the live object clips to,
-which takes its place. Clipping type
-without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays hidden.
+except when it does not paint and is outlined on its plane. Type in a group that is the clipping path of a group or
+layer gives its letters alone or their reshaped region. When geometry effects on a group around unpainted or hidden
+type in a clipping path, or on the clipping group or layer itself, reshape the type, its outlines are one path per run
+of characters, letters and bars together, and the effects stay live. Type in a live object that clips (a repeat) gives
+a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
+editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
+Clipping type without letters or bars given a region by geometry effects becomes an empty path, so what it clips stays
+hidden.
 Clipping type without glyphs becomes an empty clipping path and goes on hiding the art. The outlines of clipping type
 stay hidden or locked as the type was.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.

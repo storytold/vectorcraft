@@ -659,9 +659,11 @@ pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn F
 
 /// Put type `id` of `d`, when it is the clipping path of a group or layer that is in no other
 /// clipping path and it paints, in pieces ([`effects::separate_type_clip`]): a path of the region it
-/// clips to, and its frame and its fills and strokes as art of that group or layer. The characters
-/// of that art stay type for the caller to outline. Off the plane, art with a random Transform
-/// effect is baked here while it still has the source id that seeds the effect. `None` for other type.
+/// clips to, and its frame and its fills and strokes as art of that group or layer. Hidden type is
+/// put in pieces by its stored paint, the pieces staying hidden. Art with a random Transform effect
+/// is baked here while it still has the source id that seeds the effect, except characters of type
+/// on a plane (`on_plane`), which the caller outlines through the checked path with that seed. The
+/// other characters of that art stay type for the caller to outline. `None` for other type.
 pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> Option<OutlinedInPlace> {
     let Clips::Holder(holder) = clips_by(d, id) else { return None };
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
