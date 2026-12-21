@@ -46,6 +46,15 @@ impl FontDb {
         Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
     }
 
+    /// A database with only the ordinary bundled faces and the supplied craft-font bytes.
+    /// Used to model the exact startup/background subset served by the web build.
+    #[cfg(test)]
+    pub(crate) fn with_craft_fonts_for_test(fonts: Vec<&'static [u8]>) -> Self {
+        let mut db = Self::new(font_dirs_catalog(vec![]));
+        db.test_craft_fonts = Some(fonts);
+        db
+    }
+
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
     #[cfg(test)]
     pub(crate) fn for_system_scan_test() -> Self {
@@ -65,6 +74,8 @@ impl FontDb {
         Self {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            test_craft_fonts: None,
             outlines: Mutex::new(HashMap::new()),
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
@@ -147,16 +158,26 @@ impl FontDb {
     fn load_bundled(&self) {
         self.bundled.get_or_init(|| {
             let mut faces = Vec::new();
-            for data in bundled_fonts() {
-                self.load_bundled_file(
-                    data,
-                    &mut faces,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    &crate::font_folder::FOLDER,
-                );
+            #[cfg(test)]
+            match &self.test_craft_fonts {
+                Some(craft) => self.load_bundled_files(BUNDLED.iter().copied().chain(craft.iter().copied()), &mut faces),
+                None => self.load_bundled_files(bundled_fonts(), &mut faces),
             }
+            #[cfg(not(test))]
+            self.load_bundled_files(bundled_fonts(), &mut faces);
             *self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner) = faces;
         });
+    }
+
+    fn load_bundled_files(&self, files: impl IntoIterator<Item = &'static [u8]>, faces: &mut Vec<Arc<FontFace>>) {
+        for data in files {
+            self.load_bundled_file(
+                data,
+                faces,
+                #[cfg(not(target_arch = "wasm32"))]
+                &crate::font_folder::FOLDER,
+            );
+        }
     }
 
     /// Loads document faces and registers the file in the catalog for font pickers.

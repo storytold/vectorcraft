@@ -37,8 +37,8 @@ pub static INTERFACE_FACES: LazyLock<Vec<EmbeddedFace>> = LazyLock::new(|| {
 });
 
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
-/// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
-/// built with `CRAFT_FONTS_DIR`).
+/// text needs them: the `startup`, `demand`, and `background+interface` lines of
+/// `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`).
 #[cfg(target_arch = "wasm32")]
 pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
 
@@ -54,9 +54,12 @@ pub struct WebFont {
     /// Fetched only by the interface font stack, when its text needs one of the face's scripts
     /// ([`SERVED_FONTS`]). With neither this nor `startup`, fetched in the background.
     pub demand: bool,
+    /// Included in the web interface stack, even when loaded in the background for documents.
+    pub interface: bool,
     /// ISO 15924 scripts the face is for (its craft-fonts manifest row), e.g. `"Hang"`.
     pub scripts: &'static [&'static str],
-    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`.
+    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`. The interface
+    /// font table is rebound to this same content-addressed URL for interface faces.
     pub url: &'static str,
     /// Subresource Integrity value, `sha256-<base64>`; the browser rejects other bytes.
     pub integrity: &'static str,
@@ -202,28 +205,44 @@ mod tests {
             .collect();
         assert_eq!(WEB_FONTS.len(), listed.len());
         for (l, w) in listed.iter().zip(WEB_FONTS) {
-            assert_eq!((l.family, l.style, l.startup, l.demand), (w.family, w.style, w.startup, w.demand));
+            assert_eq!((l.family, l.style, l.startup, l.demand, l.interface), (w.family, w.style, w.startup, w.demand, w.interface));
             let face = CRAFT_FONTS.iter().find(|f| f.family == w.family && f.style == w.style);
             assert_eq!(face.map(|f| f.scripts), Some(w.scripts), "{} {}: the manifest's scripts", w.family, w.style);
-            let (dir, name) = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap();
+            let dir = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap().0;
             assert!(dir.len() == 16 && dir.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{}", w.url);
-            assert!(name.ends_with(".ttf") || name.ends_with(".otf"), "{}", w.url);
+            assert!(w.url.ends_with(".ttf") || w.url.ends_with(".otf"), "{}", w.url);
             assert!(w.integrity.starts_with("sha256-") && w.integrity.len() == "sha256-".len() + 44, "{}", w.integrity);
         }
-        // The fallbacks the first frame may need: Noto Sans Arabic, Noto Sans Thai and Noto Sans
-        // Georgian, where the checkout has them.
+        // Faces fetched before the first frame for the existing interface/document startup paths.
         let startup: Vec<_> = WEB_FONTS.iter().filter(|w| w.startup).map(|w| w.family).collect();
         let expected: Vec<_> =
             ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
-        // Korean, Devanagari, Gujarati, Lao, Hebrew and Tamil faces are fetched only on demand, never at startup or
-        // in the background queue every session runs.
+        let korean = WEB_FONTS.iter().find(|w| w.family == "NanumGothic" && w.style == "Regular");
+        if CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
+            let korean = korean.expect("the listed Korean face remains served");
+            assert!(!korean.startup && !korean.demand, "Korean fallback loads in the background");
+            assert!(korean.interface, "the Korean interface can request the background face");
+        }
+        // Devanagari, Gujarati, Lao, Hebrew and Tamil faces stay on demand, never at startup
+        // or in the background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil"]
+        let expected: Vec<_> = ["Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil"]
             .into_iter()
             .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
             .collect();
         assert_eq!(demand, expected);
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
+    }
+
+    #[test]
+    fn korean_document_fallback_stays_background_loaded_and_in_interface_stack() {
+        let list = include_str!("../web-fonts.txt");
+        let faces = crate::web_fonts_build::interface_faces(list).unwrap();
+        assert!(faces.iter().any(|(family, style)| family == "NanumGothic" && style == "Regular"), "Korean interface demand remains available");
+        assert!(
+            faces.iter().any(|(family, style)| family == "Noto Sans Devanagari" && style == "Regular"),
+            "demand faces stay in the interface stack"
+        );
     }
 }

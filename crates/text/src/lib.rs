@@ -38,6 +38,9 @@ mod svg_glyph;
 #[cfg(any(test, feature = "test-fonts"))]
 pub mod test_fonts;
 pub mod thread;
+#[cfg(test)]
+#[path = "../build/web_fonts.rs"]
+mod web_fonts_build;
 
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
@@ -1132,6 +1135,3 @@ pub fn line_metrics(data: &[u8], index: u32) -> Option<(f32, f32, f32, f32)> {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-#[path = "../build/web_fonts.rs"]
-mod web_fonts_build;

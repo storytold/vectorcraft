@@ -100,6 +100,9 @@ pub const MAX_FILE_FACES: usize = 4096;
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
     bundled: std::sync::OnceLock<()>,
+    /// Optional craft-font subset for tests that model the web's selected `WEB_FONTS` rows.
+    #[cfg(test)]
+    test_craft_fonts: Option<Vec<&'static [u8]>>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,

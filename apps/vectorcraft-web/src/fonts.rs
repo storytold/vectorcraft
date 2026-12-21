@@ -67,7 +67,7 @@ pub async fn load_startup_fonts() -> usize {
 /// Fetch and register the `background` faces, [`BACKGROUND_PARALLEL`] at a time, asking `ctx` for
 /// a frame after each so the font menus and the canvas pick it up. Only the first call fetches
 /// anything.
-pub fn spawn_background_fonts(ctx: egui::Context) {
+pub fn spawn_background_fonts(ctx: crate::keys::ContextSlot) {
     if BACKGROUND_STARTED.with(|s| s.replace(true)) {
         return;
     }
@@ -81,10 +81,16 @@ pub fn spawn_background_fonts(ctx: egui::Context) {
                 next.set(i + 1);
                 let Some(f) = queue.get(i) else { break };
                 if load(f, BACKGROUND_TIMEOUT_MS).await {
-                    ctx.request_repaint();
+                    request_background_repaint(&ctx);
                 }
             }
         });
+    }
+}
+
+fn request_background_repaint(ctx: &crate::keys::ContextSlot) {
+    if let Some(ctx) = ctx.borrow().as_ref() {
+        ctx.request_repaint();
     }
 }
 
