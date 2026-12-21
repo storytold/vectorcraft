@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use craft::behavior::{IconId, Mixed};
 use egui::{Key, Modifiers, vec2};
@@ -423,20 +423,28 @@ fn rows_that_list_the_users_own_things_are_left_out() {
 }
 
 /// Each icon in the table is one the app has (the command icon set's are drawings it holds, which
-/// this test leaves unregistered), stands for a command a toolbar can hold, and is no other's in the
-/// table.
+/// this test leaves unregistered), stands for a command a toolbar can hold, and is no other command's
+/// in the table: only the numbered rows of a command in [`SHARED`] (`type.recentFont1` to
+/// `type.recentFont15`) share one. Each button id is listed once.
 #[test]
 fn the_icons_are_the_apps() {
+    /// The commands whose numbered rows (the command id followed by a number) share one icon.
+    const SHARED: &[&str] = &["type.recentFont"];
     crate::icons::register();
     let lazy = |name: &str| super::super::icons::COMMAND_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| String::from_utf8_lossy(svg));
-    let mut seen = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut family_of = HashMap::new();
     for (id, name) in ICONS {
+        assert!(ids.insert(*id), "{id} is listed twice");
         assert!(can_hold(id), "{id}");
         match lazy(name) {
             Some(svg) => assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{id}: {name} does not draw"),
             None => assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}"),
         }
-        assert!(seen.insert(*name), "{name} is used twice");
+        let numbered = id.trim_end_matches(|c: char| c.is_ascii_digit());
+        let family = if numbered != *id && SHARED.contains(&numbered) { numbered } else { *id };
+        let first = *family_of.entry(*name).or_insert(family);
+        assert_eq!(first, family, "{name} is used by two commands");
         assert_eq!(icon(id, ToolIcons::Current), Some(*name));
     }
     assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
