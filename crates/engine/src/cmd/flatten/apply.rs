@@ -2380,7 +2380,24 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
             return true;
         }
     }
-    false
+
+    // Some prepared tile artwork (such as an outlined brush stroke) is transparent even
+    // when its stored symbol or stroke is opaque. Keep the existing preparation for this
+    // check, but remove unreachable tiles before any of their art can be expanded.
+    let mut reachable = doc.clone();
+    reachable.patterns.retain(|p| scan.patterns_seen.contains(&p.name));
+    if reachable.patterns.is_empty() {
+        return false;
+    }
+    let mut scratch = Scratch::new(reachable, o.clone());
+    scratch.prepare_patterns();
+    scratch.refresh_image_alpha();
+    scratch
+        .doc
+        .patterns
+        .iter()
+        .flat_map(|p| &p.art)
+        .any(|tile| scratch.o.shows_transparency(&scratch.doc, tile) || scratch.o.draws_see_through_image(tile))
 }
 
 /// The state of one [`symbol_art_shows_transparency`] scan.
@@ -3181,6 +3198,38 @@ mod tests {
         let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(opaque)], clip: true });
         *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(clipped)];
         assert!(!symbol_art_shows_transparency(&d, &options), "the clipping path's unused pattern paint does not count");
+    }
+
+    #[test]
+    fn symbol_pattern_preflight_checks_translucent_brush_art() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+
+        let region = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(region.width(), region.height());
+        let mut tip = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, -2.0, 10.0, 2.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        tip.opacity = 0.5;
+        let brush = Brush {
+            name: "Translucent tip".into(),
+            kind: BrushKind::Art(ArtBrush { art: tip, width: 25.0, colorization: Colorization::None, ..Default::default() }),
+        };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        appearance.stroke_mut().unwrap().brush = Some("Translucent tip".into());
+        let art = Node::path(d.alloc_id(), shapes::line((3.0, 3.0).into(), (17.0, 3.0).into()), appearance);
+        d.symbols.push(Symbol { name: "Brushed art".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brushed art".into(), xf: Affine::IDENTITY });
+        d.patterns.push(PatternDef::new("Brushed tile", vec![Arc::new(instance)]));
+        let painted = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(region),
+            Appearance::basic(Paint::Pattern { pattern: "Brushed tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        d.insert(Some(d.layers[0].id), 0, painted).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &FlattenOptions::default()), "the brushed tile paints partially transparent artwork");
     }
 
     #[test]
