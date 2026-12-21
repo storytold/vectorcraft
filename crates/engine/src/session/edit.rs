@@ -12,6 +12,7 @@ use super::{
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
 use vectorcraft_doc::{Node, NodeId};
+use vectorcraft_tools::meshedit::EditPoints;
 
 pub(crate) enum EditValidation<'a> {
     /// Check an outline replacement before Global Edit applies it and snaps the result.
@@ -1483,6 +1484,7 @@ impl Session {
             st.revision += 1;
         }
         st.interaction = Some(it);
+        self.restore_interaction_mesh_picks(uid);
         if let Some(steps) = reselect {
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
             for step in steps {
@@ -1708,6 +1710,7 @@ impl Session {
             suppress_subject: false,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
+            mesh_picks_before_drop: [None, None],
             active_appearance_item: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
@@ -1837,6 +1840,7 @@ impl Session {
             st.take_freed_svg_source_targets(undone.peek_next_id());
             (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
+        self.restore_interaction_mesh_picks(discarded_uid);
         if let Some((uid, edits)) = discarded_swatches {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
@@ -1949,6 +1953,9 @@ impl Session {
         }
         if batch_paint.is_some() && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.preview_paint.is_some()) {
             self.paint = paint;
+        }
+        if r.is_err() {
+            self.restore_interaction_mesh_picks(discarded_uid);
         }
         r
     }
@@ -2250,6 +2257,29 @@ impl Session {
         self.cancel_interaction_with(true)
     }
 
+    /// Give back the picks dropped by a preview when restoring the baseline of the interaction of
+    /// document `uid`, if that is the active one: only those whose point layout still matches the
+    /// baseline at the first drop.
+    pub(crate) fn restore_interaction_mesh_picks(&mut self, uid: u64) {
+        let Some(it) = self.active_mut().filter(|st| st.uid == uid).and_then(|st| st.interaction.as_mut()) else { return };
+        let picks = std::mem::take(&mut it.mesh_picks_before_drop).map(|snapshot| {
+            let (before, picked) = snapshot?;
+            let renumbered = super::execute::renumbered_mesh_picks(&before, &it.doc, &picked);
+            let valid = picked
+                .iter()
+                .copied()
+                .filter(|(id, _)| !renumbered.contains(id))
+                .filter(|(id, index)| it.doc.node(*id).and_then(EditPoints::of).is_some_and(|points| *index < points.count()))
+                .collect();
+            Some(Arc::new(valid))
+        });
+        for (tool, picked) in std::iter::once(&mut self.tool).chain(self.lender.as_mut()).zip(picks) {
+            if let Some(picked) = picked {
+                tool.keep_mesh_points(picked);
+            }
+        }
+    }
+
     /// Cancel the interaction in progress. With `journal_dropped`, the commands run inside its preview
     /// are journaled first ([`Session::journal_dropped_preview_commands`]); without it, the caller has
     /// journaled them.
@@ -2278,8 +2308,9 @@ impl Session {
             self.paint = paint;
         }
         let menu = self.menu.clone();
+        let uid = self.doc()?.uid;
+        self.restore_interaction_mesh_picks(uid);
         let st = self.doc_mut()?;
-        let uid = st.uid;
         let swatch_edits = st.interaction.as_ref().map(|it| it.delivered_swatch_edits.clone()).unwrap_or_default();
         st.undo_interaction();
         // Guides locked and slices locked or hidden during the interaction stay deselected.
@@ -2500,7 +2531,8 @@ fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
 }
 
 /// Whether a mesh or an envelope whose points the drag `it` names by index has other rows or columns
-/// in `doc` than in the document the drag began from, or a grid in only one of them. The tool gives
+/// (or other numbers of anchors in its top object's outline) in `doc` than in the document the drag
+/// began from, or points to edit in only one of them. The tool gives
 /// the meshes it drags points of (`dragged`) from the press on, before the drag's first preview.
 /// After a second press during a drag, the preview can still name points of another mesh.
 fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Document) -> bool {
@@ -2511,8 +2543,8 @@ fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Docume
         dragged.extend(previewed_meshes(cmd, p));
     }
     dragged.into_iter().any(|id| {
-        let size = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
-        size(&it.doc) != size(doc)
+        let layout = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::EditPoints::of).map(|points| points.layout());
+        layout(&it.doc) != layout(doc)
     })
 }
 
