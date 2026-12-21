@@ -39,6 +39,34 @@ pub const UI_FIELDS: &[(&str, &str, &str)] = &[
     ("__taskBar", "General", "Enable Contextual Task Bar"),
 ];
 
+/// Searchable names on the drawing-related Preferences pages, using the actual row placement
+/// rather than the engine's preference categories (which can differ from the window).
+pub(crate) fn drawing_page_search_words(lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, String)> {
+    placement::PREF_PLACEMENT
+        .iter()
+        .filter(|page| matches!(page.id, "Selection & Anchor Display" | "Type" | "Units" | "Guides & Grid" | "Smart Guides" | "Slices"))
+        .map(move |page| {
+            let mut words = Vec::new();
+            for section in page.sections {
+                if !section.title.is_empty() {
+                    words.push(section.title);
+                    words.push(crate::i18n::tr(lang, section.title));
+                }
+                for key in section.keys {
+                    let label = spec(key)
+                        .map(|sp| sp.label)
+                        .or_else(|| UI_FIELDS.iter().find(|field| field.0 == *key).map(|field| field.2))
+                        .or_else(|| model::OPTION_DIALOGS.iter().find(|dialog| dialog.0 == *key).map(|dialog| dialog.1));
+                    if let Some(label) = label {
+                        words.push(label);
+                        words.push(crate::i18n::tr(lang, label));
+                    }
+                }
+            }
+            (page.id, words.join("\n"))
+        })
+}
+
 /// Whether User Interface shows VectorCraft Title Bar on Every Desktop (`appTitleBar`): Linux and the
 /// BSDs, where the desktop may draw the window's frame. macOS and Windows never read it.
 const APP_TITLE_BAR_SHOWN: bool = cfg!(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")));
