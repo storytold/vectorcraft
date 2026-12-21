@@ -1013,6 +1013,7 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
         return;
     }
     let old_inks: HashSet<_> = previous.iter().map(|(inks, _, _)| *inks).collect();
+    let old_names: HashSet<_> = old_inks.iter().map(|(name, _)| *name).collect();
     let old_tints: HashSet<_> = previous.iter().map(|(inks, tint, _)| (*inks, *tint)).collect();
     let old_colors: HashSet<_> = previous.iter().map(|(inks, _, color)| (*inks, *color)).collect();
     let Some(stops) = params.pointer("/gradient/stops").and_then(Value::as_array) else { return };
@@ -1049,7 +1050,8 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
             let supplied_key = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset)?;
             // Use the original ramp's ink-name reference. The replacement stops must be
             // available for mutation after this matching pass.
-            let key = (*old_inks.get(&supplied_key.0)?, supplied_key.1, supplied_key.2);
+            let (name, plates) = supplied_key.0;
+            let key = ((*old_names.get::<str>(name)?, plates), supplied_key.1, supplied_key.2);
             let source_stop = provided
                 .get("sourceStop")
                 .and_then(Value::as_u64)
