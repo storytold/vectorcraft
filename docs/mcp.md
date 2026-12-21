@@ -989,7 +989,8 @@ the suite) keep the agent to the folders you give it:
   listed. That check runs in the background, so such an entry may still be listed in the reply to the open and
   leaves the list when the check ends, and the rows below it move up by one. `file.recentFiles` gives paths without
   their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
-  its path to `open_file`.
+  its path to `open_file`. In the app, choosing Recent Files from a custom toolbar or the Command Palette opens the
+  Home screen's Recent Files list.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command.
