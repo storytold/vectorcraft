@@ -16,7 +16,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallba
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{FlattenOptions, has_transparent_tile_images, placed_art_shows_transparency};
+use super::flatten::{FlattenOptions, has_transparent_tile_images, placed_art_shows_transparency, symbol_art_shows_transparency};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, u64_req};
 
 const SETUP: &str = "print.setup";
@@ -452,7 +452,7 @@ pub(super) fn preflight_context<'a>(
 }
 
 /// The parts of the document (document space) that the pages of `pv` print.
-fn areas(pv: &PrintPreview) -> Vec<Rect> {
+pub(super) fn areas(pv: &PrintPreview) -> Vec<Rect> {
     printed_areas_with_transforms(pv).into_iter().map(|(area, _)| area).collect()
 }
 
@@ -687,7 +687,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let tile_images =
         postscript && !bitmap && flattener.is_some_and(|o| has_transparent_tile_images(&vectorcraft_pdf::printed_document(doc, &set), &o));
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
-    let mut bitmap_notes = vec![];
+    let mut prepared_notes = super::printadvanced::PreparedNotes::default();
     let prepared = super::printadvanced::prepare_noting(
         PRINT,
         doc,
@@ -695,8 +695,9 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         &s.prefs.flattener_presets,
         s.prefs.black_output == "rich",
         postscript,
-        &mut bitmap_notes,
+        &mut prepared_notes,
     )?;
+    let super::printadvanced::PreparedNotes { notes: bitmap_notes, losses: prepared_losses } = prepared_notes;
     let path = str_param(p, "path");
     // The type is read before raster effects and Print as Bitmap turn it into images.
     let which = set.print_layers;
@@ -719,8 +720,14 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         }
         let r = vectorcraft_pdf::print(printed, &PrintOptions { settings: set, for_printer: bool_or(p, "forPrinter", false), ..Default::default() })
             .map_err(|e| pdf_error(PRINT, e))?;
-        // What the job loses comes first, then the notes on the options.
-        warnings.extend(r.warnings);
+        // What the job loses comes first, then the notes on the options. Preparing the art and the
+        // PDF writer can both report the same loss.
+        for w in &prepared_losses {
+            if !warnings.contains(w) {
+                warnings.push(w.clone());
+            }
+        }
+        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened));
         warnings.extend(typed);
         warnings.extend(r.setting_notes);
@@ -747,7 +754,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         let selected = select_print_layers(doc, set.print_layers);
         let transparent = tile_images
             || selected.layers.iter().any(|l| l.shows_transparency())
-            || placed_art_shows_transparency(&selected, &FlattenOptions::default());
+            || placed_art_shows_transparency(&selected, &FlattenOptions::default())
+            || symbol_art_shows_transparency(&selected, &FlattenOptions::default());
         transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
     } else {
         None
@@ -795,7 +803,7 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     let (mut warnings, typed) = art_warnings(warning_art, which, &areas, bitmap);
     warnings.extend(transparency_warning);
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened));
-    for w in plan.warnings.iter().chain(&out.warnings) {
+    for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }

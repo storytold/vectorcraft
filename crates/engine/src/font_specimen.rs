@@ -153,7 +153,7 @@ impl ttf_parser::OutlineBuilder for Outline {
 }
 
 /// The outline of `glyph` in font units and its bounds; None for a glyph that draws nothing.
-fn glyph_outline(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> Option<(BezPath, Rect)> {
+pub(crate) fn glyph_outline(face: &ttf_parser::Face<'_>, glyph: ttf_parser::GlyphId) -> Option<(BezPath, Rect)> {
     let mut pen = Outline(BezPath::new());
     let _ = face.outline_glyph(glyph, &mut pen);
     pen.finish()
@@ -416,14 +416,18 @@ impl Pages {
     fn glyphs(&mut self, face: &ttf_parser::Face<'_>, placed: &[Placed], size: f64, origin: Point) -> Result<(), String> {
         let scale = size / f64::from(face.units_per_em());
         let mut children = Vec::with_capacity(placed.len());
-        for &(glyph, x, y, [r, g, b]) in placed {
-            let Some((path, _)) = glyph_outline(face, glyph) else { continue };
+        for (glyph, x, y, paint) in placed {
+            let Some((path, _)) = glyph_outline(face, *glyph) else { continue };
             self.remaining_outline_elements = self
                 .remaining_outline_elements
                 .checked_sub(path.elements().len())
                 .ok_or("The specimen is too large to export. Use fewer sizes or a shorter sample.")?;
-            let at = Affine::new([scale, 0., 0., -scale, origin.x + f64::from(x) * scale, origin.y - f64::from(y) * scale]);
-            let paint = Appearance::basic(Paint::solid(Color::rgb8(r, g, b)), Paint::None, 0.);
+            let at = Affine::new([scale, 0., 0., -scale, origin.x + f64::from(*x) * scale, origin.y - f64::from(*y) * scale]);
+            let mut paint = paint.clone();
+            if let Paint::Gradient(gradient) = &mut paint {
+                gradient.transform(at);
+            }
+            let paint = Appearance::basic(paint, Paint::None, 0.);
             children.push(Arc::new(Node::path(self.doc.alloc_id(), PathData::from_bezpath(&(at * path)), paint)));
         }
         if !children.is_empty() {
@@ -594,10 +598,14 @@ fn at_axis(features: &Features, axes: &[ttf_parser::VariationAxis], tag: ttf_par
 fn cell_glyphs(face: &ttf_parser::Face<'_>, letters: &Letters, features: &Features, ch: char) -> Result<Vec<Placed>, String> {
     let glyph = |c: char| face.glyph_index(c).ok_or_else(|| format!("The font has no glyph for this character.\n{c}"));
     match letters.plan.layers.get(&ch) {
-        Some(layers) => {
-            layers.iter().map(|&(layer, color)| Ok((glyph(layer)?, 0., 0., letters.plan.palette_color(features.preview_palette, color)))).collect()
-        }
-        None => Ok(vec![(glyph(ch)?, 0., 0., [0, 0, 0])]),
+        Some(layers) => layers
+            .iter()
+            .enumerate()
+            .map(|(index, &(layer, color))| {
+                Ok((glyph(layer)?, 0., 0., crate::font_gradients::proof_paint(letters, features.preview_palette, ch, index, layer, color)))
+            })
+            .collect(),
+        None => Ok(vec![(glyph(ch)?, 0., 0., Paint::solid(Color::BLACK))]),
     }
 }
 

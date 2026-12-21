@@ -369,6 +369,10 @@ fn apply_transform_moving_guides(
         if let Some(on) = interpolate {
             options["interpolate"] = json!(on);
         }
+        // A move by canvas offset repeated on objects that no blend turns stays one for the next repeat.
+        if is_translation && bool_or(p, "drawn", false) {
+            options["drawn"] = json!(true);
+        }
         crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
     let mut reply = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
@@ -390,20 +394,22 @@ fn node_arc(d: &Document, path: &[usize]) -> Option<Arc<Node>> {
 
 /// The [`crate::Moved`] of a move by `by` that took `from` to the document of `st`, given the moved
 /// objects as the transform left them (`held`, each with its index path). `None` unless every moved
-/// object is still that node at its path, none is a member of a blend (whose spine follows its
-/// members), and every object the selection shows, the key object and the key anchor's object
-/// included, is a moved object or inside one. A pass after the transform that changes a moved
-/// object, such as the one that snaps moved pixel-aligned objects to the pixel grid again
-/// ([`super::pixelgrid::refresh`]), copies it first, so it is no longer that node. The checks read
-/// the nodes at their paths and look nothing up by id.
+/// object is still that node at its path, none is inside a blend (whose spine follows its
+/// members, and which can turn them along it), and every object the selection shows, the key object
+/// and the key anchor's object included, is a moved object or inside one. A pass after the
+/// transform that changes a moved object, such as the one that snaps moved pixel-aligned objects to
+/// the pixel grid again ([`super::pixelgrid::refresh`]), copies it first, so it is no longer that
+/// node. The checks read the nodes at their paths and look nothing up by id.
 fn moved_by(from: &Arc<Document>, st: &crate::DocState, held: &[(Vec<usize>, Arc<Node>)], by: Vec2) -> Option<crate::Moved> {
     let d = &st.doc;
     let unchanged = |(p, n): &(Vec<usize>, Arc<Node>)| d.node_at(p).is_some_and(|now| std::ptr::eq(now, Arc::as_ptr(n)));
     if held.is_empty() || !held.iter().all(unchanged) {
         return None;
     }
-    // The node at each path is the moved object, so its parent is the node one level up.
-    let in_blend = |p: &[usize]| p.split_last().and_then(|(_, up)| d.node_at(up)).is_some_and(|parent| matches!(parent.kind, NodeKind::Blend { .. }));
+    // The node at each path is the moved object, so the nodes it is in are those at the shorter paths.
+    let in_blend = |p: &[usize]| {
+        (1..p.len()).any(|len| p.get(..len).and_then(|up| d.node_at(up)).is_some_and(|holder| matches!(holder.kind, NodeKind::Blend { .. })))
+    };
     if held.iter().any(|(p, _)| in_blend(p)) {
         return None;
     }
@@ -580,7 +586,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
             return ok();
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
-        (q["dx"], q["dy"]) = (json!(dx), json!(dy));
+        (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
         return crate::cmd::path::nudge_anchors(s, &q);
     }
     if objects && s.doc()?.selection.is_empty() {
@@ -799,8 +805,19 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     };
     match last {
         LastTransform::Matrix(m, options) => {
+            let options = merge(options);
+            // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
+            let on_canvas = bool_or(&options, "drawn", false) && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let st = s.doc()?;
+            let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
+            if on_canvas && st.selection.objects.iter().any(turned) {
+                let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
+                let by = m.translation();
+                (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));
+                return crate::cmd::path::move_anchors_again(s, &q);
+            }
             let ids = selected_roots_to_transform(s)?;
-            apply_transform(s, "Transform Again", ids, m, &merge(options), true)
+            apply_transform(s, "Transform Again", ids, m, &options, true)
         }
         LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
     }

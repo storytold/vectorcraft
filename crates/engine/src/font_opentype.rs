@@ -18,6 +18,8 @@ pub struct Features {
     pub preview_alternate: u8,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub glyph_metrics: BTreeMap<char, GlyphMetrics>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variation_sequences: Vec<VariationSequence>,
     /// Imported fonts retain their source convention. New metrics use TrueType point bounds by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub true_type_bearings: Option<bool>,
@@ -183,6 +185,15 @@ pub struct GlyphMetrics {
     pub left_bearing: i16,
 }
 
+/// Maps a Unicode variation sequence to the nominal glyph or a named unencoded glyph.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VariationSequence {
+    pub base: char,
+    pub selector: char,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glyph: Option<String>,
+}
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -193,6 +204,7 @@ impl Default for Features {
             preview_weight: 400,
             preview_alternate: 0,
             glyph_metrics: BTreeMap::new(),
+            variation_sequences: Vec::new(),
             true_type_bearings: None,
             palettes: Vec::new(),
             preview_palette: 0,
@@ -225,7 +237,10 @@ pub(crate) struct Plan {
     pub metadata: FontMetadata,
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
+    pub variation_sequences: Vec<VariationSequence>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
+    pub(crate) gradient_sources: BTreeMap<char, vectorcraft_color::GradientPaint>,
+    pub(crate) gradient_layers: BTreeMap<(char, usize), vectorcraft_color::GradientPaint>,
     pub masters: BTreeMap<char, char>,
     pub font_metrics: FontMetrics,
     bearing_placements: BTreeMap<char, BearingPlacement>,
@@ -310,6 +325,7 @@ impl Plan {
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty()
             && self.alternates.is_empty()
+            && self.variation_sequences.is_empty()
             && self.layers.is_empty()
             && !self.is_variable()
             && self.replacements.is_empty()
@@ -1222,7 +1238,25 @@ impl Features {
     }
 
     /// Check the preview settings, the italic angle and the metadata, which need no glyph mapping.
+    fn validate_variation_values(&self) -> Result<(), String> {
+        let mut variation_pairs = BTreeSet::new();
+        for sequence in &self.variation_sequences {
+            if !craft_font_cmap::is_variation_selector(sequence.selector) || craft_font_cmap::is_variation_selector(sequence.base) {
+                return Err(format!(
+                    "Use a base character and a Unicode variation selector.\n{} U+{:04X}",
+                    sequence.base,
+                    u32::from(sequence.selector)
+                ));
+            }
+            if !variation_pairs.insert((sequence.base, sequence.selector)) {
+                return Err(format!("Duplicate Unicode variation sequence.\n{} U+{:04X}", sequence.base, u32::from(sequence.selector)));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_values(&self) -> Result<(), String> {
+        self.validate_variation_values()?;
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
@@ -1240,14 +1274,32 @@ impl Features {
         self.metadata.validate()
     }
 
+    pub(crate) fn check_variation_mappings(&self, nominal: impl Fn(char) -> bool, named: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.validate_variation_values()?;
+        for sequence in &self.variation_sequences {
+            match &sequence.glyph {
+                Some(name) if !named(name) => {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
+                None if !nominal(sequence.base) && !matches!(sequence.base, ' ' | '\u{a0}') => {
+                    return Err(format!("Map a nominal glyph before declaring a default variation sequence.\n{}", sequence.base));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
         self.validate_values()?;
         let glyph = |s: &str| -> Result<char, String> {
             one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
         self.font_metrics.validate(letters.baseline)?;
-        let mut plan = Plan { font_metrics: self.font_metrics, ..Default::default() };
+        let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
+        self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
+        plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
         // shaper finds it for Hebrew text whenever the font positions marks.
         let marks_positioned = crate::font_components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
@@ -1288,9 +1340,22 @@ impl Features {
             let base = glyph(src)?;
             let mut layers = Vec::new();
             for part in values.split('+') {
-                let invalid = "Enter color layers as A=B#FF0000+C#0044FF.";
-                let (layer, hex) = part.split_once('#').ok_or(invalid)?;
-                layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
+                let invalid = "Enter color layers as A=B#FF0000+C@gradient.";
+                if let Some(source) = part.strip_suffix("@gradient") {
+                    let source = glyph(source)?;
+                    if let Some(paint) = plan.gradient_sources.get(&source) {
+                        let color = crate::font_gradients::colors(paint).next().ok_or("A gradient layer needs color stops.")?;
+                        plan.gradient_layers.insert((base, layers.len()), paint.clone());
+                        layers.push((source, color));
+                    } else if build {
+                        return Err(format!("Draw a gradient on the layer artboard.\n{source}"));
+                    } else {
+                        layers.push((source, [0, 0, 0]));
+                    }
+                } else {
+                    let (layer, hex) = part.split_once('#').ok_or(invalid)?;
+                    layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
+                }
             }
             if plan.layers.insert(base, layers).is_some() {
                 return Err("Enter one color layer list per character.".into());
@@ -1300,11 +1365,19 @@ impl Features {
         if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
             return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
         }
-        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
+        let colors: std::collections::BTreeSet<_> = plan
+            .layers
+            .values()
+            .flatten()
+            .map(|(_, rgb)| *rgb)
+            .chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors))
+            .collect();
         for palette in &self.palettes {
             let mut replacements = BTreeMap::new();
             for (key, &rgb) in palette {
-                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
+                let source = parse_color(key)
+                    .filter(|c| colors.contains(c) || (!build && self.layers.contains("@gradient")))
+                    .ok_or("Use a color from the glyph layers in the palette.")?;
                 if replacements.insert(source, rgb).is_some() {
                     return Err("Enter each source color once per palette.".into());
                 }
@@ -2029,6 +2102,7 @@ pub(crate) fn add_tables(
     name: &mut Name,
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
+    named_ids: &BTreeMap<String, u16>,
     cff: bool,
 ) -> Result<Option<Gdef>, String> {
     let plan = &letters.plan;
@@ -2037,7 +2111,9 @@ pub(crate) fn add_tables(
     }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     add_gsub(font, letters, ids)?;
-    if !plan.layers.is_empty() {
+    if !plan.gradient_layers.is_empty() {
+        crate::font_gradients::add_tables(font, letters, ids)?;
+    } else if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
         let mut records = Vec::new();
@@ -2064,7 +2140,7 @@ pub(crate) fn add_tables(
         font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if plan.is_variable() {
-        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, cff)?;
+        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, named_ids, cff)?;
         return caret_gdef(letters, ids, axis_count, &caret_variations);
     }
     caret_gdef(letters, ids, 0, &BTreeMap::new())
@@ -2366,6 +2442,7 @@ fn add_variations(
     name: &mut Name,
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
+    named_ids: &BTreeMap<String, u16>,
     cff: bool,
 ) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
     let plan = &letters.plan;
@@ -2472,22 +2549,7 @@ fn add_variations(
             tuples.extend(combined_axes(&heavy_region, &base, &delta, plan));
             tuples.push(GlyphDeltas::new(heavy_region, delta));
         }
-        if plan.width_axis || plan.slant_axis {
-            let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
-            if points.len() > 12000 {
-                return Err("Simplify the variable glyph to at most 12,000 points.".into());
-            }
-            if plan.width_axis {
-                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.x) * -0.25).round() as i16, 0));
-                let advance = (f64::from(advance) * -0.25).round() as i16;
-                tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
-            }
-            if let Some(axis) = slant_axis {
-                let shear = 12_f64.to_radians().tan();
-                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
-                tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
-            }
-        }
+        add_width_slant_deltas(&mut tuples, &regular, advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
         if plan.ligature_carets.contains_key(ch) {
             // Slant leaves advances unchanged, and regions with a zero slant peak apply at every slant.
             // In reverse order the single-axis tuples come before the combined tuples that correct them.
@@ -2511,11 +2573,46 @@ fn add_variations(
         }
         vars.push(GlyphVariations::new(id, tuples));
     }
+    for (name, (path, advance)) in &letters.named_glyphs {
+        let mut tuples = Vec::new();
+        if plan.width_axis || plan.slant_axis {
+            let glyph = crate::font_design::outline(path).map_err(|error| format!("{error}\n{name}"))?;
+            add_width_slant_deltas(&mut tuples, &glyph, *advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
+        }
+        vars.push(GlyphVariations::new(GlyphId::new(u32::from(named_ids[name])), tuples));
+    }
     let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
     font.add_table(&gvar).map_err(|e| e.to_string())?;
     Ok((count as u16, caret_variations))
 }
 
+fn add_width_slant_deltas(
+    tuples: &mut Vec<GlyphDeltas>,
+    outline: &SimpleGlyph,
+    advance: u16,
+    width_axis: Option<usize>,
+    slant_axis: Option<usize>,
+    tents: impl Fn(usize, f32) -> Vec<Tent>,
+) -> Result<(), String> {
+    if width_axis.is_none() && slant_axis.is_none() {
+        return Ok(());
+    }
+    let points: Vec<_> = outline.contours.iter().flat_map(|contour| contour.iter()).collect();
+    if points.len() > 12000 {
+        return Err("Simplify the variable glyph to at most 12,000 points.".into());
+    }
+    if let Some(axis) = width_axis {
+        let deltas = points.iter().map(|point| GlyphDelta::required((f64::from(point.x) * -0.25).round() as i16, 0));
+        let advance = (f64::from(advance) * -0.25).round() as i16;
+        tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, advance)));
+    }
+    if let Some(axis) = slant_axis {
+        let shear = 12_f64.to_radians().tan();
+        let deltas = points.iter().map(|point| GlyphDelta::required((f64::from(point.y) * shear).round() as i16, 0));
+        tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
+    }
+    Ok(())
+}
 fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<GlyphDelta> {
     deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
 }

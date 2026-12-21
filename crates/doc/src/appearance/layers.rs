@@ -58,6 +58,13 @@ pub struct FillLayer {
 }
 
 impl FillLayer {
+    pub(super) fn drawing_gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
+        std::iter::once(&mut self.paint).chain(self.plate_source.as_deref_mut()).filter_map(|paint| match paint {
+            Paint::Gradient(gradient) => Some(&mut **gradient),
+            _ => None,
+        })
+    }
+
     pub fn new(paint: Paint) -> Self {
         Self {
             paint,

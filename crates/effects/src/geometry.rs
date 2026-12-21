@@ -234,6 +234,11 @@ enum CarryStep {
 }
 
 impl Carry {
+    /// Bytes owned by the steps and skipped-effect index allocations, excluding the value itself.
+    pub fn allocated_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<CarryStep>() + self.1.capacity() * std::mem::size_of::<usize>()
+    }
+
     /// Does effect `id` with merged params `p` on geometry with reference box `b` (`seed` for
     /// Random) move placed gradients? Free Distort does unless it leaves every corner in place, a
     /// Warp effect unless it has no bend and no distortion, and the Transform effect does without

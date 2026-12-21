@@ -700,6 +700,8 @@ impl Session {
             Some(it) if confirmed && it.dialog_preview => &it.doc,
             _ => &st.doc,
         };
+        // The tools check their geometry against the document's coordinate limit.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
         let smart_guides = view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
@@ -766,6 +768,7 @@ impl Session {
             auto_add_delete: !self.prefs.disable_auto_add_delete,
             select_new_art: self.prefs.select_newly_drawn_objects,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
+            width_start_arrow: self.prefs.width_tool_start_arrow,
             selection_tolerance: self.prefs.selection_tolerance,
             marquee_mode: match self.prefs.marquee_selection.as_str() {
                 "enclosed" => vectorcraft_tools::MarqueeMode::Enclosed,

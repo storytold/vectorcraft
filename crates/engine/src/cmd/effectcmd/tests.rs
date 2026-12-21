@@ -1501,6 +1501,92 @@ fn type_path_review_safe_mode_preflight_checks_frame_effects() {
     }
 }
 
+/// The check for plug-in effects looks at the paths in a clipping path that expands, and not at a
+/// path that is one by itself, whose effects Expand Appearance keeps.
+#[test]
+fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut path = Node::path(NodeId(101), shape(), Appearance::default());
+    path.set_clipping_path(true);
+    path.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let art = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+    let clipped_by = |mask: Node| Node::new(NodeId(104), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+    let d = Document::new(100.0, 100.0);
+    let holds = |n: &Node| super::holds_plugin_effect(&d, n, false, &mut Default::default(), &Default::default());
+    assert!(!holds(&clipped_by(path.clone())));
+    assert!(holds(&clipped_by(Node::group(NodeId(103), vec![Arc::new(path.clone())]))));
+
+    let target_holds = |mask: Node| {
+        let (id, mut d) = (mask.id, Document::new(100.0, 100.0));
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(clipped_by(mask)));
+        super::target_holds_plugin_effect(&d, id, &mut Default::default(), &Default::default())
+    };
+
+    // Hidden paint can reshape a clipping region, but hidden effects cannot.
+    for fill in [true, false] {
+        let mut hidden_paint = Node::path(NodeId(103), shape(), Appearance::default_art());
+        hidden_paint.appearance.items.retain(|i| i.is_fill() == fill);
+        let item = &mut hidden_paint.appearance.items[0];
+        match item {
+            vectorcraft_doc::appearance::AppearanceItem::Fill(f) => f.visible = false,
+            vectorcraft_doc::appearance::AppearanceItem::Stroke(s) => s.visible = false,
+        }
+        item.effects_mut().extend(path.appearance.effects.clone());
+        assert!(!holds(&hidden_paint));
+        assert!(target_holds(hidden_paint.clone()));
+        assert!(holds(&clipped_by(hidden_paint.clone())));
+        // The fills and strokes of a compound path's members do not shape the region.
+        let member = Arc::new(hidden_paint.clone());
+        assert!(!target_holds(Node::new(NodeId(107), NodeKind::Compound { children: vec![member], rule: Default::default() })));
+        hidden_paint.appearance.items[0].effects_mut()[0].visible = false;
+        assert!(!target_holds(hidden_paint));
+    }
+
+    // A clip group that clips another, or a group around it that does, targeted on its own: the
+    // effect of its clipping path counts, and that of the art it clips only when an effect of
+    // either group reshapes that art as well.
+    let mask = |effect: &str, clip: &Node, art: &Node| {
+        let with_effect = |mut n: Node| {
+            n.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+            n
+        };
+        let inner = Node::new(NodeId(103), NodeKind::Group { children: vec![Arc::new(clip.clone()), Arc::new(art.clone())], clip: true });
+        let alone = target_holds(with_effect(inner.clone()));
+        assert_eq!(target_holds(with_effect(Node::group(NodeId(106), vec![Arc::new(inner)]))), alone, "{effect}: in a group");
+        alone
+    };
+    let mut plain = path.clone();
+    plain.appearance.effects.clear();
+    let mut affected = plain.clone();
+    (affected.id, plain.id) = (NodeId(105), NodeId(105));
+    affected.appearance.effects = path.appearance.effects.clone();
+    assert!(mask("stylize.dropShadow", &path, &plain));
+    plain.id = NodeId(101);
+    assert!(!mask("stylize.dropShadow", &plain, &affected));
+    assert!(mask("path.offsetPath", &plain, &affected));
+
+    let mut hidden = Node::path(NodeId(105), shape(), Appearance::default_art());
+    hidden.visible = false;
+    hidden.appearance.effects = path.appearance.effects.clone();
+    let visible = Node::path(NodeId(101), shape(), Appearance::default_art());
+    let mut pieces = Node::group(NodeId(103), vec![Arc::new(visible), Arc::new(hidden)]);
+    pieces.extras_mut().clip_pieces = true;
+    assert!(effects::clip_paints(&pieces));
+    assert!(target_holds(pieces.clone()));
+    let mut d = Document::new(100.0, 100.0);
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(clipped_by(pieces.clone())));
+    assert!(super::expandable_at(&d, NodeId(101), &[]));
+    assert!(super::target_holds_plugin_effect(&d, NodeId(101), &mut Default::default(), &Default::default()));
+
+    pieces.extras_mut().clip_pieces = false;
+    pieces.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    assert!(!effects::clip_paints(&pieces));
+    assert!(super::clip_expandable(&pieces, &|_| false));
+    assert!(!target_holds(pieces));
+}
+
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.
 #[test]
 fn type_path_review_expansion_budget_preserves_seeded_frame() {
@@ -1555,4 +1641,112 @@ fn review6_seed_guard_reads_nested_frame_paint() {
     masked.extras_mut().mask.as_mut().unwrap().art = std::sync::Arc::new(Node::group(NodeId(5), vec![]));
     assert!(!super::has_seeded_frame(&masked));
     assert!(!super::has_seeded_frame(&Node::group(NodeId(3), vec![])));
+}
+
+/// A failed raster piece leaves its clipping path intact while other art can expand.
+#[test]
+fn clipping_paint_over_budget_stays_live() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    for (clip_fails, alone, painted, compete, both) in [
+        (true, false, true, false, false),
+        (true, true, true, false, false),
+        (false, false, true, false, false),
+        (false, false, false, false, false),
+        (false, false, true, true, false),
+        (false, false, true, false, true),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 50.0));
+        let mut mask = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        let mut art = Node::path(d.alloc_id(), shape, Appearance::default_art());
+        mask.appearance.items.retain(|item| painted && item.is_fill() != compete);
+        for (n, fails) in [(&mut mask, clip_fails || compete || both), (&mut art, !clip_fails)] {
+            let effect = if fails { "stylize.dropShadow" } else { "path.offsetPath" };
+            n.appearance.effects.push(effects::new_effect(effect, &json!({})).unwrap());
+        }
+        let group = d.alloc_id();
+        Arc::make_mut(&mut d.layers[0])
+            .children_mut()
+            .unwrap()
+            .push(Arc::new(Node::new(group, NodeKind::Group { children: vec![Arc::new(mask.clone()), Arc::new(art.clone())], clip: true })));
+        let before = d.node(group).unwrap().clone();
+        let mut raster = super::RasterBudget { images: if both { 2 } else { u32::from(compete) }, pixels: u64::MAX, ..super::RasterBudget::new() };
+        let mut out = vec![];
+        super::expand_node(&mut d, if alone { mask.id } else { group }, &[], &mut out, &mut raster);
+        if both {
+            assert_eq!(raster.left, 0);
+            assert_eq!(raster.images, 0);
+            assert!(out.contains(&art.id));
+            d.node(group).unwrap().walk(&mut |n| {
+                assert!(n.appearance.effects.is_empty());
+                assert!(n.appearance.items.iter().all(|item| item.effects().is_empty()));
+            });
+            continue;
+        }
+        assert_eq!(raster.left, 1);
+        if clip_fails {
+            assert_eq!(d.node(mask.id), Some(&mask));
+            if alone {
+                assert_eq!(d.node(group), Some(&before));
+                assert!(out.is_empty());
+            } else {
+                assert!(d.node(art.id).unwrap().appearance.effects.is_empty());
+                assert!(out.contains(&art.id));
+            }
+        } else {
+            assert_eq!(d.node(art.id), Some(&art));
+            assert!(d.node(mask.id).unwrap().appearance.effects.is_empty());
+            if !compete {
+                assert!(out.contains(&mask.id));
+            }
+        }
+        if compete {
+            assert_eq!(d.images.len(), 1);
+            assert_eq!(raster.images, 0);
+            d.node(group).unwrap().walk(&mut |n| {
+                if n.id != art.id {
+                    assert!(n.appearance.effects.is_empty(), "clipping paint must expand");
+                    assert!(n.appearance.items.iter().all(|item| item.effects().is_empty()));
+                }
+            });
+        } else {
+            assert!(d.images.is_empty());
+        }
+    }
+}
+
+/// Each clipping path of nested clip groups that can't expand is left, and counted, once.
+#[test]
+fn nested_clipping_paint_over_budget_stays_live() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 50.0, 50.0));
+    let mut art = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+    art.appearance.effects.push(effects::new_effect("path.offsetPath", &json!({})).unwrap());
+    let art_id = art.id;
+    let mut masks = vec![];
+    for _ in 0..8 {
+        let mut mask = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        mask.appearance.items.retain(|item| item.is_fill());
+        mask.appearance.effects.push(effects::new_effect("stylize.dropShadow", &json!({})).unwrap());
+        masks.push(mask.clone());
+        art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    }
+    let root = art.id;
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(art));
+    let mut raster = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };
+    let mut out = vec![];
+    super::expand_node(&mut d, root, &[], &mut out, &mut raster);
+    assert_eq!(raster.left, masks.len());
+    for mask in &masks {
+        assert_eq!(d.node(mask.id), Some(mask));
+        assert!(!out.contains(&mask.id));
+    }
+    assert!(d.node(art_id).unwrap().appearance.effects.is_empty());
+    assert!(out.contains(&art_id));
+    assert!(d.images.is_empty());
 }
