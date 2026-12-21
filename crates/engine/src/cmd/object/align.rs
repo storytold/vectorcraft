@@ -7,7 +7,7 @@ use super::{
 };
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::oncanvas::{holding, stored_move};
-use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::hit::{drawn_key_transforms, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -103,34 +103,62 @@ fn with_placed<'a>(d: &'a Document, ids: &[NodeId]) -> Cow<'a, Document> {
 }
 
 /// The objects of `ids` that a blend draws away from where they are stored, each with its
-/// [`drawn_transform`], looked up once for the members of one container.
+/// [`drawn_transform`], looked up once for the members of one container and once for all the
+/// keys of one blend ([`drawn_key_transforms`]).
 fn placements(d: &Document, ids: &[NodeId]) -> std::collections::HashMap<NodeId, Affine> {
     let mut known = std::collections::HashMap::new();
-    let placed = ids.iter().map(|&id| {
+    for &id in ids {
         let by = placed_by(d, id);
-        (id, *known.entry(by).or_insert_with(|| drawn_transform(d, by)))
-    });
+        if known.contains_key(&by) {
+            continue;
+        }
+        match d.parent_of(by).filter(|up| is_blend(d, *up)) {
+            Some(blend) => known.extend(drawn_key_transforms(d, blend)),
+            None => {
+                known.insert(by, drawn_transform(d, by));
+            }
+        }
+    }
+    let placed = ids.iter().map(|&id| (id, known.get(&placed_by(d, id)).copied().unwrap_or(Affine::IDENTITY)));
     placed.filter(|(_, m)| *m != Affine::IDENTITY).collect()
+}
+
+/// Whether `id` is a blend in `d`.
+fn is_blend(d: &Document, id: NodeId) -> bool {
+    d.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }))
 }
 
 /// The object whose place decides where the canvas draws `id`: `id` itself when it is a key of a
 /// blend, else its container.
 fn placed_by(d: &Document, id: NodeId) -> NodeId {
     let holder = d.ancestry(id).and_then(|up| up.iter().rev().nth(1).copied());
-    holder.filter(|up| !d.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }))).unwrap_or(id)
+    holder.filter(|up| !is_blend(d, *up)).unwrap_or(id)
 }
 
-/// `items` in the order of `at`. Items level within the rounding of a turn keep the order they came
-/// in when one of them is `turned`, placed by a blend's turn; the others keep the exact order.
+/// `items` in the order of `at`. Among items level within the rounding of a turn, the `turned` ones
+/// (placed by a blend's turn) take the places they came in, and the others fill the remaining places
+/// in their exact order.
 fn in_order<T>(items: impl IntoIterator<Item = T>, turned: impl Fn(&T) -> bool, at: impl Fn(&T) -> f64) -> Vec<T> {
     let mut ordered: Vec<(usize, T)> = items.into_iter().enumerate().collect();
     ordered.sort_by(|(_, a), (_, b)| at(a).total_cmp(&at(b)));
-    for level in ordered.chunk_by_mut(|(_, a), (_, b)| at(b) - at(a) <= 1e-9) {
-        if level.iter().any(|(_, item)| turned(item)) {
-            level.sort_by_key(|(i, _)| *i);
+    let mut out = Vec::with_capacity(ordered.len());
+    let mut rest = ordered.into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let mut level = vec![first];
+        while let Some(next) = rest.next_if(|(_, b)| level.last().is_some_and(|(_, a)| at(b) - at(a) <= 1e-9)) {
+            level.push(next);
         }
+        if level.iter().any(|(_, item)| turned(item)) {
+            let mut places: Vec<(usize, bool)> = level.iter().map(|(i, item)| (*i, turned(item))).collect();
+            places.sort_by_key(|(i, _)| *i);
+            let (mut turned_items, plain): (Vec<_>, Vec<_>) = level.into_iter().partition(|(_, item)| turned(item));
+            turned_items.sort_by_key(|(i, _)| *i);
+            let (mut turned_items, mut plain) = (turned_items.into_iter(), plain.into_iter());
+            level = places.iter().filter_map(|(_, is_turned)| if *is_turned { turned_items.next() } else { plain.next() }).collect();
+        }
+        out.extend(level.into_iter().map(|(_, item)| item));
     }
-    ordered.into_iter().map(|(_, item)| item).collect()
+    out
 }
 
 /// How the Align commands measure: preview (visual) bounds from the `bounds` param, else Use

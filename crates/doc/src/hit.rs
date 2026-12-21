@@ -1699,6 +1699,19 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
     m
 }
 
+/// [`drawn_transform`] of each key of blend `id` in `doc`, with the key's id, from one placement
+/// of the blend for all of them. Empty for a missing object and for objects other than blends.
+pub fn drawn_key_transforms(doc: &Document, id: NodeId) -> Vec<(NodeId, craft_geom::Affine)> {
+    let Some(nodes) = doc.ancestry(id).and_then(|up| up.iter().map(|a| doc.node(*a)).collect::<Option<Vec<&Node>>>()) else {
+        return vec![];
+    };
+    let outer = drawn_transform(doc, id);
+    let Some((blend, placement)) = placed_chain(&nodes).pop() else { return vec![] };
+    let NodeKind::Blend { children, .. } = &blend.kind else { return vec![] };
+    let placed = |i: usize| placement.as_ref().and_then(|p| p.transforms.get(i).copied()).unwrap_or(craft_geom::Affine::IDENTITY);
+    children.iter().enumerate().map(|(i, key)| (key.id, placed(i) * outer)).collect()
+}
+
 /// [`compound_part_at`] for object `id` of `doc` hit at `p` where it is drawn: inside a blend's
 /// key that the blend moves, `p` is taken back to where the key is stored first
 /// ([`drawn_transform`]). Returns `None` if `id` does not name a compound path or no part is under `p`.
