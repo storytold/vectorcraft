@@ -291,6 +291,14 @@ struct HoverPoint {
     screen: Option<ScreenFrame>,
 }
 
+#[derive(Clone, Copy)]
+struct HoverHandle {
+    point: Point,
+    screen: Option<ScreenFrame>,
+    revision: (u64, u64),
+    multiple: bool,
+}
+
 pub struct DirectSelectionTool {
     group: bool,
     state: State,
@@ -333,7 +341,7 @@ pub struct DirectSelectionTool {
     snapped: bool,
     hover: Option<HoverPoint>,
     /// A visible direction-handle tip that would take a press, with its view and revision.
-    handle_hover: Option<(Point, Option<ScreenFrame>, (u64, u64), bool)>,
+    handle_hover: Option<HoverHandle>,
     segment_hover: Option<SegmentEdit>,
     guide: GuideEdit,
     /// The already selected anchor the press landed on: a click (no drag) selects it alone, as a
@@ -1464,21 +1472,7 @@ impl Tool for DirectSelectionTool {
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
-                if !self.group && cx.smart_guides && cx.anchor_path_labels {
-                    self.handle_hover = self.hovered_handle(cx, p, ev.mods).map(|q| (q, cx.screen, cx.revision, cx.handles_multiple));
-                }
-                self.hover = if self.group || !cx.highlight_anchors || self.handle_hover.is_some() {
-                    None
-                } else {
-                    self.hovered_point(cx, p, ev.mods).map(|(owner, point)| HoverPoint {
-                        owner,
-                        owner_selected: cx.selection.contains(owner),
-                        point,
-                        pointer: p,
-                        screen: cx.screen,
-                    })
-                };
-                self.segment_hover = self.segment_edit_at(cx, p, ev.mods);
+                self.update_hover(cx, p, ev.mods);
                 vec![]
             }
             (PointerKind::Down, _) => {
@@ -1765,10 +1759,10 @@ impl Tool for DirectSelectionTool {
                 if cx.smart_guides
                     && cx.anchor_path_labels
                     && matches!(self.state, State::Idle)
-                    && let Some((p, screen, revision, multiple)) = self.handle_hover
-                    && screen == cx.screen
-                    && revision == cx.revision
-                    && multiple == cx.handles_multiple
+                    && let Some(handle) = self.handle_hover
+                    && handle.screen == cx.screen
+                    && handle.revision == cx.revision
+                    && handle.multiple == cx.handles_multiple
                     && !self.bracket_hover.is_some_and(|pointer| {
                         if cx.plane_widget.is_none() {
                             return false;
@@ -1777,7 +1771,7 @@ impl Tool for DirectSelectionTool {
                         grid.visible && grid.widget_hit_cx(cx, pointer).is_some()
                     })
                 {
-                    out.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+                    out.push(Overlay::Label { p: handle.point, text: "handle".into(), color: cx.smart_guide_color });
                 }
                 out.extend(self.guide.overlays(cx));
                 out
@@ -1970,6 +1964,29 @@ fn frame_overlays(cx: &ToolContext, selected: &[(NodeId, Vec<AnchorRef>)]) -> Ve
 }
 
 impl DirectSelectionTool {
+    fn update_hover(&mut self, cx: &ToolContext, p: Point, mods: Mods) {
+        if !self.group && cx.smart_guides && cx.anchor_path_labels {
+            self.handle_hover = self.hovered_handle(cx, p, mods).map(|point| HoverHandle {
+                point,
+                screen: cx.screen,
+                revision: cx.revision,
+                multiple: cx.handles_multiple,
+            });
+        }
+        self.hover = if self.group || !cx.highlight_anchors || self.handle_hover.is_some() {
+            None
+        } else {
+            self.hovered_point(cx, p, mods).map(|(owner, point)| HoverPoint {
+                owner,
+                owner_selected: cx.selection.contains(owner),
+                point,
+                pointer: p,
+                screen: cx.screen,
+            })
+        };
+        self.segment_hover = self.segment_edit_at(cx, p, mods);
+    }
+
     /// The direction-handle tip a press at `p` takes, after controls with higher priority.
     fn hovered_handle(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Point> {
         let (id, si, ai, out) = hit_handle(cx, p, cx.point_tol())?;
