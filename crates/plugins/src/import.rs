@@ -14,7 +14,7 @@
 //! The host hands the importer the file's bytes as they are, at most [`MAX_INPUT_BYTES`] of them,
 //! and reads back the objects of the new document in the same form filters return them
 //! ([`crate::objects`]): `{"objects": [...], "warnings"?: ["…"]}`, or `{"error": "…"}` to decline.
-//! An importer at plug-in API level 4 whose manifest lists `outputKinds` may also return point type
+//! An importer at plug-in API level 4 whose manifest lists `outputKinds` may also return editable type
 //! and embedded images in `objects`, and `layers` and `artboards` ([`decode_with`]).
 //! An import is one run the user asked for, so it gets an export's budget ([`crate::export::FUEL`]
 //! and [`crate::export::WALL_TIME_MS`]), and Cancel stops it between two slices of the budget
@@ -22,7 +22,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, ArcPath, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 
@@ -135,8 +135,8 @@ pub enum ImportObject {
     Image(OutImage),
 }
 
-/// Point or rectangular area type an importer returned: `{"type": "type", text, fontFamily, fontStyle?, fontSize,
-/// frame?, fill?, transform?, name?}`.
+/// Editable type an importer returned: `{"type": "type", text, fontFamily, fontStyle?, fontSize,
+/// frame?, onPath?, fill?, transform?, name?}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutType {
     /// Its text, a line break (`\n`) between two paragraphs.
@@ -148,11 +148,21 @@ pub struct OutType {
     pub font_size: f64,
     /// `None`: the default fill (black).
     pub fill: Option<Paint>,
-    /// The local rectangle for area type, or none for point type.
+    /// The local rectangle for area type.
     pub frame: Option<Rect>,
+    /// The local path and brackets for type on a path.
+    pub on_path: Option<OutTypePath>,
     /// Maps the type's own space into the document.
     pub transform: Affine,
     pub name: Option<String>,
+}
+
+/// The path for editable type, with brackets expressed as fractions of its length.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutTypePath {
+    pub path: PathData,
+    pub start: f64,
+    pub end: Option<f64>,
 }
 
 /// An embedded image an importer returned: `{"type": "image", pixelSize: [w, h], pixelsBase64,
@@ -336,7 +346,7 @@ fn undeclared(kind: OutputKind) -> Error {
 }
 
 /// The keys a type object may have.
-const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSize", "frame", "fill", "transform", "name"];
+const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSize", "frame", "onPath", "fill", "transform", "name"];
 
 /// The keys an image object may have.
 const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name"];
@@ -370,7 +380,7 @@ fn rich_objects(v: &Value, kinds: &[OutputKind]) -> Result<Vec<ImportObject>> {
         .map(|(i, o)| {
             let at = format!("objects[{i}]");
             match kind_of(o) {
-                Some(OutputKind::Type) => decode_type(o, &at).map(ImportObject::Type),
+                Some(OutputKind::Type) => decode_type(o, &at, &mut anchors).map(ImportObject::Type),
                 Some(_) => decode_image(o, &at).map(ImportObject::Image),
                 None => crate::objects::decode_object(o, &at, &mut anchors).map(ImportObject::Path),
             }
@@ -461,7 +471,7 @@ fn transform(o: &serde_json::Map<String, Value>, key: &str, at: &str) -> Result<
 }
 
 /// A type object of the output (`at` names it).
-fn decode_type(v: &Value, at: &str) -> Result<OutType> {
+fn decode_type(v: &Value, at: &str, anchors: &mut usize) -> Result<OutType> {
     let o = v.as_object().ok_or_else(|| out_err(at, "an object must be a JSON object"))?;
     known_keys(o, TYPE_KEYS, at)?;
     let text = match o.get("text") {
@@ -503,16 +513,42 @@ fn decode_type(v: &Value, at: &str) -> Result<OutType> {
             Some(crate::objects::unlinked(paint))
         }
     };
+    if o.contains_key("frame") && o.contains_key("onPath") {
+        return Err(out_err(at, "type may use either `frame` or `onPath`, not both"));
+    }
     Ok(OutType {
         text: text.to_string(),
         font_family,
         font_style,
         font_size,
         frame: o.get("frame").map(|frame| decode_rect(Some(frame), "frame", at)).transpose()?,
+        on_path: o.get("onPath").map(|path| decode_type_path(path, &format!("{at}.onPath"), anchors)).transpose()?,
         fill,
         transform: transform(o, "transform", at)?,
         name: name(o, "name", false, at)?,
     })
+}
+
+fn decode_type_path(v: &Value, at: &str, anchors: &mut usize) -> Result<OutTypePath> {
+    let o = v.as_object().ok_or_else(|| out_err(at, "must be an object"))?;
+    known_keys(o, &["path", "start", "end"], at)?;
+    let geometry = o.get("path").ok_or_else(|| out_err(at, "missing field `path`"))?;
+    let path = crate::objects::decode_path(geometry, &format!("{at}.path"), anchors)?;
+    if path.subpaths.len() != 1 || ArcPath::new(&path).is_empty() {
+        return Err(out_err(at, "`path` must have one continuous subpath of positive length"));
+    }
+    let bracket = |key, min| {
+        o.get(key)
+            .map(|v| v.as_f64().filter(|n| (min..=1.0).contains(n)).ok_or_else(|| out_err(at, format!("`{key}` must be between {min} and 1"))))
+            .transpose()
+    };
+    let min = if path.is_closed() { 0.0 } else { -vectorcraft_doc::text::PATH_LEAD_MAX };
+    let start = bracket("start", min)?.unwrap_or(0.0);
+    let end = bracket("end", 0.0)?;
+    if !path.is_closed() && end.is_some_and(|end| end < start) {
+        return Err(out_err(at, "`end` precedes `start` on an open path"));
+    }
+    Ok(OutTypePath { path, start, end })
 }
 
 /// An image object of the output (`at` names it). Its size has been checked against the limits
@@ -817,6 +853,34 @@ mod tests {
             let error = output(invalid).unwrap_err().to_string();
             assert!(error.contains("objects[0]") && error.contains("`frame`"), "{error}");
         }
+    }
+
+    #[test]
+    fn type_paths_require_geometry_and_valid_brackets() {
+        let baseline = json!({
+            "path": {"subpaths": [{"closed": false, "anchors": [{"p": [0, 0]}, {"p": [100, 10]}]}]},
+            "start": -0.25, "end": 0.75
+        });
+        let read = |on_path| rich_with(|v| v["objects"][0]["onPath"] = on_path);
+        let decoded = read(baseline.clone()).unwrap();
+        let ImportObject::Type(text) = &decoded.objects[0] else { panic!("expected type") };
+        let path = text.on_path.as_ref().unwrap();
+        assert_eq!((path.start, path.end), (-0.25, Some(0.75)));
+
+        let mut reversed = baseline.clone();
+        reversed["start"] = json!(0.9);
+        let mut collapsed = baseline.clone();
+        collapsed["path"]["subpaths"][0]["anchors"][1]["p"] = json!([0, 0]);
+        let mut closed = baseline.clone();
+        closed["path"]["subpaths"][0]["closed"] = json!(true);
+        for invalid in [json!({}), reversed, collapsed, closed] {
+            assert!(read(invalid).unwrap_err().to_string().contains("objects[0].onPath"));
+        }
+        let both = rich_with(|v| {
+            v["objects"][0]["frame"] = json!([0, 0, 10, 10]);
+            v["objects"][0]["onPath"] = baseline;
+        });
+        assert!(both.unwrap_err().to_string().contains("not both"));
     }
 
     /// Each limit refuses the whole output and names the limit.
