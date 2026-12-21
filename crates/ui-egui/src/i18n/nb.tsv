@@ -3295,6 +3295,7 @@
 	Rearrange All Artboards	Omorganiser alle monteringsflater
 	Rearrange All Artboards…	Omorganiser alle monteringsflater…
 	Rearrange Artboards	Omorganiser monteringsflater
+	Rearrange…	Omorganiser…
 	Recall Selection	Hent utvalg
 	Recent	Nylig
 	Recent Colors	Nylige farger
@@ -3824,6 +3825,7 @@
 	Select the art (and, on top of it, the mask object)	Velg grafikken (og masken oppå den)
 	Select two or more objects, or a group	Velg to eller flere objekter, eller en gruppe
 	Select:	Velg:
+	Selected Artboards: {n}	Valgte monteringsflater: {n}
 	Selected Artwork	Valgt grafikk
 	Selected Brushes Only	Bare valgte pensler
 	Selected Slices	Valgte oppdelinger
@@ -4259,6 +4261,7 @@
 	Uniform	Ensartet
 	Units	Enheter
 	Unknown	Ukjent
+	Unknown format	Ukjent format
 	Unlock	Lås opp
 	Unsharp Mask	Uskarp maske
 	Unsharp Mask…	Uskarp maske…
@@ -4297,6 +4300,11 @@
 	Zoom In	Zoom inn
 	Zoom Out	Zoom ut
 	Zoom Tool	Zoom-verktøy
+	estimated memory {memory}	anslått minne {memory}
+	memory unavailable	minne ikke tilgjengelig
+	resolution unavailable	oppløsning ikke tilgjengelig
+	{format}; {size}; {detail}	{format}; {size}; {detail}
+	{x} × {y} ppi	{x} × {y} ppi
 	“{name}” already exists. Replace it?	«{name}» finnes allerede. Erstatte den?
 3d	Bevel	Skråkant
 3d	Cap	Ende
@@ -4306,6 +4314,7 @@
 3d	Solid	Heltrukket
 3d	Space	Mellomrom
 @id	file.close	Lukk
+@msg	Click on the canvas to place the artboards (Esc cancels)	Klikk på lerretet for å plassere monteringsflatene (Esc avbryter)
 @msg	Couldn't copy to the system clipboard: {e}	Kunne ikke kopiere til systemets utklippstavle: {e}
 @msg	Couldn't paste from the clipboard: {e}	Kunne ikke lime inn fra utklippstavlen: {e}
 @msg	Couldn't save recovery data: {e}	Kunne ikke lagre gjenopprettingsdata: {e}
@@ -4336,8 +4345,14 @@ effect	Points	Punkter
 effect	Regular	Normal
 effect	Soft	Myk
 effect	Vertical	Vertikal
+file-filter	Action sets	Handlingssett
+file-filter	Composite fonts	Sammensatte skrifter
+file-filter	Export presets	Eksportforhåndsvalg
 file-filter	Flattener presets	Forhåndsvalg for utflating
+file-filter	PDF presets	PDF-forhåndsvalg
 file-filter	Print presets	Utskriftsforhåndsvalg
+file-filter	Swatch libraries	Fargeprøvebiblioteker
+file-filter	Tracing presets	Forhåndsvalg for bildesporing
 font-script	Japanese	Japansk
 imageTrace	Outline	Omriss
 lighting	Light	Lys
