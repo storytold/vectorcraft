@@ -471,7 +471,15 @@ impl PressureProfile {
             let right = (t + radius).min(1.0);
             (t, (integral(right) - integral(left)) / (right - left))
         });
-        Self::from_samples(values).unwrap_or_else(|| self.clone())
+        let Some(mut smooth) = Self::from_samples(values) else { return self.clone() };
+        // Simplification quantizes recorded values; the actual two endpoint readings survive.
+        if let Some(first) = smooth.points.first_mut() {
+            first.1 = self.at(0.0);
+        }
+        if let Some(last) = smooth.points.last_mut() {
+            last.1 = self.at(1.0);
+        }
+        smooth
     }
 
     /// The pressure of a path `old_len` long (`old`; None: drawn without pressure) continued at its
@@ -985,6 +993,10 @@ mod tests {
         assert_eq!(profile.smoothed(0.09998).at(1.0), 0.0);
         let remapped = PressureProfile::from_samples([(0.0, 0.2), (0.99998, 0.5), (1.0, 0.0)]).unwrap();
         assert_eq!(remapped.at(1.0), 0.0);
+        let exact = PressureProfile { points: vec![(0.0, 0.123456), (0.5, 1.0), (1.0, 0.765432)] };
+        let smooth = exact.smoothed(0.3);
+        assert_eq!(smooth.at(0.0), exact.at(0.0));
+        assert_eq!(smooth.at(1.0), exact.at(1.0));
     }
 
     /// Widths read from a file may be absurd: the curve stays finite or falls back to the line.
