@@ -1,4 +1,5 @@
-use craft_geom::{Point, Rect, Shape};
+use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
+use craft_geom::{ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, target_bounds};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides, shaper_hides_object};
@@ -69,6 +70,13 @@ fn connector_ends(node: &Node) -> Option<[Point; 2]> {
     (!part.closed && part.anchors.len() >= 2).then(|| Some([part.anchors.first()?.p, part.anchors.last()?.p]))?
 }
 
+/// A plus sign of two lines `reach` long each way from `at`.
+fn plus(overlays: &mut Vec<Overlay>, at: Point, reach: f64, color: [u8; 3]) {
+    for arm in [Vec2::new(reach, 0.0), Vec2::new(0.0, reach)] {
+        overlays.push(Overlay::Line { a: at - arm, b: at + arm, color, dashed: false });
+    }
+}
+
 /// Last document and view whose usable ports were measured, ordered front to back.
 struct PortTargets {
     revision: (u64, u64),
@@ -136,12 +144,17 @@ pub(crate) struct ConnectorTool {
     /// A release over an object, away from its ports, attaches to the whole object.
     float: bool,
     rewire: Option<Rewire>,
+    /// The outline segment the pointer is on, whose quarter marks are shown.
+    hint: Option<PathSeg>,
     targets: Option<PortTargets>,
 }
 
+/// The places along an outline segment that the pointer sticks to.
+const QUARTERS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
 impl Default for ConnectorTool {
     fn default() -> Self {
-        Self { start: None, cursor: None, route: Route::default(), arrow: false, float: true, rewire: None, targets: None }
+        Self { start: None, cursor: None, route: Route::default(), arrow: false, float: true, rewire: None, hint: None, targets: None }
     }
 }
 
@@ -149,6 +162,11 @@ impl ConnectorTool {
     fn snap(&mut self, cx: &ToolContext, at: Point) -> End {
         if self.targets.as_ref().is_none_or(|targets| !targets.is_current(cx)) {
             self.targets = Some(PortTargets::gather(cx));
+        }
+        self.hint = None;
+        if let Some((end, piece)) = self.outline_at(cx, at) {
+            self.hint = Some(piece);
+            return end;
         }
         let limit = cx.tol(11.0).powi(2);
         let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
@@ -165,6 +183,41 @@ impl ConnectorTool {
             .map(|(_, port)| port)
             .or_else(|| self.float.then(|| self.object_under(cx, at)).flatten())
             .unwrap_or(End { at, binding: None })
+    }
+
+    /// The nearest place within reach of `at` on the outline of an object with ports, and the segment it is on.
+    /// Close to a quarter of the segment, the place is that quarter.
+    fn outline_at(&self, cx: &ToolContext, at: Point) -> Option<(End, PathSeg)> {
+        let reach = cx.tol(8.0);
+        let mut best: Option<(f64, NodeId, usize, PathSeg, f64)> = None;
+        for &(object, bounds) in self.targets.iter().flat_map(|targets| &targets.objects) {
+            if !bounds.inflate(reach, reach).contains(at) {
+                continue;
+            }
+            // A projected object's stored path is not where it is drawn.
+            let Some(node) = cx.doc.node(object).filter(|node| node.projection().is_none()) else { continue };
+            let Some(path) = node.path_data() else { continue };
+            for (segment, piece) in path.to_bezpath().segments().enumerate() {
+                let near = piece.nearest(at, 1e-3);
+                if near.distance_sq <= reach * reach && best.is_none_or(|(least, ..)| near.distance_sq < least) {
+                    best = Some((near.distance_sq, object, segment, piece, near.t));
+                }
+            }
+        }
+        let (_, object, segment, piece, near) = best?;
+        let sticky = cx.tol(6.0);
+        let quarter = QUARTERS
+            .into_iter()
+            .filter(|&q| piece.eval(q).distance(at) <= sticky)
+            .min_by(|&a, &b| piece.eval(a).distance(at).total_cmp(&piece.eval(b).distance(at)));
+        let t = quarter.unwrap_or(near);
+        let place = piece.eval(t);
+        let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
+        if !AncestorClips::new(cx.doc, object, hit).contains_inclusive(place) {
+            return None;
+        }
+        let binding = Binding { object, port: Port::Outline { segment: u32::try_from(segment).ok()?, t } };
+        Some((End { at: place, binding: Some(binding) }, piece))
     }
 
     /// The frontmost object with ports whose outline encloses `at`, as an automatic attachment.
@@ -195,6 +248,7 @@ impl ConnectorTool {
     }
 
     fn reset(&mut self) {
+        self.hint = None;
         self.start = None;
         self.cursor = None;
         self.rewire = None;
@@ -223,8 +277,8 @@ impl Tool for ConnectorTool {
 
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         match (key, value) {
-            ("route", Value::String(s)) if matches!(s.as_str(), "straight" | "curved" | "elbow" | "orthogonal" | "rounded") => Ok(()),
-            ("route", _) => Err("Route must be straight, curved, elbow, orthogonal, or rounded".into()),
+            ("route", Value::String(s)) if matches!(s.as_str(), "straight" | "curved" | "elbow" | "rounded") => Ok(()),
+            ("route", _) => Err("Route must be straight, curved, elbow, or rounded".into()),
             ("arrow", Value::Bool(_)) => Ok(()),
             ("arrow", _) => Err("Arrow must be on or off".into()),
             ("float", Value::Bool(_)) => Ok(()),
@@ -346,7 +400,17 @@ impl Tool for ConnectorTool {
             {
                 overlays.push(Overlay::Path { path: bounds.to_path(0.1), color, width: 1.0, dashed: true });
             }
-            overlays.push(Overlay::CurvePoint { p: at, color, filled: true, size: 5.0 });
+            if matches!(binding.port, Port::Outline { .. }) {
+                plus(&mut overlays, at, cx.tol(6.0), color);
+            } else {
+                overlays.push(Overlay::CurvePoint { p: at, color, filled: true, size: 5.0 });
+            }
+        }
+        // The quarters of the segment under the pointer, unless they would crowd each other.
+        if let Some(piece) = self.hint.filter(|piece| piece.arclen(0.5) / 4.0 >= cx.tol(14.0)) {
+            for q in QUARTERS {
+                plus(&mut overlays, piece.eval(q), cx.tol(3.0), color);
+            }
         }
         overlays
     }
@@ -516,7 +580,7 @@ mod tests {
         let paint = paint();
         let ctx = cx(&doc, &selection, &paint);
         let mut tool = ConnectorTool::default();
-        tool.set_option("route", &json!("orthogonal"));
+        tool.set_option("route", &json!("elbow"));
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 120.0, 180.0));
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Move, 430.0, 120.0));
         let overlays = tool.overlays(&ctx);
@@ -528,11 +592,49 @@ mod tests {
         let auto = |object| json!(Binding { object, port: Port::Auto });
         assert_eq!(
             tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 430.0, 120.0)),
-            vec![Action::Exec("connector.create".into(), json!({"start": auto(left), "end": auto(right), "route": "orthogonal", "arrow": false}))]
+            vec![Action::Exec("connector.create".into(), json!({"start": auto(left), "end": auto(right), "route": "elbow", "arrow": false}))]
         );
         // A drag that ends inside the shape it began in draws nothing.
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 120.0, 180.0));
         assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 180.0, 120.0)).is_empty());
+    }
+
+    #[test]
+    fn the_pointer_attaches_anywhere_on_an_outline_and_sticks_to_its_quarters() {
+        let (doc, object) = doc_with_live_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let mut tool = ConnectorTool::default();
+        let lines = |tool: &ConnectorTool, cx: &ToolContext| tool.overlays(cx).iter().filter(|o| matches!(o, Overlay::Line { .. })).count();
+
+        // Between two quarters the place under the pointer is kept.
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Move, 203.0, 137.0));
+        let free = tool.cursor.unwrap();
+        assert!(free.at.distance(Point::new(200.0, 137.0)) < 0.01, "{:?}", free.at);
+        let Some(Binding { object: held, port: Port::Outline { segment, t } }) = free.binding else {
+            panic!("no outline attachment: {:?}", free.binding)
+        };
+        assert_eq!(held, object);
+        assert!(t > 0.0 && t < 1.0);
+        assert_eq!(lines(&tool, &ctx), 12, "a plus at the pointer and one at each quarter of the segment");
+
+        // Near a quarter the place is the quarter, on the same segment.
+        let stuck = tool.snap(&ctx, Point::new(201.0, 127.0));
+        assert_eq!(stuck.at, Point::new(200.0, 125.0));
+        assert!(matches!(stuck.binding, Some(Binding { port: Port::Outline { segment: s, t }, .. }) if s == segment && (t == 0.25 || t == 0.75)));
+
+        // Zoomed far out the quarter marks would crowd each other, so only the pointer's plus shows.
+        let far = ToolContext { zoom: 0.4, ..cx(&doc, &selection, &paint) };
+        tool.pointer(&far, &PointerEvent::new(PointerKind::Move, 203.0, 137.0));
+        assert_eq!(lines(&tool, &far), 2);
+
+        // A drag from the outline to a free point draws from that place.
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 203.0, 137.0));
+        let done = tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 300.0, 137.0));
+        let [Action::Exec(command, params)] = done.as_slice() else { panic!("expected one command: {done:?}") };
+        assert_eq!((command.as_str(), &params["end"]), ("connector.create", &json!([300.0, 137.0])));
+        assert_eq!(params["start"], json!(free.binding.unwrap()));
     }
 
     #[test]

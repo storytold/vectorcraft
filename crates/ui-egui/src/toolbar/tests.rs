@@ -1197,6 +1197,77 @@ fn a_highlighted_control_bar_option_applies_only_once_it_is_chosen() {
     }
 }
 
+/// A document with two rectangles joined by a selected connector from the first one's right port to a free point.
+fn app_with_connector() -> (VectorcraftApp, u64, u64) {
+    let mut app = app_with(600, 400);
+    let left = app.run("shape.rectangle", json!({"x": 60, "y": 100, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    app.run("shape.rectangle", json!({"x": 400, "y": 250, "width": 60, "height": 60})).unwrap();
+    let wire = app.run("connector.create", json!({"start": {"object": left, "port": "right"}, "end": [300, 300]})).unwrap()["id"].as_u64().unwrap();
+    (app, left, wire)
+}
+
+#[test]
+fn the_connector_section_sets_the_route_the_ports_and_the_stroke_of_the_selected_connector() {
+    use craft::ui::contract::Role as Kind;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, left, wire) = app_with_connector();
+    assert!(connector_selected(&app));
+    let mut panel = Panel::new(app, connector_section);
+    let info = |panel: &Panel| panel.app().run("connector.get", json!({"id": wire})).unwrap();
+    let end_arrow = |panel: &Panel| {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        let node = st.doc.node(vectorcraft_doc::NodeId(wire)).unwrap();
+        let stroke = node.appearance.painted_strokes().next().unwrap();
+        (stroke.end_arrow.is_some(), stroke.dash.is_some())
+    };
+    assert_eq!(info(&panel)["route"], "straight");
+    assert!(panel.read_out().iter().any(|line| line.contains("Not attached")), "the free end says so: {:?}", panel.read_out());
+
+    panel.click_role("Route:", Kind::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(info(&panel)["route"], "curved", "the next route in the list is chosen");
+
+    panel.click_role("Start:", Kind::COMBO_BOX);
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(info(&panel)["start"], json!({"object": left, "port": "auto"}), "two entries above Right is Automatic Side");
+
+    assert_eq!(end_arrow(&panel), (false, false));
+    panel.click("End Arrowhead");
+    panel.click("Dashed");
+    panel.frame();
+    assert_eq!(end_arrow(&panel), (true, true), "the switches set the connector's stroke");
+
+    // Other art in the selection hides the stroke switches, which would restyle it too.
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.frame();
+    let shown = panel.read_out();
+    assert!(shown.iter().any(|line| line.contains("Route:")) && !shown.iter().any(|line| line.contains("Dashed")), "{shown:?}");
+}
+
+#[test]
+fn the_connector_tool_shows_its_options_in_the_control_bar() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app_with(300, 300);
+    app.run("tool.select", json!({"tool": vectorcraft_tools::connector::ID})).unwrap();
+    let mut panel = Panel::new(app, control_bar_options);
+    assert_eq!(panel.app().session.tool_options()["float"], true);
+    panel.click("Attach to Whole Shapes");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options()["float"], false);
+    let shown = panel.read_out();
+    assert!(shown.iter().any(|line| line.contains("Route")) && shown.iter().any(|line| line.contains("Arrowhead")), "{shown:?}");
+}
+
 #[test]
 fn the_rail_builds_its_slots_only_when_its_tool_groups_change() {
     let mut app = app_with(300, 300);

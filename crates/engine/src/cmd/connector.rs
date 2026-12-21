@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector",
             ["Object"],
             None,
-            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|orthogonal|rounded, arrow?: bool, select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. An orthogonal route has right-angle legs that leave each port squarely and pass around the two connected objects, and a rounded route is the same with rounded corners → {id}",
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|rounded, arrow?: bool, select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto, or {outline: {segment, t}}) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An outline port is the place t (0 to 1) along a segment of the object's path, counting the segments of every subpath in order, and the connector leaves squarely from the outline there. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. A rounded route is an elbow route with rounded corners → {id}",
             has_doc,
             create
         ),
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector Options",
             [],
             None,
-            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|orthogonal|rounded, start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto). An end that is not named keeps its attachment → {ids}",
+            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|rounded, start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto, or {outline: {segment, t}}). An end that is not named keeps its attachment → {ids}",
             has_doc,
             set
         ),
@@ -76,7 +76,7 @@ fn endpoint(doc: &Document, scope: Option<NodeId>, p: &Value, key: &str, cmd: &s
 
 fn route_param(p: &Value, cmd: &str) -> Result<Option<Route>> {
     p.get("route")
-        .map(|route| serde_json::from_value(route.clone()).map_err(|_| bad(cmd, "Route must be straight, curved, elbow, orthogonal or rounded")))
+        .map(|route| serde_json::from_value(route.clone()).map_err(|_| bad(cmd, "Route must be straight, curved, elbow or rounded")))
         .transpose()
 }
 
@@ -509,7 +509,7 @@ mod tests {
         session.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
         let left = session.execute("shape.rectangle", &json!({"x": 100, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
         let right = session.execute("shape.rectangle", &json!({"x": 400, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
-        let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "orthogonal"});
+        let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "elbow"});
         let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
         let query = json!({"id": id});
         let before = session.execute("connector.get", &query).unwrap();
@@ -535,6 +535,36 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_end_keeps_its_place_on_the_path_as_the_shape_moves_and_turns() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let port = json!({"outline": {"segment": 1, "t": 0.2}});
+        let ends = json!({"start": {"object": left, "port": port}, "end": {"object": right, "port": "auto"}, "route": "elbow"});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        let query = json!({"id": id});
+        let place = |session: &mut Session| {
+            let doc = &session.active().unwrap().doc;
+            let piece = doc.node(NodeId(left.as_u64().unwrap())).unwrap().path_data().unwrap().to_bezpath().segments().nth(1).unwrap();
+            craft_geom::ParamCurve::eval(&piece, 0.2)
+        };
+        let start = |session: &mut Session| {
+            let points = session.execute("connector.get", &query).unwrap()["points"].clone();
+            Point::new(points[0][0].as_f64().unwrap(), points[0][1].as_f64().unwrap())
+        };
+        let before = place(&mut session);
+        assert!(start(&mut session).distance(before) < 1e-9);
+        assert_eq!(session.execute("connector.get", &query).unwrap()["start"]["port"], port);
+        session.execute("object.move", &json!({"ids": [left], "dx": 40, "dy": -25})).unwrap();
+        assert!(start(&mut session).distance(before + Vec2::new(40.0, -25.0)) < 1e-9, "the end moves with its shape");
+        session.execute("object.rotate", &json!({"ids": [left], "angle": 30})).unwrap();
+        let turned = place(&mut session);
+        assert!(turned.distance(before + Vec2::new(40.0, -25.0)) > 1.0 && start(&mut session).distance(turned) < 1e-9, "and turns with it");
+        assert!(
+            session.execute("connector.set", &json!({"id": id, "start": {"object": left, "port": {"outline": {"segment": 40, "t": 0.5}}}})).is_err()
+        );
+    }
+
+    #[test]
     fn connector_set_changes_the_route_and_reattaches_an_end() {
         let mut session = Session::new();
         let (left, right) = two_boxes(&mut session);
@@ -543,12 +573,9 @@ mod tests {
         assert_eq!(corners(&session, &id).len(), 2);
 
         // With no id the selected connector is changed.
-        session.execute("connector.set", &json!({"route": "orthogonal", "end": {"object": right, "port": "auto"}})).unwrap();
+        session.execute("connector.set", &json!({"route": "elbow", "end": {"object": right, "port": "auto"}})).unwrap();
         let attached = session.execute("connector.get", &query).unwrap();
-        assert_eq!(
-            (&attached["route"], &attached["end"]["port"], &attached["start"]["port"]),
-            (&json!("orthogonal"), &json!("auto"), &json!("right"))
-        );
+        assert_eq!((&attached["route"], &attached["end"]["port"], &attached["start"]["port"]), (&json!("elbow"), &json!("auto"), &json!("right")));
         let points = corners(&session, &id);
         assert!(points.len() > 2 && !crosses(&points, 80.0, 100.0) && !crosses(&points, 340.0, 240.0), "{points:?}");
         session.execute("object.move", &json!({"ids": [right], "dx": 0, "dy": -140})).unwrap();

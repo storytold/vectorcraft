@@ -23813,30 +23813,36 @@ An Action replay checks the exact recorded opacity of edited objects and existin
 
 ### Smart Connectors
 
-Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Top, right, bottom,
-left, and center ports attach when the pointer comes close. With Attach to Whole Shapes on in the Control bar (the
-tool option `float`, on by default), an end dropped inside a shape away from its ports attaches to the whole shape
-as an `auto` port: the connector uses the side that faces its other end and changes side when either object moves.
-The Control bar, and a strip that floats over the canvas while the tool is active, set Straight, Curved, Elbow,
-Elbow Around Shapes (`orthogonal`) or Rounded Elbow Around Shapes (`rounded`) routing and an optional arrowhead.
-With a connector selected, the Properties panel's Smart Connector section changes its route and the port each end
-holds, detaches an end, and switches its start arrowhead, end arrowhead and dashes; weight, color and every other
-dash and arrowhead choice stay in the Stroke panel. A rounded route rounds each corner by 8 pt, or half of a
-shorter leg. An Elbow Around Shapes route has right-angle legs that leave each side port squarely and pass around the two connected
-objects, keeping 12 pt clear of them or half the gap when they are closer; it does not avoid other objects, and it
-crosses the two when they overlap. A bound end follows its shape when it moves, scales, or rotates. With a
-connector selected, dragging one of its ends with the Smart Connector tool attaches that end to another port or
-shape, or leaves it at a free point. Moving an end with
+Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Over the outline of a
+path, a plus sign marks the place the connector will attach, anywhere along the outline; smaller plus signs mark
+the quarters of the segment under the pointer, which the pointer sticks to when it is close, and are left out when
+they would crowd each other. An end attached this way is an `outline` port: it keeps its place along the path as
+the object moves, scales, turns or is reshaped. Away from an outline, the center port and, on symbols and compound
+paths, the top, right, bottom and left ports attach when the pointer comes close. With Attach to Whole Shapes on
+(the tool option `float`, on by default), an end dropped inside a shape away from its outline and ports attaches to
+the whole shape as an `auto` port: the connector uses the side that faces its other end and changes side when
+either object moves.
+
+The Control bar, and a strip that floats over the canvas while the tool is active, set Straight, Curved, Elbow or
+Rounded Elbow (`rounded`) routing, an optional arrowhead and Attach to Whole Shapes. A rounded elbow rounds each
+corner by 8 pt, or half of a shorter leg. No route avoids objects: a connector may cross the shapes it joins and
+any others. With a connector selected, the Properties panel's Smart Connector section changes its route and the
+port each end holds, detaches an end, and switches its start arrowhead, end arrowhead and dashes; weight, color
+and every other dash and arrowhead choice stay in the Stroke panel. Dragging an end of a selected connector with
+the Smart Connector tool attaches that end somewhere else, or leaves it at a free point.
+
+A bound end follows its shape when it moves, scales, or rotates. Moving an end with
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
 released artwork. The connector reroutes when a retained port moves.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `port` is
-`top`, `right`, `bottom`, `left`, `center` or `auto`. `route` is `straight` (the default), `curved`, `elbow`,
-`orthogonal` or `rounded`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
-`connector.set {id?, route?, start?, end?}` changes the routing of the given connector, or of every selected
-connector, and with `start` or `end` moves that end of one connector to a free point or a port.
+`top`, `right`, `bottom`, `left`, `center`, `auto` or `{outline: {segment, t}}`, the place `t` (0 to 1) along a
+segment of the object's path, counting the segments of every subpath in order. `route` is `straight` (the
+default), `curved`, `elbow` or `rounded`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings
+and current positions. `connector.set {id?, route?, start?, end?}` changes the routing of the given connector, or
+of every selected connector, and with `start` or `end` moves that end of one connector to a free point or a port.
 
 ### Selection Tools
 

@@ -977,7 +977,7 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     if app.session.tool_id() == vectorcraft_tools::connector::ID {
-        return connector_options(app, ui);
+        return connector_options(app, ui, false);
     }
     /// (value, label) of each choice.
     type Choices = &'static [(&'static str, &'static str)];
@@ -1049,18 +1049,12 @@ pub fn connector_floating(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rec
         .escape(false)
         .show(ui, |ui, _| {
             Text::new(tl!("Smart Connector Tool")).show(ui);
-            Stack::new().show(ui, |ui, _| connector_options(app, ui));
+            Stack::new().show(ui, |ui, _| connector_options(app, ui, true));
         });
 }
 
 /// The routes a connector can take: the `connector.create` and `connector.set` value, and its name.
-const CONNECTOR_ROUTES: [(&str, &str); 5] = [
-    ("straight", "Straight"),
-    ("curved", "Curved"),
-    ("elbow", "Elbow"),
-    ("orthogonal", "Elbow Around Shapes"),
-    ("rounded", "Rounded Elbow Around Shapes"),
-];
+const CONNECTOR_ROUTES: [(&str, &str); 4] = [("straight", "Straight"), ("curved", "Curved"), ("elbow", "Elbow"), ("rounded", "Rounded Elbow")];
 
 /// Whether the selection holds a smart connector, which the Properties panel then shows a section for.
 pub fn connector_selected(app: &VectorcraftApp) -> bool {
@@ -1076,6 +1070,8 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     const PORTS: [(&str, &str); 6] =
         [("auto", "Automatic Side"), ("top", "Top"), ("right", "Right"), ("bottom", "Bottom"), ("left", "Left"), ("center", "Center")];
     const DETACH: &str = "free";
+    // An end placed on the outline by the tool: shown as the current choice, and kept until another is picked.
+    const OUTLINE: &str = "outline";
     let Some(st) = app.session.active() else { return };
     let connectors: Vec<_> = st
         .selection
@@ -1102,7 +1098,10 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(key) if connectors.iter().all(|(_, other, _)| other.route == connector.route) => Mixed::Same(key),
         _ => Mixed::Mixed,
     };
-    let port_key = |port: Port| serde_json::to_value(port).ok().and_then(|v| PORTS.iter().map(|&(key, _)| key).find(|key| v == *key));
+    let port_key = |port: Port| match port {
+        Port::Outline { .. } => Some(OUTLINE),
+        _ => serde_json::to_value(port).ok().and_then(|v| PORTS.iter().map(|&(key, _)| key).find(|key| v == *key)),
+    };
     let single =
         (connectors.len() == 1).then_some([("start", tl!("Start:"), connector.start, points[0]), ("end", tl!("End:"), connector.end, points[1])]);
     let mut set = None;
@@ -1121,6 +1120,9 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
                 continue;
             };
             let mut entries: Vec<_> = PORTS.iter().map(|&(port, name)| Entry::new(port, tl!(name))).collect();
+            if current == OUTLINE {
+                entries.insert(0, Entry::new(OUTLINE, tl!("On Outline")));
+            }
             entries.push(Entry::new(DETACH, tl!("Detach")));
             let picked = Field::new(label)
                 .show(ui, |ui, _| Select::new(label, Bind::given(Mixed::Same(current)), &entries).id_salt(key).show(ui).events.committed().copied())
@@ -1154,12 +1156,21 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Connector routing and arrowhead options, set through `tool.setOption`.
-fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+///
+/// `segments` shows the routes side by side, for the strip over the canvas: a list would open a second window
+/// over the strip.
+fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, segments: bool) {
     let opts = app.session.tool_options();
     let choices = CONNECTOR_ROUTES.map(|(key, name)| (key, tl!(name)));
-    let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
     let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
-    if let Some(value) = Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied() {
+    let picked = if segments {
+        let entries: Vec<Entry<&str>> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+        craft::ui::choice::Segmented::new(tl!("Route"), Bind::given(route), &entries).show(ui).events.committed().copied()
+    } else {
+        let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+        Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied()
+    };
+    if let Some(value) = picked.filter(|value| *value != route) {
         app.run("tool.setOption", json!({"key":"route","value":value})).ok();
     }
     let arrow = opts["arrow"].as_bool().unwrap_or(false);

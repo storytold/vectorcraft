@@ -201,7 +201,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
         ],
         vectorcraft_tools::connector::ID => &[
             ("Drag", true),
-            (" between objects to snap the connector to their anchors, or to a whole shape  |  ", false),
+            (" from one outline to another to attach the connector there, or inside a shape to attach to the whole shape  |  ", false),
             ("Drag", true),
             (" an end of a selected connector to attach it elsewhere  |  ", false),
             ("Esc", true),
