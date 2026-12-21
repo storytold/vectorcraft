@@ -1157,6 +1157,8 @@ fn a_legacy_profile_keeps_the_normal_baseline_of_its_symbol_text() {
     let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
     let new = settings.document_from_profile(profile);
     s.add_document(new, None);
+    let made = s.execute("text.create", &json!({"x": 20, "y": 80, "text": "New from profile"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, Paint::solid(Color::BLACK), "new type uses the customized profile baseline too");
     let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
     s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
     let symbol = s.doc().unwrap().doc.symbols.iter().find(|symbol| symbol.name == "Text Symbol").unwrap();
@@ -1168,6 +1170,7 @@ fn a_legacy_profile_keeps_the_normal_baseline_of_its_symbol_text() {
     });
     assert!(!fills.is_empty());
     assert!(fills.iter().all(|fill| fill == &cyan));
+    assert_eq!(first_run(&s, &made["id"]).fill, cyan);
 }
 
 #[test]

@@ -561,8 +561,9 @@ impl DocSettings {
         d.fix_next_id();
         let layer = d.alloc_id();
         d.layers = vec![Arc::new(Node::layer(layer, "Layer 1", LayerColor::Preset(0)))];
-        // Retained character runs must keep the baseline against which their overrides were made.
-        // With no retained type, start with the new document's own implicit black.
+        // A customized profile that retains type keeps its Normal baseline for new text too:
+        // its existing inherited runs must remain users of that same style. With no retained
+        // type, start with the new document's own implicit black.
         if super::textstyles::has_character_style_users(&d) {
             d.normal_char_default_color = profile_normal_color;
         }
