@@ -251,19 +251,28 @@ fn plan_keeping(
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
-    let mut queue = groups(src, roots, &plain, &reaches, &see_through, o)?;
-    if preserve_source_order {
-        queue = split_placed_source_groups(src, roots, queue);
-    }
+    let groups = groups(src, roots, &plain, &reaches, &see_through, o)?;
+    let mut queue = if preserve_source_order {
+        split_placed_source_groups(src, roots, &reaches, groups)?
+    } else {
+        groups.into_iter().map(|group| (group, false)).collect()
+    };
     queue.reverse();
     let mut backdrops = vec![];
-    while let Some(g) = queue.pop() {
+    while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
+        let layer_options;
+        let o = if keep_layer_alpha && !o.preserve_alpha {
+            layer_options = FlattenOptions { preserve_alpha: true, ..o.clone() };
+            &layer_options
+        } else {
+            o
+        };
         // A group that stays inside the clip groups and clipping layers of its topmost object
         // replaces only the objects inside them, over the others, which are flattened on their own.
         let (g, under) = match inside_and_under(src, roots, &g) {
             Some((inside, under)) => {
-                queue.push(under.clone());
+                queue.push((under.clone(), keep_layer_alpha));
                 (inside, under)
             }
             None => (g, vec![]),
@@ -387,40 +396,123 @@ fn plan_keeping(
     Ok((out, backdrops))
 }
 
+struct LayerBounds {
+    bounds: Rect,
+    first_run: usize,
+    children: Option<Box<[Self; 2]>>,
+}
+
+impl LayerBounds {
+    fn build(entries: &mut [(usize, Rect)]) -> Result<Option<Self>> {
+        vectorcraft_doc::cancel::check()?;
+        let Some(&(first_run, bounds)) = entries.first() else { return Ok(None) };
+        if entries.len() == 1 {
+            return Ok(Some(Self { bounds, first_run, children: None }));
+        }
+
+        let bounds = entries.iter().fold(bounds, |bounds, (_, next)| bounds.union(*next));
+        let x_axis = bounds.width() >= bounds.height();
+        let coordinate = |rect: Rect| if x_axis { rect.center().x } else { rect.center().y };
+        let middle = entries.len() / 2;
+        entries.select_nth_unstable_by(middle, |a, b| coordinate(a.1).total_cmp(&coordinate(b.1)));
+        let (left, right) = entries.split_at_mut(middle);
+        let (Some(left), Some(right)) = (Self::build(left)?, Self::build(right)?) else { return Ok(None) };
+        let first_run = left.first_run.min(right.first_run);
+        Ok(Some(Self { bounds, first_run, children: Some(Box::new([left, right])) }))
+    }
+
+    fn overlaps_earlier(&self, run: usize, extent: Rect) -> Result<bool> {
+        if self.first_run >= run || self.bounds.intersect(extent).area() <= 0.0 {
+            return Ok(false);
+        }
+        let Some(children) = &self.children else { return Ok(true) };
+        vectorcraft_doc::cancel::check()?;
+        Ok(children[0].overlaps_earlier(run, extent)? || children[1].overlaps_earlier(run, extent)?)
+    }
+}
+
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
 /// between them must retain its paint order.
-fn split_placed_source_groups(src: &Document, roots: &[NodeId], groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+fn split_placed_source_groups(
+    src: &Document,
+    roots: &[NodeId],
+    reaches: &[Option<Rect>],
+    groups: Vec<Vec<usize>>,
+) -> Result<Vec<(Vec<usize>, bool)>> {
+    #[derive(Clone, Copy, Default)]
+    struct Run {
+        replacement: usize,
+        compositing: usize,
+    }
+
     let selected: HashMap<_, _> = roots.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let ancestors: HashSet<_> = roots.iter().filter_map(|id| src.ancestry(*id)).flatten().collect();
-    let mut runs = vec![0; roots.len()];
-    fn visit(n: &Node, selected: &HashMap<NodeId, usize>, ancestors: &HashSet<NodeId>, runs: &mut [usize], run: &mut usize) {
+    let mut runs = vec![Run::default(); roots.len()];
+    fn visit(n: &Node, selected: &HashMap<NodeId, usize>, ancestors: &HashSet<NodeId>, runs: &mut [Run], run: &mut Run) {
         if let Some(&index) = selected.get(&n.id) {
             runs[index] = *run;
         } else if ancestors.contains(&n.id) {
             // Layers have independent printability even if their compositing is neutral.
-            let boundary = n.is_layer() || !n.passes_knockout_through();
-            *run += usize::from(boundary);
+            let scope = usize::from(!n.passes_knockout_through());
+            let replacement = usize::from(n.is_layer() || scope != 0);
+            run.replacement += replacement;
+            run.compositing += scope;
             for child in n.children().into_iter().flatten() {
                 visit(child, selected, ancestors, runs, run);
             }
-            *run += usize::from(boundary);
+            run.replacement += replacement;
+            run.compositing += scope;
         } else if n.visible && !n.is_ruler_guide() {
-            let empty_neutral_group = !n.is_layer() && n.passes_knockout_through() && n.children().is_some_and(Vec::is_empty);
-            *run += usize::from(!empty_neutral_group);
+            let empty_neutral = n.passes_knockout_through() && n.children().is_some_and(Vec::is_empty);
+            run.replacement += usize::from(n.is_layer() || !empty_neutral);
+            run.compositing += usize::from(!empty_neutral);
         }
     }
-    let mut run = 0;
+    let mut run = Run::default();
     for layer in &src.layers {
         visit(layer, &selected, &ancestors, &mut runs, &mut run);
     }
     let mut split = vec![];
     for group in groups {
-        for run in group.chunk_by(|a, b| runs[*a] == runs[*b]) {
-            split.push(run.to_vec());
+        for compatible in group.chunk_by(|a, b| runs[*a].compositing == runs[*b].compositing) {
+            if runs[compatible[0]].replacement == runs[compatible[compatible.len() - 1]].replacement {
+                split.push((compatible.to_vec(), false));
+                continue;
+            }
+            let mut by_state = HashMap::<_, Vec<_>>::new();
+            let mut replacements = vec![];
+            for (index, run) in compatible.chunk_by(|a, b| runs[*a].replacement == runs[*b].replacement).enumerate() {
+                vectorcraft_doc::cancel::check()?;
+                let top = roots[run[run.len() - 1]];
+                let knockout = own_layers(src, top, None).iter().fold(false, |knockout, n| n.knocks_out(knockout));
+                let state = (!knockout).then(|| layer_state(src, top));
+                if let Some(state) = state {
+                    by_state.entry(state).or_default().extend(run.iter().filter_map(|&i| reaches[i].filter(finite).map(|extent| (index, extent))));
+                }
+                replacements.push((run, state));
+            }
+            let mut indexes = HashMap::with_capacity(by_state.len());
+            for (state, mut entries) in by_state {
+                if let Some(index) = LayerBounds::build(&mut entries)? {
+                    indexes.insert(state, index);
+                }
+            }
+            for (index, (run, state)) in replacements.into_iter().enumerate() {
+                let mut keep_alpha = false;
+                if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
+                    for extent in run.iter().filter_map(|&i| reaches[i].filter(finite)) {
+                        if bounds.overlaps_earlier(index, extent)? {
+                            keep_alpha = true;
+                            break;
+                        }
+                    }
+                }
+                split.push((run.to_vec(), keep_alpha));
+            }
         }
     }
-    split.sort_by_key(|group| group[0]);
-    split
+    split.sort_by_key(|(group, _)| group[0]);
+    Ok(split)
 }
 
 /// What the outline and overprint options do to one object without transparency, found in one
@@ -4056,11 +4148,14 @@ mod tests {
         assert_ne!(parents[0], parents[1]);
         let empty_group = Node::group(independent.alloc_id(), vec![]);
         independent.insert(Some(parents[0]), 1, empty_group).unwrap();
-        assert_eq!(split_placed_source_groups(&independent, &root_ids, vec![vec![0, 1]]), vec![vec![0, 1]]);
+        assert_eq!(split_placed_source_groups(&independent, &root_ids, &[None, None], vec![vec![0, 1]]).unwrap(), vec![(vec![0, 1], false)]);
         for parent in parents {
             independent.node_mut(parent).unwrap().opacity = 0.5;
         }
-        assert_eq!(split_placed_source_groups(&independent, &root_ids, vec![vec![0, 1]]), vec![vec![0], vec![1]]);
+        assert_eq!(
+            split_placed_source_groups(&independent, &root_ids, &[None, None], vec![vec![0, 1]]).unwrap(),
+            vec![(vec![0], false), (vec![1], false)]
+        );
         let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
         let expected_preview = reference.execute("flattener.preview", &params).unwrap();
         reference.execute("object.flattenTransparency", &params).unwrap();
@@ -4069,7 +4164,14 @@ mod tests {
         let params = json!({"ids": [text], "textToOutlines": true, "highlight": "outlinedText"});
         let preview = actual.execute("flattener.preview", &params).unwrap();
         assert_eq!(preview["counts"], expected_preview["counts"]);
-        assert_eq!(preview["regions"], expected_preview["regions"]);
+        let regions = preview["regions"].as_array().unwrap();
+        let expected_regions = expected_preview["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions.len(), expected_regions.len());
+        for (region, expected) in regions.iter().zip(expected_regions) {
+            assert_eq!(region["bounds"], expected["bounds"]);
+            assert!(region.get("id").is_none());
+        }
         assert_eq!(actual.doc().unwrap().doc, before);
         actual.execute("object.flattenTransparency", &params).unwrap();
         let region = Rect::new(0., 0., 300., 200.);
@@ -4077,6 +4179,35 @@ mod tests {
         let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
         let got = renderer.render_region(&actual.doc().unwrap().doc, region, 1., false);
         assert_eq!(got.pixels, expected.pixels);
+    }
+
+    #[test]
+    fn placed_source_flattening_keeps_alpha_over_an_independent_selected_layer() {
+        let mut doc = Document::new(100.0, 100.0);
+        let bottom = doc.default_layer().unwrap();
+        doc.add_layer(None);
+        let top = doc.add_layer(None);
+        let backdrop = doc.alloc_id();
+        let source = doc.alloc_id();
+        let make_rect = |id, bounds, color| Node::path(id, shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let below = make_rect(backdrop, Rect::new(0.0, 0.0, 40.0, 40.0), Color::rgb(0.0, 0.0, 1.0));
+        let mut above = make_rect(source, Rect::new(20.0, 0.0, 60.0, 40.0), Color::rgb(1.0, 0.0, 0.0));
+        above.opacity = 0.5;
+        doc.insert(Some(bottom), 0, below).unwrap();
+        doc.insert(Some(top), 0, above).unwrap();
+
+        let roots = [backdrop, source];
+        let planned = plan_placed_sources(&doc, &roots, &FlattenOptions::default(), false).unwrap();
+        assert_eq!(planned.kept, vec![backdrop]);
+        assert_eq!(planned.flat.len(), 1);
+        let flat = &planned.flat[0];
+        assert_eq!(flat.roots, vec![source]);
+        assert_eq!(flat.regions.len(), 1);
+        assert!((flat.regions[0].1.alpha - 0.5).abs() < 1e-5);
+
+        doc.node_mut(source).unwrap().opacity = 0.0;
+        let hidden = plan_placed_sources(&doc, &roots, &FlattenOptions::default(), false).unwrap();
+        assert!(!hidden.flat.iter().any(|flat| !flat.regions.is_empty() || flat.area.is_some()));
     }
 
     #[test]

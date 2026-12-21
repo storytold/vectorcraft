@@ -10554,6 +10554,11 @@ art, type and instances on a perspective plane become the art drawn on the plane
 the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
 (flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
 painted frame do not clip. What type that is itself the clipping path paints becomes art of that group or layer.
+When `textToOutlines` changes selected source text outside a clipping path in a Radial Repeat, Grid Repeat, or
+Repeater, the command replaces the Repeat with placed copies and outlines the selected text in each copy. If the
+Repeat it would place contains a threaded frame, the command fails before changing the document.
+When that operation flattens overlapping selected artwork on compatible separate layers, the upper artwork keeps
+its alpha so that each layer can be shown independently.
 With `preserveOverprints`, a grayscale or 1-bit image colorized with a
 solid color that overprints (not a white that Discard White Overprint knocks out), that is visible, that is not
 inside a knockout group, clip group or clipping layer, that no other transparency reaches or draws over as a
@@ -11409,7 +11414,8 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 `flattener.preview {highlight?, overprints?, preset?, …options, ids?, trimInnerStrokeLobes?}` reports what flattening the document (or
 `ids`) would do without changing it: `counts` of transparent objects, all affected objects, patterns, outlined
 strokes and type, rasterized complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas
-and flat-colour regions, plus `regions` (bounds, and `id` for objects) for the `highlight` asked for. `overprints:
+and flat-colour regions, plus `regions` with bounds for the requested `highlight`. Regions for objects in the live
+document also include an `id`. Generated Repeat copies include bounds alone. `overprints:
 "discard"` or `"simulate"` flatten without preserving overprints.
 `trimInnerStrokeLobes` overrides the General preference for this preview. The result includes `warning` if an outline
 was too complex to trim and kept its inner stroke lobes.

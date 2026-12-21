@@ -205,9 +205,18 @@ impl FlattenReport {
     /// The report as `flattener.preview` answers: the highlighted objects (or areas) of `doc` and
     /// the counts, with a warning if an outline kept its inner lobes.
     pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
-        let doc = self.prepared.as_ref().unwrap_or(doc);
+        let art = self.prepared.as_ref().unwrap_or(doc);
+        let ids = self.objects(h);
+        let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
-        let objects = self.objects(h).iter().filter_map(|id| Some(json!({"id": id.0, "bounds": rect(doc.node(*id)?.visual_bounds()?)})));
+        let objects = ids.iter().filter_map(|id| {
+            let bounds = rect(art.node(*id)?.visual_bounds()?);
+            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
+                json!({"id": id.0, "bounds": bounds})
+            } else {
+                json!({"bounds": bounds})
+            })
+        });
         let areas = self.areas(h).iter().filter_map(|p| Some(json!({ "bounds": rect(p.bounds()?) })));
         let mut out = json!({"highlight": h.id(), "regions": objects.chain(areas).collect::<Vec<_>>(), "counts": self.counts()});
         if let Some(warning) = self.warning {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
@@ -356,7 +356,17 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             warnings = planning_warnings();
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
             let mut linked = expansion.into_linked();
-            linked.retain(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            if !linked.is_empty() {
+                let mut surviving = HashSet::new();
+                for layer in &d.layers {
+                    vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                            surviving.insert(n.id);
+                        }
+                    });
+                }
+                linked.retain(|id| surviving.contains(id));
+            }
             (ids, vector, rasterized, linked)
         };
         // Frames of threaded text that were outlined or flattened leave their threads with the
