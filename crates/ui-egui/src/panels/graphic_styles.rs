@@ -597,14 +597,23 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     if let Some(out) = footer {
         on_footer(app, &out);
     }
-    // The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected; Shift and
-    // Cmd/Ctrl selections apply nothing, so they are followed here and not through `Select`.
+    follow_symbolism_style(app, &before);
+}
+
+/// The Symbol Styler and the Symbol Sprayer's User Defined Style take the style last selected, and no style once
+/// the panel has none selected. Shift and Cmd/Ctrl selections apply nothing, so they are followed here and not
+/// through `Select`.
+fn follow_symbolism_style(app: &mut VectorcraftApp, before: &Selection<StyleKey>) {
     let now = &app.ui.graphic_styles_panel.selection;
-    if *now != before
-        && let Some(lead) = now.lead.clone().filter(|l| now.contains(l))
-    {
-        run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": lead}}));
+    if now == before {
+        return;
     }
+    let style = match now.lead.clone().filter(|l| now.contains(l)) {
+        Some(lead) => json!(lead),
+        None if selected(app).is_empty() => Value::Null,
+        None => return,
+    };
+    run_status(app, "tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style}}));
 }
 
 /// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
@@ -1876,6 +1885,25 @@ mod tests {
         select(&mut app, n[..3].to_vec());
         assert_eq!(linked(&app).as_ref(), Some(&n[0]));
         assert_eq!(selected(&app), n[..3]);
+    }
+
+    /// The Symbol Styler takes the lead style the panel selects, keeps it while other styles stay selected
+    /// without a lead, and has no style once the panel selects none.
+    #[test]
+    fn the_symbol_styler_follows_the_panel_selection_and_clears_with_it() {
+        let mut app = app();
+        let n = names(&app);
+        let style = |app: &VectorcraftApp| app.session.tool_options_of("symbolStyler")["style"].clone();
+        let follow = |app: &mut VectorcraftApp, next: Selection<StyleKey>| {
+            let before = std::mem::replace(&mut app.ui.graphic_styles_panel.selection, next);
+            follow_symbolism_style(app, &before);
+        };
+        follow(&mut app, Selection::new(vec![n[1].clone()], Some(n[1].clone()), Some(n[1].clone())));
+        assert_eq!(style(&app), json!(n[1]));
+        follow(&mut app, Selection::new(vec![n[1].clone(), n[2].clone()], None, None));
+        assert_eq!(style(&app), json!(n[1]), "a selection without a lead keeps the style");
+        follow(&mut app, Selection::new(Vec::<String>::new(), None, None));
+        assert_eq!(style(&app), Value::Null, "no style selected, no style");
     }
 
     /// The context menu's rows run their commands; Duplicate acts on the whole selection.

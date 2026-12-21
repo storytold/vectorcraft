@@ -7856,7 +7856,8 @@ already walks Image Trace. Short agent entry points:
   with `average` and no `shift`: without one (or with `null`), or with a style without a fill, the stroke is an error
   and changes nothing. A name the document has no graphic style for is an error with every method. [The help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/use-symbolism-tools-and-symbol-sets.html)
   has the style chosen in the Graphic Styles panel before the Styler is used. The Symbol Styler and the
-  Symbol Sprayer (its User Defined Style) send the style last clicked into the Graphic Styles panel's selection. `tool.setOption` on a symbolism tool refuses a `method` or
+  Symbol Sprayer (its User Defined Style) send the style last clicked into the Graphic Styles panel's selection, and
+  no style once the panel has none selected. `tool.setOption` on a symbolism tool refuses a `method` or
   Symbol Sprayer option that is not one of its names, a non-number `diameter`, `intensity` or `density`, a
   `diameter` outside 2..2000 or an `intensity` or `density` outside 1..10, a non-boolean switch, and a `symbol` or
   `style` that is neither a name nor null, and sets none of the values. The options dialog's OK checks the same way
