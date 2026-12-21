@@ -197,6 +197,12 @@ pub trait Tool: Send {
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
         None
     }
+    /// Mesh point picks held for use or transfer, including picks held without selecting points.
+    fn held_mesh_points(&self) -> Option<&meshedit::MeshPointSelection> {
+        self.mesh_point_selection()
+    }
+    /// Replace the picked mesh points after a command renumbered some, during a drag too.
+    fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
@@ -968,6 +974,7 @@ pub(crate) mod testutil {
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,
+            highlight_nearest_scissors_cut: false,
             snap_tolerance: 2.0,
             handles_multiple: true,
             corner_widget_max_angle: 177.0,

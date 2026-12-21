@@ -488,15 +488,15 @@ fn anchors_beside_key(s: &Session, key: Option<NodeId>) -> Result<crate::cmd::pa
 }
 
 /// Anchor points of one path, where the canvas draws them.
-struct PlacedAnchors {
-    id: NodeId,
+pub(crate) struct PlacedAnchors {
+    pub(crate) id: NodeId,
     /// From where the path is stored to where it is drawn ([`drawn_transform`]).
-    m: Affine,
-    points: Vec<((usize, usize), Point)>,
+    pub(crate) m: Affine,
+    pub(crate) points: Vec<((usize, usize), Point)>,
 }
 
 /// The anchor points `targets` that `d` holds, by path, where the canvas draws them.
-fn placed_anchors(d: &Document, targets: &crate::cmd::path::AnchorTargets) -> Vec<PlacedAnchors> {
+pub(crate) fn placed_anchors(d: &Document, targets: &crate::cmd::path::AnchorTargets) -> Vec<PlacedAnchors> {
     let placed = |(id, refs): &(NodeId, Vec<(usize, usize)>)| {
         let path = d.node(*id)?.path_data()?;
         let m = drawn_transform(d, *id);

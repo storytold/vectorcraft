@@ -19,6 +19,7 @@ mod font_feature_io;
 mod font_formats;
 mod font_gradients;
 mod font_import;
+pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;

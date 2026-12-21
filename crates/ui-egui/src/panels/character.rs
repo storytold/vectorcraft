@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
-use craft::font_manager::axes::{FontAxis, NamedInstance};
+use craft::font_manager::axes::{FontAxis, NamedInstance, OpticalSize};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
@@ -1724,6 +1724,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .axes_optical_size(OpticalSize::Slider)
         .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);

@@ -3113,3 +3113,30 @@ fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
     assert!(ink.is_some(), "the fitted story draws ink");
     assert_eq!(ink, laid.ink_bounds());
 }
+
+/// A frame whose top edge slopes a little (a rectangle turned a fraction of a degree) sets its
+/// first line as near its top as a level frame does, not a whole leading lower, and holds as many
+/// lines.
+#[test]
+fn a_frame_turned_a_little_keeps_its_first_line_at_its_top() {
+    let text = |frame: Rect| {
+        let mut t = area("First line\nSecond line\nThird line", style(10.0), frame, Justify::Left);
+        for r in &mut t.runs {
+            r.style.leading = Some(12.0);
+        }
+        t
+    };
+    // A frame the three lines just fill: a line lower, the last one no longer fits.
+    let roomy = layout(db(), &text(Rect::new(10.0, 10.0, 210.0, 110.0)));
+    let last = roomy.lines.last().map_or(0.0, |l| l.baseline + l.descent);
+    let frame = Rect::new(10.0, 10.0, 210.0, last + 1.0);
+    let level = text(frame);
+    assert!(!layout(db(), &level).overflow && layout(db(), &text(Rect::new(10.0, 10.0, 210.0, last - 1.0))).overflow);
+    let mut turned = level.clone();
+    let turn = Affine::rotate_about(0.0015, frame.center());
+    turned.kind = TextKind::Area { frame: PathData::from_bezpath(&(turn * frame.to_path(0.1))) };
+    let (a, b) = (layout(db(), &level), layout(db(), &turned));
+    let (first_a, first_b) = (a.lines[0].baseline, b.lines[0].baseline);
+    assert!((first_b - first_a).abs() < 1.0, "the turned frame's first line moves {}", first_b - first_a);
+    assert_eq!((a.lines.len(), a.overflow), (b.lines.len(), b.overflow));
+}

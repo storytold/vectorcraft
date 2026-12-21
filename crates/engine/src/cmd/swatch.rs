@@ -149,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.new";
-    let mode = str_param(p, "mode");
+    let mode = optional_swatch_text(p, "mode", C)?;
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["spot", "global"], C)?;
     // Checked here too: `colors` is used without reading `swatch`.
@@ -197,7 +197,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let spot = bool_or(p, "spot", false);
     let global = spot || bool_or(p, "global", false);
-    let group = str_param(p, "group");
+    let group = optional_swatch_text(p, "group", C)?;
     let paints = paints
         .into_iter()
         .map(|paint| match paint {
@@ -214,7 +214,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?;
     // A name applies to a single new swatch.
-    let requested = name_param(p, "name").filter(|_| paints.len() == 1);
+    let requested = name_param(p, "name", C)?.filter(|_| paints.len() == 1);
     let names = s.edit("New Swatch", |d, _| {
         let mut names = vec![];
         let mut free = d.free_swatch_names();
@@ -309,7 +309,7 @@ fn stored_paint(paint: Paint, p: &Value) -> Paint {
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut names: Vec<String> = vec![];
-    for n in str_list(p, "names").into_iter().chain(str_param(p, "name").map(str::to_string)) {
+    for n in checked_swatch_names(p, "names", cmd)?.into_iter().chain(optional_swatch_text(p, "name", cmd)?.map(str::to_string)) {
         if seen.insert(n.clone()) {
             names.push(n);
         }
@@ -541,14 +541,12 @@ fn link_colors(d: &mut Document, ids: &[NodeId], links: &[(Color, String)]) -> u
 
 fn swatch_new_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.newGroup";
-    let mut names = str_list(p, "swatches");
+    let mut names = checked_swatch_names(p, "swatches", C)?;
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["fromArtwork", "toGlobal", "includeTints"], C)?;
     // A `{swatch, tint}` entry below 100% becomes a tint swatch linked to its base; any other
     // entry becomes a process color swatch.
-    let colors: Vec<Paint> = p
-        .get("colors")
-        .and_then(Value::as_array)
+    let colors: Vec<Paint> = optional_swatch_list(p, "colors", C)?
         .map(|a| {
             a.iter()
                 .map(|v| match swatch_entry(s, v, C)? {
@@ -563,7 +561,7 @@ fn swatch_new_group(s: &mut Session, p: &Value) -> Result<Value> {
     let from_art = bool_or(p, "fromArtwork", false);
     let to_global = from_art && bool_or(p, "toGlobal", true);
     let tints = bool_or(p, "includeTints", false);
-    let requested = name_param(p, "name");
+    let requested = name_param(p, "name", C)?;
     let (name, members, linked) = s.edit("New Color Group", |d, sel| {
         // New swatches: (paint, global).
         let mut new: Vec<(Paint, bool)> = colors.iter().map(|c| (c.clone(), false)).collect();
@@ -617,7 +615,7 @@ fn swatch_move(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["to"], C)?;
     let names = names_param(p, C)?;
     let to = p.get("to").and_then(Value::as_u64).map(index);
-    let group = str_param(p, "group").map(str::to_string);
+    let group = optional_swatch_text(p, "group", C)?.map(str::to_string);
     let moved = names.len();
     s.edit("Move Swatch", |d, _| {
         let is_group = |d: &Document, n: &str| d.swatch_groups.iter().any(|g| g.name == n);
@@ -664,7 +662,7 @@ fn swatch_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn swatch_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = str_param(p, "name").ok_or_else(|| bad("swatch.duplicate", "missing name"))?.to_string();
+    let name = optional_swatch_text(p, "name", "swatch.duplicate")?.ok_or_else(|| bad("swatch.duplicate", "missing name"))?.to_string();
     let new = s.edit("Duplicate Swatch", |d, _| {
         let src = d.swatch(&name).cloned().ok_or_else(|| EngineError::Other(format!("no swatch `{name}`")))?;
         if src.is_reserved() {
@@ -683,14 +681,31 @@ fn swatch_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"name": new}))
 }
 
+/// Optional swatch strings retain the existing null-as-omitted behavior.
+fn optional_swatch_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    if p.get(key).is_some_and(Value::is_null) { Ok(None) } else { text_param(p, key, cmd) }
+}
+
+fn optional_swatch_list<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a Vec<Value>>> {
+    p.get(key).filter(|v| !v.is_null()).map(|v| v.as_array().ok_or_else(|| bad(cmd, format!("`{key}` must be a list")))).transpose()
+}
+
+fn checked_swatch_names(p: &Value, key: &str, cmd: &str) -> Result<Vec<String>> {
+    optional_swatch_list(p, key, cmd)?
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, format!("`{key}` must contain only strings"))))
+        .collect()
+}
+
 /// A list-of-strings parameter (missing or non-string entries are skipped).
 pub(super) fn str_list(p: &Value, key: &str) -> Vec<String> {
     p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// A trimmed, non-empty name parameter.
-fn name_param(p: &Value, key: &str) -> Option<String> {
-    str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+fn name_param(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+    Ok(optional_swatch_text(p, key, cmd)?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string))
 }
 
 /// `c` converted to a Swatch Options colour mode through the color settings of the document in
@@ -996,7 +1011,7 @@ fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Re
 
 fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.edit";
-    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
+    let name = optional_swatch_text(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?.to_string();
     let d = &s.doc()?.doc;
     let sw = d.swatch(&name).cloned().ok_or_else(|| bad(C, format!("no swatch `{name}`")))?;
     if sw.is_reserved() {
@@ -1045,12 +1060,12 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => paint.as_ref().and_then(Paint::color).or(solid),
     };
-    if let (Some(c), Some(m)) = (color, str_param(p, "mode")) {
+    if let (Some(c), Some(m)) = (color, optional_swatch_text(p, "mode", C)?) {
         color = Some(convert_to_mode(s, c, m, C)?);
     }
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
-    let to = name_param(p, "newName").filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
+    let to = name_param(p, "newName", C)?.filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
     let RasterPlateRename { keys: renamed_keys, blobs: renamed_blobs } = plan_raster_plate_rename(d, &name, &to, C)?;
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
     let colorized_ok = super::paint::check_colorized(d).is_ok();
@@ -1124,7 +1139,7 @@ pub(super) fn swatch_json(sw: &Swatch, group: Option<&str>) -> Value {
 
 fn swatch_list(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let only = str_param(p, "group");
+    let only = optional_swatch_text(p, "group", "swatch.list")?;
     let groups: Vec<&SwatchGroup> = match only {
         Some(g) => vec![d.swatch_groups.iter().find(|x| x.name == g).ok_or_else(|| bad("swatch.list", format!("no colour group `{g}`")))?],
         None => d.swatch_groups.iter().collect(),
@@ -1350,7 +1365,7 @@ fn drop_stop_plates(p: &mut Paint, names: &HashSet<&str>) -> bool {
 
 fn swatch_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.ungroup";
-    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
+    let name = optional_swatch_text(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?.to_string();
     let moved = s.edit("Ungroup Color Group", |d, _| {
         let i = d.swatch_groups.iter().position(|g| g.name == name).ok_or_else(|| bad(C, format!("no colour group `{name}`")))?;
         let g = d.swatch_groups.remove(i);
@@ -1561,12 +1576,10 @@ pub(super) fn rewrite_group(
 
 fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.editGroup";
-    let group = str_param(p, "group").ok_or_else(|| bad(C, "missing `group`"))?;
+    let group = optional_swatch_text(p, "group", C)?.ok_or_else(|| bad(C, "missing `group`"))?;
     // A null removes the swatch at that place.
-    let colors: Vec<Option<Color>> = p
-        .get("colors")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad(C, "missing `colors`"))?
+    let entries = optional_swatch_list(p, "colors", C)?.ok_or_else(|| bad(C, "missing `colors`"))?;
+    let colors: Vec<Option<Color>> = entries
         .iter()
         .map(|v| if v.is_null() { Ok(None) } else { color_value(v).map(Some).ok_or_else(|| bad(C, format!("bad colour {v}"))) })
         .collect::<Result<_>>()?;
@@ -1576,8 +1589,7 @@ fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
     // gives the swatch that color, unrounded.
     let old: Vec<Option<Color>> =
         s.doc()?.doc.swatch_groups.iter().find(|g| g.name == group).map(|g| g.swatches.iter().map(|w| w.paint.color()).collect()).unwrap_or_default();
-    let entries = p.get("colors").and_then(Value::as_array);
-    let is_key = |i: usize| entries.and_then(|a| a.get(i)).and_then(Value::as_str).and_then(vectorcraft_color::recolor::ColorKey::parse);
+    let is_key = |i: usize| entries.get(i).and_then(Value::as_str).and_then(vectorcraft_color::recolor::ColorKey::parse);
     let mut colors: Vec<Option<Color>> = colors
         .into_iter()
         .enumerate()
@@ -1592,7 +1604,7 @@ fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
     while colors.len() > old.len() && colors.last() == Some(&None) {
         colors.pop();
     }
-    let rename = str_param(p, "rename");
+    let rename = optional_swatch_text(p, "rename", C)?;
     // The group's own colors, in order, under its own name change nothing: no undo step.
     if let Some(g) = s.doc()?.doc.swatch_groups.iter().find(|g| g.name == group)
         && rename.map(str::trim).is_none_or(|n| n.is_empty() || n == group)

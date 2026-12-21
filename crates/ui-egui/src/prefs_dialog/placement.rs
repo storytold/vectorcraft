@@ -71,6 +71,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "openPathfinderOptions",
                 ],
             ),
+            section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
             section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror"]),
@@ -135,7 +136,14 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             ),
             section(
                 "Anchor Points, Handles, and Bounding Box Display",
-                &["anchorSize", "handleStyle", "highlightAnchorsOnHover", "showHandlesMultipleAnchors", "hideCornerWidgetAbove"],
+                &[
+                    "anchorSize",
+                    "handleStyle",
+                    "highlightAnchorsOnHover",
+                    "highlightNearestScissorsCut",
+                    "showHandlesMultipleAnchors",
+                    "hideCornerWidgetAbove",
+                ],
             ),
             section("Enable Rubber Band For", &["penRubberBand", "curvatureRubberBand"]),
         ],
