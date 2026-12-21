@@ -220,7 +220,7 @@ impl Layout {
         }
         if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom) {
             let half = f64::from(repeat_grid::SLIDER_HALF) / cx.zoom;
-            for (part, p) in g.parts() {
+            for (part, p) in g.parts_iter() {
                 let c = at(p);
                 if !c.is_finite() {
                     continue;
@@ -230,7 +230,7 @@ impl Layout {
                     [at(p - along), at(p + along)]
                 });
                 self.grid.push(GridMark { at: c, bar });
-                if let Some(cursor) = repeat_grid::cursor(cx, p) {
+                if let Some(cursor) = g.cursor_at(cx, p) {
                     let disc = HitShape::circle(c, repeat_grid::REACH as f32);
                     self.item(Widget::Grid, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
                 }
