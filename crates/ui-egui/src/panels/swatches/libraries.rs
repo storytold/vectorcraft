@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES};
 use vectorcraft_color::{Swatch, SwatchLibrary};
 use vectorcraft_doc::Document;
-use vectorcraft_engine::cmd::patternlib::PATTERN_LIBRARIES;
+use vectorcraft_engine::cmd::patternlib::{CATEGORY as PATTERN_CATEGORY, PATTERN_LIBRARIES};
 use vectorcraft_engine::cmd::swatchlib;
 
 use super::actions::deletable;
@@ -24,10 +24,16 @@ fn library_refs(libs: Vec<swatchlib::LibraryInfo>) -> Vec<LibraryRef> {
     libs.into_iter().map(|l| LibraryRef { submenu: library_panel::submenu(l.category), id: l.id, name: l.name }).collect()
 }
 
-/// The swatch libraries with solid colours (not the gradient-only ones), for Limit to Library.
+/// The swatch libraries with solid colours, for Limit to Library.
 pub(crate) fn colour_libraries(app: &VectorcraftApp) -> Vec<LibraryRef> {
     let has_colours = |id: &str| swatchlib::library(&app.session, id).is_some_and(|(_, lib)| lib.iter().any(|w| w.paint.color().is_some()));
-    library_refs(swatchlib::libraries(&app.session).into_iter().filter(|l| l.category != "gradients" && has_colours(&l.id)).collect())
+    // Built-in gradient and pattern libraries cannot supply solid colours. Do not materialize them.
+    library_refs(
+        swatchlib::libraries(&app.session)
+            .into_iter()
+            .filter(|l| !matches!(l.category, "gradients" | PATTERN_CATEGORY) && has_colours(&l.id))
+            .collect(),
+    )
 }
 
 /// The library choices of a `Select`: the document's swatches, a separator, the colour libraries at
