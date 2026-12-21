@@ -159,6 +159,9 @@ mod tests {
     /// clipping path hides are taken out as unseen.
     #[test]
     fn made_type_the_page_has_no_drawn_line_for_is_taken_for_unseen() {
+        // How the page's type is drawn: only stroked (`stroked`, as thick as it says), and in a
+        // clipping layer instead of a clip group (`in_layer`).
+        let (stroked, in_layer) = (std::cell::Cell::new(None::<f64>), std::cell::Cell::new(false));
         let figures = |at: Point, text: &str| {
             let style = CharStyle { size: 6.0, leading: Some(40.0), ..CharStyle::default() };
             let mut t = TextObject::point(at, text, style);
@@ -173,7 +176,14 @@ mod tests {
         let kept_in = |drawn: &str, opacity: f32, clip: Option<&[&[(f64, f64)]]>, made: &[(&str, f64)]| {
             let mut page = Document::new(2000.0, 2000.0);
             let (id, layer) = (page.alloc_id(), page.layers[0].id);
-            let mut n = Node::new(id, NodeKind::Text(Box::new(figures(Point::new(100.0, 100.0), drawn))));
+            let mut shown = figures(Point::new(100.0, 100.0), drawn);
+            if let Some(width) = stroked.get() {
+                for r in &mut shown.runs {
+                    r.style.stroke = std::mem::replace(&mut r.style.fill, vectorcraft_color::Paint::None);
+                    r.style.stroke_width = width;
+                }
+            }
+            let mut n = Node::new(id, NodeKind::Text(Box::new(shown)));
             n.opacity = opacity;
             if let Some(shapes) = clip {
                 let mut outline = kurbo::BezPath::new();
@@ -190,10 +200,18 @@ mod tests {
                     clipping: true,
                     guide: false,
                 };
-                let children = vec![Arc::new(Node::new(page.alloc_id(), path)), Arc::new(n)];
-                n = Node::new(page.alloc_id(), NodeKind::Group { children, clip: true });
+                let path = Node::new(page.alloc_id(), path);
+                if in_layer.get() {
+                    page.insert(Some(layer), 0, path).unwrap();
+                    if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut page.layers[0]).kind {
+                        *clip = true;
+                    }
+                } else {
+                    let children = vec![Arc::new(path), Arc::new(n)];
+                    n = Node::new(page.alloc_id(), NodeKind::Group { children, clip: true });
+                }
             }
-            page.insert(Some(layer), 0, n).unwrap();
+            page.insert(Some(layer), usize::MAX, n).unwrap();
             let mut layers = Document::new(2000.0, 2000.0);
             for (text, y) in made {
                 let (id, layer) = (layers.alloc_id(), layers.layers[0].id);
@@ -252,6 +270,28 @@ mod tests {
         let speck =
             [(speck.x - 0.03, speck.y - 0.03), (speck.x + 0.03, speck.y - 0.03), (speck.x + 0.03, speck.y + 0.03), (speck.x - 0.03, speck.y + 0.03)];
         assert_eq!(kept_in("12 mm", 1.0, Some(&[&speck]), &[("12 mm", 100.0)]), 1);
+        // A clipping layer hides what lies outside its clipping path as a clip group does.
+        in_layer.set(true);
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&wedge]), &[("12 mm", 100.0)]), 0);
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&square]), &[("12 mm", 100.0)]), 1);
+        in_layer.set(false);
+        // Type that is only stroked paints a band along its outlines: a clip inside a glyph, clear of
+        // that band, shows none of it, while one over the band does.
+        let clear = 0.12;
+        let deep = (0..400)
+            .map(|k| {
+                kurbo::Point::new(
+                    bounds.x0 + bounds.width() * ((k % 20) as f64 + 0.5) / 20.0,
+                    bounds.y0 + bounds.height() * ((k / 20) as f64 + 0.5) / 20.0,
+                )
+            })
+            .find(|p| (0..8).all(|k| inside(*p + kurbo::Vec2::from_angle(k as f64 * std::f64::consts::FRAC_PI_4) * clear)))
+            .unwrap();
+        let deep = [(deep.x - 0.03, deep.y - 0.03), (deep.x + 0.03, deep.y - 0.03), (deep.x + 0.03, deep.y + 0.03), (deep.x - 0.03, deep.y + 0.03)];
+        stroked.set(Some(0.05));
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&deep]), &[("12 mm", 100.0)]), 0);
+        stroked.set(Some(0.5));
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&deep]), &[("12 mm", 100.0)]), 1);
     }
 
     /// The share of a rectangle's pixels in the areas, however many areas there are: none for one

@@ -2548,8 +2548,8 @@ fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
     laid_out_lines_with_ink(t, false).into_iter().map(|(line, spelled, ..)| (line, spelled)).collect()
 }
 
-/// [`laid_out_lines`], each line with its glyphs' outlines in the document (`ink`; none without it)
-/// and points of them: the points their segments start and end at, at most [`INK_POINTS`] of them,
+/// [`laid_out_lines`], each line with the areas its glyphs paint in the document ([`painted`];
+/// `ink`, none without it) and points of them: the points their segments start and end at, at most [`INK_POINTS`] of them,
 /// spread over the line.
 fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(Rect, String, Vec<craft_geom::Point>, Vec<kurbo::BezPath>)> {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -2562,7 +2562,7 @@ fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(R
             let line = Rect::new(l.x0.min(l.x1), l.baseline - l.ascent, l.x0.max(l.x1), l.baseline + l.descent);
             let glyphs = l.glyph_start..l.glyph_end;
             let outlines: Vec<kurbo::BezPath> = if ink {
-                lay.glyphs.get(glyphs).unwrap_or_default().iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * &g.outline).collect()
+                lay.glyphs.get(glyphs).unwrap_or_default().iter().filter_map(|g| painted(t, g, l.ascent, l.descent).map(|p| t.xf * &p)).collect()
             } else {
                 vec![]
             };
@@ -2572,6 +2572,24 @@ fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(R
             (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled, points, outlines))
         })
         .collect()
+}
+
+/// The area glyph `g` of text object `t` paints, in text space: its outline when its run is filled,
+/// the band its run's stroke paints along the outline when the run is only stroked, and the glyph's
+/// box (`ascent` above its baseline, `descent` below) for a glyph drawn as a picture or as art, which
+/// has no outline. `None`: nothing of it is painted.
+fn painted(t: &vectorcraft_doc::TextObject, g: &vectorcraft_text::PositionedGlyph, ascent: f64, descent: f64) -> Option<kurbo::BezPath> {
+    let style = &t.runs.get(g.run)?.style;
+    if g.outline.elements().is_empty() {
+        let drawn = g.image.is_some() || g.colour.is_some();
+        let (x0, x1) = (g.origin.x.min(g.origin.x + g.advance), g.origin.x.max(g.origin.x + g.advance));
+        return drawn.then(|| kurbo::Shape::to_path(&Rect::new(x0, g.origin.y - ascent, x1, g.origin.y + descent), 0.1));
+    }
+    if !matches!(style.fill, vectorcraft_color::Paint::None) {
+        return Some(g.outline.clone());
+    }
+    (!matches!(style.stroke, vectorcraft_color::Paint::None) && style.stroke_width > 0.0)
+        .then(|| kurbo::stroke(g.outline.iter(), &kurbo::Stroke::new(style.stroke_width), &kurbo::StrokeOpts::default(), 0.01))
 }
 
 /// The shape of clipping path `n`, a path or a compound path, with its fill rule.
@@ -2671,7 +2689,9 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
             }
         }
         let clip = match &n.kind {
-            NodeKind::Group { children, clip: true } => children.first().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c)))),
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if n.clips() => {
+                children.first().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c))))
+            }
             _ => None,
         };
         let clipped = clip.is_some();
