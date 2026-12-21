@@ -10786,8 +10786,9 @@ even when the other entries name objects.
 Object › Repeat › Nest Repeat › Radial, Grid or Mirror wraps the selected live repeat in another live repeat,
 without an intermediate group. It selects the outer repeat, while the inner repeat and its source remain editable.
 The corresponding commands take `nest: true` to make a new outer repeat instead of switching the selected repeat's
-kind; omission keeps the existing switch behavior. The nested actions follow Open Repeat Options After Making a
-Repeat just like the ordinary menu actions.
+kind. With `nest` omitted or false, the command switches the selected repeat only when `ids` is omitted. Passing
+explicit `ids` creates a new repeat around those objects, including an existing repeat. The nested actions follow
+Open Repeat Options After Making a Repeat just like the ordinary menu actions.
 
 `object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
 `boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
