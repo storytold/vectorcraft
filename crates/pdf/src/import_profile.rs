@@ -21,13 +21,13 @@ const MAX_STREAMS: usize = 64;
 /// Warning when the file's CMYK `ICCBased` spaces use profiles of their own that differ.
 pub const MIXED_CMYK_PROFILES: &str = "CMYK colours in the file use different ICC profiles: they show through the working CMYK space";
 /// Warning when the file's one CMYK profile can't be used.
-pub(crate) fn unusable(e: &cms::CmsError) -> String {
+fn unusable(e: &cms::CmsError) -> String {
     format!("the CMYK ICC profile the file's colours use can't be used ({e}): they show through the working CMYK space")
 }
 
 /// What the file's `ICCBased` CMYK spaces hold.
 #[derive(Debug, PartialEq)]
-pub(crate) enum CmykProfiles {
+enum CmykProfiles {
     /// None.
     None,
     /// One profile (the bytes of every such space are the same).
@@ -37,7 +37,7 @@ pub(crate) enum CmykProfiles {
 }
 
 /// The profiles of every `[/ICCBased stream]` space of four components in `pdf`.
-pub(crate) fn cmyk_profiles(pdf: &Pdf) -> CmykProfiles {
+fn cmyk_profiles(pdf: &Pdf) -> CmykProfiles {
     let mut walk = Walk { seen: HashSet::new(), found: CmykProfiles::None };
     for o in pdf.objects() {
         walk.visit(o, 0);
@@ -102,10 +102,27 @@ impl Walk {
     }
 }
 
+/// When colours were painted in `ICCBased` CMYK spaces (`painted`), tag `doc` with the profile
+/// those spaces in `pdf` hold, if they all hold the same one; a warning in `warnings` when they
+/// don't or it can't be used.
+pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: bool, doc: &mut Document, warnings: &mut Vec<String>) {
+    if !painted {
+        return;
+    }
+    let warning = match cmyk_profiles(pdf) {
+        CmykProfiles::One(bytes) => tag_cmyk(doc, &bytes).err(),
+        CmykProfiles::Mixed => Some(MIXED_CMYK_PROFILES.to_string()),
+        CmykProfiles::None => None,
+    };
+    if let Some(w) = warning.filter(|w| !warnings.contains(w)) {
+        warnings.push(w);
+    }
+}
+
 /// Tag `doc` with the CMYK profile `bytes` (registered as the document's own unless a profile
 /// already available has those bytes) and keep it with the document → a warning when it can't
 /// be used.
-pub(crate) fn tag_cmyk(doc: &mut Document, bytes: &[u8]) -> Result<(), String> {
+fn tag_cmyk(doc: &mut Document, bytes: &[u8]) -> Result<(), String> {
     let name = cms::IccProfile::from_bytes(None, bytes).map_err(|e| unusable(&e))?.name;
     let (info, owner) = cms::register_document_icc(bytes, &name).map_err(|e| unusable(&e))?;
     if info.kind != ProfileKind::Cmyk {

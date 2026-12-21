@@ -625,17 +625,7 @@ fn read_opened(
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     }
     // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
-    if b.colors.icc_cmyk {
-        match crate::import_profile::cmyk_profiles(original) {
-            crate::import_profile::CmykProfiles::One(bytes) => {
-                if let Err(w) = crate::import_profile::tag_cmyk(&mut doc, &bytes) {
-                    b.warn(&w);
-                }
-            }
-            crate::import_profile::CmykProfiles::Mixed => b.warn(crate::import_profile::MIXED_CMYK_PROFILES),
-            crate::import_profile::CmykProfiles::None => {}
-        }
-    }
+    crate::import_profile::adopt_cmyk(original, b.colors.icc_cmyk, &mut doc, &mut b.warnings);
     doc.swatches.extend(b.colors.swatches());
     // Tiling patterns are pattern swatches.
     for p in b.patterns.drain(..) {
