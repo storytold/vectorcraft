@@ -59,7 +59,7 @@ pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<Vec<String>>>) -> Vec<CopyPart> {
     let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
     let mut parts = vec![
-        CopyPart::later(VECTORCRAFT_CLIP.mime, move || Some(private.to_private())),
+        CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(CLIPBOARD_LIMITS.app_bytes)),
         CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle()),
     ];
     let types = clip.flavour_types(svg, pdf, emf);
