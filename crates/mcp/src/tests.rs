@@ -2112,7 +2112,8 @@ fn selection_preferences_apply_to_pointer_gestures() {
 
 /// A Selection tool click inside a closed shape with no fill selects nothing by default; with
 /// Select Inside Unfilled Shapes on it selects the shape (#9175), unless Object Selection by Path
-/// Only is on too.
+/// Only is on too. A click on the rectangle's center point, which it shows by default, selects it
+/// with the preference off (#13042).
 #[test]
 fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
     let mut s = server();
@@ -2123,15 +2124,18 @@ fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
         json!({"shape": "rectangle", "x": 100, "y": 100, "width": 100, "height": 100, "fill": "none", "stroke": "#000000"}),
     );
     let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].as_u64().unwrap();
-    let click = |s: &mut Server, n: u64| {
+    let click_at = |s: &mut Server, n: u64, at: f64| {
         let r = call(s, n, "run_command", json!({"command": "select.none", "params": {}}));
         assert_eq!(r["isError"], false, "{r}");
-        let events = json!([{"kind": "down", "x": 150, "y": 150}, {"kind": "up", "x": 150, "y": 150}]);
+        let events = json!([{"kind": "down", "x": at, "y": at}, {"kind": "up", "x": at, "y": at}]);
         let r = call(s, n + 1, "pointer_gesture", json!({"tool": "selection", "events": events}));
         assert_eq!(r["isError"], false, "{r}");
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
     };
+    // Away from the center point, which takes a press of its own.
+    let click = |s: &mut Server, n: u64| click_at(s, n, 125.0);
     assert_eq!(click(&mut s, 2), json!([]), "off by default");
+    assert_eq!(click_at(&mut s, 10, 150.0), json!([id]), "the center point takes the press");
     let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "selectInsideUnfilledShapes", "value": true}}));
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(click(&mut s, 5), json!([id]));
