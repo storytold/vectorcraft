@@ -372,11 +372,19 @@ impl PluginLoad {
 /// read).
 type StoredFile = (PathBuf, Option<FileStamp>);
 
+/// A check of a stored plug-in file a load has opened, given the open file and the path it was
+/// opened by: the load reads the file only when it passes, each time it opens it
+/// ([`list_stored_plugins`]). `Err` says why the file is refused.
+pub(crate) type StoredFileCheck = Arc<dyn Fn(&std::fs::File, &Path) -> Result<(), String> + Send + Sync>;
+
 /// The stored plug-ins loading from the plug-in store `dir`.
 pub(crate) struct StoredLoad {
     dir: PathBuf,
     /// The files listed, in file-name order.
     files: Vec<StoredFile>,
+    /// The check of each file opened, for a retry ([`Session::retry_stored_plugin`]); `None` for a
+    /// load of the store.
+    opened: Option<StoredFileCheck>,
     loads: Loads<StoredRead>,
     /// Outcomes taken from `loads` and not installed yet, in order.
     loaded: VecDeque<vectorcraft_plugins::Result<StoredRead>>,
@@ -405,6 +413,8 @@ pub(crate) struct StoredLoad {
 pub(crate) struct StoredRead {
     read: u64,
     plugin: vectorcraft_plugins::Result<vectorcraft_plugins::Plugin>,
+    /// Whether the load's check of an opened file ([`StoredFileCheck`]) refused it, at either open.
+    refused: bool,
 }
 
 /// Tests: what runs before a stored module is read, given its path.
@@ -505,8 +515,10 @@ fn too_large(max: u64) -> String {
 /// It stops at the first file that `left` doesn't cover but would if files taken before it failed to
 /// read and gave back what they took; that file and the ones after it stay in `rest`. A file that
 /// `left` wouldn't cover even then is skipped with a log record, and once nothing can be given back
-/// to a used-up `left` the rest are, as when the files were read one after the other.
-fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64) -> (Vec<StoredFile>, Vec<Job<StoredRead>>) {
+/// to a used-up `left` the rest are, as when the files were read one after the other. When `opened`
+/// is given, each job reads its file, and reads it again to compare, only if `opened` accepts the
+/// open file; a refusal is the load's error.
+fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64, opened: Option<&StoredFileCheck>) -> (Vec<StoredFile>, Vec<Job<StoredRead>>) {
     let limits = vectorcraft_plugins::Limits::default();
     let mut files = Vec::new();
     let mut jobs = Vec::new();
@@ -536,14 +548,19 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64) -> (Vec<
         *left -= len;
         taken += len;
         let item = safe_mode::Item::file(path.display().to_string());
-        let (read, limits) = (path.clone(), limits.clone());
+        let (read, limits, opened) = (path.clone(), limits.clone(), opened.cloned());
         jobs.push(Job::new(Some(item), move || {
             #[cfg(test)]
             before_stored_load(&read);
+            let refused = std::cell::Cell::new(false);
+            let check = |f: &std::fs::File| opened.as_ref().map_or(Ok(()), |opened| opened(f, &read).inspect_err(|_| refused.set(true)));
             let mut bytes = vec![];
-            let got = std::fs::File::open(&read).and_then(|f| f.take(len + 1).read_to_end(&mut bytes));
+            let got = std::fs::File::open(&read).map_err(|e| e.to_string()).and_then(|f| {
+                check(&f)?;
+                f.take(len + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())
+            });
             let plugin = match got {
-                Err(e) => Err(vectorcraft_plugins::Error::Io(e.to_string())),
+                Err(e) => Err(vectorcraft_plugins::Error::Io(e)),
                 Ok(_) if bytes.len() as u64 > len => Err(vectorcraft_plugins::Error::Io(too_large(len))),
                 Ok(_) => vectorcraft_plugins::Plugin::load(&bytes, limits),
             };
@@ -551,16 +568,18 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64) -> (Vec<
             after_stored_load(&read);
             // A file replaced while its module loaded, by one that kept its length and modified time,
             // is told apart by its content: it is read again here, within the load's deadline. The
-            // install then skips a file whose stamp changed since.
+            // install then skips a file whose stamp changed since. The file opened again is checked
+            // as the first one was, so a link put in its place is not read either.
             let plugin = plugin.and_then(|p| {
-                if std::fs::File::open(&read).is_ok_and(|f| holds(f, &bytes)) {
-                    Ok(p)
-                } else {
-                    Err(vectorcraft_plugins::Error::Io(CHANGED_WHILE_LOADING.into()))
+                let again = std::fs::File::open(&read).map_err(|_| CHANGED_WHILE_LOADING.to_string());
+                match again.and_then(|f| check(&f).map(|()| holds(f, &bytes))) {
+                    Ok(true) => Ok(p),
+                    Ok(false) => Err(vectorcraft_plugins::Error::Io(CHANGED_WHILE_LOADING.into())),
+                    Err(why) => Err(vectorcraft_plugins::Error::Io(why)),
                 }
             });
             // A read that failed part way read what `bytes` holds.
-            Ok(StoredRead { read: (bytes.len() as u64).min(len), plugin })
+            Ok(StoredRead { read: (bytes.len() as u64).min(len), plugin, refused: refused.get() })
         }));
         files.push((path, stamp));
     }
@@ -913,16 +932,19 @@ impl Session {
 
     /// Loads the stored plug-in `path` again, as [`Session::load_stored_plugins`] loads each file,
     /// and waits until it is installed or skipped (`plugin.retry`) → the id it installed, if any.
-    pub(crate) fn retry_stored_plugin(&mut self, path: &Path) -> Option<String> {
+    /// The file is read only when `opened` accepts it once open, both times the load opens it.
+    pub(crate) fn retry_stored_plugin(&mut self, path: &Path, opened: StoredFileCheck) -> Option<String> {
         self.finish_plugin_loads();
-        self.start_stored_plugins(false, Some(path))
+        self.start_stored_plugins(false, Some((path, opened)))
     }
 
     /// [`Session::load_stored_plugins`]; `disabled`: first take the disabled plug-ins saved in the
-    /// folder ([`DISABLED_FILE`]); `only`: load that one file of the folder, if it is there. The
-    /// files it loads stop being listed as failed ([`failed_stored_plugins`]) until they fail again.
-    /// With `only`, waits for the load → the id it installed, if any.
-    fn start_stored_plugins(&mut self, disabled: bool, only: Option<&Path>) -> Option<String> {
+    /// folder ([`DISABLED_FILE`]); `only`: load that one file of the folder, if it is there, reading
+    /// it only when the check given with it accepts the open file. The files it loads stop being
+    /// listed as failed ([`failed_stored_plugins`]) until they fail again. With `only`, waits for
+    /// the load → the id it installed, if any.
+    fn start_stored_plugins(&mut self, disabled: bool, only: Option<(&Path, StoredFileCheck)>) -> Option<String> {
+        let (only, opened) = only.unzip();
         let dir = self.plugin_dir.clone()?;
         // A `plugin.install` in another session or process writes the store before this lists it.
         let held = crate::cmd::plugin::hold_plugin_changes();
@@ -965,7 +987,7 @@ impl Session {
             }
         }
         let mut left = plugin_store_budget();
-        let (files, jobs) = list_stored_plugins(&mut rest, &mut left);
+        let (files, jobs) = list_stored_plugins(&mut rest, &mut left, opened.as_ref());
         // A change made after the listing, while `held` no longer stops one, is made elsewhere.
         let mut changes = vectorcraft_plugins::registry::LoadChanges::default();
         changes.start();
@@ -974,6 +996,7 @@ impl Session {
         let load = StoredLoad {
             dir,
             files,
+            opened,
             loads: Loads::deferred(jobs),
             loaded: VecDeque::new(),
             installed: Vec::new(),
@@ -998,7 +1021,7 @@ impl Session {
         if load.next == load.files.len() && !load.rest.is_empty() {
             // Every file listed so far is installed or skipped, and the reads that failed gave
             // back their length: the files waiting for them are listed now.
-            let (files, jobs) = list_stored_plugins(&mut load.rest, &mut load.left);
+            let (files, jobs) = list_stored_plugins(&mut load.rest, &mut load.left, load.opened.as_ref());
             load.files = files;
             load.next = 0;
             load.loads = Loads::start(jobs);
@@ -1026,10 +1049,20 @@ impl Session {
             load.loads.release(1);
             // What a read that failed didn't read takes nothing from the total. A load that panicked
             // or passed its deadline gives nothing back.
-            let loaded = loaded.and_then(|r| {
-                load.left += stamp.flatten().map_or(0, |(len, _)| len).saturating_sub(r.read);
-                r.plugin
-            });
+            let loaded = match loaded {
+                Ok(r) => {
+                    load.left += stamp.flatten().map_or(0, |(len, _)| len).saturating_sub(r.read);
+                    // A file the check refused keeps that reason, also when its stamp changed.
+                    if r.refused
+                        && let Err(e) = &r.plugin
+                    {
+                        skip_stored(path, e);
+                        continue;
+                    }
+                    r.plugin
+                }
+                Err(e) => Err(e),
+            };
             // The worker read the file again once its module loaded ([`list_stored_plugins`]); one
             // whose stamp changed since then is skipped too.
             if file_stamp(path).ok() != *stamp {

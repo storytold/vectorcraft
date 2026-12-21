@@ -2020,7 +2020,8 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
 /// checked is checked where it leads. A file the system fails to name is refused wherever reads
-/// are checked ([`crate::file_access::check_read_unnamed`]).
+/// are checked ([`crate::file_access::check_read_unnamed`]). A refusal names the real path by its
+/// file name ([`super::fileio::naming_refused`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
@@ -2028,7 +2029,9 @@ pub(crate) fn opened_check(
     move |real: Option<&std::path::Path>| {
         #[cfg(any(unix, windows))]
         return scope.clone().run(|| match real {
-            Some(real) => crate::file_access::check_read_real(real),
+            Some(real) => {
+                crate::file_access::check_read_real(real).map_err(|e| super::fileio::naming_refused(EngineError::Other(e), real).to_string())
+            }
             None => crate::file_access::check_read_unnamed(),
         });
         #[cfg(not(any(unix, windows)))]
@@ -2339,9 +2342,17 @@ fn retry(s: &mut Session, p: &Value) -> Result<Value> {
 /// Loads the stored plug-in `file` again → the id it installed with, or why it didn't.
 fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = std::path::Path::new(file);
-    // Under automation read roots, a file outside them is not read again, as a folder file isn't.
+    // Under automation read roots, a file outside them is not read again, as a folder file isn't:
+    // its path is checked here, and the file is checked again once open, by its real path
+    // ([`stored_file_check`]).
     crate::file_access::check_read(file)?;
-    let installed = s.retry_stored_plugin(path);
+    // The reply gives the check's refusal of the open file as the check gave it; the store keeps
+    // [`RETRY_READ_REFUSED`].
+    let refusal = Arc::new(Mutex::new(None));
+    let installed = s.retry_stored_plugin(path, stored_file_check(Arc::clone(&refusal)));
+    if let Some(why) = refusal.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(why);
+    }
     if let Some(why) = crate::store::stored_failure(path) {
         return Err(why);
     }
@@ -2354,6 +2365,32 @@ fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, Stri
         // Disabled, or replaced by another install of its id while it loaded.
         None => Err("it didn't install".into()),
     }
+}
+
+/// Why the plug-in store lists a stored file as failed when the read check of a `plugin.retry`
+/// refused the file it opened ([`stored_file_check`]). It names no path and no read root.
+#[cfg(not(target_arch = "wasm32"))]
+const RETRY_READ_REFUSED: &str = "a retry's read check refused the file it opened";
+
+/// [`opened_check`] in the scope in force now, as the check of a stored plug-in file that
+/// `plugin.retry` loads on a worker thread ([`crate::store::StoredFileCheck`]), given the open file
+/// and the path it was opened by ([`registry::check_opened`]). A refusal is put in `refusal` for the
+/// reply, and the store is given [`RETRY_READ_REFUSED`] instead.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_file_check(refusal: Arc<Mutex<Option<String>>>) -> crate::store::StoredFileCheck {
+    let opened = opened_check(crate::file_access::ScopeHandle::capture_now());
+    Arc::new(move |f: &std::fs::File, path: &std::path::Path| {
+        registry::check_opened(&opened, f, path).map_err(|why| {
+            *refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+            RETRY_READ_REFUSED.to_string()
+        })
+    })
+}
+
+/// The web build opens no stored plug-in files.
+#[cfg(target_arch = "wasm32")]
+fn stored_file_check(_: Arc<Mutex<Option<String>>>) -> crate::store::StoredFileCheck {
+    Arc::new(|_: &std::fs::File, _: &std::path::Path| Ok::<(), String>(()))
 }
 
 /// Takes `path` out of the folder report's failed files: a stored module may also have failed in

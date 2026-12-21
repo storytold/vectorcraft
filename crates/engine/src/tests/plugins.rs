@@ -2283,7 +2283,8 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
 
 /// A plug-in file a load has opened is checked by its real path in the scope the load began in,
 /// also on another thread: inside the read root it passes, outside it is refused, and so is a file
-/// the system failed to name. Without roots a file the system failed to name passes.
+/// the system failed to name. The refusal names a file outside the root by its file name alone.
+/// Without roots a file the system failed to name passes.
 #[cfg(any(unix, windows))]
 #[test]
 fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
@@ -2298,7 +2299,7 @@ fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
     let (a, b, unnamed) = std::thread::spawn(move || (check(Some(&a)), check(Some(&b)), check(None))).join().unwrap();
     assert_eq!(a, Ok(()));
-    assert!(b.as_ref().is_err_and(|e| e.contains("b.wasm")), "{b:?}");
+    assert!(b.as_ref().is_err_and(|e| e.ends_with(": b.wasm") && !e.contains(&*outside.to_string_lossy())), "{b:?}");
     assert!(unnamed.as_ref().is_err_and(|e| e.starts_with("automation path rejected")), "{unnamed:?}");
     let unconfined = crate::cmd::plugin::opened_check(ScopeHandle::capture_now());
     assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
@@ -2535,6 +2536,111 @@ fn a_stored_plugin_whose_load_panicked_is_listed_and_loads_on_retry() {
     assert!(s.execute("plugin.retry", &json!({"file": file})).is_err(), "a file that didn't fail is refused");
     run(&mut s, "plugin.remove", json!({"id": "test.engine.retrypanics"}));
     run(&mut s, "plugin.remove", json!({"id": "test.engine.retryloads"}));
+}
+
+/// Under automation read roots that hold the plug-in store, `plugin.retry` reads a stored file only
+/// when its real path, once open, is inside them: a link to a file elsewhere put in the file's place
+/// after its path was checked is refused, both when it is there as the file is opened to load and
+/// when it is put there before the file is read again to compare. The failure the store keeps for
+/// the file names no path or read root, also when the link changed the file's stamp. When the file
+/// goes away after its module loaded, the retry reports that it changed or went away, not a
+/// refusal. The file itself installs.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
+    use crate::file_access::{AutomationRoots, confine};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Unhook {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *crate::store::AFTER_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+    let id = "test.engine.retrylinked";
+    let base = crate::tests_links::Folder::new("plugin-store-retry-linked");
+    let (store, outside) = (base.0.join("store"), base.0.join("out"));
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let stored = store.join(format!("{}.wasm", crate::store::file_stem(id)));
+    // Not a module, so the store lists it as failed.
+    std::fs::write(&stored, b"\0asm?").unwrap();
+    let file = stored.display().to_string();
+    let mut s = session();
+    s.attach_plugin_store(store.clone());
+    assert!(failed_rows(&mut s).contains(&(file.clone(), "store".into())));
+
+    // The file elsewhere has the module's length and modified time, so a link to it keeps the stored
+    // file's stamp. It holds other bytes: a read of it fails to load or to compare, and only the
+    // check of the open file gives the read root's refusal.
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let write = |path: &std::path::Path, bytes: &[u8]| {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(modified).unwrap();
+    };
+    let elsewhere = outside.join("elsewhere.wasm");
+    let newer = outside.join("newer.wasm");
+    let other_bytes: Vec<u8> = module.iter().rev().copied().collect();
+    write(&elsewhere, &other_bytes);
+    write(&newer, &other_bytes);
+    std::fs::File::options().write(true).open(&newer).unwrap().set_modified(modified + std::time::Duration::from_secs(60)).unwrap();
+    // The system names the open file by its real path, which starts with this folder's real path.
+    let outside_text = json!(std::fs::canonicalize(&outside).unwrap().to_string_lossy()).to_string();
+    let roots = AutomationRoots::new(&[&store], &[]).unwrap();
+    let _unhook = Unhook { _lock: STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner()) };
+    // A link with the same stamp is put in place before each open, then one with a newer stamp before the first open.
+    for (hook, to, name) in [
+        (&crate::store::BEFORE_STORED_LOAD, &elsewhere, "elsewhere.wasm"),
+        (&crate::store::AFTER_STORED_LOAD, &elsewhere, "elsewhere.wasm"),
+        (&crate::store::BEFORE_STORED_LOAD, &newer, "newer.wasm"),
+    ] {
+        std::fs::remove_file(&stored).unwrap();
+        write(&stored, &module);
+        let linked = std::sync::Arc::new(AtomicBool::new(false));
+        let (target, to, done) = (stored.clone(), to.clone(), linked.clone());
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+            if p == target {
+                std::fs::remove_file(p).unwrap();
+                std::os::unix::fs::symlink(&to, p).unwrap();
+                done.store(true, Ordering::SeqCst);
+            }
+        }));
+        let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+        *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        assert!(linked.load(Ordering::SeqCst), "the link was not put in place while the file loaded");
+        let why = r["retried"][0]["error"].as_str().unwrap_or_default();
+        assert!(why.starts_with("automation path rejected") && why.ends_with(&format!(": {name}")), "{r}");
+        assert!(!r.to_string().contains(outside_text.trim_matches('"')), "no path outside the root: {r}");
+        assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed through a link to a file outside the read root");
+        let list = s.execute("plugin.list", &json!({})).unwrap();
+        let failed = list["failed"].as_array().unwrap().iter().find(|row| row["file"] == file && row["from"] == "store").unwrap();
+        assert_eq!(failed["error"], "a retry's read check refused the file it opened", "{list}");
+    }
+
+    std::fs::remove_file(&stored).unwrap();
+    write(&stored, &module);
+    let removed = std::sync::Arc::new(AtomicBool::new(false));
+    let (target, done) = (stored.clone(), removed.clone());
+    let hook = &crate::store::AFTER_STORED_LOAD;
+    *hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(move |p: &std::path::Path| {
+        if p == target {
+            std::fs::remove_file(p).unwrap();
+            done.store(true, Ordering::SeqCst);
+        }
+    }));
+    let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+    *hook.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    assert!(removed.load(Ordering::SeqCst), "the file was not removed while it loaded");
+    assert_eq!(r["retried"][0]["error"], "it changed or went away while it loaded", "{r}");
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed after the stored file was removed");
+
+    write(&stored, &module);
+    let r = confine(roots.as_ref(), || s.execute("plugin.retry", &json!({"file": file}))).unwrap();
+    assert_eq!(r["retried"], json!([{"file": file, "loaded": true, "id": id}]), "{r}");
+    assert!(vectorcraft_plugins::registry::remove(id), "the stored file itself installs");
 }
 
 /// A folder file that didn't load stays listed as failed until a retry loads it, which also moves
