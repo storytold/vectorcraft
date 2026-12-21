@@ -309,7 +309,9 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
 fn named(run: &FilterRun, p: Value) -> (String, Value) {
     let who = format!("“{}”", run.plugin().manifest().name.trim_end_matches('…'));
     let mut params = p;
-    params["ids"] = json!(run.inputs().iter().map(|i| i.0).collect::<Vec<_>>());
+    if !run.has_scoped_input() {
+        params["ids"] = json!(run.inputs().iter().map(|i| i.0).collect::<Vec<_>>());
+    }
     (who, params)
 }
 

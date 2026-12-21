@@ -684,8 +684,9 @@ capability model proposed for PhotoCraft plug-ins
   symbols](#reading-type-images-and-symbols)) and a live effect's [`paintOutput`](#painted-live-effects); `3`, which
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
-  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds); or
-  `5`, which adds a live effect's [overlay](#output). A higher one is refused. `plugin.list` and `plugin.info` give it
+  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
+  `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; and `7`, which adds
+  filter and command [input scopes](#input). A higher level is refused. `plugin.list` and `plugin.info` give it
   as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -1221,6 +1222,14 @@ objects). A live effect gets one object: its geometry (`type`, `path`, `fillRule
 `strokes`, as a filter gets them (hosts from before these give geometry only). The paints are read only: an effect may
 draw as wide as a stroke or use a fill's colour to decide its shape, but it changes only the geometry, unless it
 declares `paintOutput` ([painted live effects](#painted-live-effects)).
+
+At API level 7, a filter can declare `"inputScope": "activeLayer"` or `"inputScope": "document"`
+with an explicit `doc.read` permission. The default is `"selection"`. Scoped filters can run without a
+selection and receive eligible objects in paint order. The active layer scope includes its groups and
+sublayers. Both scopes respect isolation and exclude hidden, locked, template, guide, and clipping
+artwork. A command can override the manifest's scope, including by choosing `"selection"`. Explicit
+`ids` take precedence, including an empty array. Replaying a scoped run without explicit IDs evaluates
+the scope again against the current document.
 
 An **exporter** gets something else: the native `.vectorcraft` document JSON without indentation, optional preview/PDF
 renditions or save-preference metadata (the format is documented in
