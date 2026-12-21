@@ -534,9 +534,9 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
         ],
         "symbolStyler" => &[
             ("Click or drag", true),
-            (" over symbols to apply a graphic style's fill  |  ", false),
+            (" over symbols to apply the fill of the style selected in the Graphic Styles panel  |  ", false),
             ("Alt+Drag", true),
-            (" to remove their fill and stroke overrides  |  ", false),
+            (" to reduce the style  |  ", false),
             ("[ or ]", true),
             (" to size the brush", false),
         ],

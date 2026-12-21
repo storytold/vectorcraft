@@ -7829,10 +7829,13 @@ already walks Image Trace. Short agent entry points:
   `points` as `[x, y, pressure]` (each point's pen pressure, 0..1, is the intensity there), and for `size`
   `proportional` (true) and `affectsDensity` (false). With `tool: style`, the style goes on by the brush's strength at
   each instance: one sample applies it in full only at the brush's center at intensity 10 or full pressure, and the
-  samples of a stroke add up (two samples at the center at intensity 5 apply it in full). With `alt`, `userDefined`
-  and `random` remove all of an instance's appearance items under the brush at once, whatever the brush's strength.
-  A `style` name the document
-  has no graphic style for counts as none (the document's first style after the default one). The Symbol Styler and the
+  samples of a stroke add up (two samples at the center at intensity 5 apply it in full). The style's fill
+  takes the place of the instance's stain. With `alt`, `userDefined` and `random` take the style off the same way, by
+  the brush's strength, and remove its fill when its amount reaches 0; an instance whose fill is not the style's (a
+  stain) is left as it is. The style tool needs a `style` whose graphic style has a fill, except with `average` and no
+  `shift`: without one, with a style without a fill, or with a name the document has no graphic style for, the
+  stroke is an error and changes nothing ([the help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/use-symbolism-tools-and-symbol-sets.html)
+  has the style chosen in the Graphic Styles panel first). The Symbol Styler and the
   Symbol Sprayer (its User Defined Style) send the style last clicked into the Graphic Styles panel's selection. `tool.setOption` on a symbolism tool refuses a `method` or
   Symbol Sprayer option that is not one of its names, a non-number `diameter`, `intensity` or `density`, a
   `diameter` outside 2..2000 or an `intensity` or `density` outside 1..10, a non-boolean switch, and a `symbol` or
@@ -7841,7 +7844,7 @@ already walks Image Trace. Short agent entry points:
   `symbol.spray` takes `attributes`
   `{scrunch?, size?, spin?, screen?, stain?, style?}`, each `average` or `userDefined`, with `color`, `keepModel` and
   `style` for the User Defined stain and style (with `style: userDefined`, a `style` the document does not have is an
-  error). `symbol.setDensity {from, to, ids?|id?}` gives the selected symbol
+  error, and with no `style` the instances get no style). `symbol.setDensity {from, to, ids?|id?}` gives the selected symbol
   sets a new Symbol Set Density. VectorCraft's own rules:
   - `random` gives each instance its own share of the tool's change for the whole stroke, from none of it to twice
     it (the Spinner: a turn either way; the Styler without `shift`: from none to the `userDefined` amount), the same
