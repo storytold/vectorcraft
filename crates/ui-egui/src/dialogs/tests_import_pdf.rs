@@ -650,6 +650,21 @@ fn a_background_open_keeps_the_text_choice_only_once_the_file_opens() {
     });
 }
 
+#[test]
+fn a_background_ai_open_keeps_the_implicit_pdf_text_preference() {
+    crate::opening::tests::with_threads(|| {
+        let mut app = app();
+        set_pdf_text(&mut app, "outlines");
+        app.run("prefs.set", json!({"key": "pdfTextAsForAi", "value": true})).unwrap();
+        io::open_bytes(&mut app, "two.ai", &text_pages(2), Some("two.ai".into())).unwrap();
+        assert_eq!(field(&app, "textAs"), "outlines");
+        confirm(&mut app).unwrap();
+        crate::opening::tests::open_ready(&mut app);
+        opened(&mut app);
+        assert_eq!(type_objects(&app), 0, "the background open uses its displayed default");
+    });
+}
+
 /// A profile question and any remaining read must finish before the Text choice is kept.
 #[test]
 fn import_pdf_text_choice_waits_for_profile_approval_and_installation() {
@@ -994,6 +1009,16 @@ fn a_pdf_with_an_editors_copy_of_its_art_does_not_take_the_pdf_text_preference()
     assert_eq!((field(&app, "__locked"), field(&app, "textAs"), field(&app, "__pdf")), (json!(false), json!("text"), json!(false)));
     let id = dialog_id(&app).expect("an Import PDF dialog");
     assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx(&app), id)));
+    app.run("prefs.set", json!({"key": "pdfTextAsForAi", "value": true})).unwrap();
+    assert!(import_pdf::offer(&mut app, "two.ai", &locked, None, None));
+    set(&mut app, "password", json!("pw"));
+    confirm(&mut app).unwrap();
+    assert_eq!(field(&app, "textAs"), "text", "unlocked AI with editing data resets the choice");
+    set(&mut app, "allPages", json!(false));
+    set(&mut app, "range", json!("1"));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 1, "the displayed text default remains in force for the selected page");
     // A choice picked before the file is unlocked stays.
     set_pdf_text(&mut app, "text");
     assert!(import_pdf::offer(&mut app, "two.pdf", &locked, None, None));
@@ -1031,6 +1056,17 @@ fn a_text_as_default_given_is_not_replaced_by_the_preference() {
     confirm(&mut app).unwrap();
     opened(&mut app);
     assert_eq!(type_objects(&app), 3, "AI placement honors its displayed default");
+    assert!(import_pdf::offer(
+        &mut app,
+        "two.ai",
+        &text_pages(2),
+        None,
+        Some(&json!({"link": false, "textAsDefault": "outlines", "textAsDefaultForAi": null}))
+    ));
+    assert_eq!(field(&app, "textAs"), "text", "null opts out just as the engine does");
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 4);
 }
 
 /// OK keeps the Text choice in the preference only when it was picked: a `textAs` a place gives
