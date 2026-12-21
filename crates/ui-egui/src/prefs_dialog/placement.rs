@@ -49,6 +49,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "deleteKeepsPathsJoined",
                     "doubleClickAddsAnchorPoints",
                     "easeArcEnds",
+                    "keepEllipseAnchorsLive",
                     "paintbrushClickDrawsDot",
                 ],
             ),
@@ -74,7 +75,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror", "repeaterResizeChangesCount"]),
+            section(
+                "Repeat",
+                &[
+                    "radialRepeatCenterHandle",
+                    "repeatOptionsOnMake",
+                    "repeatPreviewRadialMirror",
+                    "repeaterReleaseSelectsShapes",
+                    "repeaterResizeChangesCount",
+                ],
+            ),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",

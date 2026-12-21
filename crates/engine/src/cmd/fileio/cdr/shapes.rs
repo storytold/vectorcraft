@@ -220,7 +220,7 @@ impl Builder {
             Geometry::Rect { w, h, radii } => live_rect(*w, *h, *radii, m)?,
             Geometry::Ellipse { w, h } => {
                 let (x0, y0) = (w.min(0.0), h.min(0.0));
-                let live = LiveShape::Ellipse { w: w.abs(), h: h.abs(), pie: (0.0, 360.0), xf: m * Affine::translate((x0, y0)) };
+                let live = LiveShape::Ellipse { w: w.abs(), h: h.abs(), pie: (0.0, 360.0), xf: m * Affine::translate((x0, y0)), anchors: 4 };
                 (live.to_path(), Some(live))
             }
         };
