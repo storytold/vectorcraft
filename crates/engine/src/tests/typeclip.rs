@@ -372,12 +372,14 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A clipping container's own geometry effect keeps the bars of its unpainted mask in the clip,
-/// and a painted mask, whose paint becomes art, clips by its letters alone.
+/// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask in the
+/// clip. A visible painted mask clips by its letters alone.
 #[test]
 fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
     let _fonts = adding_fonts();
-    for (layer, unpainted) in [(false, true), (true, true), (false, false), (true, false)] {
+    for (layer, unpainted, hidden) in
+        [(false, true, false), (true, true, false), (false, false, false), (true, false, false), (false, false, true), (true, false, true)]
+    {
         let (mut s, mask) = type_clip(if unpainted { bars } else { painted }, false, None, false);
         let holder = if layer {
             s.edit("Clipping layer", |d, _| {
@@ -394,9 +396,16 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
             &json!({"ids": [holder.0], "effect": "distort.transform", "params": {"moveV": 15.0, "scaleV": 120.0}, "item": null}),
         )
         .unwrap();
+        if hidden {
+            s.edit("Hide", |d, _| {
+                d.node_mut(text).unwrap().visible = false;
+                Ok(())
+            })
+            .unwrap();
+        }
         let doc = &s.doc().unwrap().doc;
         let before = picture(doc);
-        if unpainted {
+        if unpainted || hidden {
             let mut without_bars = Document::clone(doc);
             let NodeKind::Text(t) = &mut without_bars.node_mut(text).unwrap().kind else { panic!("clipping type") };
             for r in &mut t.runs {
@@ -405,10 +414,13 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
             t.cached_bounds = None;
             assert!(same_look("bars must reveal clipped art", &before, &picture(&without_bars)).is_err());
         }
-        let name = format!("clipping {} with Transform, unpainted {unpainted}", if layer { "layer" } else { "group" });
-        let name = name.as_str();
-        create_outlines(&mut s, text, name);
-        same_look(name, &before, &picture(&s.doc().unwrap().doc)).unwrap();
+        let name = format!("clipping {} with Transform, unpainted {unpainted}, hidden {hidden}", if layer { "layer" } else { "group" });
+        let ids = create_outlines(&mut s, if hidden { holder } else { text }, &name);
+        let doc = &s.doc().unwrap().doc;
+        if hidden {
+            assert!(ids.iter().all(|id| !doc.node(*id).unwrap().visible), "{name}");
+        }
+        same_look(&name, &before, &picture(doc)).unwrap();
     }
 }
 

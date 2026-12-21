@@ -984,12 +984,12 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
-            // Geometry effects of a group around unpainted type reshape the renderer's run paths,
-            // letters and bars together: the outlines keep those paths, contours in the same order.
-            // Type whose paint became art clips by its letters alone, as the canvas draws it.
+            // Container geometry effects reshape the run paths of hidden or unpainted clipping
+            // type, with letters and bars together. Visible type whose paint became art clips by
+            // its letters alone.
             if clipping
                 && !reshaped
-                && !pieces.contains(&tid)
+                && (!n.visible || !pieces.contains(&tid))
                 && clipping_ancestor_reshapes_runs(d, tid)
                 && let Some(runs) = vectorcraft_render::effects::clipping_text_outline(&n)
                 && runs.children().is_some_and(|children| !children.is_empty())
