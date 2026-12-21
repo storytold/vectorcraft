@@ -1469,7 +1469,7 @@ pub(crate) fn has_seeded(n: &Node) -> bool {
 /// `n` with the paths in it that have a random Transform effect baked ([`seeds_baked`]). `None`
 /// when something else has one or a stroke cannot be outlined. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `d`.
-fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
+pub(super) fn bake_seeded(d: &Document, n: &Node) -> Option<Node> {
     if !has_seeded(n) {
         return Some(n.clone());
     }

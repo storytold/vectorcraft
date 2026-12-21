@@ -751,15 +751,24 @@ fn outline_on_plane(n: &mut Node) -> bool {
 }
 
 /// `outlines`, the flat outlines of type `n`, reshaped on its perspective plane
-/// ([`vectorcraft_render::effects::reshape_type_checked`]). The group keeps the type's name,
-/// transparency, opacity mask, raster effects and plane attachment. Returns an error when
-/// reshaping fails or its geometry effects cannot be applied in full.
-fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node> {
+/// ([`vectorcraft_render::effects::reshape_type_checked`]). Its inline graphics stay symbol
+/// instances while the type's geometry effects are all Transform effects, which place an instance
+/// as they move its letters; any other geometry effect bends them, so they become their art
+/// reshaped with the letters, as the canvas draws them. Type used as or inside a clipping path
+/// keeps its graphics as instances so only its glyphs contribute to the clipping region.
+/// The group keeps the type's name, transparency, opacity mask, raster effects and plane
+/// attachment. Returns an error when reshaping fails, its geometry effects cannot be applied in
+/// full, or a limit leaves the art of an inline graphic out.
+fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, in_clipping_path: bool) -> Result<Node> {
     use vectorcraft_render::effects;
 
-    let runs = effects::has_geometry(&n.appearance.effects).then(|| effects::outline_text(n)).flatten();
     let incomplete = || EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into());
-    let mut g = if let Some(mut runs) = runs {
+    let has_instances = outlines.children().into_iter().flatten().any(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    // Keep graphics as instances when the type clips directly or is part of a clipping path.
+    let reshape_inline_art = has_instances && !in_clipping_path && bends_inline_graphics(n);
+    let mut g = if reshape_inline_art {
+        effects::reshape_type_with_inline_art_checked(d, n).ok_or_else(incomplete)?
+    } else if let Some(mut runs) = effects::has_geometry(&n.appearance.effects).then(|| effects::outline_text(n)).flatten() {
         let mut letters = effects::reshape_type_checked(Some(d), n, &runs).ok_or_else(incomplete)?;
         let instances: Vec<_> =
             outlines.children().into_iter().flatten().filter(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).cloned().collect();
@@ -778,9 +787,14 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
     };
     g.extras_mut().type_outlines = true;
     g.set_clipping_path(n.is_clipping_path());
-    // Every piece has the id of the type, which seeds a random Transform effect left on its fills
-    // and strokes.
+    // Bake random Transform effects on fills and strokes with the original ids of the type and
+    // the symbols' art as seeds.
     bake_random_transforms(d, &mut g)?;
+    if reshape_inline_art {
+        reid_inline_art(d, &mut g)?;
+        // The art becomes objects of the document, which does not save the mark.
+        effects::unmark_inlines(&mut g);
+    }
     effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
     let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
     g.extras_mut().perspective = plane.map(|a| Box::new(PerspectiveAttachment::new(&a.plane, a.depth)));
@@ -807,6 +821,31 @@ fn take_instances(letters: &mut Node, placed: &Node) {
             }
         });
     }
+}
+
+/// Does type `n` have a visible geometry effect other than Transform? Such an effect reshapes the
+/// art of its inline graphics, which a symbol instance cannot show.
+fn bends_inline_graphics(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && vectorcraft_render::effects::is_geometry(&e.id) && e.id != "distort.transform")
+}
+
+/// Give each inline graphic in `n` and all its art new ids after baking any remaining random
+/// Transform effects, including those in opacity masks.
+fn reid_inline_art(d: &mut Document, n: &mut Node) -> Result<()> {
+    if n.extras().inline_art {
+        let art = super::expand::bake_seeded(d, n).ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
+        *n = d.reid(&art);
+        return Ok(());
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.extras().inline_art || c.children().is_some() || c.extras().mask.is_some() {
+            reid_inline_art(d, Arc::make_mut(c))?;
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        reid_inline_art(d, Arc::make_mut(&mut mask.art))?;
+    }
+    Ok(())
 }
 
 /// Apply the geometry effects of each path in `n` whose fills or strokes have a visible random
@@ -992,6 +1031,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 path.id = d.alloc_id();
                 children.insert(0, Arc::new(path));
             }
+            // Check whether the type contributes to a clipping path while it is still in the document.
+            let in_clipping_path = on_plane && (n.is_clipping_path() || super::flatten::in_clipping_path(d, tid));
             d.remove(tid)?;
             if children.is_empty() {
                 if clips {
@@ -1013,7 +1054,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             // they do on the type.
             let mut g = Node::group(d.alloc_id(), children);
             g.extras_mut().type_outlines = true;
-            let g = if on_plane { outlines_on_plane(d, &n, &g)? } else { super::flatten::carry(&n, g) };
+            let g = if on_plane { outlines_on_plane(d, &n, &g, in_clipping_path)? } else { super::flatten::carry(&n, g) };
             let gid = g.id;
             d.insert(par, idx, g)?;
             out.push(gid);

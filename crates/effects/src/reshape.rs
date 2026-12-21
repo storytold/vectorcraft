@@ -1063,7 +1063,8 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// `None` when the art has more objects than `frame`, the placement limit
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
 /// ([`SYMBOL_ART_MAX_NODES`]) takes; the placement limit, for the art of a symbol instance in it,
-/// leaves the instance's art out. Each of these records a dropped graphic ([`INLINES_DROPPED`]).
+/// leaves the instance's art out. Type at the inline depth limit keeps its glyph outlines.
+/// Artwork left out by any of these limits records a dropped graphic ([`INLINES_DROPPED`]).
 fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
     // A spent frame takes nothing more, so the art is not counted for it.
@@ -1088,7 +1089,10 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         }
         NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => match InlineFrame::enter() {
             Some(nested) => outline_text_as_drawn(symbols.document(), m, &nested),
-            None => outline_text(m),
+            None => {
+                note_inlines_past_depth(symbols.document(), t);
+                outline_text(m)
+            }
         },
         _ => outline_text(m),
     };
@@ -1118,9 +1122,17 @@ thread_local! {
     /// How many [`InlineFrame`]s are held, one inside another, and how many objects of inline
     /// graphics they have taken since the outermost one was entered.
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
-    /// Whether a limit left the art of an inline graphic, or of a symbol instance in one, out
-    /// ([`placed_inline`]) since [`with_complete_inlines`] last cleared it.
+    /// Whether a placement, art size or depth limit left the art of an inline graphic, or of a
+    /// symbol instance in one, out since [`with_complete_inlines`] last cleared it.
     static INLINES_DROPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// At the depth limit, only graphics that would have been placed count as dropped.
+fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
+    let t = doc.inline_resolved(t);
+    if !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.is_empty() {
+        INLINES_DROPPED.set(true);
+    }
 }
 
 /// The inline graphics of one type object being placed ([`placed_inline`]). Type in the art of an
@@ -1306,7 +1318,13 @@ fn outline_art_with(
     // Held until the type in the art is outlined, which places the inline graphics of that type.
     let inlines = match &n.kind {
         NodeKind::Text(t) if symbol_art.is_none() && t.runs.iter().any(|r| r.inline.is_some()) => {
-            symbols.or(paint_doc).and_then(|d| Some((d, InlineFrame::enter()?)))
+            symbols.or(paint_doc).and_then(|d| match InlineFrame::enter() {
+                Some(frame) => Some((d, frame)),
+                None => {
+                    note_inlines_past_depth(d, t);
+                    None
+                }
+            })
         }
         _ => None,
     };
@@ -1818,7 +1836,7 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
     as_art(doc, n, symbol_art)
 }
 
-/// [`reshape`], returning `None` if a placement limit left inline artwork out.
+/// [`reshape`], returning `None` if a placement, art size or depth limit left inline artwork out.
 pub fn reshape_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| reshape(doc, n, symbol_art))
 }
@@ -1827,12 +1845,27 @@ pub fn reshape_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_ar
 /// can be applied in full. Returns `None` when reshaping fails, exceeds its geometry budget or
 /// meets a stroke too complex to outline completely ([`crate::try_live_outlines`]).
 pub fn reshape_type_checked(doc: Option<&Document>, n: &Node, outlines: &Node) -> Option<Node> {
+    checked_type_art(doc, n, Some(outlines))
+}
+
+/// Projected type `n` reshaped with the art of its inline graphics, as the canvas draws it
+/// ([`reshape`]), when its object geometry effects can be applied in full. The art of each graphic
+/// is a group marked [`vectorcraft_doc::NodeExtras::inline_art`] ([`unmark_inlines`] takes the
+/// marks off). Returns `None` as [`reshape_type_checked`] does, and when a placement, art size or
+/// depth limit leaves inline artwork out, including in the art of a linked opacity mask.
+pub fn reshape_type_with_inline_art_checked(doc: &Document, n: &Node) -> Option<Node> {
+    with_complete_inlines(|| checked_type_art(Some(doc), n, None))
+}
+
+/// [`reshape_type_checked`] of `symbol_art` as the outlines of `n`, or of the outlines with inline
+/// graphics that `doc` gives when it is `None` ([`outline_art_with`]).
+fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Text(_)) || n.projection().is_none() {
         return None;
     }
     let mut complete = true;
     let flags = (false, Some(&mut complete));
-    crate::try_live_outlines(|| as_art_opts(doc, doc, n, Some(outlines), &outline_text, &SymbolNodes::default(), flags)).ok()?
+    crate::try_live_outlines(|| as_art_opts(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default(), flags)).ok()?
 }
 
 /// `n` (see [`needs_outline`], or a path with [`has_transform_art`]) as plain art for Expand
@@ -1840,13 +1873,13 @@ pub fn reshape_type_checked(doc: Option<&Document>, n: &Node, outlines: &Node) -
 /// geometry effects, else type with fills or strokes of its own outlined, an image with fills or
 /// strokes of its own that paint a shape, or a symbol instance's art reshaped by the geometry
 /// effects of its active fill or stroke ([`has_item_geometry`]), in the same form. `None` when it
-/// has none of these, and when a limit leaves the art of an inline graphic of its type out
-/// ([`placed_inline`]): the object then stays as it is.
+/// has none of these, and when a placement, art size or depth limit leaves inline artwork out.
+/// The object then stays as it is.
 pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| expanded_art(doc, n, symbol_art))
 }
 
-/// Reject art that a placement limit left incomplete.
+/// Reject art that a placement, art size or depth limit left incomplete.
 fn with_complete_inlines(build: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let outer = INLINES_DROPPED.replace(false);
     let art = build();
@@ -1877,12 +1910,19 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
     Some(art)
 }
 
-/// Take [`vectorcraft_doc::NodeExtras::inline_art`] off the groups in `n`.
-fn unmark_inlines(n: &mut Node) {
-    each_inline_mut(n, &mut |inline| {
-        inline.extras_mut().inline_art = false;
-        unmark_inlines(inline);
-    });
+/// Take [`vectorcraft_doc::NodeExtras::inline_art`] off the groups in `n` and its opacity masks.
+pub fn unmark_inlines(n: &mut Node) {
+    if n.extras().inline_art {
+        n.extras_mut().inline_art = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.extras().inline_art || c.children().is_some() || c.extras().mask.is_some() {
+            unmark_inlines(Arc::make_mut(c));
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        unmark_inlines(Arc::make_mut(&mut mask.art));
+    }
 }
 
 /// Symbol instance `n` as plain art for Expand Appearance, with or without geometry effects: the
@@ -5114,6 +5154,21 @@ fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
 #[cfg(test)]
 mod review11_marks {
     use super::*;
+
+    #[test]
+    fn unmark_inlines_clears_marks_in_opacity_mask_art() {
+        let mut inline = Node::group(NodeId(4), vec![]);
+        inline.extras_mut().inline_art = true;
+        let outlines = Node::group(NodeId(3), vec![Arc::new(inline)]);
+        let mut masked = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(outlines, true)));
+        let mut art = Node::group(NodeId(1), vec![Arc::new(masked)]);
+
+        unmark_inlines(&mut art);
+
+        let mask = art.children().unwrap()[0].extras().mask.as_ref().unwrap();
+        assert!(!mask.art.children().unwrap()[0].extras().inline_art);
+    }
 
     #[test]
     fn painted_plugin_work_counts_all_compound_members() {
