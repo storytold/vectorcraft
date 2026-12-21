@@ -435,19 +435,35 @@ fn plugin_paired_fields_wrap_and_do_not_pair_with_another_row_when_hidden() {
         "y":{"type":"int","min":0,"max":100,"default":20,"label":"Vertical offset","tab":"Position","visibleWhen":{"show":[true]}},
         "count":{"type":"int","min":1,"max":100,"default":3,"label":"Copies","tab":"Position"}}}"#;
     let mut h = harness_of(id, manifest);
-    let bounds = |h: &Harness| {
+    let reveal_copies = |h: &mut Harness| {
+        let dialog = h.get_by_role(Role::Dialog);
+        let copies = dialog
+            .query_all_by_role(Role::SpinButton)
+            .find(|node| node.accesskit_node().label().is_some_and(|name| name.trim_end_matches(':') == "Copies"))
+            .expect("Copies is present in the form");
+        copies.scroll_to_me();
+        h.run_steps(4);
+        let drawn = crate::tests_labels::painted_shapes(&h.output().shapes).into_iter().any(|(shape, transform, clip)| {
+            let egui::Shape::Text(label) = shape else { return false };
+            label.galley.text().trim_end_matches(':') == "Copies" && clip.contains_rect(transform * label.visual_bounding_rect())
+        });
+        assert!(drawn, "Copies is visible in the form");
+    };
+    let bounds = |h: &mut Harness| {
+        reveal_copies(h);
         (
             control_rect(h, Role::SpinButton, "Horizontal offset"),
             control_rect(h, Role::SpinButton, "Vertical offset"),
             control_rect(h, Role::SpinButton, "Copies"),
         )
     };
-    let (x, y, count) = bounds(&h);
+    let (x, y, count) = bounds(&mut h);
     assert!(x.right() <= y.left() && x.top() < y.bottom() && y.top() < x.bottom(), "the pair shares a line: {x:?}, {y:?}");
     assert!(count.top() >= x.bottom().max(y.bottom()), "a third field has its own line");
     set(&mut h, "y", json!(42)).unwrap();
     set(&mut h, "show", json!(false)).unwrap();
     assert!(!shows_field(&h, "Vertical offset"));
+    reveal_copies(&mut h);
     let x = control_rect(&h, Role::SpinButton, "Horizontal offset");
     let count = control_rect(&h, Role::SpinButton, "Copies");
     assert!(count.top() >= x.bottom(), "hiding the partner must not pair Copies with Horizontal offset");
@@ -456,7 +472,7 @@ fn plugin_paired_fields_wrap_and_do_not_pair_with_another_row_when_hidden() {
     h.set_size(narrow);
     h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, narrow));
     h.run_steps(6);
-    let (x, y, count) = bounds(&h);
+    let (x, y, count) = bounds(&mut h);
     assert!(x.bottom() <= y.top() && y.bottom() <= count.top(), "the pair wraps in a narrow window: {x:?}, {y:?}, {count:?}");
     let dialog = h.get_by_role(Role::Dialog).rect();
     assert!(dialog.contains_rect(x) && dialog.contains_rect(y), "wrapped controls remain inside the dialog");
