@@ -7881,6 +7881,11 @@ already walks Image Trace. Short agent entry points:
   `keepArt: true` when its New Symbol button, with or without Alt, or its New Symbol… menu item is used with Shift
   held, through Symbol Options' OK (`ui.symbolOptions {keepArt: true}`), and when art dragged off the canvas is
   released on the panel with Shift held),
+  `symbol.duplicateLinked {ids?, id?, dx?, dy?}` (Object › Duplicate Linked: turn the selected ordinary artwork
+  into a shared static symbol and place a second linked instance, selecting the copy. If a single symbol instance
+  is selected, duplicate that instance with its existing definition. `dx` and `dy` are point offsets, defaulting
+  to Paste Offset; both instances can be moved and transformed independently. Use `symbol.edit` to edit their
+  shared artwork or `symbol.breakLink` to unlink one. The result includes `name`, `original` and `id`),
   `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0

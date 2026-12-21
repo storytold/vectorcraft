@@ -338,6 +338,46 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Create a second linked instance, converting ordinary selected art to a static symbol when needed.
+pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "symbol.duplicateLinked";
+    let ids = roots(s, p)?;
+    let offset = Vec2::new(number_or(p, "dx", s.prefs.paste_offset, C)?, number_or(p, "dy", s.prefs.paste_offset, C)?);
+    let st = s.doc()?;
+    let existing = match ids.as_slice() {
+        [id] => st.doc.node(*id).and_then(|node| match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some((*id, symbol.clone())),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let (name, art) = match &existing {
+        Some((_, name)) => (name.clone(), None),
+        None => {
+            let mut art = selection_art(s, p)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+            crate::cmd::threads::keep_shown_text(&st.doc, &mut art);
+            (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?))
+        }
+    };
+    let (original, id) = s.edit("Duplicate Linked", |d, sel| {
+        let original = if let Some((art, size, center)) = art {
+            store_symbol(d, &art, &name, size);
+            let position = place_xf(center, size, SymbolRegistration::CENTER);
+            instance_in_place(d, &ids, &name, position)?
+        } else {
+            existing.as_ref().map(|(id, _)| *id).ok_or_else(|| bad(C, "nothing selected"))?
+        };
+        let source = d.node(original).cloned().ok_or(EngineError::NoNode(original))?;
+        let (parent, index, _) = d.position(original).ok_or(EngineError::NoNode(original))?;
+        let mut duplicate = d.reid_with_connectors(&source);
+        duplicate.transform(Affine::translate(offset), false);
+        let id = d.insert(parent, index + 1, duplicate)?;
+        sel.set([id]);
+        Ok((original, id))
+    })?;
+    Ok(json!({"name": name, "original": original.0, "id": id.0}))
+}
+
 pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.options";
     let name = resolve_symbol(&s.doc()?.doc, p, C)?;
@@ -1501,6 +1541,40 @@ fn restack(d: &mut Document, ids: &std::collections::HashSet<NodeId>, back: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_duplicates_share_one_definition_and_can_be_unlinked() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 50, "y": 40, "width": 20, "height": 30})).unwrap();
+        let undo = session.doc().unwrap().history.undo.len();
+        let result = session.execute("symbol.duplicateLinked", &json!({"dx": 100, "dy": 0})).unwrap();
+        let original = NodeId(result["original"].as_u64().unwrap());
+        let copy = NodeId(result["id"].as_u64().unwrap());
+        let name = result["name"].as_str().unwrap();
+        let st = session.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert_eq!(st.doc.symbols.len(), 1);
+        let source_xf = match &st.doc.node(original).unwrap().kind {
+            NodeKind::SymbolInstance { symbol, xf } if symbol == name => *xf,
+            other => panic!("expected linked source, got {other:?}"),
+        };
+        let copy_xf = match &st.doc.node(copy).unwrap().kind {
+            NodeKind::SymbolInstance { symbol, xf } if symbol == name => *xf,
+            other => panic!("expected linked copy, got {other:?}"),
+        };
+        assert_eq!(copy_xf, Affine::translate(Vec2::new(100.0, 0.0)) * source_xf);
+        assert_eq!(st.selection.objects, vec![copy]);
+        let again = session.execute("symbol.duplicateLinked", &json!({"dx": 100, "dy": 0})).unwrap();
+        assert_eq!(again["name"], name);
+        assert_eq!(session.doc().unwrap().doc.symbols.len(), 1, "duplicating an instance keeps its definition");
+        let unlinked = session.execute("symbol.breakLink", &json!({})).unwrap();
+        let unlinked = NodeId(unlinked["ids"][0].as_u64().unwrap());
+        let d = &session.doc().unwrap().doc;
+        assert!(!matches!(d.node(unlinked).unwrap().kind, NodeKind::SymbolInstance { .. }));
+        assert!(matches!(d.node(original).unwrap().kind, NodeKind::SymbolInstance { .. }));
+        assert!(matches!(d.node(copy).unwrap().kind, NodeKind::SymbolInstance { .. }));
+    }
 
     #[test]
     fn over_budget_placement_skips_later_cost_estimates() {

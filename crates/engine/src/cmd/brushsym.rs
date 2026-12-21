@@ -222,6 +222,15 @@ pub fn specs() -> Vec<CommandSpec> {
             symbol_new
         ),
         cmd!(
+            "symbol.duplicateLinked",
+            "Duplicate Linked",
+            ["Object"],
+            None,
+            "{ids?|id?, dx?, dy?} create a linked copy offset from the selected artwork (dx and dy default to the Paste Offset preference, in points); a single symbol instance keeps its existing definition; other artwork becomes a shared static symbol, and both instances use it. The new instance is selected, and the operation is one undo step. Edit the shared artwork with symbol.edit or make one instance independent with symbol.breakLink → {name, original, id}",
+            has_selection,
+            symbol_duplicate_linked
+        ),
+        cmd!(
             "symbol.options",
             "Symbol Options…",
             [],

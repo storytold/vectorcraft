@@ -249,6 +249,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 Sep,
+                c("Duplicate Linked", "symbol.duplicateLinked"),
                 c("Group", "object.group"),
                 c("Ungroup", "object.ungroup"),
                 sub(
