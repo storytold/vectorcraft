@@ -134,17 +134,27 @@ fn stroke_pressure(samples: &[Sample]) -> Option<PressureProfile> {
 /// Smooth Blob Brush pressure over the same document-space distance as its Fidelity setting.
 /// Do it before the tip's coordinate transform so changing tip roundness does not change
 /// how much pen jitter the tool removes.
-pub(super) fn smooth_blob_pressure(samples: &mut [Sample], fidelity: f64) {
+pub(super) fn smooth_blob_pressure(samples: &[Sample], mapped: &[Sample], fidelity: f64) -> Option<PressureProfile> {
     let length: f64 = samples.windows(2).map(|pair| pair[0].pt.distance(pair[1].pt)).sum();
     if length <= 1e-9 {
-        return;
+        return None;
     }
-    let Some(profile) = stroke_pressure(samples) else { return };
+    let profile = stroke_pressure(samples)?;
     let smooth = profile.smoothed(fidelity / length);
     let positions = along(samples);
-    for (sample, t) in samples.iter_mut().zip(positions) {
-        sample.pressure = Some(smooth.at(t));
-    }
+    let mapped_positions = along(mapped);
+    PressureProfile::from_samples(smooth.points.into_iter().map(|(t, pressure)| {
+        let i = positions.partition_point(|at| *at <= t);
+        let at = if i == 0 {
+            0.0
+        } else if i == positions.len() {
+            1.0
+        } else {
+            let fraction = (t - positions[i - 1]) / (positions[i] - positions[i - 1]);
+            mapped_positions[i - 1] + fraction * (mapped_positions[i] - mapped_positions[i - 1])
+        };
+        (at, pressure)
+    }))
 }
 
 /// Where an airbrush pen's finger wheel was set along a freehand stroke, when any of its samples
