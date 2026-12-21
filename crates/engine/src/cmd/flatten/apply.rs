@@ -2384,8 +2384,14 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
             {
                 return true;
             }
-        } else if let Some(brush) = scan.brushes_pending.pop() {
-            for art in brush.art() {
+        } else if let Some((brush, closed)) = scan.brushes_pending.pop() {
+            let art = match &brush.kind {
+                vectorcraft_brush::BrushKind::Pattern(p) if closed => {
+                    std::iter::once(&p.side).chain([&p.outer_corner, &p.inner_corner].into_iter().flatten()).collect()
+                }
+                _ => brush.art(),
+            };
+            for art in art {
                 let count = art.count_with_masks() as u64;
                 if count > scan.nodes_left {
                     return true;
@@ -2431,8 +2437,8 @@ struct SymbolScan<'a> {
     patterns_seen: HashSet<String>,
     patterns_pending: Vec<String>,
     brushes: BrushLookup,
-    brushes_seen: HashSet<(String, Option<Arc<str>>)>,
-    brushes_pending: Vec<Arc<Brush>>,
+    brushes_seen: HashSet<(String, Option<Arc<str>>, bool)>,
+    brushes_pending: Vec<(Arc<Brush>, bool)>,
     /// The enclosing symbols, to avoid recursive expansion and limit nesting depth.
     path: Vec<String>,
     /// How much more art the scan inspects on cache misses; art past it counts as possibly
@@ -2483,10 +2489,18 @@ impl<'a> SymbolScan<'a> {
                 self.collect_pattern(item.paint());
                 if let AppearanceItem::Stroke(s) = item
                     && let Some(name) = &s.brush
-                    && self.brushes_seen.insert((name.clone(), s.brush_placement.clone()))
-                    && let Some(brush) = self.brushes.stroke(self.doc, s)
                 {
-                    self.brushes_pending.push(brush);
+                    // Only skip end tiles when the stroke follows known closed geometry.
+                    // Effects can change that geometry, so their tiles remain conservative.
+                    let closed = n.appearance.effects.is_empty()
+                        && item.effects().is_empty()
+                        && s.dash.is_none()
+                        && matches!(&n.kind, NodeKind::Path { path, .. } if !path.subpaths.is_empty() && path.subpaths.iter().all(|sub| sub.closed));
+                    if self.brushes_seen.insert((name.clone(), s.brush_placement.clone(), closed))
+                        && let Some(brush) = self.brushes.stroke(self.doc, s)
+                    {
+                        self.brushes_pending.push((brush, closed));
+                    }
                 }
             }
             if let NodeKind::Text(t) = &n.kind {
@@ -2508,6 +2522,17 @@ impl<'a> SymbolScan<'a> {
         if self.path.len() >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             self.cut = 0;
             return false;
+        }
+        if let NodeKind::Text(t) = &n.kind {
+            if n.type_path_shape().is_some_and(|shape| self.draws_transparent_symbol(&shape)) {
+                return true;
+            }
+            for inline in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                let instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: inline.symbol.clone(), xf: Affine::IDENTITY });
+                if self.draws_transparent_symbol(&instance) {
+                    return true;
+                }
+            }
         }
         let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind else {
             return n.children().into_iter().flatten().any(|c| self.draws_transparent_symbol(c));
@@ -3321,8 +3346,48 @@ mod tests {
         assert!(!symbol_art_shows_transparency(&d, &options), "a zero-width stroke paints nothing");
         let style = CharStyle { fill: paint, ..Default::default() };
         let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", style))));
+        let text_id = text.id;
         d.insert(Some(layer), 1, text).unwrap();
         assert!(symbol_art_shows_transparency(&d, &options), "a text run paints its pattern without an appearance item");
+        let NodeKind::Text(t) = &mut d.node_mut(text_id).unwrap().kind else { panic!("text") };
+        let paint = t.runs[0].style.fill.clone();
+        t.runs[0].style = CharStyle::default();
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(area) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(paint, Paint::None, 0.0)));
+        assert!(symbol_art_shows_transparency(&d, &options), "the painted type path counts too");
+        let NodeKind::Text(t) = &mut d.node_mut(text_id).unwrap().kind else { panic!("text") };
+        t.type_path_paint = None;
+        t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Tile art"), CharStyle::default())];
+        assert!(symbol_art_shows_transparency(&d, &options), "an inline symbol draws its translucent definition");
+    }
+
+    #[test]
+    fn symbol_pattern_preflight_ignores_unused_brush_end_tiles() {
+        use vectorcraft_brush::{BrushKind, PatternBrush};
+        let area = Rect::new(0.0, 0.0, 60.0, 60.0);
+        let mut d = Document::new(60.0, 60.0);
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.opacity = 0.5;
+        d.symbols.push(Symbol { name: "Tile art".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tile art".into(), xf: Affine::IDENTITY });
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(instance)]));
+        let tip = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        let brush = Brush { name: "Ends".into(), kind: BrushKind::Pattern(PatternBrush { start: Some(tip), ..Default::default() }) };
+        vectorcraft_brush::store(&mut d, &[brush]);
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+        appearance.stroke_mut().unwrap().brush = Some("Ends".into());
+        let path = Node::path(d.alloc_id(), shapes::rectangle(area), appearance.clone());
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, path).unwrap();
+        let options = FlattenOptions::default();
+        assert!(!symbol_art_shows_transparency(&d, &options), "closed paths do not draw start tiles");
+        let path = Node::path(d.alloc_id(), shapes::line((0.0, 20.0).into(), (60.0, 20.0).into()), appearance);
+        d.insert(Some(layer), 1, path).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "open paths still consult start tiles");
     }
 
     #[test]
