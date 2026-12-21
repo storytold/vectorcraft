@@ -19202,7 +19202,8 @@ the type's id and its effects, live. Type in perspective that is not outlined on
 region those effects make instead. Type in a group that is the clipping path of a group or layer gives its letters
 alone, or those run paths when it has geometry effects of its own. When geometry effects on a group around unpainted or hidden
 type in a clipping path, or on the clipping group or layer itself, reshape the type, its outlines are one path per run
-of characters, letters and bars together, and the effects stay live. Type in a live object that clips (a repeat) gives
+of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
+outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
 editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.

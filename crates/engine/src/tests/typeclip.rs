@@ -361,7 +361,24 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
         // Roughen and 3D can change painted type when outlined, so compare only their regions.
         let region_only = effect == "distort.roughen" || effect.starts_with("threeD");
         let clips = |c: &TypeClip| c.name.contains("in None") && (!region_only || c.name.starts_with("bars"));
-        for TypeClip { name, session: mut s, mask } in type_clips().into_iter().filter(clips) {
+        let mut cases: Vec<_> = type_clips().into_iter().filter(clips).collect();
+        if effect == "distort.roughen" {
+            let (session, mask) = type_clip(
+                |t| {
+                    bars(t);
+                    let mut second = t.runs[0].clone();
+                    second.text = t.runs[0].text.split_off(2);
+                    second.style.tracking = 40.0;
+                    t.runs.push(second);
+                    t.xf *= Affine::scale_non_uniform(1.0, 1.5);
+                },
+                false,
+                None,
+                false,
+            );
+            cases.push(TypeClip { name: "uneven bars in two runs".into(), session, mask });
+        }
+        for TypeClip { name, session: mut s, mask } in cases {
             let text = the_type(&s.doc().unwrap().doc);
             s.execute("effect.apply", &json!({"ids": [text.0], "effect": effect, "params": params, "item": null})).unwrap();
             let before = picture(&s.doc().unwrap().doc);
@@ -530,6 +547,26 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
             assert!(ids.iter().all(|id| !doc.node(*id).unwrap().visible), "{name}");
         }
         same_look(&name, &before, &picture(doc)).unwrap();
+        if !layer && kind == "painted" && !hidden {
+            let wrapper = doc.node(holder).unwrap();
+            let bounds = wrapper.clip_paint_bounds().unwrap();
+            let inner = bounds.clip;
+            assert!(!bounds.paint.is_empty() && bounds.paint.iter().all(|id| wrapper.children().unwrap().iter().any(|part| part.id == *id)));
+            s.edit("Set opacity", |d, _| {
+                d.node_mut(inner).unwrap().opacity = 0.75;
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [inner.0]})).unwrap();
+            s.execute("object.clippingMask.release", &json!({})).unwrap();
+            assert!(!s.doc().unwrap().doc.node(inner).unwrap().clips());
+            s.edit("Clip again", |d, _| {
+                d.node_mut(inner).unwrap().set_clips(true);
+                Ok(())
+            })
+            .unwrap();
+            assert!(s.doc().unwrap().doc.node(holder).unwrap().extras().clip_paint_bounds.is_none());
+        }
     }
 }
 

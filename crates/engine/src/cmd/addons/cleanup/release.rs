@@ -291,10 +291,12 @@ impl<'a> Release<'a> {
                 self.node(d, Arc::clone(c), member, &mut kept)?;
             }
         }
-        if self.total() != before
-            && let Some(ch) = Arc::make_mut(&mut n).children_mut()
-        {
-            *ch = kept;
+        if self.total() != before {
+            let node = Arc::make_mut(&mut n);
+            if let Some(ch) = node.children_mut() {
+                *ch = kept;
+            }
+            node.drop_marks_of_other_kinds();
         }
         out.push(n);
         Ok(())

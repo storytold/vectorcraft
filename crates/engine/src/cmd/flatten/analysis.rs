@@ -691,6 +691,14 @@ pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: boo
         }
     };
     let outlines = separate_in_place(d, holder, &text, &seeded, &|_| {});
+    if let Some(out) = &outlines
+        && let Some((wrapper, clip)) = out.moved
+        && let Some(node) = d.node_mut(wrapper)
+    {
+        let paint =
+            out.painted.iter().filter(|part| node.children().into_iter().flatten().any(|child| child.id == part.id)).map(|part| part.id).collect();
+        node.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip, paint }));
+    }
     failed.into_inner().map_or(Ok(outlines), Err)
 }
 
