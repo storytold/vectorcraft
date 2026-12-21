@@ -610,6 +610,21 @@ fn grouping_separated_clipping_paint_keeps_the_reference_bounds() {
         assert!(new_bounds.excludes_node(doc.node(grouped).unwrap()));
         assert!(new_bounds.excludes(original));
         same_look("grouped separated clipping paint", &before, &picture(doc)).unwrap();
+        let holder_node = doc.node(holder).unwrap();
+        let group_index = holder_node.children().unwrap().iter().position(|child| child.id == grouped).unwrap();
+        let copy = Document::clone(doc).reid(holder_node);
+        let copy_group = &copy.children().unwrap()[group_index];
+        let copied_paint = copy_group.children().unwrap()[0].id;
+        let copied_bounds = copy.clip_paint_bounds().unwrap();
+        assert_ne!(copied_paint, original);
+        assert!(copied_bounds.excludes(copied_paint));
+        assert!(copied_bounds.excludes_node(copy_group));
+        assert!(!copied_bounds.excludes(original));
+        // Ungrouping before any ordinary artwork enters the group preserves its look as well.
+        s.execute("object.ungroup", &json!({})).unwrap();
+        same_look("ungrouped paint-only group", &before, &picture(&s.doc().unwrap().doc)).unwrap();
+        s.execute("select.set", &json!({"ids": [original.0]})).unwrap();
+        let grouped = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
         let ordinary = NodeId(s.execute("shape.rectangle", &json!({"x": 580, "y": 480, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
         s.edit("Add ordinary art to the group", |d, _| {
             let ordinary = d.remove(ordinary)?;
