@@ -29,6 +29,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
     ),
     (
+        "repeaterReleaseSelectsShapes",
+        "Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.",
+    ),
+    (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
@@ -396,6 +400,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "taskBarPaintPopover",
         "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
+    ),
+    (
+        "swatchGroupFolders",
+        "The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (

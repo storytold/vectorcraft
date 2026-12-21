@@ -74,7 +74,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror"]),
+            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror", "repeaterReleaseSelectsShapes"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -228,7 +228,15 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
             section(
                 "Panels and Tools",
-                &["autoCollapseIconPanels", "toolGroupLabels", "toolStripsInRow", "uiToolIcons", "__taskBar", "taskBarPaintPopover"],
+                &[
+                    "autoCollapseIconPanels",
+                    "toolGroupLabels",
+                    "toolStripsInRow",
+                    "uiToolIcons",
+                    "__taskBar",
+                    "taskBarPaintPopover",
+                    "swatchGroupFolders",
+                ],
             ),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),

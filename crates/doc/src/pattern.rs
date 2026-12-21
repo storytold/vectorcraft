@@ -1771,24 +1771,32 @@ impl RepeatSpec {
 
     /// Whether the source, boundary, and options produce finite copy transforms within the work limit.
     pub fn repeater_fit_valid(&self) -> bool {
-        self.repeater_fit_valid_in(None)
+        self.repeater_fit_count(None).is_some()
     }
 
     /// The same check with the actual art of symbols available for Template placement.
     pub fn repeater_fit_valid_with_doc(&self, doc: &Document) -> bool {
-        self.repeater_fit_valid_in(Some(&doc.symbol_boxes()))
+        self.repeater_fit_count_with_doc(doc).is_some()
     }
 
-    fn repeater_fit_valid_in(&self, symbols: Option<&SymbolBoxes<'_>>) -> bool {
-        let RepeatKind::Repeater(grid) = &self.kind else { return true };
+    /// The copy count retained by a valid Repeater layout, up to the layout's copy limit.
+    pub fn repeater_fit_count_with_doc(&self, doc: &Document) -> Option<usize> {
+        self.repeater_fit_count(Some(&doc.symbol_boxes()))
+    }
+
+    fn repeater_fit_count(&self, symbols: Option<&SymbolBoxes<'_>>) -> Option<usize> {
+        let RepeatKind::Repeater(grid) = &self.kind else { return Some(0) };
         let count = NestedCount::new(None).with_template_symbols(symbols);
         if let Some(sources) = self.template_sources(&count) {
-            return !sources.interrupted && self.template_placements(grid, &sources, None).is_some();
+            if sources.interrupted {
+                return None;
+            }
+            return self.template_placements(grid, &sources, None).map(|copies| copies.len());
         }
         let (bounds, _) = self.budget_source_bounds(&count);
-        let Some(source) = self.source_in_frame(grid, bounds, &count).ok().flatten() else { return false };
-        let Some((path, rule)) = self.layout_outline(grid) else { return false };
-        crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).is_some()
+        let source = self.source_in_frame(grid, bounds, &count).ok().flatten()?;
+        let (path, rule) = self.layout_outline(grid)?;
+        crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).map(|copies| copies.len())
     }
 
     /// Lay out a Template from its measured named sources. `None` when the layout is refused.
