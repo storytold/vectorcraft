@@ -429,3 +429,53 @@ fn a_named_importer_refuses_a_large_file_before_reading_it() {
     drop(_held);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn nested_importer_placement_keeps_visible_sublayers_as_ordered_groups() {
+    let mut s = with_document();
+    let manifest = r#"{"id":"test.place.nested","name":"Nested placement","version":"1","kind":"importer","api":4,"extensions":["tpn"],"place":true,"outputKinds":["layer"]}"#;
+    let art: Value = serde_json::from_str(ART).unwrap();
+    let mut objects = vec![art["objects"][0].clone(); 6];
+    for (i, object) in objects.iter_mut().enumerate() {
+        object["name"] = json!(format!("Art {i}"));
+    }
+    let output = json!({"objects": objects, "layers": [
+        {"name":"Outer", "children":[2,
+            {"name":"Inside", "locked":true, "children":[1,
+                {"name":"Hidden child", "visible":false, "objects":[3]},
+                {"name":"Deep", "objects":[4]}]},
+            0]},
+        {"name":"Hidden parent", "visible":false, "children":[{"name":"Visible child", "objects":[5]}]}
+    ]});
+    let entry = install(&mut s, &tpl::returning(manifest, &output.to_string()));
+    assert_eq!(entry["permissions"], json!(["import.read"]));
+    let before = state(&mut s);
+    let r = place(&mut s, "Nested.tpn", b"?", json!({"at": [300, 400]})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    let check = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let root = d.node(NodeId(id)).unwrap();
+        let NodeKind::Group { children, .. } = &root.kind else { panic!("not a placed group") };
+        let [first, inside, last] = children.as_slice() else { panic!("wrong visible outer members") };
+        assert_eq!((first.name.as_deref(), last.name.as_deref()), (Some("Art 2"), Some("Art 0")));
+        assert!(matches!(first.kind, NodeKind::Path { .. }) && matches!(last.kind, NodeKind::Path { .. }));
+        assert_eq!(inside.name.as_deref(), Some("Inside"));
+        assert!(inside.locked);
+        let NodeKind::Group { children, .. } = &inside.kind else { panic!("sublayer is not a group") };
+        let [middle, deep] = children.as_slice() else { panic!("wrong visible inner members") };
+        assert_eq!(middle.name.as_deref(), Some("Art 1"));
+        assert!(matches!(middle.kind, NodeKind::Path { .. }));
+        assert_eq!(deep.name.as_deref(), Some("Deep"));
+        let NodeKind::Group { children, .. } = &deep.kind else { panic!("deep sublayer is not a group") };
+        let [path] = children.as_slice() else { panic!("wrong deep members") };
+        assert_eq!(path.name.as_deref(), Some("Art 4"));
+        assert!(matches!(path.kind, NodeKind::Path { .. }));
+    };
+    check(&s);
+    assert_eq!(state(&mut s).0, before.0 + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(state(&mut s).3["layers"], before.3["layers"]);
+    assert!(s.doc().unwrap().doc.node(NodeId(id)).is_none());
+    s.execute("edit.redo", &json!({})).unwrap();
+    check(&s);
+}

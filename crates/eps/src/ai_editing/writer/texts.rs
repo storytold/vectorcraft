@@ -1446,7 +1446,7 @@ impl TextDoc {
         let packed: String = ps::ascii85(&bytes).chars().filter(|c| !c.is_whitespace()).collect();
         let mut s = String::from("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n");
         // Each line starts with `%`, no line's data starts with `_` (a `%_` line is content), and the
-        // end marker `~>` stays on one line (the reader looks for it before it joins the lines).
+        // end marker `~>` stays on one line (earlier versions of the reader look for it before they join the lines).
         let mut col = 0;
         s.push('%');
         for ch in packed.chars() {

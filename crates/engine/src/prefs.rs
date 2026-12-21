@@ -110,6 +110,10 @@ pub struct Prefs {
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
+    /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
+    /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
+    pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
@@ -253,6 +257,10 @@ pub struct Prefs {
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
+    /// Selection & Anchor Display › Highlight Nearest Scissors Cut Point (off by default): while
+    /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
+    /// while the pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
@@ -374,6 +382,10 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
+    /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
+    /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
+    pub swatch_group_folders: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
@@ -802,6 +814,7 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,
             align_outside_edges: false,
@@ -855,6 +868,7 @@ impl Default for Prefs {
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
+            highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
@@ -931,6 +945,7 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
             ui_tool_icons: s("classic"),

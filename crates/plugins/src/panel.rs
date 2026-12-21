@@ -30,6 +30,90 @@ pub const MAX_FILE: usize = 4 << 20;
 /// systems allow, takes up to 765 of them).
 pub const MAX_FILE_NAME: usize = 1024;
 
+/// Most items one panel takes, including the items in folded groups.
+pub const MAX_ITEMS: usize = 500;
+
+/// How deeply the rows and groups of one panel nest.
+pub const MAX_DEPTH: usize = 6;
+
+/// Longest label an explicitly requested numeric slider takes, in characters.
+pub const MAX_SLIDER_LABEL: usize = 256;
+
+/// A panel slider's validated bounds and stepping policy, shared by decoding and rendering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumericSlider {
+    /// A finite, nonempty range. Integer sliders contain only exactly representable whole numbers.
+    pub range: std::ops::RangeInclusive<f64>,
+    /// The explicit step; an integer slider always steps by at least one whole number.
+    pub step: Option<f64>,
+    /// Whether typed values are whole numbers.
+    pub integer: bool,
+}
+
+/// Parses an explicitly requested `widget: "slider"`. Other items retain their existing behavior.
+/// A malformed slider is refused before the host accepts the answer's commands or state.
+pub fn numeric_slider(item: &Value) -> Result<Option<NumericSlider>> {
+    if item.get("widget").and_then(Value::as_str) != Some("slider") {
+        return Ok(None);
+    }
+    let bad = |why: &str| Error::Output(format!("panel slider: {why}"));
+    let integer = match item.get("type").and_then(Value::as_str) {
+        Some("number") => false,
+        Some("int") => true,
+        _ => return Err(bad("only a number or int item can request a slider")),
+    };
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+    if id.trim().is_empty() || id.len() > MAX_TARGET || id.chars().any(char::is_control) {
+        return Err(bad("id must be 1-64 printable bytes"));
+    }
+    if let Some(label) = item.get("label") {
+        let label = label.as_str().ok_or_else(|| bad("label must be text"))?;
+        if !label.is_empty() && (label.trim().is_empty() || label.chars().count() > MAX_SLIDER_LABEL || label.chars().any(char::is_control)) {
+            return Err(bad("label must be at most 256 printable characters, or empty to use the id"));
+        }
+    }
+    let bound = |key| item.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).ok_or_else(|| bad("min and max must be finite numbers"));
+    let (mut min, mut max) = (bound("min")?, bound("max")?);
+    if integer {
+        const EXACT_INT: f64 = (1_u64 << 53) as f64;
+        if min < -EXACT_INT || max > EXACT_INT {
+            return Err(bad("an int slider's bounds must be within the exactly representable whole numbers, -2^53 to 2^53"));
+        }
+        min = min.ceil();
+        max = max.floor();
+    }
+    if min >= max || !(max - min).is_finite() {
+        return Err(bad("min and max must hold a finite increasing range; an int slider needs at least two whole numbers"));
+    }
+    let step = match item.get("step") {
+        None => integer.then_some(1.0),
+        Some(value) => {
+            let step = value.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| bad("step must be a finite positive number"))?;
+            Some(if integer { step.round().max(1.0) } else { step })
+        }
+    };
+    if step.is_some_and(|step| !((max - min) / step).is_finite()) {
+        return Err(bad("step is too small for the range"));
+    }
+    Ok(Some(NumericSlider { range: min..=max, step, integer }))
+}
+
+/// Validates new slider descriptions only among the items the existing renderer takes.
+fn validate_sliders(parent: &Value, depth: usize, budget: &mut usize) -> Result<()> {
+    let Some(items) = parent.get("items").and_then(Value::as_array) else { return Ok(()) };
+    for item in items {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        numeric_slider(item)?;
+        if depth < MAX_DEPTH && matches!(item.get("type").and_then(Value::as_str), Some("row" | "group")) {
+            validate_sliders(item, depth + 1, budget)?;
+        }
+    }
+    Ok(())
+}
+
 /// What happened in a panel.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -177,6 +261,8 @@ pub fn decode(bytes: &[u8]) -> Result<Answer> {
         return Err(e);
     }
     let panel = v.get("panel").filter(|p| p.is_object()).cloned().ok_or_else(|| Error::Output("expected {\"panel\": {…}}".into()))?;
+    let mut budget = MAX_ITEMS;
+    validate_sliders(&panel, 0, &mut budget)?;
     let state = v.get("state").cloned();
     if let Some(s) = &state {
         let size = serde_json::to_vec(s).map_or(usize::MAX, |b| b.len());
@@ -293,6 +379,54 @@ mod tests {
         assert!(matches!(decode(json!({"panel": {}, "state": big}).to_string().as_bytes()), Err(Error::Output(_))));
         let many: Vec<Value> = (0..=MAX_COMMANDS).map(|_| json!({"command": "select.none"})).collect();
         assert!(matches!(decode(json!({"panel": {}, "commands": many}).to_string().as_bytes()), Err(Error::Output(_))));
+    }
+
+    /// An explicitly requested slider is validated before the answer can carry commands or state into the host.
+    #[test]
+    fn malformed_numeric_sliders_are_refused_before_an_answer_is_accepted() {
+        let item = json!({"type": "number", "id": "amount", "label": "Amount", "widget": "slider", "min": 0, "max": 10});
+        let output = |item: Value| {
+            json!({"panel": {"items": [{"type": "group", "label": "Folded", "open": false, "items": [item]}]},
+                "state": {"approved": true}, "commands": [{"command": "shape.rectangle"}]})
+            .to_string()
+        };
+        assert!(decode(output(item.clone()).as_bytes()).is_ok(), "the ordinary declared numeric slider is a valid control");
+        let mut plain = item.clone();
+        plain.as_object_mut().unwrap().remove("widget");
+        plain["min"] = json!(10);
+        plain["max"] = json!(1);
+        assert!(decode(output(plain).as_bytes()).is_ok(), "existing number-only rows retain their previous range contract");
+        let mut accepted = Vec::new();
+        for (key, bad) in [
+            ("type", json!("string")),
+            ("id", json!("")),
+            ("id", json!("x".repeat(MAX_TARGET + 1))),
+            ("label", json!("x".repeat(257))),
+            ("min", Value::Null),
+            ("min", json!(10)),
+            ("min", json!(11)),
+            ("step", json!(0)),
+            ("step", json!(-1)),
+            ("step", json!(1e-310)),
+            ("step", json!("fast")),
+        ] {
+            let mut invalid = item.clone();
+            let case = format!("{key}={bad}");
+            invalid[key] = bad;
+            if decode(output(invalid).as_bytes()).is_ok() {
+                accepted.push(case);
+            }
+        }
+        for (min, max) in [(-1e308, 1e308), (1.2, 1.8), (1.2, 2.8), (1e20, 2e20)] {
+            let mut invalid = item.clone();
+            invalid["type"] = json!(if min == -1e308 { "number" } else { "int" });
+            invalid["min"] = json!(min);
+            invalid["max"] = json!(max);
+            if decode(output(invalid).as_bytes()).is_ok() {
+                accepted.push(format!("range={min}..{max}"));
+            }
+        }
+        assert!(accepted.is_empty(), "unusable numeric sliders became executable answers: {accepted:?}");
     }
 
     /// The input carries the event, state, values and selected paths; a selection past the input
