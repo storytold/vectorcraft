@@ -173,6 +173,9 @@ fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
     let snapping = submenu_nodes(&view, "Snapping").unwrap();
     let presets = submenu_nodes(snapping, "Presets").unwrap();
     assert_eq!(command_rows(presets).iter().map(|(label, _, _)| *label).collect::<Vec<_>>(), vec!["Default", "Grid", "Pixel", "Glyph", "Custom"]);
+    for (_, id, params) in command_rows(presets) {
+        assert_eq!(insertable("View", "Preset", id, params), params["preset"] != "custom");
+    }
     let history = app.session.active().unwrap().history.undo.len();
     app.ui.view.rulers = true;
     app.ui.view.grid = true;
