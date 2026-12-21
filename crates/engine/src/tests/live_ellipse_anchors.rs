@@ -5,6 +5,7 @@
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node};
+use vectorcraft_tools::pie::{PieEnd, PieWidget};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -139,18 +140,25 @@ fn a_drawn_ellipses_pie_widgets_follow_the_preference() {
         let outline = path(&s, id);
         assert_eq!(outline.anchor_count(), 6, "on {on}");
         assert_eq!(live(&s, id), on.then_some(((0.0, 360.0), 6)));
-        // Both widgets of a whole ellipse sit 12 pt right of (250, 150).
         s.select_tool("selection", v).unwrap();
-        gesture(&mut s, &[(Down, 262.0, 150.0), (Drag, 150.0, 20.0), (Up, 150.0, 20.0)]);
+        let widgets = |s: &Session| {
+            let active = s.doc().unwrap();
+            PieWidget::of(&active.doc, &active.selection, v.zoom)
+        };
+        let whole = widgets(&s);
         if !on {
-            assert_eq!((live(&s, id), path(&s, id)), (None, outline), "a plain path has no pie widget");
+            assert!(whole.is_empty(), "a plain path has no pie widgets");
             continue;
         }
+        assert_eq!(whole.len(), 2);
+        let end = whole.iter().find(|widget| widget.end == PieEnd::End).unwrap().at;
+        gesture(&mut s, &[(Down, end.x, end.y), (Drag, 150.0, 20.0), (Up, 150.0, 20.0)]);
         let (pie, anchors) = live(&s, id).unwrap();
         assert!(pie.0.abs() < 1e-9 && (pie.1 - 90.0).abs() < 1e-9 && anchors == 6, "{pie:?}, {anchors}");
         is_pie(&path(&s, id), 6);
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-        gesture(&mut s, &[(DoubleClick, 262.0, 150.0)]);
+        let start = widgets(&s).iter().find(|widget| widget.end == PieEnd::Start).unwrap().at;
+        gesture(&mut s, &[(DoubleClick, start.x, start.y)]);
         assert_eq!((live(&s, id), path(&s, id)), (Some(((0.0, 360.0), 6)), outline));
     }
 }
