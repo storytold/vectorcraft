@@ -19,10 +19,9 @@ const TEMPLATES: [&str; 6] = ["Letter", "A4", "Web 1920×1080", "Phone 390×844"
 fn builtin_template(session: &vectorcraft_engine::Session, name: &str) -> Option<(&'static str, vectorcraft_engine::cmd::newdoc::DocSettings)> {
     use vectorcraft_engine::cmd::newdoc;
 
-    newdoc::CATEGORIES.iter().find_map(|(category, ..)| {
-        let preset = newdoc::category(session, category)?.into_iter().find(|preset| preset.name == name)?;
-        Some((*category, preset))
-    })
+    let (category, ..) = newdoc::CATEGORIES.iter().find(|(_, _, _, presets)| presets.iter().any(|(preset, ..)| *preset == name))?;
+    let preset = newdoc::category(session, category)?.into_iter().find(|preset| preset.name == name)?;
+    Some((*category, preset))
 }
 
 /// The id of the card after the presets, More Settings, which opens the New Document dialog (`file.newDialog`) for a

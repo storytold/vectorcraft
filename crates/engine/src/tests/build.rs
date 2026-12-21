@@ -599,8 +599,7 @@ fn shape_builder_gap_pockets_stay_apart_after_one_is_merged() {
     let mut s = session();
     rect(&mut s, 0.0, 0.0, 200.0, 200.0);
     for tip in [[100.0, 1.0], [199.0, 100.0], [100.0, 199.0], [1.0, 100.0]] {
-        // The kite's two side points, 40% and 60% of the way from the middle to the tip, swung
-        // 20 pt either side.
+        // The kite's side points sit 60 pt toward the tip and 20 pt to either side.
         let (dx, dy) = ((tip[0] - 100.0) / 99.0, (tip[1] - 100.0) / 99.0);
         let side = |k: f64| json!({"x": 100.0 + dx * 60.0 - dy * k, "y": 100.0 + dy * 60.0 + dx * k});
         let anchors = json!([{"x": 100, "y": 100}, side(-20.0), {"x": tip[0], "y": tip[1]}, side(20.0)]);

@@ -116,6 +116,7 @@ impl Renderer {
             strokes: PtrMap::default(),
             moved_strokes: PtrMap::default(),
             char_strokes: FrameCache::new(lru::CHAR_STROKE_BUDGET, 0),
+            effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
             fx_owner: None,
@@ -440,8 +441,10 @@ impl Renderer {
             let deferred = self.stats.stacks_deferred;
             self.stats = stats;
             self.stats.stacks_deferred = deferred;
-            let pixels = if matches!(output, FrameOutput::Inks) {
-                ink::amounts(&cmy, &k)
+            if matches!(output, FrameOutput::Inks) {
+                let pixels = ink::amounts(&cmy, &k);
+                drop((cmy, k));
+                P::from_bytes(pixels)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
                     self.black_coverage(budgets, initial_band_work, banded, |r, ink| {
@@ -458,15 +461,14 @@ impl Renderer {
                     for (i, pixel) in cmy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         *pixel = [rich.get(i).copied().unwrap_or(0); 4];
                     }
-                    std::mem::take(&mut cmy)
+                    drop(k);
+                    P::from_bytes(cmy)
                 } else {
-                    let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
+                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, threads);
                     self.stats.ink_threads = composed;
                     pixels
                 }
-            };
-            drop((cmy, k));
-            P::from_bytes(pixels)
+            }
         } else if matches!(output, FrameOutput::BlackCoverage) {
             P::blank(usize::from(w) * usize::from(h))
         } else {
@@ -656,6 +658,7 @@ impl Renderer {
         self.texts.sweep(g);
         self.text_ids.retain(|_, key| self.texts.contains_key(key));
         self.char_strokes.sweep(g);
+        self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
@@ -1012,7 +1015,7 @@ impl Renderer {
                 over_background(&mut k, Ink::K.fixed8(bg));
             }
             let shown = RenderOptions { background, ..opts.clone() };
-            P::from_bytes(ink::compose(&cmy, &k, &rich, &shown, 0).0)
+            ink::compose_as(&cmy, &k, &rich, &shown, 0).0
         } else {
             let frame = Frame { ink: if !display && opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {

@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Lazy, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
-    TooltipSpec, clicked, request_rename,
+    Bind, CollectionEvent, Entry, Lazy, Pad, PadEdges, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Sizing, TooltipSpec, clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -451,10 +451,15 @@ enum Settings {
     Format(String),
 }
 
-/// The Format of the 3D assets among `ids`: a row shown only when there are some, set to their
+/// The Format of the selected 3D assets (all when no asset is selected): a row shown only when there are some, set to their
 /// format (blank when they differ). Returns those assets and the format picked for them.
 fn format_3d(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<(Vec<u64>, &'static str)> {
-    let three_d: Vec<(u64, &str)> = ids.iter().filter_map(|id| Some((*id, st.doc.asset(*id)?.format_3d.as_deref()?))).collect();
+    // The default (all assets) needs only one pass through the already ordered document list.
+    let three_d: Vec<(u64, &str)> = if ids.is_empty() {
+        st.doc.assets.iter().filter_map(|a| Some((a.id, a.format_3d.as_deref()?))).collect()
+    } else {
+        ids.iter().filter_map(|id| Some((*id, st.doc.asset(*id)?.format_3d.as_deref()?))).collect()
+    };
     let first = three_d.first()?.1;
     let current = if three_d.iter().all(|(_, f)| *f == first) { FORMATS_3D.iter().position(|f| *f == first) } else { None };
     let entries: Vec<Entry<u8>> = FORMATS_3D.iter().enumerate().map(|(i, f)| Entry::new(i as u8, format_3d_label(f))).collect();
@@ -601,7 +606,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             |ui, _| {
                 crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
                     seen.change = settings(ui, st);
-                    seen.format_3d = format_3d(ui, st, &sel_or_all(&shown_sel, &all));
+                    seen.format_3d = format_3d(ui, st, &shown_sel);
                 });
             },
         );
@@ -641,11 +646,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .scroll(Scroll::vertical())
                 .show(ui, |ui, _| {
                     let zone = drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
-                        Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
-                            .title(tl!("No assets"))
-                            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
-                            .layout(NoticeLayout::Centred)
-                            .show(ui);
+                        Stack::new().fill_width().pad(Pad::Control).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
+                            Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
+                                .title(tl!("No assets"))
+                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                                .layout(NoticeLayout::Centred)
+                                .show(ui);
+                        });
                     });
                     settings_part(ui);
                     zone
