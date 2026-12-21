@@ -335,6 +335,24 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     // View
     ("view.zoomIn", "zoom_in"),
     ("view.zoomOut", "zoom_out"),
+    ("view.drawMode", "dc-draw-normal"),
+    ("view.screenMode", "dc-screen-mode"),
+    ("view.shapeWidgets", "dc-shape-widgets"),
+    ("view.preciseCursors", "dc-precise-cursors"),
+    ("view.firstArtboard", "dc-first-artboard"),
+    ("view.previousArtboard", "dc-previous-artboard"),
+    ("view.nextArtboard", "dc-next-artboard"),
+    ("view.lastArtboard", "dc-last-artboard"),
+    ("guide.remove", "dc-remove-guide"),
+    ("dimension.update", "dc-update-dimensions"),
+    ("dimension.applyToAll", "dc-dimensions-apply-to-all"),
+    ("perspective.grid.set", "dc-define-perspective-grid"),
+    ("perspective.presets.save", "dc-save-perspective-preset"),
+    ("perspective.plane.infer", "dc-auto-plane"),
+    ("threeD.addGraphic", "dc-3d-add-graphic"),
+    ("threeD.bevels.edit", "dc-edit-bevels"),
+    ("threeD.bevels.reload", "dc-reload-bevels"),
+    ("material.clear", "dc-clear-material"),
     ("view.fitArtboard", "maximize-2"),
     ("view.rulers", "ruler"),
     ("view.grid", "grid-3x3"),
@@ -349,12 +367,32 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("help.checkForUpdates", "refresh"),
 ];
 
+/// The icons of numbered commands (`view.goto1`, `view.goto2`, ...), by the button id without its
+/// number, in one section per menu: every number of a command shows the same icon. No icon here is
+/// also in [`ICONS`].
+pub(crate) const NUMBERED: &[(&str, &str)] = &[
+    // View
+    ("view.goto", "dc-go-to-saved-view"),
+];
+
+/// The icon [`NUMBERED`] gives the button id `id`: one of its ids followed by a number from 1, with no
+/// leading zero and no params, that is a Command Palette command (`view.goto26` is not one).
+pub(crate) fn numbered_icon(id: &str) -> Option<&'static str> {
+    NUMBERED.iter().find_map(|(stem, icon)| {
+        let number = id.strip_prefix(stem)?;
+        let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        (digits && !number.starts_with('0') && crate::palette::is_command(id)).then_some(*icon)
+    })
+}
+
 /// The drawings of [`COMMAND_ICONS`], by icon name, in the order of the names.
 const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
+    ("dc-3d-add-graphic", include_bytes!("../../../../assets/icons/dc-3d-add-graphic.svg")),
     ("dc-add-points-crossings", include_bytes!("../../../../assets/icons/dc-add-points-crossings.svg")),
     ("dc-arrange-grid", include_bytes!("../../../../assets/icons/dc-arrange-grid.svg")),
     ("dc-artboard-guides", include_bytes!("../../../../assets/icons/dc-artboard-guides.svg")),
     ("dc-assign-profile", include_bytes!("../../../../assets/icons/dc-assign-profile.svg")),
+    ("dc-auto-plane", include_bytes!("../../../../assets/icons/dc-auto-plane.svg")),
     ("dc-auto-spell-check", include_bytes!("../../../../assets/icons/dc-auto-spell-check.svg")),
     ("dc-autosave", include_bytes!("../../../../assets/icons/dc-autosave.svg")),
     ("dc-average", include_bytes!("../../../../assets/icons/dc-average.svg")),
@@ -377,6 +415,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-check-script", include_bytes!("../../../../assets/icons/dc-check-script.svg")),
     ("dc-check-spelling", include_bytes!("../../../../assets/icons/dc-check-spelling.svg")),
     ("dc-clean-up", include_bytes!("../../../../assets/icons/dc-clean-up.svg")),
+    ("dc-clear-material", include_bytes!("../../../../assets/icons/dc-clear-material.svg")),
     ("dc-clear-recent", include_bytes!("../../../../assets/icons/dc-clear-recent.svg")),
     ("dc-clipping-mask", include_bytes!("../../../../assets/icons/dc-clipping-mask.svg")),
     ("dc-clipping-mask-edit-contents", include_bytes!("../../../../assets/icons/dc-clipping-mask-edit-contents.svg")),
@@ -407,10 +446,13 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-custom-dictionary", include_bytes!("../../../../assets/icons/dc-custom-dictionary.svg")),
     ("dc-cutter", include_bytes!("../../../../assets/icons/dc-cutter.svg")),
     ("dc-deep-ungroup", include_bytes!("../../../../assets/icons/dc-deep-ungroup.svg")),
+    ("dc-define-perspective-grid", include_bytes!("../../../../assets/icons/dc-define-perspective-grid.svg")),
     ("dc-deselect", include_bytes!("../../../../assets/icons/dc-deselect.svg")),
+    ("dc-dimensions-apply-to-all", include_bytes!("../../../../assets/icons/dc-dimensions-apply-to-all.svg")),
     ("dc-divide-dashes", include_bytes!("../../../../assets/icons/dc-divide-dashes.svg")),
     ("dc-divide-objects-below", include_bytes!("../../../../assets/icons/dc-divide-objects-below.svg")),
     ("dc-document-setup", include_bytes!("../../../../assets/icons/dc-document-setup.svg")),
+    ("dc-edit-bevels", include_bytes!("../../../../assets/icons/dc-edit-bevels.svg")),
     ("dc-edit-original", include_bytes!("../../../../assets/icons/dc-edit-original.svg")),
     ("dc-edit-points-only", include_bytes!("../../../../assets/icons/dc-edit-points-only.svg")),
     ("dc-edit-selection", include_bytes!("../../../../assets/icons/dc-edit-selection.svg")),
@@ -435,6 +477,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-fill-to-stroke", include_bytes!("../../../../assets/icons/dc-fill-to-stroke.svg")),
     ("dc-find-next", include_bytes!("../../../../assets/icons/dc-find-next.svg")),
     ("dc-find-replace", include_bytes!("../../../../assets/icons/dc-find-replace.svg")),
+    ("dc-first-artboard", include_bytes!("../../../../assets/icons/dc-first-artboard.svg")),
     ("dc-fit-artboard-to-art", include_bytes!("../../../../assets/icons/dc-fit-artboard-to-art.svg")),
     ("dc-fit-artboard-to-selection", include_bytes!("../../../../assets/icons/dc-fit-artboard-to-selection.svg")),
     ("dc-fix-all", include_bytes!("../../../../assets/icons/dc-fix-all.svg")),
@@ -445,6 +488,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-fold-preview", include_bytes!("../../../../assets/icons/dc-fold-preview.svg")),
     ("dc-font-sheet", include_bytes!("../../../../assets/icons/dc-font-sheet.svg")),
     ("dc-global-edit", include_bytes!("../../../../assets/icons/dc-global-edit.svg")),
+    ("dc-go-to-saved-view", include_bytes!("../../../../assets/icons/dc-go-to-saved-view.svg")),
     ("dc-graph-column-design", include_bytes!("../../../../assets/icons/dc-graph-column-design.svg")),
     ("dc-graph-data", include_bytes!("../../../../assets/icons/dc-graph-data.svg")),
     ("dc-graph-design", include_bytes!("../../../../assets/icons/dc-graph-design.svg")),
@@ -465,6 +509,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-intertwine-release", include_bytes!("../../../../assets/icons/dc-intertwine-release.svg")),
     ("dc-invert-colors", include_bytes!("../../../../assets/icons/dc-invert-colors.svg")),
     ("dc-join-text", include_bytes!("../../../../assets/icons/dc-join-text.svg")),
+    ("dc-last-artboard", include_bytes!("../../../../assets/icons/dc-last-artboard.svg")),
     ("dc-layers-to-symbols", include_bytes!("../../../../assets/icons/dc-layers-to-symbols.svg")),
     ("dc-live-paint-expand", include_bytes!("../../../../assets/icons/dc-live-paint-expand.svg")),
     ("dc-live-paint-merge", include_bytes!("../../../../assets/icons/dc-live-paint-merge.svg")),
@@ -476,6 +521,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-nearest-swatch", include_bytes!("../../../../assets/icons/dc-nearest-swatch.svg")),
     ("dc-nest-shapes", include_bytes!("../../../../assets/icons/dc-nest-shapes.svg")),
     ("dc-new-from-template", include_bytes!("../../../../assets/icons/dc-new-from-template.svg")),
+    ("dc-next-artboard", include_bytes!("../../../../assets/icons/dc-next-artboard.svg")),
     ("dc-number-sequence", include_bytes!("../../../../assets/icons/dc-number-sequence.svg")),
     ("dc-object-mosaic", include_bytes!("../../../../assets/icons/dc-object-mosaic.svg")),
     ("dc-objects-on-path-expand", include_bytes!("../../../../assets/icons/dc-objects-on-path-expand.svg")),
@@ -500,6 +546,8 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-perspective-release", include_bytes!("../../../../assets/icons/dc-perspective-release.svg")),
     ("dc-pixel-perfect", include_bytes!("../../../../assets/icons/dc-pixel-perfect.svg")),
     ("dc-place", include_bytes!("../../../../assets/icons/dc-place.svg")),
+    ("dc-precise-cursors", include_bytes!("../../../../assets/icons/dc-precise-cursors.svg")),
+    ("dc-previous-artboard", include_bytes!("../../../../assets/icons/dc-previous-artboard.svg")),
     ("dc-print-ink-fixes", include_bytes!("../../../../assets/icons/dc-print-ink-fixes.svg")),
     ("dc-print-presets", include_bytes!("../../../../assets/icons/dc-print-presets.svg")),
     ("dc-random-fill-colors", include_bytes!("../../../../assets/icons/dc-random-fill-colors.svg")),
@@ -511,7 +559,9 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-rejoin-pieces", include_bytes!("../../../../assets/icons/dc-rejoin-pieces.svg")),
     ("dc-release-containers", include_bytes!("../../../../assets/icons/dc-release-containers.svg")),
     ("dc-release-type-path", include_bytes!("../../../../assets/icons/dc-release-type-path.svg")),
+    ("dc-reload-bevels", include_bytes!("../../../../assets/icons/dc-reload-bevels.svg")),
     ("dc-remove-background", include_bytes!("../../../../assets/icons/dc-remove-background.svg")),
+    ("dc-remove-guide", include_bytes!("../../../../assets/icons/dc-remove-guide.svg")),
     ("dc-remove-line-breaks", include_bytes!("../../../../assets/icons/dc-remove-line-breaks.svg")),
     ("dc-remove-paragraph-breaks", include_bytes!("../../../../assets/icons/dc-remove-paragraph-breaks.svg")),
     ("dc-repeat-grid", include_bytes!("../../../../assets/icons/dc-repeat-grid.svg")),
@@ -554,6 +604,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-save-copy", include_bytes!("../../../../assets/icons/dc-save-copy.svg")),
     ("dc-save-for-office", include_bytes!("../../../../assets/icons/dc-save-for-office.svg")),
     ("dc-save-for-web", include_bytes!("../../../../assets/icons/dc-save-for-web.svg")),
+    ("dc-save-perspective-preset", include_bytes!("../../../../assets/icons/dc-save-perspective-preset.svg")),
     ("dc-save-selection", include_bytes!("../../../../assets/icons/dc-save-selection.svg")),
     ("dc-save-timestamped", include_bytes!("../../../../assets/icons/dc-save-timestamped.svg")),
     ("dc-screen-print-marks", include_bytes!("../../../../assets/icons/dc-screen-print-marks.svg")),
@@ -581,6 +632,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-send-to-current-layer", include_bytes!("../../../../assets/icons/dc-send-to-current-layer.svg")),
     ("dc-set-corners", include_bytes!("../../../../assets/icons/dc-set-corners.svg")),
     ("dc-set-size-each", include_bytes!("../../../../assets/icons/dc-set-size-each.svg")),
+    ("dc-shape-widgets", include_bytes!("../../../../assets/icons/dc-shape-widgets.svg")),
     ("dc-show-in-folder", include_bytes!("../../../../assets/icons/dc-show-in-folder.svg")),
     ("dc-simplify", include_bytes!("../../../../assets/icons/dc-simplify.svg")),
     ("dc-simplify-anchors", include_bytes!("../../../../assets/icons/dc-simplify-anchors.svg")),
@@ -611,6 +663,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-tracing-presets", include_bytes!("../../../../assets/icons/dc-tracing-presets.svg")),
     ("dc-transform-each", include_bytes!("../../../../assets/icons/dc-transform-each.svg")),
     ("dc-trim-marks", include_bytes!("../../../../assets/icons/dc-trim-marks.svg")),
+    ("dc-update-dimensions", include_bytes!("../../../../assets/icons/dc-update-dimensions.svg")),
     ("dc-update-selection", include_bytes!("../../../../assets/icons/dc-update-selection.svg")),
     ("dc-vector-halftone", include_bytes!("../../../../assets/icons/dc-vector-halftone.svg")),
     ("dc-weed-box", include_bytes!("../../../../assets/icons/dc-weed-box.svg")),
@@ -626,7 +679,8 @@ static REGISTERED: Once = Once::new();
 
 /// Whether the button for `id` shows an icon of [`COMMAND_ICONS`].
 pub(crate) fn uses_command_icon(id: &str) -> bool {
-    ICONS.iter().any(|(command, icon)| *command == id && COMMAND_DRAWINGS.iter().any(|(name, _)| name == icon))
+    let icon = ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| numbered_icon(id));
+    icon.is_some_and(|icon| COMMAND_DRAWINGS.iter().any(|(name, _)| *name == icon))
 }
 
 /// Registers [`COMMAND_ICONS`] when one of the button ids `ids` shows one of its icons. The set
