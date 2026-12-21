@@ -344,8 +344,11 @@ fn fi_parts(text: &str) -> Vec<&str> {
 /// out `t`.
 fn glyphs_along(db: &FontDb, t: &TextObject) -> Vec<(String, f64)> {
     let plain = t.plain_text();
-    let glyphs: Vec<(String, f64)> =
-        vectorcraft_text::layout(db, t).glyphs.iter().map(|g| (plain[g.byte..g.byte + g.len].to_string(), (t.xf * g.origin).x)).collect();
+    clusters_along(&plain, t, vectorcraft_text::layout(db, t).glyphs.iter())
+}
+
+fn clusters_along<'a>(plain: &str, t: &TextObject, glyphs: impl Iterator<Item = &'a vectorcraft_text::PositionedGlyph>) -> Vec<(String, f64)> {
+    let glyphs: Vec<(String, f64)> = glyphs.map(|g| (plain[g.byte..g.byte + g.len].to_string(), (t.xf * g.origin).x)).collect();
     let first = glyphs.first().map_or(0.0, |g| g.1);
     glyphs.into_iter().map(|(text, x)| (text, x - first)).collect()
 }
@@ -376,6 +379,22 @@ fn same_glyphs(got: &[(String, f64)], want: &[(String, f64)]) {
     }
 }
 
+fn assert_retained_ligature_line(db: &FontDb, texts: &[TextObject], parts: &[&str]) {
+    let expected = parts.concat();
+    for text in texts {
+        let plain = text.plain_text();
+        let laid = vectorcraft_text::layout(db, text);
+        if let Some(index) = laid.lines.iter().position(|line| plain[line.start..line.end].trim() == expected) {
+            let glyphs: Vec<_> = laid.glyphs.iter().filter(|glyph| glyph.line == index).collect();
+            assert!(!glyphs.is_empty(), "{expected} has glyphs");
+            assert!(glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{expected}: the kept font");
+            same_glyphs(&clusters_along(&plain, text, glyphs.into_iter()), &file_glyphs_along(parts, 0.0));
+            return;
+        }
+    }
+    panic!("no line contains `{expected}`");
+}
+
 /// Where the file drew characters apart that a ligature of the font kept with the document (from
 /// another line) would join, they stay apart, each where the file put it: separate `f` and `i`
 /// glyphs, an `ff` glyph before a separate `i`, and an `f` glyph before an `fi` glyph.
@@ -392,11 +411,7 @@ fn characters_the_file_drew_apart_stay_apart_in_a_font_with_their_ligature() {
     let report = import(&ligature_pdf(uninstalled_serif(), &lines, 0.0));
     let t = texts(&report.document);
     for (_, parts) in lines {
-        let text = text_of(&t, &parts.concat());
-        let laid = vectorcraft_text::layout(db, text);
-        assert!(!laid.glyphs.is_empty(), "{} has glyphs", parts.concat());
-        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{}: the kept font", parts.concat());
-        same_glyphs(&glyphs_along(db, text), &file_glyphs_along(parts, 0.0));
+        assert_retained_ligature_line(db, &t, parts);
     }
 }
 
@@ -425,9 +440,7 @@ fn adjacent_file_ligatures_keep_their_boundary() {
     let parts = ["ff", "ff", "s"];
     let lines: [(f32, &[&str]); 2] = [(40.0, &["o", "fff", "e"]), (145.0, &parts)];
     let report = import(&ligature_pdf(uninstalled_serif(), &lines, 0.0));
-    let text = texts(&report.document);
-    let line = text_of(&text, &parts.concat());
-    same_glyphs(&glyphs_along(db, line), &file_glyphs_along(&parts, 0.0));
+    assert_retained_ligature_line(db, &texts(&report.document), &parts);
 }
 
 #[test]
