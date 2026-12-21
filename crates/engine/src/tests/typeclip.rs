@@ -298,7 +298,7 @@ fn flattening_hidden_type_to_outlines_keeps_it_hidden_and_locked() {
 /// Run Create Outlines on `id` and check that only outlines are left in the test document.
 fn create_outlines(s: &mut Session, id: NodeId, name: &str) -> Vec<NodeId> {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap_or_else(|err| panic!("{name}: {err}"));
     let doc = &s.doc().unwrap().doc;
     vectorcraft_testkit::invariants::check_document(doc).unwrap();
     assert!(doc.layers.iter().all(|l| outlined(l)), "{name}");
@@ -541,7 +541,8 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
             assert!(same_look("bars must reveal clipped art", &before, &picture(&without_bars)).is_err());
         }
         let name = format!("clipping {} with Transform, {kind}, hidden {hidden}", if layer { "layer" } else { "group" });
-        let ids = create_outlines(&mut s, if hidden { holder } else { text }, &name);
+        let selection = if hidden && !layer { holder } else { text };
+        let ids = create_outlines(&mut s, selection, &name);
         let doc = &s.doc().unwrap().doc;
         if hidden {
             assert!(ids.iter().all(|id| !doc.node(*id).unwrap().visible), "{name}");
