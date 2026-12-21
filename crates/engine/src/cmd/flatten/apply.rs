@@ -3318,7 +3318,7 @@ mod tests {
         assert!(symbol_art_shows_transparency(&d, &options), "a clipping path's exposed pattern fill paints the translucent symbol");
         let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
         let clip = Arc::make_mut(&mut group.children_mut().unwrap()[0]);
-        clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
         assert!(!symbol_art_shows_transparency(&d, &options), "an unpainted clipping path does not count");
     }
 
