@@ -1832,7 +1832,7 @@ impl DirectSelectionTool {
         }
         // Use the same anchor cue as Highlight anchors on mouse over.
         let hit = hit_test(cx.doc, p, cx.selection_hit_options());
-        if let Some((id, _)) = hovered_anchor_with_hit(cx, p, hit.as_ref()) {
+        if let Some((id, _)) = hovered_anchor_with_hit(cx, p, hit.as_ref(), || !self.press_comes_before_mesh_point(cx, p, m)) {
             return Some(if in_selection(cx, id) { Cursor::DirectAnchorSelected } else { Cursor::DirectAnchor });
         }
         if hit_frame_edge(cx, p, tol).is_some() {
@@ -1855,10 +1855,13 @@ impl DirectSelectionTool {
 /// on mouse over marks.
 fn hovered_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, Point)> {
     let hit = hit_test(cx.doc, p, cx.selection_hit_options());
-    hovered_anchor_with_hit(cx, p, hit.as_ref())
+    hovered_anchor_with_hit(cx, p, hit.as_ref(), || {
+        let tol = cx.point_tol();
+        hit_handle(cx, p, tol).is_none() && hit_spine_point(cx, p, tol).is_none()
+    })
 }
 
-fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Option<(NodeId, Point)> {
+fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>, can_expand: impl FnOnce() -> bool) -> Option<(NodeId, Point)> {
     let tol = cx.point_tol();
     let at = |id| {
         if !cx.guides && cx.doc.node(id)?.is_guide() {
@@ -1887,7 +1890,7 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     if hit.is_none()
         && tol > cx.pick_tol()
         && hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol, ..cx.selection_hit_options() }).is_some()
-        && hit_handle(cx, p, tol).is_none()
+        && can_expand()
     {
         return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }
@@ -1991,7 +1994,7 @@ impl DirectSelectionTool {
             return EditPoints::drawn(cx.doc, g.id).and_then(|points| points.get(g.index)).map(|(q, _)| (g.id, q));
         }
         let hit = hit_test(cx.doc, p, cx.selection_hit_options());
-        hovered_anchor_with_hit(cx, p, hit.as_ref()).or_else(|| {
+        hovered_anchor_with_hit(cx, p, hit.as_ref(), || !self.takes_point(cx, p) && !self.press_comes_before_mesh_point(cx, p, mods)).or_else(|| {
             if mods.alt {
                 return None;
             }

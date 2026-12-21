@@ -173,6 +173,47 @@ fn expanded_anchor_hover_yields_to_a_visible_direction_handle() {
     assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)), vec![Action::Begin("Reshape".into())]);
 }
 
+#[test]
+fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
+    for focused_handle in [false, true] {
+        let (mut d, blend) = blend_doc_with_three_spine_points();
+        let middle = Point::new(160.0, 310.0);
+        let handle = Point::new(160.0, 250.0);
+        let Some(NodeKind::Blend { spec, .. }) = d.node_mut(blend).map(|n| &mut n.kind) else { panic!("blend") };
+        spec.spacing = vectorcraft_doc::live::BlendSpacing::Steps(1);
+        if focused_handle {
+            spec.spine.as_mut().unwrap().subpaths[0].anchors[1].h_out = handle;
+        }
+        let p = if focused_handle { handle } else { middle };
+        let layer = d.layers[0].id;
+        let path_id = d.alloc_id();
+        let path = PathData::single(craft_geom::SubPath::polyline(&[p + Vec2::new(4.25, 0.0), p + Vec2::new(40.0, 0.0)], false));
+        d.insert(Some(layer), 2, Node::path(path_id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let mut selection = Selection::default();
+        selection.set([blend]);
+        let paint = paint();
+        let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+        assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+        let wide = vectorcraft_doc::hit::HitOptions { tol: c.point_tol(), ..c.selection_hit_options() };
+        assert_eq!(hit_test(&d, p, wide).map(|h| h.leaf), Some(path_id));
+        let mut tool = DirectSelectionTool::new(false);
+        if focused_handle {
+            tool.spine = Some((blend, 1));
+            assert!(hit_spine_handle(&c, (blend, 1), p, c.point_tol()).is_some());
+        } else {
+            assert!(hit_spine_point(&c, p, c.point_tol()).is_some());
+        }
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), None);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y));
+        if focused_handle {
+            assert!(matches!(tool.state, State::SpineHandle { id, .. } if id == blend));
+        } else {
+            assert!(matches!(tool.state, State::SpinePoint { id, .. } if id == blend));
+        }
+    }
+}
+
 /// A press on a clip group's clipping path, where the art it clips lies over its edge, takes
 /// the clipping path's segment, so the mask can be reshaped on the canvas; inside the mask the
 /// art is taken, as before.
