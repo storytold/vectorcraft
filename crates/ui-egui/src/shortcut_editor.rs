@@ -757,13 +757,14 @@ fn listed(overrides: &Overrides, e: &Entry) -> bool {
 /// path: the setters of panels and dialogs (Fill, Stroke Options, Character, Set Bounds, Set New
 /// Art Appearance), the exports and saves that give the file back without a `path` (Save Document
 /// gives the file back when the document has no file yet; File › Save takes a key instead; Save
-/// Color Table does the same, as does Save Metadata Template without a `path` or `name`), the
+/// Color Table does the same, as does Save Metadata Template without a `path` or `name`, and Export
+/// Cut File, whose File › Cut… dialog asks where to save), the
 /// undo group's begin and end, and the commands that need a point, a value or a name
 /// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick
 /// Pen, Automatic Plane Positioning, which changes nothing without `at` or `clear`, and Apply
 /// Repeater Geometry, which fails without a `name` or `data`). New Symbol is left out because the
 /// Symbols panel runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 87] = [
+const NEEDS_A_PARAM: [&str; 88] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -802,6 +803,7 @@ const NEEDS_A_PARAM: [&str; 87] = [
     "brush.freehand",
     "brush.move",
     "css.export",
+    "cut.export",
     "dimension.create",
     "document.export",
     "document.exportDxf",
