@@ -138,9 +138,12 @@ fn retry_export(app: &mut VectorcraftApp, command: &str, params: Value, made_at:
 
 /// Asks before overwriting a file that opened with losses and keeps the export's snapshot through OK.
 fn ask_export_before_losing(app: &mut VectorcraftApp, path: &str, command: &'static str, params: &Value, made_at: WriteSnapshot) -> Option<Value> {
+    let scope = app.export_as_scope;
     ask_before_losing_with(app, path, params, |app, message, detail, params| {
         let params = with_path(&params, path);
-        let then = Box::new(move |app: &mut VectorcraftApp| retry_export(app, command, params, made_at));
+        let then = Box::new(move |app: &mut VectorcraftApp| {
+            crate::dialogs::export_as::scoped(app, scope, |app| retry_export(app, command, params, made_at))
+        });
         crate::dialogs::confirm::ask_in_document_then(app, message, detail, then);
     })
 }
@@ -187,6 +190,10 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let cmd = if selection { "document.exportSelection" } else { "document.export" };
     let unused = if app.automation_asked() { fileio::unused_option_notes(cmd, f, params) } else { Vec::new() };
     let noted = unused.clone();
+    let svg_defaults = app.export_as_scope.and_then(|_| params.get("svg")).and_then(Value::as_object).cloned().map(|mut options| {
+        options.remove("range");
+        Value::Object(options)
+    });
     let params = expanded.as_ref().unwrap_or(params);
     // Background Export: encoded and written from this snapshot while editing goes on. The
     // encoder is told the file it writes (an exporter plug-in gets its name and extension).
@@ -274,6 +281,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             }
         }
     };
+    let export_as_scope = app.export_as_scope;
     let mut r = background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         // A file written before the Cancel arrived is reported as written.
         if r.is_err() && asked.cancelled() {
@@ -288,11 +296,17 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let (scope, automated) = asked_access;
             scope.run(|| {
                 crate::file_asks::as_automated(app, automated, |app| {
-                    let then = Box::new(move |app: &mut VectorcraftApp| retry_export(app, "file.exportAs", rerun, made_at));
+                    let then = Box::new(move |app: &mut VectorcraftApp| {
+                        crate::dialogs::export_as::scoped(app, export_as_scope, |app| retry_export(app, "file.exportAs", rerun, made_at))
+                    });
                     crate::dialogs::confirm::ask_replace_files_then(app, uid, &files, &allowed_before, then);
                 });
             });
             return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
+        }
+        crate::dialogs::export_as::remember(app, export_as_scope, f.id);
+        if let Some(options) = svg_defaults {
+            app.ui.svg_options = options;
         }
         let what = match r["files"].as_array() {
             Some(files) => format!("{} files", files.len()),
@@ -585,9 +599,11 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     }
     let made_at = recorded.as_ref().map_or_else(|| WriteSnapshot::capture(app), |(_, _, snapshot)| *snapshot);
     let bytes = take_output(&mut v)?;
+    let export_as_scope = app.export_as_scope;
     let finish = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;
         write_reporting(app, &path, &bytes)?;
+        crate::dialogs::export_as::remember(app, export_as_scope, "pdf");
         if view {
             view_file(app, &path);
         }
@@ -601,7 +617,9 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     match given {
         Some(p) => finish(app, p),
         None => target_path(app, None, "pdf", move |app, picked| {
-            if let Some(r) = ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at) {
+            if let Some(r) = crate::dialogs::export_as::scoped(app, export_as_scope, |app| {
+                ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at)
+            }) {
                 return Ok(r);
             }
             finish(app, picked)

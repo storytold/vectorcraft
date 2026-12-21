@@ -26,6 +26,26 @@ use crate::{VectorcraftApp, io};
 /// The dialog's key.
 pub(super) const KIND: &str = "exportAs";
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LastExport {
+    pub(crate) format: String,
+    pub(crate) use_artboards: bool,
+}
+
+/// Attach the Export As origin to this call only. Async work copies the scope when scheduled.
+pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<bool>, run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+    let previous = std::mem::replace(&mut app.export_as_scope, scope);
+    let result = run(app);
+    app.export_as_scope = previous;
+    result
+}
+
+pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str) {
+    if let Some(use_artboards) = scope {
+        app.ui.export_as_last = Some(LastExport { format: format.into(), use_artboards });
+    }
+}
+
 /// The built-in formats Export As writes (the native format and `.ai` are Save As's).
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
     LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
@@ -107,11 +127,16 @@ fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Res
     let source = app.session.active();
     let document = source.map(|source| (source.uid, source.reverts));
     let n = source.map_or(0, |source| source.doc.artboards.len());
-    let format = format.and_then(fileio::format).filter(|f| formats().iter().any(|g| g.id == f.id)).map_or("png", |f| f.id);
+    let previous = app.ui.export_as_last.as_ref();
+    let format = format
+        .or_else(|| previous.map(|last| last.format.as_str()))
+        .and_then(fileio::format)
+        .filter(|f| formats().iter().any(|g| g.id == f.id))
+        .map_or("png", |f| f.id);
     let range = p.get("range").and_then(Value::as_str);
     let initial = json!({
         "format": format,
-        "useArtboards": p.get("useArtboards").and_then(Value::as_bool).unwrap_or(false),
+        "useArtboards": p.get("useArtboards").and_then(Value::as_bool).or_else(|| previous.map(|last| last.use_artboards)).unwrap_or(false),
         "all": range.is_none(),
         "range": range.map_or_else(|| if n > 1 { format!("1-{n}") } else { "1".into() }, str::to_string),
     });
@@ -165,7 +190,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
         require_source(app, document)?;
         io::export_path(app, None, f, move |app, path| {
             require_source(app, document)?;
-            options_or_write(app, f, plugin, path, pages)
+            scoped(app, Some(use_artboards), |app| options_or_write(app, f, plugin, path, pages))
         })
     })))
 }

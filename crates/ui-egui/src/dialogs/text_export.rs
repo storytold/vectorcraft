@@ -80,7 +80,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, source: Option<&Sel
     } else {
         "document.export"
     };
-    io::save_command_output(app, id, "txt", params, |_, _| Ok(Value::Null))?;
+    let scope = app.export_as_scope;
+    io::save_command_output(app, id, "txt", params, move |app, _| {
+        super::export_as::remember(app, scope, "txt");
+        Ok(Value::Null)
+    })?;
     Ok(None)
 }
 

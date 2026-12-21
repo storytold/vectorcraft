@@ -667,3 +667,31 @@ fn export_as_cannot_use_a_destination_selected_after_native_revert() {
     try_confirm(&mut app).unwrap();
     assert_eq!(names(&written), ["/output/Fresh.png"]);
 }
+
+#[test]
+fn export_as_remembers_only_successful_choices_and_resets_the_numbered_range() {
+    let (mut app, written) = app(3);
+    app.run("file.exportAs", json!({"format":"jpg","useArtboards":true,"range":"2"})).unwrap();
+    confirm(&mut app);
+    assert!(app.ui.export_as_last.is_none());
+    cancel(&mut app);
+    assert!(written.borrow().is_empty());
+
+    app.run("file.exportAs", json!({"format":"jpg","useArtboards":true,"range":"2"})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("jpgOptions"));
+    confirm(&mut app);
+    assert_eq!(written.borrow().len(), 1);
+
+    app.run("file.exportAs", json!({})).unwrap();
+    assert_eq!(fields(&app)["format"], "jpg");
+    assert_eq!(fields(&app)["useArtboards"], true);
+    assert_eq!(fields(&app)["range"], "1-3");
+    cancel(&mut app);
+
+    app.run("file.exportAs", json!({"format":"png","useArtboards":false})).unwrap();
+    assert_eq!(fields(&app)["format"], "png");
+    assert_eq!(fields(&app)["useArtboards"], false);
+    cancel(&mut app);
+    assert_eq!(app.ui.export_as_last.as_ref().unwrap().format, "jpg");
+}

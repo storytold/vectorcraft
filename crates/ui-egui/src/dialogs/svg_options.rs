@@ -287,7 +287,10 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
             };
         }
     }
-    app.ui.svg_options = last;
+    if app.export_as_scope.is_none() {
+        app.ui.svg_options = last;
+    }
+    let export_as_scope = app.export_as_scope.map(|_| fields.bool("useArtboards").unwrap_or(false));
     let mut params = json!({ "svg": opts });
     if let Some(p) = fields.text("path") {
         params["path"] = json!(p);
@@ -301,7 +304,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     // The command runs in OK, so a refusal keeps the dialog open; nothing follows its closing.
     match suggested_from {
         Some(base) => io::save_under_host_suggestion(app, fileio::SaveMode::SaveAs, &params, base),
-        None => app.run(id, params),
+        None => super::export_as::scoped(app, export_as_scope, |app| app.run(id, params)),
     }
     .map(|_| None)
 }
