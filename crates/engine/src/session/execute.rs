@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
@@ -310,7 +311,12 @@ impl Session {
         let renumbered = renumbered_mesh_picks(doc, &st.doc, &picked);
         let picked = if !renumbered.is_empty() {
             if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                it.mesh_picks_before_drop[slot].get_or_insert_with(|| (it.doc.clone(), picked.clone()));
+                let saved = &mut it.mesh_picks_before_drop[slot];
+                if saved.as_ref().and_then(|saved| saved.cleared.as_ref()).is_some_and(|cleared| !Arc::ptr_eq(cleared, &picked)) {
+                    *saved = Some(MeshPickSnapshot { doc: doc.clone(), picks: picked.clone(), cleared: None });
+                } else {
+                    saved.get_or_insert_with(|| MeshPickSnapshot { doc: it.doc.clone(), picks: picked.clone(), cleared: None });
+                }
             }
             Arc::new(picked.iter().copied().filter(|(id, _)| !renumbered.contains(id)).collect())
         } else if failed {

@@ -434,9 +434,7 @@ impl MeshEdit {
     /// Forget the focused and the picked points.
     pub fn unfocus(&mut self) {
         (self.focus, self.lost_focus, self.click, self.lost_click) = (None, None, None, None);
-        if !self.picked.is_empty() {
-            self.picked = Arc::default();
-        }
+        self.picked = Arc::default();
     }
 
     /// A marquee's picks: the points `inside` it are picked (with `toggle`, those picked are

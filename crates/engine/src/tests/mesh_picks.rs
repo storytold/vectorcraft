@@ -776,6 +776,28 @@ fn select_all_during_a_preview_keeps_the_points_unpicked_after_cancel() {
     let (mut s, m) = mesh_session();
     s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
     s.select_tool("mesh", ViewInfo::default()).unwrap();
+    press(&mut s, m, 4, Mods::default());
+    let picked = s.tool_mesh_points().unwrap().clone();
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    assert!(s.tool_mesh_points().is_none());
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&picked), "canceling a preview of Select All restores the picks");
+
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 1}]));
+    let later = s.tool_mesh_points().unwrap().clone();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&later), "canceling a preview preserves picks made afterward");
+
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    s.switch_tool("directSelection", ViewInfo::default()).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&later), "canceling a preview restores the picks in the new tool");
+    s.switch_tool("mesh", ViewInfo::default()).unwrap();
+
     for (dialog, select_all) in [(false, false), (false, true), (true, false), (true, true)] {
         press(&mut s, m, 4, Mods::default());
         s.begin_interaction("Delete Point").unwrap();
