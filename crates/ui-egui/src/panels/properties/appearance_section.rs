@@ -306,19 +306,24 @@ fn rows(p: &mut RowProps<'_>, ui: &mut Ui) -> bool {
 /// Quick Actions as the help page places them
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-similar-objects.html>).
 pub(super) fn global_edit_row(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // A copy, so the popover's flag does not borrow `app` while its body runs commands.
+    let mut open = app.ui.properties_panel.global_edit_open;
+    global_edit_row_with_flag(app, ui, &mut open);
+    app.ui.properties_panel.global_edit_open = open;
+}
+
+/// A Global Edit row with the popover state owned by its enclosing panel.
+pub(super) fn global_edit_row_with_flag(app: &mut VectorcraftApp, ui: &mut Ui, open: &mut bool) {
     if !crate::menus::enabled(app, "select.globalEdit") {
         return;
     }
     let on = app.session.active().is_some_and(|d| d.global_edit.is_some());
-    // A copy, so the popover's flag does not borrow `app` while its body runs commands.
-    let mut open = app.ui.properties_panel.global_edit_open;
     Row::new().show(ui, |ui, _| {
         // The command's own state gives its title: Start or Stop Global Edit. It takes the row up to the options.
         Button::command("select.globalEdit").sizing(Sizing::FillWidth).show(ui);
         let options = IconButton::new(IconId::new("chevron-down")).label(tl!("Global Edit Options")).enabled(!on).show(ui);
-        global_edit_popover(app, ui, &options.response, &mut open);
+        global_edit_popover(app, ui, &options.response, open);
     });
-    app.ui.properties_panel.global_edit_open = open;
 }
 
 /// The Global Edit Options popover hanging from `opener`, a click on which toggles `open`. It is

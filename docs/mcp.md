@@ -7062,7 +7062,7 @@ With `ids`, `guides: true` also deletes the selected ruler guides. The command r
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
 is rejected. `null` for `guides`, `keepEmpty` or `keepJoined` counts as leaving the key out.
-A clipping group or layer left without art releases its mask in the same undo step.
+A clipping group or layer left without art releases its mask in the same undo step, even when ruler guides or empty sublayers remain.
 Without `ids`, `keepJoined: true` removes the direct-selected anchors of each path that has no selected segment as
 `path.removeAnchors` does (see Removing anchor points): the path stays joined, and the next anchor along is selected
 (the one before at an open path's end). When no subpath that lost an anchor keeps two anchors, the path stays selected
@@ -7844,6 +7844,11 @@ With only ruler guides selected, the Transform panel and the Properties panel's 
 field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
 `object.rotate` does, in one undo step; a whole turn changes nothing, and while another edit is in progress the
 status bar shows "Finish the active edit first." instead.
+With a single ruler guide selected, the same panels also show its Angle in degrees counter-clockwise from horizontal
+(0° horizontal and 90° vertical). Setting Angle turns that guide to the requested orientation in one undo step,
+using the shorter turn modulo 180° because the guide is an undirected line. Selecting multiple guides leaves the
+Angle field disabled and the existing relative Rotate field available. Transform Pattern Only disables both fields,
+regardless of the number of selected guides.
 
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
@@ -9008,10 +9013,14 @@ already walks Image Trace. Short agent entry points:
   above: the part is shown with an opacity above 0, and the row is shown, has paint and has an opacity above 0 (a
   stroke also a weight above 0). An unpainted top row can sit over a lower row that draws, so `fill`, `stroke` and
   `width` alone may not describe what the part draws.
-  With `detect: true`, paint stops at the gaps that run
-  from a loose end of a path to the nearest path, or across the narrowest place between two closed paths that nearly
-  touch (one gap for each such pair), up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
-  number of points up to 72); `closeGaps: true` adds an unpainted path across each of them. `color` (the Gap Preview
+  With `detect: true`, paint stops at gaps up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
+  number of points up to 72). A bridge can run from a loose end to a nearby path or across a narrow approach
+  between two closed paths. If the closed paths touch elsewhere, the channel must widen beyond `size` on both
+  sides of the bridge before it reaches a contour contact or a short connection along an open path between the channel
+  sides. The search places at most one bridge between each pair of closed contours.
+  `closeGaps: true` adds unpainted paths across the gaps found in one search. For contours that touch elsewhere,
+  the reply can list another gap between the same pair after a path closes the first. With a positive `gap`, `shapeBuilder.regions` and `shapeBuilder.merge`
+  use the same bridge rule to keep other gap pockets separate after a merge. `color` (the Gap Preview
   Color) is `#rrggbb` or a layer color's name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error and
   changes nothing. The options are saved with the group, and the reply
   and `livePaint.info` list the gaps up to `size` wide that no path closes, as `[x0, y0, x1, y1]`. `livePaint.merge`
