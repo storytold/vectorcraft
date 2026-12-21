@@ -446,19 +446,19 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
     let q = query.trim().to_lowercase();
     let localized = crate::i18n::current() != crate::i18n::Lang::EN;
     let found =
-        |n: &str| q.is_empty() || n.to_lowercase().contains(&q) || (localized && crate::i18n::t_name("swatch", n).to_lowercase().contains(&q));
+        |n: &str, group: bool| q.is_empty() || n.to_lowercase().contains(&q) || (localized && localized_name(n, group).to_lowercase().contains(&q));
     let mut top = vec![];
     let (specials, rest): (Vec<_>, Vec<_>) = d.swatches.iter().partition(|s| s.paint.is_none());
-    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
-    if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION) {
+    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name, false)).map(|s| entry(d, index, s)));
+    if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION, false) {
         top.push(registration_entry());
     }
-    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
+    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name, false)).map(|s| entry(d, index, s)));
     // PLAN: assumed the panel shows the first group, named "", without a folder header (the ungrouped swatches).
     let mut out = vec![SwatchGroup { name: String::new(), entries: top }];
     for g in &d.swatch_groups {
-        let all = found(&g.name);
-        let items: Vec<_> = g.swatches.iter().filter(|s| kind.accepts(&s.paint, true) && (all || found(&s.name))).collect();
+        let all = found(&g.name, true);
+        let items: Vec<_> = g.swatches.iter().filter(|s| kind.accepts(&s.paint, true) && (all || found(&s.name, false))).collect();
         // Empty groups show only among all swatches or groups, and when the find field names them.
         if items.is_empty() && !(all && matches!(kind, Kind::Groups | Kind::All)) {
             continue;
@@ -468,22 +468,29 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
     out
 }
 
+/// Translate a name from the shipped default palette's catalog, as the Swatches panel did before the shared browser.
+/// Groups and swatches store names without a separate built-in identity, so names of the same kind that match the
+/// shipped names receive the same label. The two built-in group names are only translated for groups.
+fn localized_name(name: &str, group: bool) -> &str {
+    if group == matches!(name, "Grays" | "Brights") { crate::i18n::t_name("swatch", name) } else { name }
+}
+
 /// The translated presentation names of the built-in swatches and groups. All stored keys remain the document's names.
 fn localized_labels(groups: &[SwatchGroup]) -> BTreeMap<SwatchKey, String> {
     if crate::i18n::current() == crate::i18n::Lang::EN {
         return BTreeMap::new();
     }
-    let translated = |name: &str| {
-        let label = crate::i18n::t_name("swatch", name);
+    let translated = |name: &str, group| {
+        let label = localized_name(name, group);
         (label != name).then(|| label.to_owned())
     };
     let mut labels = BTreeMap::new();
     for group in groups {
-        if let Some(label) = translated(&group.name) {
+        if let Some(label) = translated(&group.name, true) {
             labels.insert(SwatchKey::Group(group.name.clone()), label);
         }
         for entry in &group.entries {
-            if let Some(label) = translated(&entry.name) {
+            if let Some(label) = translated(&entry.name, false) {
                 labels.insert(SwatchKey::Swatch(entry.name.clone()), label);
             }
         }
@@ -678,7 +685,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                                 if folder.take_focus {
                                     took_focus = focus::request(ui.ctx(), FocusTarget::Id(button.response.id));
                                 }
-                                Text::new(crate::i18n::t_name("swatch", &folder.name)).show(ui);
+                                Text::new(localized_name(&folder.name, true)).show(ui);
                             });
                         }
                         if show_recent {

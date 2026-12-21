@@ -27,9 +27,15 @@ fn localized_swatch_labels_and_search_keep_document_names() {
     let labels = localized_labels(&groups(&app, &index, Kind::All, ""));
     let translated = groups(&app, &index, Kind::All, "ホワイト");
     let original = groups(&app, &index, Kind::All, "White");
+    let custom_group = localized_name("White", true).to_owned();
+    let custom_swatch = localized_name("Brights", false).to_owned();
+    let arbitrary_name = localized_name("My Studio Ink", false).to_owned();
     crate::i18n::set_current(previous);
     assert_eq!(labels.get(&SwatchKey::Swatch("White".into())).map(String::as_str), Some("ホワイト"));
     assert_eq!(labels.get(&SwatchKey::Group("Brights".into())).map(String::as_str), Some("ビビッド"));
+    assert_eq!(custom_group, "White", "a swatch name does not translate a group");
+    assert_eq!(custom_swatch, "Brights", "a group name does not translate a swatch");
+    assert_eq!(arbitrary_name, "My Studio Ink");
     for groups in [translated, original] {
         assert!(groups.iter().flat_map(|group| &group.entries).any(|entry| entry.name == "White"));
     }
