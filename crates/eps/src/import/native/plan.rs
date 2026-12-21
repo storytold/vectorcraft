@@ -520,7 +520,7 @@ fn drop_look_slots(infos: &[SlotInfo], content: &mut [Content]) {
 
 /// The letters and digits of `s`, in any script, in lower case: what is compared of the page's type
 /// and made type (the page may spell a mark another way).
-fn spelling(s: &str) -> String {
+pub(super) fn spelling(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 

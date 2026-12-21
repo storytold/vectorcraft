@@ -2,9 +2,9 @@
 //! arranges them on the canvas.
 //!
 //! An overlap area is a face of the planar arrangement of what the group's members paint (their
-//! fills and strokes, type outlined; other objects by their bounds): a part where two or more of
-//! them overlap, split wherever a member's edge crosses it. `object.intertwine.arrange` changes
-//! which member is drawn on top there.
+//! fills and strokes, type outlined, with geometry effects and perspective applied; other objects by
+//! their bounds): a part where two or more of them overlap, split wherever a member's edge crosses
+//! it. `object.intertwine.arrange` changes which member is drawn on top there.
 //!
 //! The Intertwine tool is what `object.intertwine.make` and `object.intertwine.edit` leave the
 //! canvas in: hovering highlights the overlap area under the pointer (where three or more members
@@ -21,53 +21,84 @@ use craft_pathops as po;
 use kurbo::BezPath;
 use serde_json::{Value, json};
 use vectorcraft_doc::intertwine::tier_at;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_effects as effects;
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// The area `n` paints, in document coordinates, filled non-zero: its visible fills and stroke
-/// outlines; type by its outlines; groups by their visible members (clip groups inside their
-/// clipping path); other objects by their bounds. Effects are left out. `None` when it paints
-/// nothing.
-pub fn painted_area(n: &Node) -> Option<PathData> {
-    if !n.visible {
+/// outlines; type by its outlines; groups by their visible members and their own fills and strokes
+/// (clip groups inside the region they clip to, with what the clipping path paints); other objects
+/// by the bounds they are drawn in. Geometry effects and the perspective that type is drawn in are
+/// applied. The 3D effects of paths, type and groups, and every raster effect, are left out.
+/// `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
+/// nor do objects, fills, or strokes at 0% opacity. Opacity masks and inline graphics in type do
+/// not change the areas. `None` when `n` paints nothing.
+pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
+    let has_opacity = |opacity: f32| opacity > 0.0;
+    if !n.visible || !has_opacity(n.opacity) {
         return None;
     }
-    let shape = match &n.kind {
+    let doc = Some(symbols.document());
+    let (path, rule) = match &n.kind {
         NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => return None,
-        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
-        NodeKind::Compound { children, rule } => {
-            let subs: Vec<SubPath> = children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect();
-            Some((PathData::new(subs), *rule))
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            if let Some(art) = effects::preview::drawn_own_art(symbols, n) {
+                return members_area(symbols, &art);
+            }
+            match &n.kind {
+                NodeKind::Path { path, rule, .. } => (path.clone(), *rule),
+                NodeKind::Compound { children, rule } => {
+                    let subs: Vec<SubPath> = children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect();
+                    (PathData::new(subs), *rule)
+                }
+                _ => return None,
+            }
         }
-        NodeKind::Group { children, clip: true } => {
-            let clip = children.first().and_then(|c| match &c.kind {
-                NodeKind::Path { path, rule, .. } => Some(po::normalize(path, *rule)),
-                _ => c.geometric_bounds().map(shapes::rectangle),
-            })?;
-            let inside = unite(children.iter().skip(1).filter_map(|c| painted_area(c)).collect())?;
-            return nonempty(po::boolean(&inside, FillRule::NonZero, &clip, FillRule::NonZero, po::BoolOp::Intersect));
+        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. } => {
+            return members_area(symbols, effects::evaluate_container(doc, n).as_ref().unwrap_or(n));
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
-            return unite(children.iter().filter_map(|c| painted_area(c)).collect());
-        }
-        NodeKind::Text(_) => return effects::outline_text(n).as_ref().and_then(painted_area),
-        _ => None,
+        // `reshape` gives none for type without geometry effects outside perspective.
+        NodeKind::Text(_) => return members_area(symbols, &effects::reshape(doc, n, None).or_else(|| effects::outline_text(n))?),
+        _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
     };
     let mut parts: Vec<PathData> = vec![];
-    match shape {
-        Some((path, rule)) => {
-            if n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none())) {
-                parts.push(po::normalize(&path, rule));
-            }
-            for st in n.appearance.painted_strokes().filter(|st| st.width > 0.0 && st.width.is_finite()) {
-                parts.push(effects::stroke::outline_region(&path, rule, st));
-            }
-        }
-        None => parts.push(shapes::rectangle(n.visual_bounds()?)),
+    if n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && has_opacity(f.opacity))) {
+        parts.push(po::normalize(&path, rule));
+    }
+    for st in n.appearance.painted_strokes().filter(|st| st.width > 0.0 && st.width.is_finite() && has_opacity(st.opacity)) {
+        parts.push(effects::stroke::outline_region(&path, rule, st));
     }
     unite(parts)
+}
+
+/// The area the members of `art`, plain art or a group without an appearance of its own, paint
+/// ([`painted_area`]), inside the region it clips to when it is a clip group.
+fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
+    let children = art.children()?;
+    if !art.clips() {
+        return unite(children.iter().filter_map(|c| painted_area(symbols, c)).collect());
+    }
+    let (first, rest) = children.split_first()?;
+    // As the renderer draws it: a type background always, unclipped; with a region to clip by, the
+    // clipping path's fill inside it with the clipped art, and its stroke over it, unclipped.
+    let paint = first.clip_paint();
+    let own = |part: Option<Node>| part.and_then(|p| painted_area(symbols, &unclipped(p)));
+    let background = own(paint.background);
+    let Some((clip, rule)) = effects::clip_outline(first) else {
+        return background;
+    };
+    let clipped = unite(rest.iter().filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
+        .and_then(|inside| nonempty(po::boolean(&inside, FillRule::NonZero, &PathData::from_bezpath(&clip), rule, po::BoolOp::Intersect)));
+    unite(clipped.into_iter().chain(own(paint.stroke)).chain(background).collect())
+}
+
+/// `n`, a part of a clipping path's paint ([`Node::clip_paint`]), measured as an ordinary path.
+fn unclipped(mut n: Node) -> Node {
+    if let NodeKind::Path { clipping, .. } = &mut n.kind {
+        *clipping = false;
+    }
+    n
 }
 
 fn unite(parts: Vec<PathData>) -> Option<PathData> {
@@ -101,14 +132,15 @@ pub struct Face {
     pub members: Vec<usize>,
 }
 
-/// Every overlap area of `children`.
-pub fn faces(children: &[Arc<Node>]) -> Vec<Face> {
-    faces_of(&painted_areas(children))
+/// Every overlap area of `children`, objects of `doc`.
+pub fn faces(doc: &Document, children: &[Arc<Node>]) -> Vec<Face> {
+    faces_of(&painted_areas(doc, children))
 }
 
-/// What each of `children` paints ([`painted_area`]), by child index.
-pub fn painted_areas(children: &[Arc<Node>]) -> Vec<Option<PathData>> {
-    children.iter().map(|c| painted_area(c)).collect()
+/// What each of `children`, objects of `doc`, paints ([`painted_area`]), by child index.
+pub fn painted_areas(doc: &Document, children: &[Arc<Node>]) -> Vec<Option<PathData>> {
+    let symbols = doc.symbol_boxes();
+    children.iter().map(|c| painted_area(&symbols, c)).collect()
 }
 
 /// Every overlap area of the members that paint `areas` ([`painted_areas`]).
@@ -161,7 +193,7 @@ pub fn nearest_member(areas: &[Option<PathData>], face: &Face, p: Point) -> Opti
 pub fn menu_target(doc: &Document, selected: &[NodeId], p: Point) -> Option<(NodeId, NodeId)> {
     let g = selected_group(doc, selected)?;
     let children = doc.node(g)?.children()?;
-    let areas = painted_areas(children);
+    let areas = painted_areas(doc, children);
     let face = face_at(&faces_of(&areas), p).filter(|f| f.members.len() >= MENU_MEMBERS)?;
     let m = nearest_member(&areas, &face, p)?;
     Some((g, children.get(m)?.id))
@@ -200,11 +232,28 @@ pub fn in_intertwine(doc: &Document, id: NodeId) -> bool {
 
 // ---------- the tool ----------
 
-/// The overlap areas of an Intertwine group for a document revision and stroke trimming setting.
+/// What the overlap areas depend on besides the document: the fonts, plug-ins and placed files its
+/// objects are drawn with ([`crate::select::outside_inputs`]), and how strokes are trimmed.
+type Inputs = ((u64, u64), u64);
+
+/// [`Inputs`] as they are now.
+fn inputs() -> Inputs {
+    (crate::select::outside_inputs(), effects::stroke::trim_key())
+}
+
+/// What a highlight was found for: the document revision, the selection's Intertwine group and the [`Inputs`].
+type Seen = ((u64, u64), Option<NodeId>, Inputs);
+
+/// [`Seen`] as it is now in `cx`.
+fn seen(cx: &ToolContext) -> Seen {
+    (cx.revision, selected_group(cx.doc, &cx.selection.objects), inputs())
+}
+
+/// The overlap areas of an Intertwine group for a document revision and [`Inputs`].
 struct Found {
     revision: (u64, u64),
     group: NodeId,
-    trim: u64,
+    inputs: Inputs,
     /// What each member paints, by child index.
     areas: Arc<Vec<Option<PathData>>>,
     faces: Arc<Vec<Face>>,
@@ -215,11 +264,11 @@ struct Found {
 pub struct IntertwineTool {
     /// The tool to go back to (Esc, Enter).
     prev: Option<String>,
-    /// The overlap areas of the group, for the revision and trimming setting they were found with.
+    /// The overlap areas of the group, for the revision and [`Inputs`] they were found with.
     cache: Option<Found>,
     /// What the pointer highlights: the overlap area under it, or where [`MENU_MEMBERS`] or more
-    /// members overlap, the outline of the member nearest to it, with its trimming key.
-    hover: Option<(BezPath, u64)>,
+    /// members overlap, the outline of the member nearest to it, with the [`Seen`] it was found with.
+    hover: Option<(BezPath, Seen)>,
     /// A drag's points (document space); the first is where it started.
     points: Vec<Point>,
     /// The drag draws a rectangle (Shift at its start).
@@ -232,15 +281,15 @@ impl IntertwineTool {
         self.found(cx).map(|c| (c.group, c.faces.clone()))
     }
 
-    /// The overlap areas of the selection's group, found again when the document or trimming changes.
+    /// The overlap areas of the selection's group, found again when the document or [`inputs`] change.
     fn found(&mut self, cx: &ToolContext) -> Option<&Found> {
         let g = selected_group(cx.doc, &cx.selection.objects)?;
-        let trim = effects::stroke::trim_key();
-        if !self.cache.as_ref().is_some_and(|c| c.revision == cx.revision && c.group == g && c.trim == trim) {
+        let inputs = inputs();
+        if !self.cache.as_ref().is_some_and(|c| c.revision == cx.revision && c.group == g && c.inputs == inputs) {
             let children = cx.doc.node(g)?.children()?;
-            let areas = painted_areas(children);
+            let areas = painted_areas(cx.doc, children);
             let faces = Arc::new(faces_of(&areas));
-            self.cache = Some(Found { revision: cx.revision, group: g, trim, areas: Arc::new(areas), faces });
+            self.cache = Some(Found { revision: cx.revision, group: g, inputs, areas: Arc::new(areas), faces });
         }
         self.cache.as_ref()
     }
@@ -283,8 +332,8 @@ impl Tool for IntertwineTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move => {
-                let trim = effects::stroke::trim_key();
-                self.hover = self.highlight(cx, p).map(|path| (path, trim));
+                let seen = seen(cx);
+                self.hover = self.highlight(cx, p).map(|path| (path, seen));
                 vec![]
             }
             PointerKind::Down => {
@@ -340,15 +389,15 @@ impl Tool for IntertwineTool {
         matches!(key, ToolKey::Escape | ToolKey::Enter)
     }
 
-    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
+    fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let color = crate::builder::HIGHLIGHT_RED;
         let mut out = vec![];
         if self.dragging && self.points.len() > 1 {
             if let Some(l) = self.lasso() {
                 out.push(Overlay::Path { path: l.to_bezpath(), color, width: 1.0, dashed: true });
             }
-        } else if let Some((path, trim)) = &self.hover
-            && *trim == effects::stroke::trim_key()
+        } else if let Some((path, found_with)) = &self.hover
+            && *found_with == seen(cx)
         {
             out.push(Overlay::Path { path: path.clone(), color, width: 2.0, dashed: false });
         }
@@ -395,13 +444,134 @@ mod tests {
     #[test]
     fn two_overlapping_squares_have_one_overlap_area() {
         let kids = vec![square(1, 0.0), square(2, 5.0), square(3, 40.0)];
-        let f = faces(&kids);
+        let f = faces(&Document::new(100.0, 100.0), &kids);
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].members, [0, 1]);
         let at = face_at(&f, Point::new(7.0, 5.0)).unwrap();
         assert_eq!(at.inside, Point::new(7.0, 5.0));
         assert!(face_at(&f, Point::new(2.0, 5.0)).is_none(), "one square alone is no overlap");
         assert_eq!(drawn_order(&kids, &at), [0, 1]);
+    }
+
+    /// A black rectangle from `x0` to `x1`, 10 tall, without a stroke.
+    fn bar(id: u64, x0: f64, x1: f64) -> Node {
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let ap = Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), ap)
+    }
+
+    /// A Transform effect that moves what it applies to `dx` to the right.
+    fn moved_by(dx: f64) -> vectorcraft_doc::Effect {
+        vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({ "moveH": dx }), visible: true }
+    }
+
+    /// The bounds of what `n` paints in `d`.
+    fn painted_bounds(d: &Document, n: &Node) -> Option<Rect> {
+        painted_area(&d.symbol_boxes(), n).and_then(|a| a.bounds())
+    }
+
+    fn close(a: Option<Rect>, b: Rect) -> bool {
+        a.is_some_and(|a| (a.x0 - b.x0).abs() < 0.01 && (a.y0 - b.y0).abs() < 0.01 && (a.x1 - b.x1).abs() < 0.01 && (a.y1 - b.y1).abs() < 0.01)
+    }
+
+    #[test]
+    fn overlap_areas_follow_a_member_its_effect_moves() {
+        let d = Document::new(100.0, 100.0);
+        let mut moved = bar(1, 0.0, 10.0);
+        moved.appearance.effects.push(moved_by(30.0));
+        let kids = vec![Arc::new(moved), Arc::new(bar(2, 5.0, 15.0)), Arc::new(bar(3, 35.0, 45.0))];
+        let f = faces(&d, &kids);
+        assert!(face_at(&f, Point::new(7.0, 5.0)).is_none(), "the first bar is not drawn where its path is");
+        assert_eq!(face_at(&f, Point::new(37.0, 5.0)).map(|f| f.members), Some(vec![0, 2]));
+
+        let mut kids = kids;
+        Arc::make_mut(&mut kids[0]).appearance.effects[0].visible = false;
+        let f = faces(&d, &kids);
+        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]), "a hidden effect moves nothing");
+        assert!(face_at(&f, Point::new(37.0, 5.0)).is_none());
+    }
+
+    #[test]
+    fn a_fills_own_effect_moves_only_what_that_fill_paints() {
+        let d = Document::new(100.0, 100.0);
+        let mut n = bar(1, 0.0, 10.0);
+        let mut moved = n.appearance.items[0].clone();
+        moved.effects_mut().push(moved_by(30.0));
+        n.appearance.items.push(moved);
+        let area = painted_area(&d.symbol_boxes(), &n).unwrap();
+        assert!(contains(&area, Point::new(5.0, 5.0)) && contains(&area, Point::new(35.0, 5.0)));
+        assert!(!contains(&area, Point::new(20.0, 5.0)));
+    }
+
+    #[test]
+    fn type_is_measured_where_its_perspective_and_effects_draw_it() {
+        use vectorcraft_doc::{CharStyle, PerspectiveAttachment, TextObject};
+
+        let d = Document::new(400.0, 300.0);
+        let flat = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "HE", CharStyle::default()))));
+        let at = painted_bounds(&d, &flat).expect("the letters paint");
+        let mut projected = flat.clone();
+        let h = craft_geom::Homography::from_affine(craft_geom::Affine::translate((0.0, 100.0)));
+        projected.extras_mut().perspective =
+            Some(Box::new(PerspectiveAttachment { projection: Some(h.to_array()), ..PerspectiveAttachment::new("left", 0.0) }));
+        let down = craft_geom::Vec2::new(0.0, 100.0);
+        assert!(close(painted_bounds(&d, &projected), at + down), "{:?}", painted_bounds(&d, &projected));
+        let mut both = projected.clone();
+        both.appearance.effects.push(moved_by(150.0));
+        let across = craft_geom::Vec2::new(150.0, 0.0);
+        assert!(close(painted_bounds(&d, &both), at + down + across), "{:?}", painted_bounds(&d, &both));
+
+        // Type that clips a group clips it where the plane shows the letters.
+        let wide = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), (*bar(2, 0.0, 1.0).appearance).clone());
+        let clip = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(projected), Arc::new(wide)], clip: true });
+        assert!(close(painted_bounds(&d, &clip), at + down), "{:?}", painted_bounds(&d, &clip));
+    }
+
+    #[test]
+    fn groups_are_measured_with_their_own_effects_and_paints() {
+        let d = Document::new(100.0, 100.0);
+        let mut moved = Node::group(NodeId(3), vec![Arc::new(bar(1, 0.0, 10.0)), Arc::new(bar(2, 5.0, 20.0))]);
+        moved.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &moved), Rect::new(30.0, 0.0, 50.0, 10.0)), "{:?}", painted_bounds(&d, &moved));
+
+        // A path without paint of its own, painted by its group's fill.
+        let mut bare = bar(1, 0.0, 10.0);
+        let fill = bare.appearance.items.remove(0);
+        let mut group = Node::group(NodeId(2), vec![Arc::new(bare)]);
+        assert_eq!(painted_bounds(&d, &group), None);
+        group.appearance.items.push(fill);
+        assert!(close(painted_bounds(&d, &group), Rect::new(0.0, 0.0, 10.0, 10.0)), "{:?}", painted_bounds(&d, &group));
+        group.visible = false;
+        assert_eq!(painted_bounds(&d, &group), None, "a hidden group paints nothing");
+    }
+
+    #[test]
+    fn a_clip_group_is_measured_inside_the_region_its_clipping_path_draws() {
+        let d = Document::new(100.0, 100.0);
+        let clipped = |clip: Node| {
+            let group = Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 60.0))], clip: true });
+            painted_area(&d.symbol_boxes(), &group).unwrap()
+        };
+        let mut moved = bar(1, 0.0, 10.0);
+        moved.appearance.effects.push(moved_by(30.0));
+        let area = clipped(moved);
+        assert!(contains(&area, Point::new(35.0, 5.0)) && !contains(&area, Point::new(5.0, 5.0)));
+        // A compound path clips by its parts, not by the box around them.
+        let parts = vec![Arc::new(bar(3, 0.0, 10.0)), Arc::new(bar(4, 30.0, 40.0))];
+        let area = clipped(Node::new(NodeId(1), NodeKind::Compound { children: parts, rule: FillRule::NonZero }));
+        assert!(contains(&area, Point::new(5.0, 5.0)) && contains(&area, Point::new(35.0, 5.0)));
+        assert!(!contains(&area, Point::new(20.0, 5.0)));
+    }
+
+    #[test]
+    fn a_symbol_instance_is_measured_by_the_bounds_its_art_is_drawn_in() {
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Bar".into(), art: Arc::new(bar(1, 0.0, 20.0)), dynamic: false });
+        let xf = craft_geom::Affine::translate((5.0, 0.0));
+        let mut n = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Bar".into(), xf });
+        assert!(close(painted_bounds(&d, &n), Rect::new(5.0, 0.0, 25.0, 10.0)), "{:?}", painted_bounds(&d, &n));
+        n.appearance.effects.push(moved_by(30.0));
+        assert!(close(painted_bounds(&d, &n), Rect::new(35.0, 0.0, 55.0, 10.0)), "{:?}", painted_bounds(&d, &n));
     }
 
     #[test]
@@ -431,6 +601,7 @@ mod tests {
         let paint = paint();
         let cx = cx(&doc, &selection, &paint);
         let mut tool = IntertwineTool::default();
+        let _held = crate::testutil::hold_outside_inputs();
         let hover = PointerEvent::new(PointerKind::Move, 214.0, 136.0);
         with_trim_inner_lobes(false, || {
             tool.pointer(&cx, &hover);
@@ -444,11 +615,154 @@ mod tests {
     }
 
     #[test]
+    fn hover_highlight_is_dropped_when_the_document_changes() {
+        use vectorcraft_doc::Selection;
+
+        use crate::testutil::{cx, paint};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let group = doc.alloc_id();
+        let children = vec![square(doc.alloc_id().0, 0.0), square(doc.alloc_id().0, 5.0)];
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(group, NodeKind::Intertwine { children })).unwrap();
+        let selection = Selection { objects: vec![group], ..Default::default() };
+        let paint = paint();
+        let before = cx(&doc, &selection, &paint);
+        let mut tool = IntertwineTool::default();
+        let _held = crate::testutil::hold_outside_inputs();
+        tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 7.0, 5.0));
+        assert!(!tool.overlays(&before).is_empty());
+        let mut after = cx(&doc, &selection, &paint);
+        after.revision = (1, 0);
+        assert!(tool.overlays(&after).is_empty(), "the old highlight disappears before another pointer move");
+        let none = Selection::default();
+        assert!(tool.overlays(&cx(&doc, &none, &paint)).is_empty(), "nor is it drawn once the group is deselected");
+    }
+
+    #[test]
+    fn a_member_at_no_opacity_paints_no_overlap_area() {
+        let mut clear = (*square(2, 5.0)).clone();
+        clear.opacity = 0.0;
+        let f = faces(&Document::new(100.0, 100.0), &[square(1, 0.0), Arc::new(clear)]);
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn a_fill_at_no_opacity_paints_no_overlap_area() {
+        let d = Document::new(100.0, 100.0);
+        let mut clear = bar(2, 5.0, 15.0);
+        clear.appearance.fill_mut().unwrap().opacity = 0.0;
+        let f = faces(&d, &[square(1, 0.0), Arc::new(clear.clone())]);
+        assert!(f.is_empty(), "{f:?}");
+
+        clear.appearance.fill_mut().unwrap().effects.push(moved_by(1.0));
+        let f = faces(&d, &[square(1, 0.0), Arc::new(clear)]);
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn a_stroke_at_no_opacity_paints_no_overlap_area_even_when_trimmed() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::LineCap;
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        let d = Document::new(200.0, 200.0);
+        let black = Paint::solid(Color::BLACK);
+        let below =
+            Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(black.clone(), Paint::None, 0.0)));
+        let mut line = BezPath::new();
+        line.move_to((20.0, 20.0));
+        line.line_to((40.0, 20.0));
+        let mut straight = Node::path(NodeId(2), PathData::from_bezpath(&line), Appearance::basic(Paint::None, black.clone(), 4.0));
+        assert!(!faces(&d, &[below.clone(), Arc::new(straight.clone())]).is_empty());
+        straight.appearance.stroke_mut().unwrap().opacity = 0.0;
+        let f = faces(&d, &[below.clone(), Arc::new(straight)]);
+        assert!(f.is_empty(), "{f:?}");
+
+        let center = Point::new(100.0, 100.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut curve = Node::path(NodeId(3), PathData::from_bezpath(&path), Appearance::basic(Paint::None, black, 150.0));
+        curve.appearance.stroke_mut().unwrap().cap = LineCap::Butt;
+        let curve_path = PathData::from_bezpath(&path);
+        with_trim_inner_lobes(true, || {
+            let st = curve.appearance.stroke().unwrap();
+            let trimmed = po::area(&effects::stroke::outline_region(&curve_path, FillRule::NonZero, st), FillRule::NonZero);
+            let full = po::area(&effects::stroke::outline_region_untrimmed(&curve_path, FillRule::NonZero, st), FillRule::NonZero);
+            assert!(trimmed.abs() + SLIVER < full.abs(), "the stroke is trimmed: {trimmed} vs {full}");
+            assert!(!faces(&d, &[below.clone(), Arc::new(curve.clone())]).is_empty());
+            curve.appearance.stroke_mut().unwrap().opacity = 0.0;
+            let f = faces(&d, &[below, Arc::new(curve)]);
+            assert!(f.is_empty(), "{f:?}");
+        });
+    }
+
+    #[test]
+    fn a_visible_stroke_overlaps_with_a_fill_at_no_opacity() {
+        let d = Document::new(100.0, 100.0);
+        let mut stroked = (*square(1, 0.0)).clone();
+        stroked.appearance.fill_mut().unwrap().opacity = 0.0;
+        let f = faces(&d, &[Arc::new(stroked), Arc::new(bar(2, 5.0, 15.0))]);
+        assert_eq!(face_at(&f, Point::new(10.25, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        assert!(face_at(&f, Point::new(7.0, 5.0)).is_none());
+    }
+
+    #[test]
+    fn what_a_clipping_path_paints_is_part_of_its_clip_group() {
+        let d = Document::new(100.0, 100.0);
+        let clip_group = |mut clip: Node| {
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            Arc::new(Node::new(NodeId(9), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(bar(2, 0.0, 2.0))], clip: true }))
+        };
+        // The fill paints inside the region it clips to.
+        let f = faces(&d, &[clip_group(bar(1, 0.0, 10.0)), Arc::new(bar(3, 5.0, 15.0))]);
+        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "nothing paints outside the region");
+        // The stroke paints over it, unclipped.
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let outline = Appearance::basic(vectorcraft_color::Paint::None, black, 4.0);
+        let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), outline);
+        let f = faces(&d, &[clip_group(stroked), Arc::new(bar(3, 11.0, 20.0))]);
+        assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_clipping_path_with_a_clear_fill_still_clips_its_children() {
+        let d = Document::new(100.0, 100.0);
+        let mut clip = bar(1, 0.0, 10.0);
+        clip.set_clipping_path(true);
+        clip.appearance.fill_mut().unwrap().opacity = 0.0;
+        let children = vec![Arc::new(clip), Arc::new(bar(2, 5.0, 15.0))];
+        let group = Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true }));
+        let f = faces(&d, &[group, Arc::new(bar(3, 0.0, 20.0))]);
+        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        assert!(face_at(&f, Point::new(2.0, 5.0)).is_none(), "the clipping path's fill adds no area");
+        assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "the child is clipped");
+    }
+
+    #[test]
+    fn a_clip_group_without_a_region_paints_nothing() {
+        let d = Document::new(100.0, 100.0);
+        let mut clip = Node::group(NodeId(4), vec![square(1, 0.0), square(2, 20.0)]);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        assert!(effects::clip_outline(&clip).is_none());
+        let children = vec![Arc::new(clip), Arc::new(bar(3, 0.0, 40.0))];
+        let group = Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true }));
+        // As the renderer draws it, nothing to clip by hides the clipped art and the clipping path's paint.
+        let f = faces(&d, &[group, Arc::new(bar(5, 5.0, 15.0))]);
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
     fn a_member_with_an_area_there_is_drawn_last() {
         let mut a = (*square(1, 0.0)).clone();
         a.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(5.0, 0.0, 10.0, 10.0))));
         let kids = vec![Arc::new(a), square(2, 5.0)];
-        let f = faces(&kids);
+        let f = faces(&Document::new(100.0, 100.0), &kids);
         assert_eq!(drawn_order(&kids, &f[0]), [1, 0]);
     }
 
@@ -461,7 +775,7 @@ mod tests {
         let mut b = (*square(2, 0.0)).clone();
         b.extras_mut().intertwine = Some(Box::new(over()));
         let kids = vec![Arc::new(a), Arc::new(b), square(3, 0.0)];
-        let f = faces(&kids);
+        let f = faces(&Document::new(100.0, 100.0), &kids);
         assert_eq!(f.len(), 1);
         assert_eq!(drawn_order(&kids, &f[0]), [2, 1, 0]);
     }
@@ -472,14 +786,14 @@ mod tests {
         let wide =
             |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art()));
         let kids = vec![wide(1, 0.0), wide(2, 4.0), wide(3, 8.0)];
-        let areas = painted_areas(&kids);
+        let mut d = Document::new(100.0, 100.0);
+        let areas = painted_areas(&d, &kids);
         let all = faces_of(&areas);
         let face = face_at(&all, Point::new(14.0, 10.0)).unwrap();
         assert_eq!(face.members, [0, 1, 2]);
         // By the left edge of the third square, then by the right edge of the first one.
         assert_eq!(nearest_member(&areas, &face, Point::new(8.5, 10.0)), Some(2));
         assert_eq!(nearest_member(&areas, &face, Point::new(19.5, 10.0)), Some(0));
-        let mut d = Document::new(100.0, 100.0);
         let l = d.layers[0].id;
         let g = d.alloc_id();
         d.insert(Some(l), 0, Node::new(g, NodeKind::Intertwine { children: kids })).unwrap();
@@ -492,7 +806,7 @@ mod tests {
     #[test]
     fn a_lasso_takes_the_areas_whose_inside_it_encloses() {
         let kids = vec![square(1, 0.0), square(2, 5.0)];
-        let f = faces(&kids);
+        let f = faces(&Document::new(100.0, 100.0), &kids);
         let around = |r: Rect| shapes::rectangle(r);
         assert_eq!(faces_in(&f, &around(Rect::new(4.0, -1.0, 11.0, 11.0))).len(), 1);
         assert!(faces_in(&f, &around(Rect::new(20.0, 0.0, 30.0, 10.0))).is_empty());
