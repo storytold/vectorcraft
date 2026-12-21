@@ -1113,6 +1113,7 @@ impl Session {
             || self.tool_editing()
             || self.lender.is_some()
             || !self.prefs.anchor_path_labels
+            || !self.prefs.allow_snapping
             || !view.smart_guides
             || view.pixel_preview
             || self.lent_tool_at(ev.pos, &ev.mods, view) != Some("directSelection")
@@ -1911,6 +1912,7 @@ impl Session {
         self.tell_tool_history_moved();
         let mut v = self.with_tool_cx(view, |t, cx| t.overlays(cx));
         if let Some(hover) = self.borrowed_handle_hover
+            && self.prefs.allow_snapping
             && hover.key == self.hover_key(&hover.key.mods)
             && hover.view == view
             && hover.widget == self.prefs.perspective_widget
