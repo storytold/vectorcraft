@@ -104,14 +104,14 @@ fn a_menu_item_with_params_of_its_own_is_added_from_the_menu_and_runs() {
 fn add_tool_submenus_moves_the_tools_into_a_submenu() {
     let with_wand = |app: &mut VectorcraftApp| app.run("toolbar.addTool", json!({"tool": "magicWand", "toolbar": "Mine"})).map(|_| ());
     let mut off = shown(&["object.group"], draw);
-    with_wand(&mut *off.app()).unwrap();
+    with_wand(&mut off.app()).unwrap();
     off.frame();
     off.click("Add Tool…");
     assert!(off.shows("Select:"), "off, the menu lists the tools under their headings");
     assert_eq!(off.count_named("Add Tool"), 0, "off, the menu has no Add Tool submenu");
 
     let mut on = shown(&["object.group"], draw);
-    with_wand(&mut *on.app()).unwrap();
+    with_wand(&mut on.app()).unwrap();
     on.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": true})).unwrap();
     on.frame();
     on.click("Add Tool…");
