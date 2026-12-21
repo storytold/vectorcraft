@@ -397,9 +397,12 @@ fn split_placed_source_groups(src: &Document, roots: &[NodeId], groups: Vec<Vec<
         if let Some(&index) = selected.get(&n.id) {
             runs[index] = *run;
         } else if ancestors.contains(&n.id) {
+            let boundary = !n.passes_knockout_through();
+            *run += usize::from(boundary);
             for child in n.children().into_iter().flatten() {
                 visit(child, selected, ancestors, runs, run);
             }
+            *run += usize::from(boundary);
         } else if n.visible && !n.is_ruler_guide() {
             *run += 1;
         }
