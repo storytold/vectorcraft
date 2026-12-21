@@ -3119,11 +3119,19 @@ fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
 /// lines.
 #[test]
 fn a_frame_turned_a_little_keeps_its_first_line_at_its_top() {
-    let frame = Rect::new(10.0, 10.0, 210.0, 60.0);
-    let mut level = area("First line\nSecond line\nThird line", style(10.0), frame, Justify::Left);
-    for r in &mut level.runs {
-        r.style.leading = Some(12.0);
-    }
+    let text = |frame: Rect| {
+        let mut t = area("First line\nSecond line\nThird line", style(10.0), frame, Justify::Left);
+        for r in &mut t.runs {
+            r.style.leading = Some(12.0);
+        }
+        t
+    };
+    // A frame the three lines just fill: a line lower, the last one no longer fits.
+    let roomy = layout(db(), &text(Rect::new(10.0, 10.0, 210.0, 110.0)));
+    let last = roomy.lines.last().map_or(0.0, |l| l.baseline + l.descent);
+    let frame = Rect::new(10.0, 10.0, 210.0, last + 1.0);
+    let level = text(frame);
+    assert!(!layout(db(), &level).overflow && layout(db(), &text(Rect::new(10.0, 10.0, 210.0, last - 1.0))).overflow);
     let mut turned = level.clone();
     let turn = Affine::rotate_about(0.0015, frame.center());
     turned.kind = TextKind::Area { frame: PathData::from_bezpath(&(turn * frame.to_path(0.1))) };
