@@ -927,6 +927,28 @@ fn an_inserted_ungroup_step_holds_the_ungroup_keeps_clipping_masks_setting() {
     }
 }
 
+/// An inserted Object › Repeat › Release step holds `selectShapesOnly` as Select Only the Shapes When Releasing a
+/// Repeater sets it at insertion, and selects that way whatever the preference is at playback.
+#[test]
+fn an_inserted_repeat_release_step_holds_the_select_only_the_shapes_setting() {
+    for on in [false, true] {
+        let (mut app, _) = app_with_three_moves();
+        let shape = app.session.active().unwrap().selection.objects[0].0;
+        let boundary = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "repeaterReleaseSelectsShapes", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.repeat.release"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.repeat.release".to_string(), json!({"selectShapesOnly": on}))]);
+        app.run("prefs.set", json!({"key": "repeaterReleaseSelectsShapes", "value": !on})).unwrap();
+        let repeater = app.run("object.repeater.make", json!({"ids": [shape, boundary], "boundary": boundary})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let selected: BTreeSet<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let want = if on { BTreeSet::from([shape]) } else { BTreeSet::from([shape, boundary]) };
+        assert_eq!(selected, want, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]

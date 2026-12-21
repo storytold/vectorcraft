@@ -132,11 +132,12 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     if s.batch_stash.is_none() {
         return batch_impl(s, p, true, |_| {});
     }
-    // Playback can already be in a batch. Its rollback and undo step cover the trail as well.
+    // The enclosing batch's rollback and undo step cover the trail.
     let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
     let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
     let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
+    s.note_journal("commands", Value::Array(commands));
     Ok(json!({ "results": results }))
 }
 
@@ -360,16 +361,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             }
         }
     }
-    // The batch journals itself, whichever document it ends in.
-    let mut entry = p.clone();
-    if let Some(o) = entry.as_object_mut() {
-        o.insert("commands".into(), Value::Array(cmds));
-    }
-    if s.previewing {
-        // The preview journals the resolved steps, including the artboard defaults each ran with.
-        s.note_journal("commands", entry["commands"].clone());
-    } else if !keep_shape_selection {
-        // The shape-trail command journals itself as one action rather than a generic batch.
+    if s.previewing || keep_shape_selection {
+        // The preview or shape trail records the resolved steps in its own journal entry.
+        s.note_journal("commands", Value::Array(cmds));
+    } else {
+        // The batch journals itself, whichever document it ends in.
+        let mut entry = p.clone();
+        if let Some(o) = entry.as_object_mut() {
+            o.insert("commands".into(), Value::Array(cmds));
+        }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
     }

@@ -1095,13 +1095,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with
-/// none of `n`'s transparency.
+/// none of `n`'s transparency and without its lock (the group of the pieces keeps the lock).
 fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: AppearanceItem) -> Node {
     let id = d.alloc_id();
     let kind = path_kind(d, path, rule);
     let mut out = n.clone();
     out.id = id;
     out.name = None;
+    out.locked = false;
     out.appearance = Appearance { items: vec![item], ..Default::default() }.into();
     out.opacity = 1.0;
     out.blend = Default::default();
