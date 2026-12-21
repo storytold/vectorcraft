@@ -227,14 +227,24 @@ pub(crate) fn postscript_face(
 /// A font's family and style from its PostScript name, without a subset prefix (`ABCDEF+`) or the
 /// `*1` of a re-encoded copy (`ABCDEF+RollerBabyBV*1`): an installed or bundled face of that
 /// exact name gives its own (a family can hold hyphens: `rounded-x-mplus-1c-black` is Rounded-X
-/// M+ 1c, black); else the name is split, `Helvetica-BoldOblique` → (`Helvetica`, `Bold
-/// Oblique`), `TimesNewRomanPS-BoldMT` → (`Times New Roman`, `Bold`).
+/// M+ 1c, black); else the name is split before its first part that names a style,
+/// `Helvetica-BoldOblique` → (`Helvetica`, `Bold Oblique`), `TimesNewRomanPS-BoldMT` → (`Times New
+/// Roman`, `Bold`), `28-Days-Later-Regular` → (`28 Days Later`, `Regular`), or at its first hyphen
+/// when no part names one.
 pub fn family_style(name: &str) -> (String, String) {
     let name = bare_name(name);
     if let Some(face) = vectorcraft_text::FontDb::global().find_postscript(name) {
         return (face.family.clone(), face.style.clone());
     }
-    let (family, style) = name.split_once('-').unwrap_or((name, ""));
+    // Split before the first part that names a style, as a family can hold hyphens too
+    // (`28-Days-Later-Regular` is 28 Days Later, Regular); else at the first hyphen, whatever
+    // follows it (`MyriadPro-BoldCond`).
+    let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(vectorcraft_pdf::names_style);
+    let mut hyphens = name.match_indices('-').map(|(i, _)| i);
+    let (family, style) = match hyphens.clone().find(|&i| style_at(i)).or_else(|| hyphens.next()) {
+        Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
+        None => (name, ""),
+    };
     let trim = |s: &str| -> String {
         let s = ["PSMT", "MT", "PS"].iter().find_map(|suffix| s.strip_suffix(suffix)).unwrap_or(s);
         // Words: a capital after a small letter starts one.
@@ -253,7 +263,7 @@ pub fn family_style(name: &str) -> (String, String) {
         "" | "Roman" | "Regular" | "Book" | "Normal" => "Regular".to_string(),
         s => s.split(' ').map(style_word).collect::<Vec<_>>().join(" "),
     };
-    (trim(family), style)
+    (trim(family).split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "), style)
 }
 
 impl Interp<'_> {

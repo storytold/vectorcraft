@@ -1616,6 +1616,12 @@ fn style_of(style: &str, weight: Option<u32>, italic: bool) -> String {
     }
 }
 
+/// Whether the part `part` of a PostScript font name, after a hyphen, names a style
+/// ([`is_style`]; a trailing `PSMT`, `MT` or `PS` ignored): `BoldItalicMT` does, `Days` doesn't.
+pub fn names_style(part: &str) -> bool {
+    is_style(strip_ps(part))
+}
+
 /// Whether `s` is made of style words and their usual abbreviations (`BoldOblique`, `SemiboldIt`,
 /// `XBold`, `W6`), any case: the last part of a font name that names its style.
 fn is_style(s: &str) -> bool {

@@ -1,0 +1,1 @@
+EPS and `.ai` import name a font that isn't installed by its whole family when its PostScript name holds hyphens: the name is split before its first part that names a style, so `28-Days-Later-Regular` is reported as 28 Days Later instead of `28`. A name with no such part still splits at its first hyphen (#13177).
