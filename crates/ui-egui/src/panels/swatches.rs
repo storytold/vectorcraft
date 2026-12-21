@@ -629,6 +629,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                 .host_version(host)
                 .select(SelectMode::Multi)
                 .select_groups(true)
+                .report_invalid_renames(true)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .columns(columns)
@@ -705,6 +706,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         {
             apply(app, &entry.name, alt);
         }
+        rename_edits(app, &out.edits);
         for event in out.events {
             match event {
                 PresetEvent::Select { key: SwatchKey::Group(name), .. } | PresetEvent::Activate { key: SwatchKey::Group(name), .. } if folders => {
@@ -783,6 +785,33 @@ fn deleted_rows(edits: &[SwatchEdit]) -> Vec<String> {
         .collect()
 }
 
+/// Commit accepted inline renames through the engine. The panel has already selected the proposed name.
+fn rename_edits(app: &mut VectorcraftApp, edits: &[SwatchEdit]) {
+    for edit in edits {
+        match edit {
+            SwatchEdit::Rename { swatch, name, .. } => rename_swatch_in_place(app, swatch, name, name),
+            SwatchEdit::RenameGroup { group, name, .. } => {
+                app.run("swatch.renameGroup", json!({"group": group, "name": name})).ok();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep the selection on the swatch under the name the engine actually gave it.
+fn rename_swatch_in_place(app: &mut VectorcraftApp, swatch: &str, proposed: &str, selected: &str) {
+    let reply = app.run("swatch.edit", json!({"name": swatch, "newName": proposed}));
+    let kept = reply.as_ref().ok().and_then(|r| r["name"].as_str()).unwrap_or(swatch);
+    let selection = &mut app.ui.swatches_panel.state.selection;
+    for key in selection.items.iter_mut().chain(selection.lead.iter_mut()).chain(selection.anchor.iter_mut()) {
+        if let SwatchKey::Swatch(name) = key
+            && name == selected
+        {
+            *name = kept.to_string();
+        }
+    }
+}
+
 /// The rows `drag` moves: the dragged rows of the grabbed row's kind (colour groups or swatches), in panel order.
 fn dragged_rows(drag: &ListDrag<SwatchKey>) -> Vec<String> {
     let groups = matches!(drag.grabbed, SwatchKey::Group(_));
@@ -807,6 +836,13 @@ fn shown_keys<'a>(groups: impl IntoIterator<Item = &'a SwatchGroup>) -> Vec<Swat
 fn on_event(app: &mut VectorcraftApp, shown: &[SwatchKey], event: PresetEvent<SwatchKey>) {
     match event {
         PresetEvent::Activate { key, .. } => activate(app, &key),
+        // The browser keeps the original selection for duplicate names. The engine may give a swatch a unique name.
+        PresetEvent::Rename { key: SwatchKey::Swatch(swatch), text, .. } => {
+            rename_swatch_in_place(app, &swatch, &text, &swatch);
+        }
+        PresetEvent::Rename { key: SwatchKey::Group(group), text, .. } => {
+            app.run("swatch.renameGroup", json!({"group": group, "name": text})).ok();
+        }
         PresetEvent::Menu { target, command, .. } => menu_command(app, &target, &command),
         PresetEvent::Dropped { at, payload, mods, .. } => {
             if let Some(drag) = payload.get::<PanelDrag>() {
