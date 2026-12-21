@@ -297,6 +297,7 @@ struct HoverHandle {
     screen: Option<ScreenFrame>,
     revision: (u64, u64),
     multiple: bool,
+    zoom: f64,
 }
 
 pub struct DirectSelectionTool {
@@ -1763,6 +1764,7 @@ impl Tool for DirectSelectionTool {
                     && handle.screen == cx.screen
                     && handle.revision == cx.revision
                     && handle.multiple == cx.handles_multiple
+                    && handle.zoom == cx.zoom
                     && !self.bracket_hover.is_some_and(|pointer| {
                         if cx.plane_widget.is_none() {
                             return false;
@@ -1971,6 +1973,7 @@ impl DirectSelectionTool {
                 screen: cx.screen,
                 revision: cx.revision,
                 multiple: cx.handles_multiple,
+                zoom: cx.zoom,
             });
         }
         self.hover = if self.group || !cx.highlight_anchors || self.handle_hover.is_some() {
