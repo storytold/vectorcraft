@@ -822,6 +822,12 @@ fn without_paint(n: &Node) -> Node {
     m
 }
 
+/// Glyph path `n` without fills, strokes, transparency or effects, as a piece of the region that
+/// type clips to.
+fn unpainted(n: Node) -> Arc<Node> {
+    Arc::new(without_paint(&n))
+}
+
 /// Insert the reshaped instances among matching siblings. When copies join into one path,
 /// append the instances in walk order.
 fn take_instances(letters: &mut Node, placed: &Node) {
@@ -890,15 +896,16 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
     outline_selected_texts(s, roots, texts)
 }
 
-/// Whether an ancestor of `id` in a clipping path has visible geometry effects, excluding groups
-/// that clip by overlap because their effects reshape the overlap of glyph outlines without bars.
+/// Whether the innermost ancestor of `id` in a clipping path with visible geometry effects
+/// clips without overlap.
 fn clipping_ancestor_has_geometry(d: &Document, id: NodeId) -> bool {
     let mut parent = d.parent_of(id);
     while let Some(ancestor) = parent {
         if super::flatten::in_clipping_path(d, ancestor)
-            && d.node(ancestor).is_some_and(|n| !n.clips_by_overlap() && vectorcraft_render::effects::has_geometry(&n.appearance.effects))
+            && let Some(n) = d.node(ancestor)
+            && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
         {
-            return true;
+            return !n.clips_by_overlap();
         }
         parent = d.parent_of(ancestor);
     }
@@ -977,7 +984,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             for (gi, g) in lay.glyphs.iter().enumerate() {
                 'glyph: {
                     if letters {
-                        children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(Arc::new));
+                        children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(unpainted));
                         break 'glyph;
                     }
                     // Inline graphics become instances of their symbols, in place.
@@ -1016,7 +1023,11 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 // After the glyphs of its run and of the runs before it.
                 let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
                 let piece = type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter();
-                ruby.extend(piece.take(if letters { 1 } else { usize::MAX }).map(|node| (at, Arc::new(node))));
+                if letters {
+                    ruby.extend(piece.take(1).map(|node| (at, unpainted(node))));
+                } else {
+                    ruby.extend(piece.map(|node| (at, Arc::new(node))));
+                }
             }
             ruby.sort_by_key(|(at, _)| *at);
             let mut ruby = ruby.into_iter().peekable();

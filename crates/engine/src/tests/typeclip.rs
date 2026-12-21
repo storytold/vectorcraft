@@ -400,23 +400,42 @@ fn creating_outlines_of_type_in_a_group_with_geometry_effects_keeps_its_region()
 #[test]
 fn creating_outlines_of_type_in_an_overlap_group_with_geometry_effects_keeps_its_region() {
     let _fonts = adding_fonts();
-    let (mut s, mask) = type_clip(bars, false, Some("group"), false);
-    let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
-    s.edit("Clip by overlap", |d, _| {
-        let path = craft_geom::shapes::rectangle(Rect::new(400.0, 250.0, 700.0, 500.0));
-        let rect = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
-        let n = d.node_mut(group).unwrap();
-        n.children_mut().unwrap().push(Arc::new(rect));
-        n.extras_mut().clip_intersect = true;
-        assert!(n.clips_by_overlap());
-        Ok(())
-    })
-    .unwrap();
-    s.execute("effect.apply", &json!({"ids": [group.0], "effect": "distort.transform", "params": {"moveV": 30.0, "scaleV": 120.0}, "item": null}))
+    for nested in [false, true] {
+        let (mut s, mask) = type_clip(bars, false, Some("group"), false);
+        let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+        s.edit("Clip by overlap", |d, _| {
+            let path = craft_geom::shapes::rectangle(Rect::new(400.0, 250.0, 700.0, 500.0));
+            let rect = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0));
+            let n = d.node_mut(group).unwrap();
+            n.children_mut().unwrap().push(Arc::new(rect));
+            n.extras_mut().clip_intersect = true;
+            assert!(n.clips_by_overlap());
+            Ok(())
+        })
         .unwrap();
-    let before = picture(&s.doc().unwrap().doc);
-    create_outlines(&mut s, mask, "overlap bars");
-    same_look("overlap bars", &before, &picture(&s.doc().unwrap().doc)).unwrap();
+        s.execute(
+            "effect.apply",
+            &json!({"ids": [group.0], "effect": "distort.transform", "params": {"moveV": 30.0, "scaleV": 120.0}, "item": null}),
+        )
+        .unwrap();
+        if nested {
+            s.edit("Nest overlap group", |d, _| {
+                let outer = d.alloc_id();
+                let clip = &mut d.node_mut(mask).unwrap().children_mut().unwrap()[0];
+                Arc::make_mut(clip).set_clipping_path(false);
+                let mut n = Node::group(outer, vec![clip.clone()]);
+                n.set_clipping_path(true);
+                n.appearance.effects = clip.appearance.effects.clone();
+                *clip = Arc::new(n);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let name = format!("overlap bars, nested {nested}");
+        let before = picture(&s.doc().unwrap().doc);
+        create_outlines(&mut s, mask, &name);
+        same_look(&name, &before, &picture(&s.doc().unwrap().doc)).unwrap();
+    }
 }
 
 /// The inline graphics of clipping type do not change the region that its effects give it, and stay
@@ -549,6 +568,29 @@ fn creating_outlines_of_clipping_type_keeps_a_path_per_letter_and_selects_the_pi
     assert!(letters.iter().all(|l| l.appearance.items.iter().all(|i| i.paint().is_none())));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(mask), before.node(mask));
+}
+
+/// Painted type in a group that clips becomes letters without fill or stroke, and the clip group
+/// looks as it did.
+#[test]
+fn creating_outlines_of_painted_type_in_a_group_that_clips_gives_unpainted_letters() {
+    let _fonts = adding_fonts();
+    let TypeClip { name, session: mut s, mask } =
+        type_clips().into_iter().find(|c| c.name == "painted, in Some(\"group\"), perspective false").unwrap();
+    let before = picture(&s.doc().unwrap().doc);
+    create_outlines(&mut s, mask, &name);
+    let doc = &s.doc().unwrap().doc;
+    let clip = doc.node(mask).unwrap().children().unwrap()[0].clone();
+    assert!(clip.is_clipping_path(), "{name}");
+    let mut paths = 0;
+    clip.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            paths += 1;
+            assert!(n.appearance.items.iter().all(|i| i.paint().is_none()), "{name}: {:?}", n.appearance);
+        }
+    });
+    assert!(paths >= 3, "{name}: a path per letter, {paths}");
+    same_look(&name, &before, &picture(doc)).unwrap();
 }
 
 /// Hidden, locked clipping type goes on clipping and its pieces, the frame included, stay hidden
