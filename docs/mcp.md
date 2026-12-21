@@ -10772,7 +10772,7 @@ When a saved step replays, `object.repeater.make` treats null cell sizes and gap
 default 0).
 `copyRotation` turns every copy about its own center by that many degrees, clockwise, and leaves the copies where the
 layout places them (-360 to 360 inclusive, default 0). It applies in every layout.
-Which copies a layout keeps is independent of `copyRotation`.
+Which copies a layout keeps, and which source each copy draws, are independent of `copyRotation`.
 In every layout, the copy turn uses the grid's axes before uneven scaling, so turned copies stretch with the Repeater.
 The `rotateByTone` turn does so in Grid and guide layouts, where the angles add. Template and Recursion layouts apply
 the stretched copy turn after their unstretched `rotateByTone` turn, so there the two turns add only without uneven

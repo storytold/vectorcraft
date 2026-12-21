@@ -159,11 +159,11 @@ pub struct RepeaterGrid {
     #[serde(default)]
     pub angle: f64,
     /// The turn of every copy about its own center, in degrees clockwise (-360 to 360). The copies
-    /// a layout keeps and their positions do not depend on this turn. In every layout the copy
-    /// turn acts in the grid's axes before the stretch that an uneven scale of the whole Repeater
-    /// left ([`RepeaterBackdrop::tone_aspect`]). Rotate by Tone adds its angle in the Grid and
-    /// guide layouts. The Template and Recursion layouts apply the copy turn after their
-    /// unstretched tone turn, so the angles add only without that stretch.
+    /// a layout keeps, their positions and the sources they draw do not depend on this turn. In
+    /// every layout the copy turn acts in the grid's axes before the stretch that an uneven scale
+    /// of the whole Repeater left ([`RepeaterBackdrop::tone_aspect`]). Rotate by Tone adds its
+    /// angle in the Grid and guide layouts. The Template and Recursion layouts apply the copy turn
+    /// after their unstretched tone turn, so the angles add only without that stretch.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub copy_rotation: f64,
     /// Fit a whole number of center-to-center steps across and down the boundary's bounds,
