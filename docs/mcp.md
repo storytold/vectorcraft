@@ -7095,7 +7095,8 @@ whose order changed and the id of the object now on top in each. A move that cha
 overlap offers Bring to Front, Bring Forward, Send Backward and Send to Back, which run this command for the object
 nearest to the pointer. The overlap areas follow what the objects draw: paths, groups and type with their geometry
 effects applied, type on a perspective plane where the plane shows it, and a group that clips inside the region its
-clipping path draws. Symbol instances, images, blends, envelopes and other live objects overlap by the bounds they are
+clipping path draws, together with the clipping path's own fill and stroke. Hidden objects and objects at an opacity of
+0 have no overlap areas. Symbol instances, images, blends, envelopes and other live objects overlap by the bounds they are
 drawn in. The 3D effects of paths, type and groups, and every raster effect, do not change the areas.
 
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
