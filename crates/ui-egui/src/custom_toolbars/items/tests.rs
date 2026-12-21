@@ -132,7 +132,7 @@ fn a_numbered_commands_button_shows_its_slot_number() {
     let mut panel = shown(&["select.recall1", "select.recall2", "object.group"], draw_two);
     panel.app().run("select.all", json!({})).unwrap();
     panel.app().run("select.save", json!({"name": "Both"})).unwrap();
-    let first = panel.app().session.active().unwrap().selection.objects.iter().next().copied().unwrap();
+    let first = panel.app().session.active().unwrap().selection.objects.first().copied().unwrap();
     panel.app().run("select.none", json!({})).unwrap();
     panel.app().run("select.add", json!({"ids": [first.0]})).unwrap();
     panel.app().run("select.save", json!({"name": "One"})).unwrap();
@@ -144,7 +144,7 @@ fn a_numbered_commands_button_shows_its_slot_number() {
     assert!(two.top() >= one.bottom(), "each slot takes a line of its own in a rail of two columns");
     assert!(panel.rect("Group").top() >= two.bottom(), "an icon after a slot does not share its line");
     panel.click_at(two.center());
-    let picked: Vec<_> = panel.app().session.active().unwrap().selection.objects.iter().copied().collect();
+    let picked = panel.app().session.active().unwrap().selection.objects.to_vec();
     assert_eq!(picked, [first], "the second slot's button recalls the second saved selection");
 }
 
