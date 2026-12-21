@@ -2810,3 +2810,34 @@ fn review_batch_options_preflight_before_saving() {
         assert!(s.in_interaction(), "invalid options do not settle the preview");
     }
 }
+
+#[test]
+fn solid_paint_actions_apply_to_the_next_selected_type_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let mut frame = |y| {
+        let out = s.execute("text.create", &json!({"x":10,"y":y,"text":"Frame","area":{"width":180,"height":60}})).unwrap();
+        NodeId(out["id"].as_u64().unwrap())
+    };
+    let source = frame(10);
+    let target = frame(100);
+    s.execute("select.typePath", &json!({"ids":[source.0]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.setFill", &json!({"color":"#f00040"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 1);
+    assert_eq!(action[0].1["recordedTypePath"], true);
+    s.execute("select.set", &json!({"ids":[target.0]})).unwrap();
+    let style = |s: &Session| {
+        let NodeKind::Text(text) = &s.active().unwrap().doc.node(target).unwrap().kind else { panic!("text frame") };
+        (text.runs[0].style.fill.clone(), text.type_path_paint.as_ref().map(|paint| paint.fill_paint()))
+    };
+    let before = style(&s);
+    s.replay(&action[0].0, &action[0].1).unwrap();
+    let after = style(&s);
+    assert_eq!(after.0, before.0);
+    assert!(after.1.is_some() && after.1 != before.1);
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.replay(&action[0].0, &action[0].1).is_err());
+    assert_eq!(style(&s), after);
+}

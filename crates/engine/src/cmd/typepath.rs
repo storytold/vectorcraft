@@ -23,6 +23,42 @@ pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     Ok(st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| outline_of(n).is_some())).collect())
 }
 
+/// Resolve a recorded frame edit against a normal selection, using only the saved target marker.
+pub(crate) fn recorded_targets(s: &Session, p: &Value, cmd: &str) -> Result<Option<Vec<NodeId>>> {
+    if !s.replaying() || p.get("recordedTypePath") != Some(&Value::Bool(true)) {
+        return Ok(None);
+    }
+    let invalid = || super::bad(cmd, "a recorded frame edit needs one or more editable text frames selected");
+    if ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|value| !value.is_null()))
+        || super::switch_or(p, "defaultsOnly", false, cmd)?
+        || super::textedit::selection_scope(s).is_some_and(|(_, start, end, story)| start != end || story)
+    {
+        return Err(invalid());
+    }
+    let st = s.active().ok_or_else(invalid)?;
+    let ids = &st.selection.objects;
+    if ids.is_empty()
+        || ids.iter().any(|id| st.doc.is_graph_design_art(*id) || !st.doc.node(*id).is_some_and(super::select::has_selectable_type_path))
+    {
+        return Err(invalid());
+    }
+    if p.get("recordedSingleTypePath") == Some(&Value::Bool(true)) && ids.len() != 1 {
+        return Err(super::bad(cmd, "the saved point edit needs exactly one text frame selected"));
+    }
+    Ok(Some(ids.clone()))
+}
+
+/// Keep the frame target and the resolved row in the saved step independently of UI selection.
+pub(crate) fn note_frame_edit(s: &mut Session, p: &Value, row: Option<usize>, stroke: Option<bool>) {
+    s.note_journal("recordedTypePath", Value::Bool(true));
+    if p.get("item").is_none() {
+        s.note_journal("item", row.map_or(Value::Null, |index| serde_json::json!(index)));
+    }
+    if let Some(stroke) = stroke {
+        s.note_journal("stroke", Value::Bool(stroke));
+    }
+}
+
 /// The type paths whose gradients can be edited. Graph designs regenerate their own artwork.
 pub(crate) fn gradient_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let mut ids = targets(s, p)?;

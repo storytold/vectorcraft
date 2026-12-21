@@ -1284,7 +1284,8 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// An opacity-only type path edit counts only paths with a row that takes the opacity.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
-    let for_tool = tool_color_params(s, p, cmd, !fill)?;
+    let recorded = super::typepath::recorded_targets(s, p, cmd)?;
+    let for_tool = if recorded.is_some() { None } else { tool_color_params(s, p, cmd, !fill)? };
     let p = for_tool.as_ref().unwrap_or(p);
     // A bad `target` or `aligned` is refused for every kind of target: selected characters take
     // the paint before `item_target` reads either.
@@ -1295,7 +1296,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let span = spans_targets(p, paint.as_ref().unwrap_or(&Paint::None)).map_err(|e| bad(cmd, e))?;
     // Characters selected with the Type tool take the paint, not the whole type object (#1063). A
     // null `ids` or `id` names no object during replay, as `given_nodes` reads it.
-    let on_characters = !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
+    let on_characters = recorded.is_none() && !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
     // An opacity for the characters is refused before their typing session ends, so the session
     // and its undo step stay as they are.
     if on_characters && opacity.is_some() && super::textedit::selected_range(s).is_some_and(|(_, a, b)| a != b) {
@@ -1360,7 +1361,9 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     }
     // An object of a dynamic symbol instance's art selected with Direct Selection: that object's
     // fill or stroke changes for this instance only (solid, none, gradient or pattern).
-    if let Some((id, path)) = selected_part_target(s, p, cmd)? {
+    if recorded.is_none()
+        && let Some((id, path)) = selected_part_target(s, p, cmd)?
+    {
         let Some(paint) = paint.filter(|_| opacity.is_none()) else {
             return Err(bad(cmd, "an object selected in a symbol instance has no fill or stroke opacity of its own"));
         };
@@ -1380,9 +1383,15 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     }
     // The type paths selected with Direct Selection or Group Selection take the paint and the
     // opacity as a path's own fill or stroke does, and their characters keep theirs.
-    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    let type_paths = match recorded {
+        Some(ids) => ids,
+        None if for_tool.is_none() => super::typepath::targets(s, p)?,
+        None => vec![],
+    };
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, fill, cmd)?;
+        let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
+        super::typepath::note_frame_edit(s, p, row, None);
         let has_item = |n: &Node| {
             let Some(&index) = rows.get(&n.id) else { return false };
             super::typepath::shape_of(n).is_some_and(|n| n.appearance.paint_at(index, fill).is_some())
