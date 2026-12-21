@@ -9,6 +9,7 @@ use vectorcraft_engine::Session;
 use crate::dialogs::artboard_options::ArtboardOptionsDialog;
 use crate::dialogs::rearrange_artboards::RearrangeArtboardsDialog;
 use crate::dialogs::rename_artboards;
+use crate::i18n::LangExt;
 
 /// The key of every dialog open on the window's host.
 fn open_keys(app: &VectorcraftApp) -> Vec<String> {
