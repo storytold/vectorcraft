@@ -14,7 +14,7 @@ use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, index_opt, named_id,
     named_ids, number_or, object_param, switch_or, targets, text_param,
 };
 
@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused)} → {ids, end?}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selection,
             change_case
         ),
@@ -273,6 +273,8 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
     if !["upper", "uppercase", "lower", "lowercase", "title", "sentence"].contains(&case.as_str()) {
         return Err(bad(C, "case must be upper|lower|title|sentence"));
     }
+    let (named, kept) = case_text(s, p, C)?;
+    let p = named.as_ref().unwrap_or(p);
     let ids = texts(s, p, C)?;
     // With `start`/`end` (the characters the Type tool selects) only those characters change; title
     // and sentence case still read the words and sentences around them, in the frames of its
@@ -352,10 +354,69 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
         out
     })?;
     let mut out = ids_json(&ids);
-    if let Some((_, end)) = range {
-        out["end"] = json!(end.saturating_add_signed(grown.get()));
+    if let Some((start, end)) = range {
+        let end = end.saturating_add_signed(grown.get());
+        out["end"] = json!(end);
+        if let Some(kept) = kept {
+            super::panelcmds::keep_changed_selection(s, kept.frame, kept.before + start, end.saturating_sub(start), kept.backward)?;
+        }
     }
     Ok(out)
+}
+
+/// The Type tool's selection that Change Case changes and selects again.
+struct CaseSelection {
+    frame: NodeId,
+    /// The bytes of the story's text in the frames before `frame`.
+    before: usize,
+    /// The anchor is at the end of the selection.
+    backward: bool,
+}
+
+/// The type a Change Case call that names no `ids`, `id`, `start` or `end` changes, as the params that
+/// name it: `selectedText` (a replay of the journal), else the characters the Type tool has selected,
+/// or every frame of the story after Select All in threaded text. `None` leaves it to the call's own
+/// params, or to the selected objects. The journal records the Type tool's selection as `selectedText`,
+/// so a replay changes the same characters; an action leaves it out (`REPLAY_ONLY`). With selected
+/// characters, the selection to keep comes second.
+fn case_text(s: &mut Session, p: &Value, cmd: &str) -> Result<(Option<Value>, Option<CaseSelection>)> {
+    // A null `start` or `end` is the key left out.
+    let given = |k: &str| super::given(p, k);
+    if given("ids").or_else(|| given("id")).is_some() || ["start", "end"].iter().any(|k| given(k).is_some_and(|v| !v.is_null())) {
+        return Ok((None, None));
+    }
+    if let Some(recorded) = super::given(p, "selectedText") {
+        let shape = |keys: &[&str]| recorded.as_object().is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)));
+        let null_offset = ["start", "end"].iter().any(|k| recorded.get(*k).is_some_and(Value::is_null));
+        if (!shape(&["ids"]) && !shape(&["id", "start", "end"])) || null_offset || super::given_objects(s, recorded, cmd)?.is_none() {
+            return Err(bad(cmd, "`selectedText` must be {id, start, end} or {ids}"));
+        }
+        // A replay selects the frame the characters flow into, as the first run did.
+        let kept = named_id(recorded)?.map(|frame| CaseSelection { frame, before: story_bytes_before(s, frame), backward: false });
+        return Ok((Some(recorded.clone()), kept));
+    }
+    let Some((id, a, b)) = super::textedit::editing_range(s)? else { return Ok((None, None)) };
+    if s.doc()?.doc.node(id).is_none() {
+        return Ok((None, None));
+    }
+    let story = super::textedit::editing_story(s);
+    let (text, kept) = if !story.is_empty() {
+        (ids_json(&story), None)
+    } else if a == b {
+        return Ok((None, None));
+    } else {
+        let options = s.tool_options();
+        let backward = options["anchor"].as_u64() > options["caret"].as_u64();
+        let kept = CaseSelection { frame: id, before: story_bytes_before(s, id), backward };
+        (json!({"id": id.0, "start": a.min(b), "end": a.max(b)}), Some(kept))
+    };
+    s.note_journal("selectedText", text.clone());
+    Ok((Some(text), kept))
+}
+
+/// The bytes of the text in the frames before frame `id` of its story.
+fn story_bytes_before(s: &Session, id: NodeId) -> usize {
+    super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).map(|(_, n)| n).sum()
 }
 
 // ---------- Smart Punctuation ----------

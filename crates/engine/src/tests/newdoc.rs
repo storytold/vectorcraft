@@ -378,6 +378,21 @@ fn recent_remembers_the_last_sizes() {
     assert_eq!(presets(&mut s, "Recent").len(), 12);
 }
 
+#[test]
+fn recent_keeps_both_canvas_kinds_for_the_same_size_and_units() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"preset": "Letter", "canvas": "infinite"})).unwrap();
+    s.execute("file.new", &json!({"preset": "Letter", "canvas": "standard"})).unwrap();
+    let recent = presets(&mut s, "Recent");
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0]["name"], "Letter");
+    assert_eq!(recent[1]["name"], "Letter");
+    assert_eq!(recent[0]["size"], recent[1]["size"]);
+    assert_eq!(recent[0]["units"], recent[1]["units"]);
+    assert_eq!(recent[0]["canvas"], "standard");
+    assert_eq!(recent[1]["canvas"], "infinite");
+}
+
 /// A saved preset or a Recent entry whose size, artboards, spacing or bleed the preferences hold
 /// outside the range `file.new` takes reads as the nearer end of that range (a size of 0 or less
 /// reads as 1 pt), so `file.new` makes a document from it.
@@ -1532,4 +1547,27 @@ fn a_saved_presets_rows_are_read_within_the_artboard_limit() {
     assert_eq!(rows(1001), crate::cmd::newdoc::MAX_ARTBOARDS, "file.new takes the listed rows again");
     assert_eq!(rows(0), 0, "0 stays: columns in their place");
     assert_eq!(rows(12), 12, "more rows than artboards stay");
+}
+
+/// `file.newPresets` lists New Document's Clipboard preset, sized to the visual bounds of the copied
+/// objects, only while `newDocumentClipboardPreset` is on and the clipboard holds objects.
+#[test]
+fn the_clipboard_preset_is_listed_only_with_the_preference_and_copied_objects() {
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "newDocumentClipboardPreset", "value": true})).unwrap();
+    let listed = |s: &mut Session| s.execute("file.newPresets", &json!({})).unwrap().get("clipboard").cloned();
+    assert_eq!(listed(&mut s), None, "an empty clipboard lists no Clipboard preset");
+
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 300, "height": 500})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let bounds = s.clipboard.bounds().unwrap();
+    assert!(bounds.width() >= 300.0 && bounds.height() >= 500.0, "{bounds:?}");
+    let clipboard = listed(&mut s).expect("the copied rectangle gives a Clipboard preset");
+    assert_eq!((clipboard["width"].as_f64(), clipboard["height"].as_f64()), (Some(bounds.width()), Some(bounds.height())), "{clipboard}");
+    assert_eq!(clipboard["name"], "Custom", "file.new knows no preset by that name");
+
+    s.execute("prefs.set", &json!({"key": "newDocumentClipboardPreset", "value": false})).unwrap();
+    assert_eq!(listed(&mut s), None, "the preference off lists none");
+    assert!(crate::cmd::newdoc::clipboard_preset(&s).is_none());
 }

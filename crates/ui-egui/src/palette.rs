@@ -1780,6 +1780,8 @@ mod tests {
     /// out (with no document, one object selected or several) changes neither the document, its
     /// selection, history and layer state, the tool's state, nor the interface. Every [`PICK_RUNS`]
     /// query is still listed.
+    /// These fixtures hold no remembered Export for Screens settings. On a document that holds
+    /// some, a bare Export for Screens replaces them with empty ones.
     #[test]
     fn the_palette_leaves_out_the_commands_a_pick_cannot_run() {
         let ui_ids: std::collections::HashSet<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).collect();
@@ -1873,6 +1875,40 @@ mod tests {
         for id in PICK_RUNS.iter().chain(&["object.group", "select.key", "view.preciseCursors"]) {
             assert!(listed.contains(*id), "{id} stays");
         }
+    }
+
+    /// The commands that write nothing when they run with no params (the library saves, Export for
+    /// Screens, Save Metadata Template, and Save Color Table), the ones that change
+    /// nothing (Automatic Plane Positioning without `at` or `clear`, Set New Art Appearance without
+    /// a setting), and Apply Repeater Geometry (which fails without a `name` or `data`) are no
+    /// results, and Add Command cannot add a toolbar button for them. The UI commands that open
+    /// the dialogs of the four library saves and of Export for Screens stay results, and toolbars
+    /// hold them.
+    #[test]
+    fn commands_that_need_a_path_or_a_name_are_no_results() {
+        let listed: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        for id in [
+            "appearance.setNewArt",
+            "symbol.saveLibrary",
+            "brush.saveLibrary",
+            "swatch.library.save",
+            "graphicStyle.saveLibrary",
+            "document.exportForScreens",
+            "file.info.saveTemplate",
+            "document.exportForWeb.saveColorTable",
+            "perspective.plane.infer",
+            "object.repeater.geometry.apply",
+        ] {
+            assert!(crate::shortcut_editor::needs_a_value(id), "{id} needs a value");
+            assert!(!listed.contains(id), "{id} is no result");
+            assert!(!crate::custom_toolbars::items::can_hold(id), "a toolbar holds no {id} button");
+        }
+        for id in ["ui.saveSymbolLibrary", "ui.saveBrushLibrary", "ui.saveSwatchLibrary", "ui.saveGraphicStyleLibrary", "file.exportForScreens"] {
+            assert!(listed.contains(id), "{id} stays");
+            assert!(crate::custom_toolbars::items::can_hold(id), "a toolbar holds {id}");
+        }
+        // Paste Repeater Geometry pastes the session clipboard without params, so it stays.
+        assert!(listed.contains("object.repeater.geometry.paste"));
     }
 
     /// A pick of a query that changes the session runs it: Clear Script Console empties the Script

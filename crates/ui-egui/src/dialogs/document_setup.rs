@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_doc::setup::{GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED, bleed_in_range, language_quotes};
-use vectorcraft_doc::{ColorMode, DocSetup, GridSize, Quotes, Unit};
+use vectorcraft_doc::{CanvasKind, ColorMode, DocSetup, GridSize, Quotes, Unit};
 use vectorcraft_engine::cmd::colormgmt::doc_profiles;
 use vectorcraft_engine::cmd::fileio::pdf;
 
@@ -299,13 +299,18 @@ fn unit_kind(unit: Unit) -> UnitKind {
     }
 }
 
-/// The General tab (units, bleed, artboard editing, options).
+/// The General tab (units, bleed, artboard editing, canvas, options).
 fn general() -> Vec<PropertyRow> {
     let units = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).to_string()));
+    let canvases = [CanvasKind::Standard, CanvasKind::Infinite].map(|c| {
+        let name = if c.is_infinite() { tl!("Infinite") } else { tl!("Standard") };
+        (c.key().to_string(), name.to_string())
+    });
     vec![
         choice("units", tl!("Units:"), units),
         PropertyRow::field(Param::custom("bleed", tl!("Bleed:"), bleed_row).companions(["bleedLinked"])),
         PropertyRow::field(Param::custom("editArtboards", "", edit_artboards_row)),
+        choice("canvas", tl!("Canvas:"), canvases),
         check("outlineImages", tl!("Show Images in Outline Mode")),
         check("highlightSubstitutedGlyphs", tl!("Highlight Substituted Glyphs")),
     ]
@@ -831,6 +836,34 @@ mod tests {
         panel_ok(&mut panel);
         let setup = panel.app().session.active().unwrap().doc.setup.clone();
         assert_eq!((setup.language.as_str(), setup.quotes), (language, quotes));
+    }
+
+    /// The Canvas choice opens on the document's canvas and OK changes it in one undo step; back to
+    /// standard is refused, with the dialog kept open, while art lies past the standard limit.
+    #[test]
+    fn the_canvas_choice_changes_the_canvas_and_ok_refuses_a_standard_canvas_with_far_art() {
+        let mut panel = setup_panel("General");
+        assert_eq!(panel_values(&panel)["canvas"], json!("standard"));
+        let before = undo_steps(&panel.app());
+        panel.click_role("Canvas", Role::COMBO_BOX);
+        panel.key(Key::End, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel_values(&panel)["canvas"], json!("infinite"));
+        panel_ok(&mut panel);
+        assert!(panel.app().session.active().unwrap().doc.canvas.is_infinite());
+        assert_eq!(undo_steps(&panel.app()), before + 1, "one undo step");
+        let far = vectorcraft_doc::MAX_COORD * 3.0;
+        panel.app().run("shape.rectangle", json!({"x": far, "y": 0, "width": 10, "height": 10})).unwrap();
+        panel.app().run("file.documentSetup", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel_values(&panel)["canvas"], json!("infinite"));
+        set(&panel.app(), panel.ctx(), "canvas", json!("standard"));
+        panel.frame();
+        panel.click("OK");
+        let app = panel.app();
+        assert!(is_open(&app), "OK is refused while art lies past the standard limit");
+        assert!(app.session.active().unwrap().doc.canvas.is_infinite());
     }
 
     /// A preset highlighted in the Grid Colors menu changes no color, and Escape closes the menu with
