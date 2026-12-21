@@ -26,7 +26,7 @@ pub fn add(name: &str, bytes: Vec<u8>) -> Result<usize, String> {
     check(name, bytes.len())?;
     let len = bytes.len();
     RETAINED_BYTES
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |retained| retained.checked_add(len).filter(|sum| *sum <= MAX_SESSION_BYTES))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |retained| retained.checked_add(len).filter(|sum| *sum <= MAX_SESSION_BYTES))
         .map_err(|_| "The session font byte limit has been reached.")?;
     let added = vectorcraft_text::FontDb::global().add_session_font(bytes);
     if added == 0 {
