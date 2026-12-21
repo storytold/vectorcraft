@@ -501,10 +501,10 @@ fn vertical_file_pdf(glyphs: &[(&str, &str)], adjustments: &[i32], rendering: u8
 fn vertical_file_ligature_keeps_its_ink_with_wide_tracking() {
     let db = FontDb::global();
     for adjustments in [[400, 400], [250, 550]] {
-        let bytes = vertical_file_pdf(&[("o", "o"), ("x", "x"), ("fi", "fi")], &adjustments, 0, None);
+        let bytes = vertical_file_pdf(&[("o", "o"), ("fi", "fi"), ("x", "x")], &adjustments, 0, None);
         let report = import(&bytes);
         let texts = texts(&report.document);
-        let text = text_of(&texts, "oxfi");
+        let text = text_of(&texts, "ofix");
         assert!(text.vertical);
         assert!(text.runs.iter().any(|r| r.text.contains("fi") && r.style.tracking > vectorcraft_text::LIGATURE_TRACKING_LIMITS.1));
         let laid = vectorcraft_text::layout(db, text);
@@ -512,10 +512,7 @@ fn vertical_file_ligature_keeps_its_ink_with_wide_tracking() {
         assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()));
         let steps = [laid.glyphs[0].advance, laid.glyphs[1].advance];
         let expected = adjustments.map(|n| 20.0 * (1.0 + f64::from(n) / 1000.0));
-        assert!((steps.iter().sum::<f64>() - expected.iter().sum::<f64>()).abs() < 0.05, "{adjustments:?}: {steps:?}");
-        if adjustments[0] == adjustments[1] {
-            assert!((steps[0] - expected[0]).abs() < 0.05, "{steps:?}");
-        }
+        assert!(steps.iter().zip(expected).all(|(got, want)| (got - want).abs() < 0.05), "{adjustments:?}: {steps:?}");
     }
 }
 
@@ -537,17 +534,21 @@ fn vertical_file_ligature_too_long_keeps_the_painted_outlines() {
 #[test]
 fn a_retained_glyph_split_by_shaping_keeps_its_ink() {
     for text in ["א1", "aα"] {
-        let mut bytes = vertical_file_pdf(&[("A", "A"), ("fi", text)], &[0], 0, None);
-        let vertical = b"/Identity-V";
-        let start = bytes.windows(vertical.len()).position(|bytes| bytes == vertical).unwrap();
-        bytes[start + vertical.len() - 1] = b'H';
-        let reference = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
-        let report = import(&bytes);
-        assert!(texts(&report.document).is_empty(), "{text}");
-        assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{text}: {:?}", report.warnings);
-        let expected = outlines(&reference.document);
-        assert!(!expected.elements().is_empty());
-        assert_eq!(outlines(&report.document).elements(), expected.elements(), "{text}");
+        for vertical in [false, true] {
+            let mut bytes = vertical_file_pdf(&[("A", "A"), ("fi", text)], &[0], 0, None);
+            if !vertical {
+                let encoding = b"/Identity-V";
+                let start = bytes.windows(encoding.len()).position(|bytes| bytes == encoding).unwrap();
+                bytes[start + encoding.len() - 1] = b'H';
+            }
+            let reference = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+            let report = import(&bytes);
+            assert!(texts(&report.document).is_empty(), "{text}, vertical={vertical}");
+            assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{text}: {:?}", report.warnings);
+            let expected = outlines(&reference.document);
+            assert!(!expected.elements().is_empty());
+            assert_eq!(outlines(&report.document).elements(), expected.elements(), "{text}, vertical={vertical}");
+        }
     }
 }
 

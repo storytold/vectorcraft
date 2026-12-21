@@ -1578,11 +1578,13 @@ fn strong_shaping_script(c: char) -> Option<Script> {
     (!matches!(script, Script::Common | Script::Inherited)).then_some(script)
 }
 
-/// Reports whether text can shape without a script boundary.
-pub fn has_single_shaping_script(text: &str) -> bool {
+/// Reports whether the text shares one shaping script and bidirectional level.
+pub fn has_single_ligature_segment(text: &str) -> bool {
     let mut scripts = text.graphemes(true).filter_map(|cluster| cluster.chars().next()).filter(|&c| !is_mark(c)).filter_map(strong_shaping_script);
     let first = scripts.next();
     scripts.all(|script| first == Some(script))
+        && crate::layout::para_bidi(text, None)
+            .is_none_or(|bidi| bidi.levels.first().is_none_or(|first| bidi.levels.iter().all(|level| level == first)))
 }
 
 /// The synthetic glyph of an inline graphic run (`range` = its one character).

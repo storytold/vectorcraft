@@ -2936,6 +2936,7 @@ saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and
 
 Editable PDF import preserves ligatures that the retained embedded font can draw in horizontal lines and vertical
 columns. It keeps adjacent glyphs separate when the PDF drew them separately and preserves spaces inside a ligature.
+Retained vertical glyphs keep their PDF positions when the shaped clusters match the file glyphs.
 If the retained font cannot store a glyph, the importer keeps the affected text as outlines and reports a glyph
 conflict. Editable `.ai` text uses a substitute font when a character mapped only as a ligature component remains
 separate after shaping. SVG export writes text that depends on the retained PDF font's glyph boundaries as outlines.

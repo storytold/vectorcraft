@@ -474,12 +474,7 @@ impl TextLine {
         if text.chars().nth(1).is_some()
             && let Some(glyph) = self.baseline.len().checked_sub(1)
         {
-            let first_rtl = vectorcraft_text::char_is_rtl(&text, None, 0);
-            if text.char_indices().skip(1).any(|(byte, _)| vectorcraft_text::char_is_rtl(&text, None, byte) != first_rtl) {
-                self.file_conflict = true;
-            } else {
-                self.file_glyph_text.insert(glyph, text);
-            }
+            self.file_glyph_text.insert(glyph, text);
         }
     }
 
@@ -1122,7 +1117,10 @@ impl TextLine {
                 }))
                 .take(self.baseline.len())
                 .collect(),
-            None => self.baseline.iter().map(|p| (*p - origin).dot(self.at.dir)).collect(),
+            None => {
+                let direction = if self.upright.is_some() { -self.at.up() } else { self.at.dir };
+                self.baseline.iter().map(|p| (*p - origin).dot(direction)).collect()
+            }
         };
         // Evenly spaced type on a path keeps its length along the path: the path runs through the
         // glyphs' origins, one curve each, to the end of the last glyph.
@@ -1156,8 +1154,7 @@ impl TextLine {
         let s = Spacing {
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
-            // Glyph by glyph only in horizontal type in the file's order.
-            along: (self.upright.is_none() && t.para.direction.is_none()).then_some(along),
+            along: t.para.direction.is_none().then_some(along),
             slant: if path.is_some() { 0.0 } else { self.at.slant },
             size: self.at.size,
             length: path_length.unwrap_or(length),
@@ -1182,8 +1179,8 @@ pub(crate) struct Spacing {
     runs: Vec<TextRun>,
     /// Where the file put each character ([`TextLine::slots`]).
     slots: Vec<Option<Slot>>,
-    /// How far along the line (or its path) the file put each glyph (points); `None` when the
-    /// glyphs aren't placed one by one (vertical type, type in visual order).
+    /// How far along the line, column, or path the file put each glyph. Reordered text has no
+    /// per-glyph positions.
     along: Option<Vec<f64>>,
     /// The type's slant ([`Placement::slant`]; 0 on a path).
     slant: f64,
@@ -1199,8 +1196,8 @@ pub(crate) struct Spacing {
 /// file put it (#722) with the kerning (the font's, or none) and tracking (one value for the line,
 /// or each character its own) that place them there ([`place_each`]); else tracking that makes
 /// the line as long as in the file (the PDF placed each glyph, the layout sets them by their
-/// advances), spread over the gaps between characters (tracking follows each character, the last
-/// one's past the end of the line). Its bounds are laid out too.
+/// advances), spread over the gaps between characters or shaped vertical clusters. Its bounds
+/// are laid out too.
 fn space_line(t: &mut TextObject, s: &Spacing) {
     let db = vectorcraft_text::FontDb::global();
     t.runs = s.runs.clone();
@@ -1213,13 +1210,22 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     {
         t.runs = runs;
     }
-    let placed = s.along.as_ref().and_then(|along| place_each(&point(t), &s.slots, along, s.slant, s.size));
-    if let Some((runs, laid)) = placed {
+    if !t.vertical
+        && let Some((runs, laid)) = s.along.as_ref().and_then(|along| place_each(&point(t), &s.slots, along, s.slant, s.size))
+    {
         t.runs = runs;
         t.cached_bounds = Some(if on_path { vectorcraft_text::layout(db, t).bounds } else { laid.bounds });
         return;
     }
     let laid = vectorcraft_text::layout(db, &point(t));
+    if t.vertical
+        && t.file_fonts.is_some()
+        && let Some((runs, placed)) = place_vertical_file_glyphs(t, s, &laid)
+    {
+        t.runs = runs;
+        t.cached_bounds = Some(placed.bounds);
+        return;
+    }
     let natural: f64 = laid.glyphs.iter().map(|g| g.advance).sum();
     // A retained vertical ligature takes one tracking step for its entire cluster.
     let positions = if t.vertical && t.file_fonts.is_some() {
@@ -1235,6 +1241,42 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
         bounds = None;
     }
     t.cached_bounds = Some(bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds));
+}
+
+/// Restores the recorded origins of a retained vertical line whose glyph clusters match its slots.
+fn place_vertical_file_glyphs(t: &TextObject, s: &Spacing, laid: &TextLayout) -> Option<(Vec<TextRun>, TextLayout)> {
+    let along = s.along.as_ref()?;
+    let chars: Vec<_> = t.plain_text().char_indices().map(|(byte, _)| byte).collect();
+    if chars.len() != s.slots.len() {
+        return None;
+    }
+    let mut targets = Vec::new();
+    for glyphs in laid.glyphs.chunk_by(|a, b| a.byte == b.byte) {
+        let start = chars.binary_search(&glyphs[0].byte).ok()?;
+        let slot = s.slots[start]?;
+        let target = *along.get(slot.glyph)?;
+        let advance = glyphs.iter().map(|g| g.advance).sum::<f64>();
+        targets.push((start, target, advance));
+    }
+    if targets.len() != s.slots.iter().flatten().count() {
+        return None;
+    }
+    let mut tracking = vec![0.0; chars.len()];
+    let end = (chars.len(), s.length, 0.0);
+    for (&(start, target, advance), &(next, stop, _)) in targets.iter().zip(targets.iter().skip(1).chain(std::iter::once(&end))) {
+        let gap = stop - target - advance;
+        if !gap.is_finite() {
+            return None;
+        }
+        tracking.get_mut(start..next)?.fill(gap);
+    }
+    let probe = TextObject { runs: restyled(t, None, &tracking), ..t.clone() };
+    let placed = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
+    let tolerance = s.size * 0.02;
+    let actual = pens(&placed, &chars);
+    let matches = targets.iter().all(|&(start, want, _)| actual[start].is_some_and(|(got, _)| (got - want).abs() <= tolerance));
+    let length = placed.glyphs.iter().map(|g| g.advance).sum::<f64>();
+    (matches && (length - s.length).abs() <= tolerance).then_some((probe.runs, placed))
 }
 
 /// The type among `nodes` (and in their groups) set in fonts the file carries for families that
