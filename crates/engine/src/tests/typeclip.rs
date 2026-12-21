@@ -607,15 +607,26 @@ fn grouping_separated_clipping_paint_keeps_the_reference_bounds() {
         let doc = &s.doc().unwrap().doc;
         let new_bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
         assert_eq!(new_bounds.clip, clip);
-        assert!(new_bounds.excludes(grouped));
-        assert!(!new_bounds.excludes(original));
+        assert!(new_bounds.excludes_node(doc.node(grouped).unwrap()));
+        assert!(new_bounds.excludes(original));
         same_look("grouped separated clipping paint", &before, &picture(doc)).unwrap();
+        let ordinary = NodeId(s.execute("shape.rectangle", &json!({"x": 580, "y": 480, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Add ordinary art to the group", |d, _| {
+            let ordinary = d.remove(ordinary)?;
+            d.insert(Some(grouped), usize::MAX, (*ordinary).clone())?;
+            Ok(())
+        })
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let new_bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        assert!(!new_bounds.excludes_node(doc.node(grouped).unwrap()), "ordinary art must count");
+        s.execute("select.set", &json!({"ids": [grouped.0]})).unwrap();
         s.execute("object.ungroup", &json!({})).unwrap();
         let doc = &s.doc().unwrap().doc;
         let restored = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
         assert!(restored.excludes(original));
         assert!(!restored.excludes(grouped));
-        same_look("ungrouped separated clipping paint", &before, &picture(doc)).unwrap();
+        assert!(!restored.excludes(ordinary), "ungrouped ordinary art must count");
     }
 }
 

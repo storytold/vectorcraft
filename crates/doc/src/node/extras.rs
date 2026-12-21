@@ -19,6 +19,18 @@ impl ClipPaintBounds {
         id != self.clip && self.paint.contains(&id)
     }
 
+    /// A plain group made solely of separated paint contributes no new reference geometry.
+    /// The original paint IDs remain the source of truth. If ordinary art enters the group,
+    /// it becomes a normal measured group, and ungrouping retains the original paint exclusions.
+    pub fn excludes_node(&self, node: &Node) -> bool {
+        if node.id == self.clip {
+            return false;
+        }
+        self.excludes(node.id)
+            || matches!(node.kind, NodeKind::Group { clip: false, .. })
+                && node.children().is_some_and(|children| !children.is_empty() && children.iter().all(|child| self.excludes_node(child)))
+    }
+
     /// Match the clipping child and separated paint to their reassigned IDs.
     pub fn rename(&mut self, renamed: &std::collections::HashMap<NodeId, NodeId>) {
         let rename = |id: &mut NodeId| {
