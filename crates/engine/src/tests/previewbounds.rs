@@ -880,6 +880,23 @@ fn set_bounds_sizes_the_box_a_shadow_reaches() {
 }
 
 #[test]
+fn set_bounds_sizes_the_box_a_shadow_in_symbol_art_reaches() {
+    let mut s = session();
+    let square = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(10.0, 10.0, 5.0), None);
+    run(&mut s, "select.set", json!({"ids": [square.0]}));
+    let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Shadowed"}))["id"].as_u64().unwrap());
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 215.0, 215.0));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0}));
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert!(near(v, Rect::new(100.0, 100.0, 300.0, 215.0), 1e-6), "{v:?}");
+    // The shadow keeps its 10 pt offset and 5 pt blur.
+    let width = geometric(&s, id).width();
+    assert!((width - 185.0).abs() < 1e-6, "{width}");
+}
+
+#[test]
 fn the_rotated_box_takes_in_the_turned_shadow() {
     let mut s = session();
     let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(0.0, 0.0, 6.0), None);
@@ -2656,13 +2673,13 @@ fn a_handle_drag_keeps_the_opposite_edge_of_the_offset_shape() {
 /// Holds the fonts, the hyphenation exceptions and the plug-ins steady on other threads: the memo
 /// also answers for them ([`vectorcraft_doc::hit::live_inputs`]), and a test that counts what it
 /// measures or checks must not count a refresh that another test's change caused.
-fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins) {
+pub(super) fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins) {
     (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins())
 }
 
 /// What `run` gives in a run during which no other test read a placed file, which the memo also
 /// answers for ([`vectorcraft_doc::placed_document::reads_revision`]).
-fn with_steady_reads<T>(mut run: impl FnMut() -> T) -> T {
+pub(super) fn with_steady_reads<T>(mut run: impl FnMut() -> T) -> T {
     loop {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         let out = run();

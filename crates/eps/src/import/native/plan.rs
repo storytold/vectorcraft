@@ -87,8 +87,11 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {
-                *on = closed_where_ends_meet(path.clone());
-                *region = path.bounds().map(|r| r.inflate(size * 1.5, size * 1.5));
+                // Stretched type on a path keeps its path in its own (unstretched) space, and stands
+                // off it by as much as the stretch takes it.
+                *on = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                let reach = size * 1.5 * text.xf.spectral_norm();
+                *region = path.bounds().map(|r| r.inflate(reach, reach));
             }
             TextKind::Point => {}
         }
@@ -517,7 +520,7 @@ fn drop_look_slots(infos: &[SlotInfo], content: &mut [Content]) {
 
 /// The letters and digits of `s`, in any script, in lower case: what is compared of the page's type
 /// and made type (the page may spell a mark another way).
-fn spelling(s: &str) -> String {
+pub(super) fn spelling(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
@@ -4486,5 +4489,30 @@ mod tests {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
         assert!(near(drawn.x0, want.x0) && near(drawn.y0, want.y0) && near(drawn.x1, want.x1) && near(drawn.y1, want.y1), "{drawn:?} {want:?}");
         assert_eq!(region, Some(want));
+    }
+
+    /// The object's own path carries stretched type on a path where the path is on the page: it is
+    /// kept in the type's own space, and the region reaches as far off it as the stretched type.
+    #[test]
+    fn an_object_s_path_carries_stretched_type_where_the_path_is() {
+        // GUARDS: the path replaced the type's own as it is on the page, and the type's stretch then
+        // stretched it a second time.
+        let mut node = text(1, "Stretched");
+        let NodeKind::Text(t) = &mut node.kind else { panic!("type") };
+        let size = t.runs[0].style.size;
+        t.xf = Affine::new([0.5, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        let line =
+            |x0: f64, x1: f64| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(x0, 20.0), Point::new(x1, 60.0)], false));
+        t.kind = TextKind::OnPath { path: line(0.0, 10.0), start: 0.0, end: None };
+        let on_page = line(50.0, 150.0);
+        let info = SlotInfo { id: NodeId(1), story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let mut region = None;
+        frame_text_from_art(&info, &mut node, &mut region);
+        let NodeKind::Text(t) = &node.kind else { panic!("type") };
+        let (drawn, want) = (t.bounds().unwrap(), on_page.bounds().unwrap());
+        let near = |a: Rect, b: Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|v| v.abs() < 1e-6);
+        assert!(near(drawn, want), "{drawn:?} {want:?}");
+        let reach = size * 1.5 * 2.0;
+        assert!(near(region.unwrap(), want.inflate(reach, reach)), "{region:?}");
     }
 }

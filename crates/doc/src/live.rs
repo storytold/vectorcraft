@@ -48,10 +48,12 @@ mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
 mod expand;
 mod mesh;
+mod outline;
 mod warp;
 
 pub use blend_spec::{
     BlendDefaults, BlendEase, BlendEaseType, BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSpineMode,
+    BlendSplit,
 };
 #[cfg(test)]
 use blend_spec::{blend_color_shift, blend_ramp};
@@ -70,7 +72,14 @@ pub use expand::{
 pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
-pub use mesh::{Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds};
+pub use mesh::{
+    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, top_object_orientation,
+    top_object_subpath,
+};
+pub use outline::{
+    MIN_OUTLINE_ANCHORS, envelope_outline, outline_anchor, outline_anchor_pairs, outline_handles, remove_outline_anchors, reshape_outline,
+    set_outline_handle,
+};
 pub use warp::{
     WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within, map_smooth_within, pieces, uses_net,
     warp_point, warp_version,
@@ -1284,6 +1293,31 @@ mod tests {
         // A corner in another space mixes them all in RGB.
         m.points[1].color = Color::rgb(1.0, 0.0, 0.0);
         assert!(matches!(m.color_at(0, 0, 0.5, 0.5).0, Color::Rgb { .. }));
+    }
+
+    /// Under a working RGB space other than sRGB, a mesh that mixes in display RGB shows the mix of
+    /// the colors its corners show, and corners of one color keep that color, one the display can't
+    /// show too.
+    #[test]
+    fn an_rgb_mesh_shows_the_mix_of_its_corners_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let (a, b) = (Color::rgb(0.5, 0.3, 0.4), Color::lab(70.0, -20.0, 30.0));
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+            let mut m = GradientMesh::for_path(&square, 1, 1, a, MeshAppearance::Flat, 0.0).unwrap();
+            m.points[0].color = b;
+            let (shown, other) = (a.to_rgb(), b.to_rgb());
+            let want = [0, 1, 2].map(|i| shown[i] * 0.75 + other[i] * 0.25);
+            let got = m.color_at(0, 0, 0.5, 0.5).0.to_rgb();
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+            let green = Color::rgb(0.0, 1.0, 0.0);
+            let mut flat = GradientMesh::for_path(&square, 1, 1, green, MeshAppearance::Flat, 0.0).unwrap();
+            assert_eq!(flat.color_at(0, 0, 0.3, 0.6).0, green);
+            // At a corner the others don't count.
+            flat.points[3].color = a;
+            assert_eq!(flat.color_at(0, 0, 0.0, 0.0).0, green);
+        });
     }
 
     /// #3232: the Appearance highlight lightens each point towards white in its own model, so a

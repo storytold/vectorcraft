@@ -2282,8 +2282,9 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
 }
 
 /// A plug-in file a load has opened is checked by its real path in the scope the load began in,
-/// also on another thread: inside the read root it passes, and outside it is refused.
-#[cfg(unix)]
+/// also on another thread: inside the read root it passes, outside it is refused, and so is a file
+/// the system failed to name. Without roots a file the system failed to name passes.
+#[cfg(any(unix, windows))]
 #[test]
 fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     use crate::file_access::{AutomationRoots, ScopeHandle, confine};
@@ -2295,9 +2296,51 @@ fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     let roots = AutomationRoots::new(&[&inside], &[]).unwrap();
     let check = confine(roots.as_ref(), || crate::cmd::plugin::opened_check(ScopeHandle::capture_now()));
     let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
-    let (a, b) = std::thread::spawn(move || (check(&a), check(&b))).join().unwrap();
+    let (a, b, unnamed) = std::thread::spawn(move || (check(Some(&a)), check(Some(&b)), check(None))).join().unwrap();
     assert_eq!(a, Ok(()));
     assert!(b.as_ref().is_err_and(|e| e.contains("b.wasm")), "{b:?}");
+    assert!(unnamed.as_ref().is_err_and(|e| e.starts_with("automation path rejected")), "{unnamed:?}");
+    let unconfined = crate::cmd::plugin::opened_check(ScopeHandle::capture_now());
+    assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
+}
+
+/// The system names an open plug-in file by the real path `std::fs::canonicalize` gives its path,
+/// the form the automation roots are kept in, on Linux, Android, Apple platforms and Windows.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+#[test]
+fn an_open_plugin_file_is_named_by_its_real_path() {
+    let base = crate::tests_links::Folder::new("plugin-opened-path");
+    let file = base.0.join("a.wasm");
+    std::fs::write(&file, b"\0asm").unwrap();
+    let open = std::fs::File::open(&file).unwrap();
+    let named = vectorcraft_plugins::registry::opened_path(&open).ok();
+    drop(open);
+    assert_eq!(named, Some(Some(std::fs::canonicalize(&file).unwrap())));
+}
+
+/// Under automation read roots, a plug-in file inside them installs by its path, as the real path
+/// of the open file passes the roots too, and one outside them is refused.
+#[test]
+fn a_plugin_file_installs_under_the_read_root_that_holds_it() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = crate::tests_links::Folder::new("plugin-install-read-root");
+    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let id = "test.engine.installroots";
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    std::fs::write(inside.join("a.wasm"), &module).unwrap();
+    std::fs::write(outside.join("b.wasm"), &module).unwrap();
+    let roots = AutomationRoots::new(&[&inside], &[]).unwrap();
+    let mut s = session();
+    let install =
+        |s: &mut Session, file: std::path::PathBuf| confine(roots.as_ref(), || s.execute("plugin.install", &json!({"path": file.to_string_lossy()})));
+    let refused = install(&mut s, outside.join("b.wasm"));
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("b.wasm")), "{refused:?}");
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installed from outside the root");
+    let installed = install(&mut s, inside.join("a.wasm"));
+    assert!(installed.is_ok(), "{installed:?}");
+    assert!(vectorcraft_plugins::registry::remove(id), "installed from inside the root");
 }
 
 /// Under automation read roots, a plug-in turned off for the next launch is listed with a file

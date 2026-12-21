@@ -14,17 +14,21 @@
 //!   or a handle of the point last clicked → `object.mesh.movePoint` previews ([`MeshEdit`]);
 //!   Shift-click mesh points to pick several (Shift-click a picked one to drop it): a drag of one
 //!   moves them all (`object.mesh.movePoints`) and the arrow keys nudge them. Alt-click a mesh
-//!   point → `object.mesh.deletePoint`. Clicking a gradient mesh's point selects the mesh, and the
+//!   point → `object.mesh.deletePoint`. The anchors of a top object envelope's outline pick, drag
+//!   and delete the same way; a click on one selects the envelope, and a click elsewhere on the
+//!   envelope adds no line. Clicking a gradient mesh's point selects the mesh, and the
 //!   next solid fill color or Transparency panel opacity goes to just the picked points. Escape
 //!   during a drag cancels it.
 
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
+use vectorcraft_doc::live::envelope_outline;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
-use crate::meshedit::{MeshEdit, MeshGrab, grid_of, may_have_grid};
+use crate::drawn::on_canvas;
+use crate::meshedit::{EditPoints, MeshEdit, MeshGrab, drawn_grid, grid_of};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -336,8 +340,10 @@ impl SlidePress {
             return None;
         }
         let node = cx.doc.node(grab.id)?;
-        let (lines, supported) = match &node.kind {
-            NodeKind::Mesh(mesh) if mesh.is_valid() && grab.index < mesh.points.len() => {
+        // The lines where the canvas draws them, as the pointer is.
+        let drawn = if matches!(node.kind, NodeKind::Mesh(_)) { drawn_grid(cx.doc, grab.id) } else { None };
+        let (lines, supported) = match drawn.as_deref() {
+            Some(mesh) if mesh.is_valid() && grab.index < mesh.points.len() => {
                 let (r, c) = (grab.index / (mesh.cols as usize + 1), grab.index % (mesh.cols as usize + 1));
                 let row = [(c > 0).then(|| mesh.edge_u(r, c - 1)), (c < mesh.cols as usize).then(|| mesh.edge_u(r, c))];
                 let column = [(r > 0).then(|| mesh.edge_v(r - 1, c)), (r < mesh.rows as usize).then(|| mesh.edge_v(r, c))];
@@ -409,23 +415,22 @@ impl MeshTool {
             let _ = self.edit.press(cx, &[slide.grab.id], slide.grab, slide.start, false);
             out.push(Action::Begin("Slide Mesh Point".into()));
         }
-        out.push(Action::Preview(
-            "object.mesh.slidePoint".into(),
-            json!({
-                "id": slide.grab.id.0, "index": slide.grab.index, "x": p.x, "y": p.y,
-                "line": if slide.along_row == Some(true) { "row" } else { "column" }
-            }),
-        ));
+        let params = json!({
+            "id": slide.grab.id.0, "index": slide.grab.index, "x": p.x, "y": p.y,
+            "line": if slide.along_row == Some(true) { "row" } else { "column" }
+        });
+        out.push(Action::Preview("object.mesh.slidePoint".into(), on_canvas(cx, [slide.grab.id], params)));
         Some(out)
     }
 
-    /// Meshes (gradient meshes, and mesh and warp envelopes) to consider for point hits: selected
-    /// ones first, then any in the document, in isolation mode any in the isolated object.
+    /// Meshes (gradient meshes and envelopes, a top object's outline included) to consider for point
+    /// hits: selected ones first, then any in the document, in isolation mode any in the isolated
+    /// object.
     fn meshes(cx: &ToolContext) -> Vec<NodeId> {
-        let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(may_have_grid)).collect();
+        let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(EditPoints::may_be_on)).collect();
         let mut rest = vec![];
         cx.doc.walk(|n| {
-            if may_have_grid(n) {
+            if EditPoints::may_be_on(n) {
                 rest.push(n.id);
             }
         });
@@ -463,10 +468,11 @@ impl Tool for MeshTool {
                         self.edit.unfocus();
                         return vec![Action::Exec("object.mesh.deletePoint".into(), json!({"id": g.id.0, "index": g.index}))];
                     }
-                    // A gradient mesh's point is picked for the next fill colour, so its mesh is
-                    // what gets selected (with Shift, added to the selection).
+                    // A gradient mesh's point is picked for the next fill color, and an outline's
+                    // anchor for Delete, so the mesh or envelope is what gets selected (with Shift,
+                    // added to the selection).
                     let mut out = vec![];
-                    if cx.doc.node(g.id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_))) {
+                    if cx.doc.node(g.id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)) || envelope_outline(n).is_some()) {
                         if ev.mods.shift && !cx.selection.contains(g.id) {
                             out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
                         } else if !ev.mods.shift && cx.selection.objects != [g.id] {
@@ -487,6 +493,9 @@ impl Tool for MeshTool {
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
+                    // The commands take the point where the object is stored. `object.mesh.addLine`
+                    // keeps a turned key where it is drawn, and a new mesh keeps the object's bounds.
+                    let p = crate::direct::to_stored(cx, id) * p;
                     match cx.doc.node(id).map(|n| &n.kind) {
                         Some(NodeKind::Mesh(_)) => {
                             let mut params = json!({"id": id.0, "x": p.x, "y": p.y, "tolerance": tol});
@@ -506,7 +515,7 @@ impl Tool for MeshTool {
                 }
                 vec![]
             }
-            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(p)).unwrap_or_default(),
+            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(cx, p, ev.mods.alt)).unwrap_or_default(),
             PointerKind::Up => {
                 if let Some(slide) = self.slide.take() {
                     // A refused press may have come during an earlier slide, which the release commits.
@@ -531,7 +540,9 @@ impl Tool for MeshTool {
         let mut out = vec![];
         let editable = cx.editable_in_isolation();
         for id in cx.selection.objects.iter().filter(|id| editable(**id)) {
-            if let Some(NodeKind::Mesh(m)) = cx.doc.node(*id).map(|n| &n.kind) {
+            if cx.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)))
+                && let Some(m) = drawn_grid(cx.doc, *id)
+            {
                 out.push(Overlay::Path { path: m.lines().to_bezpath(), color: FEEDBACK, width: 1.0, dashed: false });
                 for q in &m.points {
                     out.push(Overlay::Anchor { p: q.p, color: FEEDBACK, filled: false, size: 5.0 });
@@ -553,6 +564,9 @@ impl Tool for MeshTool {
     }
     fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
         Some(self.edit.selection())
+    }
+    fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
+        self.edit.keep(picked);
     }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {

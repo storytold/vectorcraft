@@ -367,6 +367,556 @@ fn replayed(s: &Session) -> Session {
 }
 
 #[test]
+fn gradient_action_keeps_a_selected_text_frame_target_without_pinning_plain_edits() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600, "created": null})).unwrap();
+    let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Other frame", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 220, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [other]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 1);
+    assert_eq!(action[0].0, "paint.editGradient");
+    assert_eq!(action[0].1["typePath"], json!(true));
+
+    // Replay maps the recorded frame-target kind to the currently selected second text frame.
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    s.edit("Replay fixture", |doc, _| {
+        for (id, path_color, char_color) in
+            [(frame, Color::rgb8(10, 20, 30), Color::rgb8(20, 30, 40)), (other, Color::rgb8(50, 60, 70), Color::rgb8(80, 90, 100))]
+        {
+            let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
+            let mut path = text.type_path_paint.take().expect("path paint");
+            path.set_fill(Paint::solid(path_color));
+            text.type_path_paint = Some(path);
+            for run in &mut text.runs {
+                run.style.fill = Paint::solid(char_color);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let NodeKind::Text(first) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert_eq!(
+        first.type_path_paint.as_ref().unwrap().fill_paint(),
+        Paint::solid(Color::rgb8(10, 20, 30)),
+        "the originally recorded frame is unchanged"
+    );
+    let NodeKind::Text(second) = &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind else { panic!("text frame") };
+    assert!(
+        matches!(second.type_path_paint.as_ref().map(|p| p.fill_paint()), Some(Paint::Gradient(_))),
+        "the selected second frame receives the edit"
+    );
+    assert!(second.runs.iter().all(|run| run.style.fill == Paint::solid(Color::rgb8(80, 90, 100))), "frame replay leaves characters unchanged");
+
+    // Stop-only actions carry the same target marker and edit the selected frame's own stop.
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let stop_start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#123456"}})).unwrap();
+    let stop_action = s.journal_for_action(stop_start);
+    assert_eq!(stop_action[0].1["typePath"], json!(true));
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let before_stop_replay = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_ref().unwrap().fill_paint(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&stop_action[0].0, &stop_action[0].1).unwrap();
+    let after_stop_replay = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_ref().unwrap().fill_paint(),
+        _ => panic!("text frame"),
+    };
+    assert_ne!(after_stop_replay, before_stop_replay, "stop replay edits the selected second frame's gradient");
+    let Paint::Gradient(second_gradient) = &after_stop_replay else { panic!("second frame gradient") };
+    assert_eq!(second_gradient.gradient.stops[0].color, Color::from_hex("#123456").unwrap());
+    assert!(
+        s.execute("paint.editGradient", &json!({"typePath": true, "stop": {"index": 0, "color": "#abcdef"}, "unrelated": true})).is_err(),
+        "the replay marker does not allow unrelated stop-edit keys"
+    );
+    let after_rejected_stop = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_ref().unwrap().fill_paint(),
+        _ => panic!("text frame"),
+    };
+    assert_eq!(after_rejected_stop, after_stop_replay, "a refused stop edit leaves the selected frame unchanged");
+
+    // Match the existing known-valid area-frame attachment fixture and the default left plane.
+    let mut perspective = Session::new();
+    perspective.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let projected = perspective
+        .execute("text.create", &json!({"x": 20, "y": 20, "size": 12, "area": {"width": 160, "height": 120}, "text": "Hi"}))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    perspective.execute("select.typePath", &json!({"ids": [projected]})).unwrap();
+    assert!(perspective.doc().unwrap().selection.is_type_paths(), "the area frame is initially a selectable type path");
+    perspective.execute("perspective.attach", &json!({"plane": "left"})).unwrap();
+    assert!(perspective.doc().unwrap().doc.node(NodeId(projected)).unwrap().extras().perspective.is_some());
+    assert_eq!(perspective.doc().unwrap().selection.objects, [NodeId(projected)]);
+    assert!(perspective.doc().unwrap().selection.type_paths.is_empty(), "attachment converts it to ordinary object selection");
+    assert!(perspective.execute(&action[0].0, &action[0].1).is_err(), "perspective-attached text is not a selectable type-path target");
+
+    // Ordinary object selection does not acquire a sticky frame target.
+    s.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("typePath").is_none());
+    let before = match &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind {
+        NodeKind::Text(text) => text.runs[0].style.fill.clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    assert!(s.execute(&action[0].0, &action[0].1).is_err(), "an incompatible selection is rejected");
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert_eq!(text.runs[0].style.fill, before, "a stale frame target errors without falling through to characters");
+
+    // Explicit character selection keeps character scope and is not recorded as a frame target.
+    s.select_tool("type", Default::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": frame, "start": 0, "end": 5}));
+    let char_before = match &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind {
+        NodeKind::Text(text) => text.runs[0].style.fill.clone(),
+        _ => panic!("text frame"),
+    };
+    assert!(s.execute(&action[0].0, &action[0].1).is_err(), "a frame action refuses to fall through to a character selection");
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert_eq!(text.runs[0].style.fill, char_before);
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    assert!(s.journal.last().unwrap().1.get("typePath").is_none());
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(frame)).unwrap().kind else { panic!("text frame") };
+    assert!(text.runs.iter().any(|run| matches!(run.style.fill, Paint::Gradient(_))), "character selection still edits characters");
+}
+
+#[test]
+fn gradient_frame_replay_infers_item_kind_from_the_selected_frame_rows() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame source", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    for id in [frame, other] {
+        s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    }
+    // Item 1 in the ordinary object appearance is a fill, but item 1 on each frame is a stroke.
+    s.edit("Give frame objects a different second row", |doc, _| {
+        for id in [frame, other] {
+            let node = doc.node_mut(NodeId(id)).unwrap();
+            node.appearance.items = vec![
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 50, 60)))),
+            ];
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"item": 1, "kind": "linear"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 1);
+    assert_eq!(action[0].1["typePath"], json!(true));
+
+    s.execute("select.set", &json!({"ids": [other]})).unwrap();
+    let before_rejected_default = s.doc().unwrap().doc.clone();
+    let journal_before_rejected_default = s.journal.len();
+    for (value, expected) in [(json!(true), "cannot be combined"), (json!(null), "must be true or false")] {
+        let mut refused = action[0].1.clone();
+        refused["defaultsOnly"] = value;
+        let error = s.execute(&action[0].0, &refused).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(s.doc().unwrap().doc, before_rejected_default, "a refused frame replay leaves the document unchanged");
+        assert_eq!(s.journal.len(), journal_before_rejected_default, "a refused frame replay adds no journal entry");
+    }
+    let outer_before = s.doc().unwrap().doc.node(NodeId(other)).unwrap().appearance.clone();
+    let path_before = match &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().clone(),
+        _ => panic!("text frame"),
+    };
+    let mut replay = action[0].1.clone();
+    replay["defaultsOnly"] = json!(false);
+    s.execute(&action[0].0, &replay).unwrap();
+    let node = s.doc().unwrap().doc.node(NodeId(other)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.stroke_at(Some(1)).unwrap().paint, Paint::Gradient(_)), "the frame's row kind selects its stroke");
+    assert_eq!(path.fill_at(Some(0)).unwrap().paint, path_before.fill_at(Some(0)).unwrap().paint, "the other frame fill stays unchanged");
+    assert_eq!(node.appearance, outer_before, "replay leaves the ordinary object appearance alone");
+
+    // An explicit kind remains authoritative, and unmarked edits keep targeting the ordinary row.
+    let stroke_after = path.stroke_at(Some(1)).unwrap().paint.clone();
+    s.execute("paint.editGradient", &json!({"typePath": true, "item": 0, "stroke": false, "kind": "radial"})).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(other)).unwrap().kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.fill_at(Some(0)).unwrap().paint, Paint::Gradient(_)), "explicit fill edits the frame fill");
+    assert_eq!(path.stroke_at(Some(1)).unwrap().paint, stroke_after, "explicit fill leaves the frame stroke alone");
+
+    let ordinary_start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"item": 1, "kind": "conic"})).unwrap();
+    let ordinary = s.journal_for_action(ordinary_start);
+    assert!(ordinary[0].1.get("typePath").is_none(), "ordinary edits do not acquire the replay marker");
+    let node = s.doc().unwrap().doc.node(NodeId(other)).unwrap();
+    assert!(
+        matches!(node.appearance.fill_at(Some(1)).unwrap().paint, Paint::Gradient(_)),
+        "an unmarked edit keeps the ordinary appearance row target"
+    );
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    assert_eq!(text.type_path_paint.as_deref().unwrap().stroke_at(Some(1)).unwrap().paint, stroke_after);
+
+    let before_default_only = s.doc().unwrap().doc.clone();
+    let before_default_paint = s.paint.fill.clone();
+    let before_default_stroke = s.paint.stroke.clone();
+    let default_only_start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"defaultsOnly": true, "kind": "radial", "stroke": false})).unwrap();
+    let default_only = s.journal_for_action(default_only_start);
+    assert!(default_only[0].1.get("typePath").is_none(), "an unmarked default edit does not acquire a frame replay marker");
+    assert_eq!(default_only[0].1["defaultsOnly"], json!(true));
+    assert_eq!(s.doc().unwrap().doc, before_default_only, "ordinary defaults-only behavior leaves the selected object alone");
+    assert!(matches!(&s.paint.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial));
+    assert_ne!(s.paint.fill, before_default_paint, "ordinary defaults-only behavior still changes the default gradient");
+    assert_eq!(s.paint.stroke, before_default_stroke, "a fill-only defaults edit leaves the stroke default alone");
+}
+
+struct MixedGradientReplay {
+    session: Session,
+    action: (String, serde_json::Value),
+    generated_text: NodeId,
+    target: u64,
+}
+
+fn mixed_gradient_replay() -> MixedGradientReplay {
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "created": null})).unwrap();
+    let source =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Source", "area": {"width": 120, "height": 40}})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.typePath", &json!({"ids": [source]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "linear", "stroke": false})).unwrap();
+    let action = s.journal_for_action(start).remove(0);
+    assert_eq!(action.1["typePath"], json!(true));
+
+    let design =
+        s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Frame", "size": 20, "area": {"width": 120, "height": 40}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+    s.execute("select.set", &json!({"ids": [design]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Frame"})).unwrap();
+    let graph = NodeId(
+        s.execute(
+            "graph.create",
+            &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("graph.column", &json!({"id": graph.0, "seriesIndexes": [0], "design": "Frame"})).unwrap();
+    let generated_text = {
+        let graph = s.doc().unwrap().doc.node(graph).unwrap().clone();
+        let mut found = None;
+        graph.walk(&mut |node| {
+            if matches!(&node.kind, NodeKind::Text(text) if text.type_path_outline().is_some()) {
+                found = Some(node.id);
+            }
+        });
+        found.expect("the generated design copy retains its area-text frame")
+    };
+    assert!(s.doc().unwrap().doc.is_graph_design_art(generated_text));
+
+    let target = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Target", "area": {"width": 120, "height": 40}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    assert!(matches!(
+        &s.doc().unwrap().doc.node(generated_text).unwrap().kind,
+        NodeKind::Text(text) if text.type_path_outline().is_some()
+    ));
+    assert!(matches!(
+        &s.doc().unwrap().doc.node(NodeId(target)).unwrap().kind,
+        NodeKind::Text(text) if text.type_path_outline().is_some()
+    ));
+    assert!(!s.doc().unwrap().doc.is_graph_design_art(NodeId(target)));
+    MixedGradientReplay { session: s, action, generated_text, target }
+}
+
+fn saved_gradient_batch(action: &(String, serde_json::Value)) -> serde_json::Value {
+    // A saved step can encode optional gradient settings as null.
+    let mut marked_params = action.1.clone();
+    marked_params["mode"] = json!(null);
+    marked_params["angle"] = json!(null);
+    json!({"commands": [{"command": &action.0, "params": marked_params}]})
+}
+
+#[test]
+fn gradient_frame_replay_rejects_a_graph_frame_mixed_with_an_editable_frame() {
+    let MixedGradientReplay { session: mut s, action, generated_text, target } = mixed_gradient_replay();
+    let before = s.doc().unwrap().doc.clone();
+    let batch = saved_gradient_batch(&action);
+    for ids in [[generated_text.0, target], [target, generated_text.0]] {
+        s.execute("select.typePath", &json!({"ids": ids})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects.len(), 2);
+        assert!(s.doc().unwrap().selection.is_type_paths());
+        let journal_len = s.journal.len();
+
+        let error = s.execute(&action.0, &action.1).unwrap_err().to_string();
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "refused direct replay changes no artwork");
+        assert_eq!(s.journal.len(), journal_len, "refused direct replay adds no journal entry");
+
+        let live = json!({"commands": [{"command": &action.0, "params": &action.1}]});
+        let error = s.execute("command.batch", &live).unwrap_err().to_string();
+        assert!(error.contains("batch step 0 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "a rejected live batch changes no artwork");
+        assert_eq!(s.journal.len(), journal_len, "a rejected live batch adds no journal entry");
+
+        let error = s.replay("command.batch", &batch).unwrap_err().to_string();
+        assert!(error.contains("batch step 0 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "refused batch replay changes no artwork");
+        assert_eq!(s.journal.len(), journal_len, "refused batch replay adds no journal entry");
+    }
+}
+
+#[test]
+fn rejected_gradient_replay_restores_earlier_batch_steps() {
+    let MixedGradientReplay { session: mut s, action, generated_text, target } = mixed_gradient_replay();
+    let before = s.doc().unwrap().doc.clone();
+    let batch = saved_gradient_batch(&action);
+    // An action can mutate artwork and then bring a mixed selection in as a later step.
+    // The failed gradient must restore the earlier artwork and the single-frame input.
+    for ids in [[generated_text.0, target], [target, generated_text.0]] {
+        s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+        let journal_len = s.journal.len();
+        let undo_len = s.doc().unwrap().history.undo.len();
+        let default_fill = s.paint.fill.clone();
+        let default_stroke = s.paint.stroke.clone();
+        let selection_and_gradient = json!({"commands": [
+            {"command": "shape.rectangle", "params": {"x": 300, "y": 300, "width": 20, "height": 10}},
+            {"command": "select.typePath", "params": {"ids": ids}},
+            &batch["commands"][0],
+        ]});
+        let error = s.replay("command.batch", &selection_and_gradient).unwrap_err().to_string();
+        assert!(error.contains("batch step 2 (`paint.editGradient`) failed:"), "{ids:?}: {error}");
+        assert!(error.contains("exactly one selected text frame"), "{ids:?}: {error}");
+        let restored = s.doc().unwrap();
+        assert_eq!(restored.selection.objects.as_slice(), [NodeId(target)]);
+        assert!(restored.selection.is_type_paths());
+        assert_eq!(restored.doc, before, "the refused saved action removes the earlier rectangle");
+        assert_eq!(restored.history.undo.len(), undo_len);
+        assert_eq!(s.journal.len(), journal_len);
+        assert_eq!(s.paint.fill, default_fill);
+        assert_eq!(s.paint.stroke, default_stroke);
+    }
+}
+
+#[test]
+fn recorded_gradient_preserves_mixed_and_single_frame_editing() {
+    use vectorcraft_color::{GradientKind, Paint};
+    use vectorcraft_doc::NodeKind;
+
+    let MixedGradientReplay { session: mut s, action, generated_text, target } = mixed_gradient_replay();
+    let before = s.doc().unwrap().doc.clone();
+    let batch = saved_gradient_batch(&action);
+    s.execute("select.typePath", &json!({"ids": [target, generated_text.0]})).unwrap();
+
+    let frame_gradient = |s: &Session| {
+        let node = s.doc().unwrap().doc.node(NodeId(target)).unwrap();
+        let NodeKind::Text(text) = &node.kind else { panic!("expected the editable text frame") };
+        match text.type_path_paint.as_deref().map(|appearance| appearance.fill_paint()) {
+            Some(Paint::Gradient(paint)) => Some(paint.gradient.kind),
+            _ => None,
+        }
+    };
+    let initial_fill = frame_gradient(&s);
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "radial", "stroke": false})).unwrap();
+    assert_eq!(frame_gradient(&s), Some(GradientKind::Radial), "an unmarked edit still paints the editable frame");
+    assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "unmarked edits still skip generated art");
+
+    let mixed = s.journal_for_action(start);
+    let (command, params) = mixed.first().unwrap();
+    assert_eq!(command, "paint.editGradient");
+    assert!(params.get("typePath").is_none(), "a mixed edit must not acquire the single-frame replay requirement");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(frame_gradient(&s), initial_fill);
+    assert_ne!(initial_fill, Some(GradientKind::Radial), "the replay must visibly change the frame");
+    s.execute("select.typePath", &json!({"ids": [generated_text.0, target]})).unwrap();
+    let commands: Vec<_> = mixed.iter().map(|(command, params)| json!({"command": command, "params": params})).collect();
+    s.execute("command.batch", &json!({"commands": commands})).expect("the ordinary mixed action preserves its selection scope");
+    assert_eq!(frame_gradient(&s), Some(GradientKind::Radial), "the recorded mixed edit paints the editable frame");
+    assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "replayed mixed edits still skip generated art");
+
+    s.execute("select.typePath", &json!({"ids": [target]})).unwrap();
+    s.replay("command.batch", &batch).expect("the remaining editable frame is still a valid replay target");
+    assert_eq!(frame_gradient(&s), Some(GradientKind::Linear), "replay applies the recorded fill to the editable frame");
+    assert_eq!(s.doc().unwrap().doc.node(generated_text), before.node(generated_text), "valid replay does not edit generated art");
+
+    // Only saved steps can treat these null settings as omitted. A fresh batch must still reject them.
+    let error = s.execute("command.batch", &batch).unwrap_err().to_string();
+    assert!(error.contains("`mode` must be a string"), "{error}");
+}
+
+#[test]
+fn first_gradient_frame_fill_remaps_only_a_selected_frame_row() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let id =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame", "area": {"width": 180, "height": 40}})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Set two outer fills and one frame stroke", |doc, _| {
+        let node = doc.node_mut(NodeId(id)).unwrap();
+        node.appearance.items = vec![
+            AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
+            AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 50, 60)))),
+        ];
+        let NodeKind::Text(text) = &mut node.kind else { panic!("text frame") };
+        text.type_path_paint.get_or_insert_default().items =
+            vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(70, 80, 90)), 1.0))];
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+    let outer = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.clone();
+    let replay = json!({"typePath": true, "kind": "linear", "stroke": false});
+    s.execute("paint.editGradient", &replay).unwrap();
+    let node = s.doc().unwrap().doc.node(NodeId(id)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.fill_at(Some(0)).unwrap().paint, Paint::Gradient(_)));
+    assert!(path.stroke_at(Some(1)).is_some());
+    assert_eq!(node.appearance, outer);
+    assert_eq!(s.appearance_item(), Some(0), "the outer fill did not move");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(!s.fill_active, "Undo restored the original frame stroke at row zero");
+    s.execute("paint.editGradient", &json!({"typePath": true, "kind": "linear", "stroke": false, "item": null})).unwrap();
+    assert_eq!(s.appearance_item(), Some(1), "the frame stroke follows the inserted fill");
+}
+
+#[test]
+fn gradient_frame_replay_uses_frame_owned_rows_and_actual_text_ranges() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+    let frame = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Frame source", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let target = s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Frame target", "area": {"width": 180, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let same_kind = s.execute("text.create", &json!({"x": 10, "y": 170, "text": "Same kind", "area": {"width": 180, "height": 20}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    for id in [frame, target, same_kind] {
+        s.execute("select.typePath", &json!({"ids": [id]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    }
+    s.execute("select.typePath", &json!({"ids": [frame]})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action[0].1["typePath"], json!(true));
+    assert!(action[0].1.get("item").is_none(), "the action relies on the frame's active proxy kind");
+
+    s.edit("Make the outer row differ from the frame row", |doc, _| {
+        for id in [frame, target, same_kind] {
+            let node = doc.node_mut(NodeId(id)).unwrap();
+            node.appearance.items = vec![
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(10, 20, 30)))),
+                AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 50, 60)))),
+            ];
+            let NodeKind::Text(text) = &mut node.kind else { panic!("text frame") };
+            let mut path = text.type_path_paint.take().unwrap();
+            path.items = if id == same_kind {
+                vec![
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(70, 80, 90)))),
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(100, 110, 120)))),
+                ]
+            } else {
+                vec![
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(70, 80, 90)))),
+                    AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(100, 110, 120)), 1.0)),
+                ]
+            };
+            text.type_path_paint = Some(path);
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // The outer text object's active fill row 1 must not become frame row 1 (a stroke).
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    assert!(s.fill_active);
+    assert_eq!(s.appearance_item(), Some(1), "the active row belongs to the outer frame object");
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+    let outer_before = s.doc().unwrap().doc.node(NodeId(target)).unwrap().appearance.clone();
+    let stroke_before = match &s.doc().unwrap().doc.node(NodeId(target)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().stroke_at(Some(1)).unwrap().paint.clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let node = s.doc().unwrap().doc.node(NodeId(target)).unwrap();
+    let NodeKind::Text(text) = &node.kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert!(matches!(path.fill_at(Some(0)).unwrap().paint, Paint::Gradient(_)), "the proxy-kind top frame fill is edited");
+    assert_eq!(path.stroke_at(Some(1)).unwrap().paint, stroke_before, "the outer row index does not retarget frame stroke");
+    assert_eq!(node.appearance, outer_before, "the replay leaves the ordinary appearance stack unchanged");
+
+    // An outer fill row 0 must not retarget frame fill row 0 when frame fill row 1 is topmost.
+    s.execute("select.set", &json!({"ids": [same_kind]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0));
+    let fill_before = match &s.doc().unwrap().doc.node(NodeId(same_kind)).unwrap().kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref().unwrap().fill_at(Some(0)).unwrap().paint.clone(),
+        _ => panic!("text frame"),
+    };
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(same_kind)).unwrap().kind else { panic!("text frame") };
+    let path = text.type_path_paint.as_deref().unwrap();
+    assert_eq!(path.fill_at(Some(0)).unwrap().paint, fill_before, "the outer same-kind row is ignored");
+    assert!(matches!(path.fill_at(Some(1)).unwrap().paint, Paint::Gradient(_)), "the top frame fill row is targeted");
+
+    s.select_tool("type", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [target]})).unwrap();
+    assert!(s.tool_has_text_selection(), "the Type tool can carry a range");
+    s.execute(&action[0].0, &action[0].1).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": target, "start": 0, "end": 0}));
+    s.execute(&action[0].0, &action[0].1).unwrap();
+}
+
+#[test]
 fn a_save_in_a_batch_records_its_date_and_replays_it() {
     let dir = vectorcraft_testkit::TempDir::new("journal-batch");
     let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();

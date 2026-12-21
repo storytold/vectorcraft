@@ -37,6 +37,26 @@ pub const PROFILES_KEY: &str = vectorcraft_doc::profiles::LEGACY_PROFILES_KEY;
 pub const CMYK_BPC_WARNING: &str =
     "CMYK colors were converted without black-point compensation because a profile's black point could not be measured.";
 
+/// Whether prepared image samples are display sRGB or already use the document's working RGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum ImageSampleSpace {
+    Display,
+    Raw,
+}
+
+impl ImageSampleSpace {
+    pub(super) fn from_working(working: bool) -> Self {
+        if working { Self::Raw } else { Self::Display }
+    }
+
+    pub(super) fn color(self, rgb: [f32; 3]) -> Color {
+        match self {
+            Self::Display => Color::from_display_rgb(rgb),
+            Self::Raw => Color::rgb(rgb[0], rgb[1], rgb[2]),
+        }
+    }
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -518,7 +538,7 @@ pub(super) fn record_new_art_colors(s: &mut Session, before: vectorcraft_tools::
             if let Some(e) = st.history.undo.last_mut() {
                 e.recost_paints();
             }
-            st.history.trim();
+            st.trim_history();
         }
     }
     Ok(())
@@ -540,9 +560,16 @@ fn convert_new_art_colors(s: &mut Session, mode: ColorMode, intent: Option<Inten
     let bases = global_bases(d);
     let conv = mode_converter(mode, intent, grays);
     let mut f = |col: &Color, link: proof::Link| mode_color(col, link, &bases, &conv);
-    map_paint_colors(&mut s.paint.fill, &mut f);
-    map_paint_colors(&mut s.paint.stroke, &mut f);
-    if let Some(a) = s.paint.appearance.as_mut() {
+    for (fill, paint) in [(true, &mut s.paint.fill), (false, &mut s.paint.stroke)] {
+        let before = paint.clone();
+        map_paint_colors(paint, &mut f);
+        if *paint != before {
+            for kept in s.paint.patterns.kept_paints_mut(fill) {
+                map_paint_colors(kept, &mut f);
+            }
+        }
+    }
+    let mut convert_template = |a: &mut vectorcraft_doc::Appearance| {
         for it in &mut a.items {
             let paint = match it {
                 vectorcraft_doc::AppearanceItem::Fill(l) => &mut l.paint,
@@ -551,6 +578,15 @@ fn convert_new_art_colors(s: &mut Session, mode: ColorMode, intent: Option<Inten
             map_paint_colors(paint, &mut f);
         }
         map_effect_colors(a, &mut f);
+    };
+    if let Some(a) = &mut s.paint.appearance {
+        let before = a.clone();
+        convert_template(a);
+        if *a != before {
+            for kept in s.paint.patterns.kept_templates_mut() {
+                convert_template(kept);
+            }
+        }
     }
     Ok(())
 }

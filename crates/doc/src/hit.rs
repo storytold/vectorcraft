@@ -13,6 +13,10 @@ use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
+mod drawn;
+pub use drawn::{HeldKeys, drawn_object, placed_within};
+use drawn::{lineage, places_keys};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitKind {
     Fill,
@@ -1584,9 +1588,10 @@ thread_local! {
 /// or Align to Path, moves and turns each key from where it is stored
 /// ([`crate::blend::blend_key_transforms`], as [`crate::blend::blend_expand`] places them). The
 /// keys keep their ids, so Direct and Group Selection still pick them. `None` when no key moves,
-/// and for objects other than blends. Test the blend's own art ([`hit_leaf`]) on `n`, not on this
-/// copy. The placement is kept as [`placed_blend`] says.
-fn placed_keys(n: &Node) -> Option<Rc<Node>> {
+/// and for objects other than blends. Test the blend's own art (`hit_leaf`) on `n`, not on this
+/// copy. The placement is kept as `placed_blend` says. A copy's keys are placed already: do not
+/// place them again.
+pub fn placed_keys(n: &Node) -> Option<Rc<Node>> {
     placed_blend(n)?.node.clone()
 }
 
@@ -1596,8 +1601,7 @@ fn placed_keys(n: &Node) -> Option<Rc<Node>> {
 /// as long as they and their placed copies add up to [`LIVE_KEPT_SIZE`] at most ([`art_size`]).
 fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     let NodeKind::Blend { children, spec } = &n.kind else { return None };
-    // A stored spine or Align to Path can move the keys.
-    if (spec.spine.is_none() || spec.no_spine) && spec.orientation != crate::live::BlendOrientation::AlignToPath {
+    if !places_keys(n) {
         return None;
     }
     let kept = PLACED.with_borrow_mut(|kept| {
@@ -1679,10 +1683,14 @@ fn placed_key_transform(blend: &Node, placement: &PlacedBlend, key: NodeId) -> O
 /// after blend key placement. Returns the identity for a missing object or one unaffected by
 /// blend placement. A nested blend places its keys from where the outer blend draws them.
 pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
-    let Some(nodes) = doc.ancestry(id).and_then(|chain| chain.iter().map(|a| doc.node(*a)).collect::<Option<Vec<&Node>>>()) else {
+    let Some(nodes) = lineage(doc, id).filter(|nodes| nodes.iter().any(|n| places_keys(n))) else {
         return craft_geom::Affine::IDENTITY;
     };
-    let placed = placed_chain(&nodes);
+    chain_transform(&placed_chain(&nodes))
+}
+
+/// The transform from where the last object of a [`placed_chain`] is stored to where it is drawn.
+fn chain_transform(placed: &[(Cow<'_, Node>, Option<Rc<PlacedBlend>>)]) -> craft_geom::Affine {
     let mut m = craft_geom::Affine::IDENTITY;
     for pair in placed.windows(2) {
         let [(outer, placement), (key, _)] = pair else { continue };
@@ -1693,6 +1701,75 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
         }
     }
     m
+}
+
+/// [`drawn_transform`] of each key of blend `id` in `doc`, with the key's id, from one placement
+/// of the blend for all of them. Empty for a missing object and for objects other than blends.
+pub fn drawn_key_transforms(doc: &Document, id: NodeId) -> Vec<(NodeId, craft_geom::Affine)> {
+    let Some(nodes) = lineage(doc, id) else { return vec![] };
+    let mut placed = placed_chain(&nodes);
+    let outer = chain_transform(&placed);
+    let Some((blend, placement)) = placed.pop() else { return vec![] };
+    let NodeKind::Blend { children, .. } = &blend.kind else { return vec![] };
+    let turn = |i: usize| placement.as_ref().and_then(|p| p.transforms.get(i).copied()).unwrap_or(craft_geom::Affine::IDENTITY);
+    children.iter().enumerate().map(|(i, key)| (key.id, turn(i) * outer)).collect()
+}
+
+/// Gives `f` the objects of `doc` that `reads` accepts as stored, depth first in paint order: each
+/// as stored, then where the blends that hold it draw it, with the transform between the two
+/// ([`drawn_transform`]). A blend comes with its own keys as stored; they follow it where it draws
+/// them. With `scope` (isolation mode) only that object and what it holds are visited, and none when
+/// `doc` does not hold it. A Shaper Group's original shapes, its first child, are left out unless
+/// `scope` is that child or inside it. A walk places each blend once, and only when it holds an
+/// object `reads` accepts, so it costs less than [`drawn_object`] for each of many objects.
+pub fn walk_drawn<'a>(
+    doc: &'a Document,
+    scope: Option<NodeId>,
+    reads: impl Fn(&Node) -> bool,
+    mut f: impl FnMut(&'a Node, &Node, craft_geom::Affine),
+) {
+    fn shown(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+        n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some()))
+    }
+    fn holds(n: &Node, reads: &impl Fn(&Node) -> bool) -> bool {
+        shown(n).any(|c| reads(c) || holds(c, reads))
+    }
+    fn walk<'a>(
+        n: &'a Node,
+        drawn: &Node,
+        m: craft_geom::Affine,
+        reads: &impl Fn(&Node) -> bool,
+        f: &mut impl FnMut(&'a Node, &Node, craft_geom::Affine),
+    ) {
+        if reads(n) {
+            f(n, drawn, m);
+        }
+        if places_keys(n) && !holds(n, reads) {
+            return;
+        }
+        let placement = placed_blend(drawn);
+        let placed = placement.as_ref().and_then(|placement| placement.node.as_deref()).unwrap_or(drawn);
+        for (i, (child, here)) in shown(n).zip(shown(placed)).enumerate() {
+            let turn = placement.as_ref().and_then(|placement| placement.transforms.get(i));
+            walk(child, here, turn.map_or(m, |t| *t * m), reads, f);
+        }
+    }
+    let Some(id) = scope else {
+        for l in &doc.layers {
+            walk(l, l, craft_geom::Affine::IDENTITY, &reads, &mut f);
+        }
+        return;
+    };
+    let Some(nodes) = lineage(doc, id) else { return };
+    let Some((node, holders)) = nodes.split_last() else { return };
+    if !holders.iter().any(|n| places_keys(n)) {
+        walk(node, node, craft_geom::Affine::IDENTITY, &reads, &mut f);
+    } else if reads(node) || holds(node, &reads) {
+        let placed = placed_chain(&nodes);
+        if let Some((here, _)) = placed.last() {
+            walk(node, here, chain_transform(&placed), &reads, &mut f);
+        }
+    }
 }
 
 /// [`compound_part_at`] for object `id` of `doc` hit at `p` where it is drawn: inside a blend's
@@ -2058,7 +2135,14 @@ impl AncestorClips {
     pub fn new(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
         let chain = doc.ancestry(id).unwrap_or_default();
         let nodes: Vec<&Node> = chain.iter().filter_map(|id| doc.node(*id)).collect();
-        let below = opt.scope.and_then(|s| chain.iter().position(|id| *id == s)).map_or(0, |i| i + 1);
+        Self::of_lineage(&nodes, opt)
+    }
+
+    /// The clipping ancestors of the last of `nodes`, an object and the containers that hold it, the
+    /// layer first. With the nodes inside a blend's key where the blend draws them ([`placed_keys`]),
+    /// the masks are there too.
+    pub fn of_lineage(nodes: &[&Node], opt: HitOptions) -> Self {
+        let below = opt.scope.and_then(|s| nodes.iter().position(|n| n.id == s)).map_or(0, |i| i + 1);
         let mut kept = MaskChain(Vec::new());
         let clips = nodes
             .windows(2)

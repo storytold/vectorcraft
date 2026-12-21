@@ -518,7 +518,7 @@ fn set_matrix(h: &Host, a: &[Data], cls: &str) -> Answer {
             return Err(HostError::Range("the matrix gives the image no area".into()));
         }
         let (w, ht) = (f64::from(im.width), f64::from(im.height));
-        let limit = crate::MAX_COORD * 2.0;
+        let limit = st.doc.coord_limit() * 2.0;
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, ht), (w, ht)].map(|(x, y)| target * Point::new(x, y));
         if corners.iter().any(|p| !(p.x.abs() <= limit && p.y.abs() <= limit)) {
             return Err(HostError::Range("the matrix puts the image outside the canvas".into()));

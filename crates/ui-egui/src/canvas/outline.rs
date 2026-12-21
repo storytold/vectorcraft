@@ -196,7 +196,8 @@ fn overlay_points(n: &Node) -> usize {
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => 4,
         NodeKind::Mesh(m) => m.lines().anchor_count() + m.points.len(),
         NodeKind::Envelope { .. } => {
-            vectorcraft_doc::live::envelope_overlay(n).map_or(0, |(lines, grid)| lines.anchor_count() + grid.map_or(0, |g| g.points.len()))
+            let points = vectorcraft_doc::live::envelope_outline(n).map_or(0, |path| path.anchor_count());
+            vectorcraft_doc::live::envelope_overlay(n).map_or(0, |(lines, grid)| lines.anchor_count() + grid.map_or(points, |g| g.points.len()))
         }
         _ => 0,
     }

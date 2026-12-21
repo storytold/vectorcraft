@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Swatch",
             ["Window", "Swatches"],
             None,
-            "{name?, color? | colors?: [colour | {swatch, tint?}] (one swatch each, in one undo step; #rrggbbaa and #rgba are refused; `{swatch, tint}` is the paint paint.setFill gives, so a tint of a global or spot color becomes a tint swatch) | swatch? | gradient? | pattern?: name (default: the current fill), tint?: 0..100 (% of the global or spot `swatch`, or of the one the current fill links to), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour; lab: CIE L*a*b*, how spot colours are usually defined), global?, spot? (a spot colour, always global), group?: colour group name (solid colours only; default: ungrouped), none?: true (the None paint), paint?: paint.setFill params, keepModel?: bool (as paint.setFill)} save a colour, gradient or pattern as a swatch. A tint of a global or spot colour (below 100%, without mode, global or spot) becomes a tint swatch, \"Name 40%\", linked to its base: it follows edits to the base and applies as that tint of it. A gradient swatch keeps the gradient's aspect (with or without start/end) and holds no link to the swatch its gradient came from, and a pattern swatch holds the pattern untransformed. Names are unique (\"Sky 2\"); a colour's default name is its values (\"C=10 M=20 Y=30 K=0\", \"R=255 G=128 B=0\", \"Gray K=40\", \"L=55 a=60 b=40\") → {name, names: [every new swatch]}",
+            "{name?, color? | colors?: [colour | {swatch, tint?}] (one swatch each, in one undo step; #rrggbbaa and #rgba are refused; `{swatch, tint}` is the paint paint.setFill gives, so a tint of a global or spot color becomes a tint swatch) | swatch? | gradient? | pattern?: name (default: the current fill, an error when it is None), tint?: 0..100 (% of the global or spot `swatch`, or of the one the current fill links to), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour; lab: CIE L*a*b*, how spot colours are usually defined), global?, spot? (a spot colour, always global), group?: colour group name (solid colours only; default: ungrouped), none?: true (the None paint), paint?: {color | swatch, tint? | gradient} as paint.setFill takes them or {pattern: name} (instead of color, colors, swatch, tint, gradient, pattern and none: giving both is an error, as is a `paint` that gives none of them), keepModel?: bool (as paint.setFill; `paint` may hold its own, which goes before this one)} save a colour, gradient or pattern as a swatch. A tint of a global or spot colour (below 100%, without mode, global or spot) becomes a tint swatch, \"Name 40%\", linked to its base: it follows edits to the base and applies as that tint of it. A gradient swatch keeps the gradient's aspect (with or without start/end) and holds no link to the swatch its gradient came from, and a pattern swatch holds the pattern untransformed. Names are unique (\"Sky 2\"); a colour's default name is its values (\"C=10 M=20 Y=30 K=0\", \"R=255 G=128 B=0\", \"Gray K=40\", \"L=55 a=60 b=40\") → {name, names: [every new swatch]}",
             has_doc,
             swatch_new
         ),
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model; `paint` may hold its own, which goes before this one), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour (instead of `color`: `paint` next to color, colors, swatch, tint, gradient, pattern or none is an error, as in swatch.new); gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A new name must be unused by other image plates and active links. Renaming an embedded image plate also requires a non-process name and pixels owned by the embedded image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -149,13 +149,23 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.new";
-    let mode = str_param(p, "mode");
+    let mode = optional_swatch_text(p, "mode", C)?;
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["spot", "global"], C)?;
-    // Checked here too: `colors` and `pattern` are used without reading `swatch`.
+    // Checked here too: `colors` is used without reading `swatch`.
     super::paint::swatch_name(p, C)?;
-    let paints = match (p.get("colors").and_then(Value::as_array), str_param(p, "pattern")) {
-        (Some(cs), _) => {
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    check_paint_alone(p, C)?;
+    let nested = given("paint");
+    // The params that name the paint: those of `paint`, or the command's own.
+    let source = nested.unwrap_or(p);
+    super::paint::check_keep_model(source, C)?;
+    let colors = match given("colors") {
+        None => None,
+        Some(v) => Some(v.as_array().ok_or_else(|| bad(C, "`colors` must be a list"))?),
+    };
+    let paints = match colors {
+        Some(cs) => {
             let stored = |c: Color| if mode.is_some() { c } else { super::paint::new_color(s, p, c) };
             let cs: Vec<Paint> = cs
                 .iter()
@@ -169,27 +179,25 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             }
             cs
         }
-        (None, Some(name)) if s.doc()?.doc.pattern(name).is_some() => vec![pattern_paint(name)],
-        (None, Some(name)) => return Err(bad(C, format!("no pattern `{name}`"))),
-        (None, None) => {
-            let paint = match mode {
-                Some(_) => paint_from(s, &keeping_model(p))?,
-                None => paint_from(s, p)?,
-            }
-            .unwrap_or_else(|| s.paint.fill.clone());
+        None => {
+            let paint = match swatch_paint(s, p, source, C)? {
+                Some(paint) => paint,
+                None if nested.is_some() => return Err(bad(C, "`paint` must give a color, swatch, gradient or pattern")),
+                None => s.paint.fill.clone(),
+            };
             // `tint` alone: that tint of the global colour the current fill links to.
-            match (super::paint::tint_param(p, C)?, &paint) {
-                (Some(t), Paint::Solid { swatch: Some(l), .. }) if !super::paint::names_swatch(p) => {
+            match (super::paint::tint_param(source, C)?, &paint) {
+                (Some(t), Paint::Solid { swatch: Some(l), .. }) if !super::paint::names_swatch(source) => {
                     vec![s.doc()?.doc.tint_paint(l, t).ok_or_else(|| bad(C, format!("`{l}` isn't a global or spot colour")))?]
                 }
-                (Some(_), _) if !super::paint::names_swatch(p) => return Err(bad(C, "`tint` needs a global or spot colour")),
+                (Some(_), _) if !super::paint::names_swatch(source) => return Err(bad(C, "`tint` needs a global or spot colour")),
                 _ => vec![paint],
             }
         }
     };
     let spot = bool_or(p, "spot", false);
     let global = spot || bool_or(p, "global", false);
-    let group = str_param(p, "group");
+    let group = optional_swatch_text(p, "group", C)?;
     let paints = paints
         .into_iter()
         .map(|paint| match paint {
@@ -202,11 +210,11 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             })),
             Paint::None => Err(bad(C, "a swatch needs a colour, gradient or pattern")),
             _ if spot || mode.is_some() || group.is_some() => Err(bad(C, "spot, mode and group apply to solid colours only")),
-            paint @ (Paint::Gradient(_) | Paint::Pattern { .. }) => Ok(stored_paint(paint, p)),
+            paint @ (Paint::Gradient(_) | Paint::Pattern { .. }) => Ok(stored_paint(paint, source)),
         })
         .collect::<Result<Vec<_>>>()?;
     // A name applies to a single new swatch.
-    let requested = name_param(p, "name").filter(|_| paints.len() == 1);
+    let requested = name_param(p, "name", C)?.filter(|_| paints.len() == 1);
     let names = s.edit("New Swatch", |d, _| {
         let mut names = vec![];
         let mut free = d.free_swatch_names();
@@ -241,6 +249,41 @@ fn swatch_entry(s: &Session, v: &Value, cmd: &str) -> Result<Option<Paint>> {
     super::paint::swatch_solid(&s.doc()?.doc, name, tint).map(Some).map_err(|e| bad(cmd, e))
 }
 
+/// Refuse a `paint` in the params `p` of `swatch.new` or `swatch.edit` next to another param that
+/// names a paint (one that is not null, or a `none` of true), which would be dropped.
+fn check_paint_alone(p: &Value, cmd: &str) -> Result<()> {
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if !given("paint") {
+        return Ok(());
+    }
+    let beside = ["colors", "color", "swatch", "gradient", "pattern", "tint"].into_iter().find(|k| given(k));
+    match beside.or(switch_or(p, "none", false, cmd)?.then_some("none")) {
+        Some(k) => Err(bad(cmd, format!("give `paint` or `{k}`, not both"))),
+        None => Ok(()),
+    }
+}
+
+/// The paint that `source` gives a swatch: the params `p` of `swatch.new` or `swatch.edit`, or
+/// their `paint`. It takes the paint params of `paint.setFill`, and `pattern`, a pattern by name.
+/// A color keeps its model with `keepModel` (the one in `source` goes before the one in `p`), and
+/// with a `mode` in `p`, which converts it later. `None` when `source` gives no paint.
+fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Option<Paint>> {
+    // Checked here too: a `pattern` is used without reading them.
+    check_switches(source, &["none"], cmd)?;
+    super::paint::swatch_name(source, cmd)?;
+    let tint = super::paint::tint_param(source, cmd)?;
+    if let Some(v) = source.get("pattern").filter(|v| !v.is_null()) {
+        let name = v.as_str().ok_or_else(|| bad(cmd, "`pattern` must be a string"))?;
+        return match s.doc()?.doc.pattern(name) {
+            Some(_) if tint.is_some() => Err(bad(cmd, "`tint` needs a global or spot colour")),
+            Some(_) => Ok(Some(pattern_paint(name))),
+            None => Err(bad(cmd, format!("no pattern `{name}`"))),
+        };
+    }
+    let keeps = str_param(p, "mode").is_some() || bool_or(source, "keepModel", bool_or(p, "keepModel", false));
+    if keeps { paint_from(s, &keeping_model(source)) } else { paint_from(s, source) }
+}
+
 /// A gradient or pattern `paint`, parsed from the paint params `p`, as a new or edited swatch
 /// stores it.
 fn stored_paint(paint: Paint, p: &Value) -> Paint {
@@ -266,7 +309,7 @@ fn stored_paint(paint: Paint, p: &Value) -> Paint {
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut names: Vec<String> = vec![];
-    for n in str_list(p, "names").into_iter().chain(str_param(p, "name").map(str::to_string)) {
+    for n in checked_swatch_names(p, "names", cmd)?.into_iter().chain(optional_swatch_text(p, "name", cmd)?.map(str::to_string)) {
         if seen.insert(n.clone()) {
             names.push(n);
         }
@@ -498,14 +541,12 @@ fn link_colors(d: &mut Document, ids: &[NodeId], links: &[(Color, String)]) -> u
 
 fn swatch_new_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.newGroup";
-    let mut names = str_list(p, "swatches");
+    let mut names = checked_swatch_names(p, "swatches", C)?;
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["fromArtwork", "toGlobal", "includeTints"], C)?;
     // A `{swatch, tint}` entry below 100% becomes a tint swatch linked to its base; any other
     // entry becomes a process color swatch.
-    let colors: Vec<Paint> = p
-        .get("colors")
-        .and_then(Value::as_array)
+    let colors: Vec<Paint> = optional_swatch_list(p, "colors", C)?
         .map(|a| {
             a.iter()
                 .map(|v| match swatch_entry(s, v, C)? {
@@ -520,7 +561,7 @@ fn swatch_new_group(s: &mut Session, p: &Value) -> Result<Value> {
     let from_art = bool_or(p, "fromArtwork", false);
     let to_global = from_art && bool_or(p, "toGlobal", true);
     let tints = bool_or(p, "includeTints", false);
-    let requested = name_param(p, "name");
+    let requested = name_param(p, "name", C)?;
     let (name, members, linked) = s.edit("New Color Group", |d, sel| {
         // New swatches: (paint, global).
         let mut new: Vec<(Paint, bool)> = colors.iter().map(|c| (c.clone(), false)).collect();
@@ -574,7 +615,7 @@ fn swatch_move(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["to"], C)?;
     let names = names_param(p, C)?;
     let to = p.get("to").and_then(Value::as_u64).map(index);
-    let group = str_param(p, "group").map(str::to_string);
+    let group = optional_swatch_text(p, "group", C)?.map(str::to_string);
     let moved = names.len();
     s.edit("Move Swatch", |d, _| {
         let is_group = |d: &Document, n: &str| d.swatch_groups.iter().any(|g| g.name == n);
@@ -621,7 +662,7 @@ fn swatch_move(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn swatch_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
-    let name = str_param(p, "name").ok_or_else(|| bad("swatch.duplicate", "missing name"))?.to_string();
+    let name = optional_swatch_text(p, "name", "swatch.duplicate")?.ok_or_else(|| bad("swatch.duplicate", "missing name"))?.to_string();
     let new = s.edit("Duplicate Swatch", |d, _| {
         let src = d.swatch(&name).cloned().ok_or_else(|| EngineError::Other(format!("no swatch `{name}`")))?;
         if src.is_reserved() {
@@ -640,14 +681,31 @@ fn swatch_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"name": new}))
 }
 
+/// Optional swatch strings retain the existing null-as-omitted behavior.
+fn optional_swatch_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    if p.get(key).is_some_and(Value::is_null) { Ok(None) } else { text_param(p, key, cmd) }
+}
+
+fn optional_swatch_list<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a Vec<Value>>> {
+    p.get(key).filter(|v| !v.is_null()).map(|v| v.as_array().ok_or_else(|| bad(cmd, format!("`{key}` must be a list")))).transpose()
+}
+
+fn checked_swatch_names(p: &Value, key: &str, cmd: &str) -> Result<Vec<String>> {
+    optional_swatch_list(p, key, cmd)?
+        .into_iter()
+        .flatten()
+        .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, format!("`{key}` must contain only strings"))))
+        .collect()
+}
+
 /// A list-of-strings parameter (missing or non-string entries are skipped).
 pub(super) fn str_list(p: &Value, key: &str) -> Vec<String> {
     p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// A trimmed, non-empty name parameter.
-fn name_param(p: &Value, key: &str) -> Option<String> {
-    str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
+fn name_param(p: &Value, key: &str, cmd: &str) -> Result<Option<String>> {
+    Ok(optional_swatch_text(p, key, cmd)?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string))
 }
 
 /// `c` converted to a Swatch Options colour mode through the color settings of the document in
@@ -953,7 +1011,7 @@ fn plan_raster_plate_rename(d: &Document, name: &str, to: &str, cmd: &str) -> Re
 
 fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.edit";
-    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
+    let name = optional_swatch_text(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?.to_string();
     let d = &s.doc()?.doc;
     let sw = d.swatch(&name).cloned().ok_or_else(|| bad(C, format!("no swatch `{name}`")))?;
     if sw.is_reserved() {
@@ -970,25 +1028,22 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(C, format!("`{name}` is a tint of `{base}`: edit `{base}` (a tint swatch only takes a new name)")));
     }
+    check_paint_alone(p, C)?;
     super::paint::check_keep_model(p, C)?;
     if let Some(v) = p.get("paint") {
         super::paint::check_keep_model(v, C)?;
-        // A `pattern` is used without reading `swatch`.
-        super::paint::swatch_name(v, C)?;
+        if super::paint::tint_param(v, C)?.is_some() && !super::paint::names_swatch(v) {
+            return Err(bad(C, "`tint` needs a global or spot colour"));
+        }
     }
     // A replacement paint of the swatch's kind (a dropped colour or edited gradient).
     let paint = match p.get("paint").filter(|v| !v.is_null()) {
-        Some(v) => match (
-            // A pattern by name, as `swatch.new` takes it.
-            match str_param(v, "pattern") {
-                Some(pat) if d.pattern(pat).is_some() => Some(pattern_paint(pat)),
-                Some(pat) => return Err(bad(C, format!("no pattern `{pat}`"))),
-                None if given("mode") => paint_from(s, &keeping_model(v))?,
-                None => paint_from(s, v)?,
-            },
-            &sw.paint,
-        ) {
-            (Some(Paint::Solid { color, .. }), Paint::Solid { .. }) => Some(Paint::solid(color)),
+        Some(v) => match (swatch_paint(s, p, v, C)?, &sw.paint) {
+            (Some(Paint::Solid { color, .. }), Paint::Solid { .. }) => {
+                // The swatch's own color keeps its model, as it does in `color` below.
+                let own = solid.filter(|own| !super::paint::names_swatch(v) && v.get("color").and_then(color_value) == Some(*own));
+                Some(Paint::solid(own.unwrap_or(color)))
+            }
             // Stored as `swatch.new` stores it.
             (Some(new @ Paint::Gradient(_)), Paint::Gradient(_)) | (Some(new @ Paint::Pattern { .. }), Paint::Pattern { .. }) => {
                 Some(stored_paint(new, v))
@@ -1005,12 +1060,12 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => paint.as_ref().and_then(Paint::color).or(solid),
     };
-    if let (Some(c), Some(m)) = (color, str_param(p, "mode")) {
+    if let (Some(c), Some(m)) = (color, optional_swatch_text(p, "mode", C)?) {
         color = Some(convert_to_mode(s, c, m, C)?);
     }
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
-    let to = name_param(p, "newName").filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
+    let to = name_param(p, "newName", C)?.filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
     let RasterPlateRename { keys: renamed_keys, blobs: renamed_blobs } = plan_raster_plate_rename(d, &name, &to, C)?;
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
     let colorized_ok = super::paint::check_colorized(d).is_ok();
@@ -1084,7 +1139,7 @@ pub(super) fn swatch_json(sw: &Swatch, group: Option<&str>) -> Value {
 
 fn swatch_list(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let only = str_param(p, "group");
+    let only = optional_swatch_text(p, "group", "swatch.list")?;
     let groups: Vec<&SwatchGroup> = match only {
         Some(g) => vec![d.swatch_groups.iter().find(|x| x.name == g).ok_or_else(|| bad("swatch.list", format!("no colour group `{g}`")))?],
         None => d.swatch_groups.iter().collect(),
@@ -1310,7 +1365,7 @@ fn drop_stop_plates(p: &mut Paint, names: &HashSet<&str>) -> bool {
 
 fn swatch_ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.ungroup";
-    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.to_string();
+    let name = optional_swatch_text(p, "name", C)?.ok_or_else(|| bad(C, "missing `name`"))?.to_string();
     let moved = s.edit("Ungroup Color Group", |d, _| {
         let i = d.swatch_groups.iter().position(|g| g.name == name).ok_or_else(|| bad(C, format!("no colour group `{name}`")))?;
         let g = d.swatch_groups.remove(i);
@@ -1521,12 +1576,10 @@ pub(super) fn rewrite_group(
 
 fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.editGroup";
-    let group = str_param(p, "group").ok_or_else(|| bad(C, "missing `group`"))?;
+    let group = optional_swatch_text(p, "group", C)?.ok_or_else(|| bad(C, "missing `group`"))?;
     // A null removes the swatch at that place.
-    let colors: Vec<Option<Color>> = p
-        .get("colors")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad(C, "missing `colors`"))?
+    let entries = optional_swatch_list(p, "colors", C)?.ok_or_else(|| bad(C, "missing `colors`"))?;
+    let colors: Vec<Option<Color>> = entries
         .iter()
         .map(|v| if v.is_null() { Ok(None) } else { color_value(v).map(Some).ok_or_else(|| bad(C, format!("bad colour {v}"))) })
         .collect::<Result<_>>()?;
@@ -1536,8 +1589,7 @@ fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
     // gives the swatch that color, unrounded.
     let old: Vec<Option<Color>> =
         s.doc()?.doc.swatch_groups.iter().find(|g| g.name == group).map(|g| g.swatches.iter().map(|w| w.paint.color()).collect()).unwrap_or_default();
-    let entries = p.get("colors").and_then(Value::as_array);
-    let is_key = |i: usize| entries.and_then(|a| a.get(i)).and_then(Value::as_str).and_then(vectorcraft_color::recolor::ColorKey::parse);
+    let is_key = |i: usize| entries.get(i).and_then(Value::as_str).and_then(vectorcraft_color::recolor::ColorKey::parse);
     let mut colors: Vec<Option<Color>> = colors
         .into_iter()
         .enumerate()
@@ -1552,7 +1604,7 @@ fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
     while colors.len() > old.len() && colors.last() == Some(&None) {
         colors.pop();
     }
-    let rename = str_param(p, "rename");
+    let rename = optional_swatch_text(p, "rename", C)?;
     // The group's own colors, in order, under its own name change nothing: no undo step.
     if let Some(g) = s.doc()?.doc.swatch_groups.iter().find(|g| g.name == group)
         && rename.map(str::trim).is_none_or(|n| n.is_empty() || n == group)

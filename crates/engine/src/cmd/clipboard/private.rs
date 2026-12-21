@@ -7,6 +7,7 @@
 //! return past the data.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use craft_geom::Rect;
@@ -57,6 +58,32 @@ struct Side {
     type_range: Option<TypeFragment>,
 }
 
+/// Returning an error stops serialization instead of allocating data that the clipboard must drop.
+struct ClipboardWriter {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl Write for ClipboardWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.max_bytes.saturating_sub(self.bytes.len()) {
+            return Err(io::Error::other("private clipboard data exceeds the byte limit"));
+        }
+        // The buffer doubles as usual, but never past the limit.
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.bytes.capacity() {
+            let target = needed.max(self.bytes.capacity().saturating_mul(2)).min(self.max_bytes);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Clipboard {
     /// The clipboard as the private flavour's bytes ([`PRIVATE`]).
     pub fn to_private(&self) -> Vec<u8> {
@@ -65,6 +92,15 @@ impl Clipboard {
 
     /// [`Self::to_private`] as the process tagged `process` ([`process_tag`](super::process_tag)) writes it.
     fn private_from(&self, process: u64) -> Vec<u8> {
+        self.private_with_limit(process, usize::MAX).unwrap_or_default()
+    }
+
+    /// Encodes the private clipboard flavour up to the system clipboard's byte limit.
+    pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        self.private_with_limit(super::process_tag(), max_bytes)
+    }
+
+    fn private_with_limit(&self, process: u64, max_bytes: usize) -> Option<Vec<u8>> {
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {
@@ -84,17 +120,25 @@ impl Clipboard {
             units: self.units,
             type_range: self.type_range.as_deref().cloned(),
         };
-        let side = serde_json::to_vec(&side).unwrap_or_default();
-        let options = vectorcraft_format::SaveOptions { compress: true, include_linked: true, ..Default::default() };
-        let doc = vectorcraft_format::save_with(&d, &options).unwrap_or_default();
-        let mut out = Vec::with_capacity(HEADER + side.len() + doc.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(side.len() as u64).to_le_bytes());
-        out.extend_from_slice(&(doc.len() as u64).to_le_bytes());
-        out.extend_from_slice(&side);
-        out.extend_from_slice(&doc);
-        out
+        let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
+        out.write_all(&[0; HEADER]).ok()?;
+        serde_json::to_writer(&mut out, &side).ok()?;
+        let side_len = out.bytes.len() - HEADER;
+        let options = vectorcraft_format::SaveOptions {
+            compress: true,
+            include_linked: true,
+            version: vectorcraft_format::version_for(&d),
+            ..Default::default()
+        };
+        vectorcraft_format::save_to(&d, &options, &mut out).ok()?;
+        let doc_len = out.bytes.len() - HEADER - side_len;
+        let header = &mut out.bytes[..HEADER];
+        let mut header_writer = header;
+        header_writer.write_all(MAGIC).ok()?;
+        header_writer.write_all(&VERSION.to_le_bytes()).ok()?;
+        header_writer.write_all(&(side_len as u64).to_le_bytes()).ok()?;
+        header_writer.write_all(&(doc_len as u64).to_le_bytes()).ok()?;
+        Some(out.bytes)
     }
 
     /// The clipboard the private flavour's `bytes` hold. Refused when they are not one, come from
@@ -210,12 +254,41 @@ mod tests {
     }
 
     #[test]
+    fn bounded_private_copy_keeps_the_exact_limit_and_refuses_one_byte_less() {
+        let clip = copy();
+        let full = clip.to_private();
+        let bounded = clip.to_private_bounded(full.len()).expect("the complete copy fits");
+        assert!(bounded.capacity() <= full.len(), "the buffer grew to {} bytes past the {}-byte limit", bounded.capacity(), full.len());
+        assert!(Clipboard::from_private(&bounded).is_ok());
+        assert!(clip.to_private_bounded(full.len() - 1).is_none());
+    }
+
+    #[test]
     fn a_copy_round_trips_through_the_private_flavour() {
         let clip = copy();
         let mut bytes = clip.to_private();
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A copy holding an object past a standard canvas's limit keeps it through the private flavour;
+    /// a copy within the limit is written as version 5.
+    #[test]
+    fn a_copy_of_far_art_round_trips_through_the_private_flavour() {
+        let mut clip = copy();
+        let near = clip.to_private();
+        let far = [Point::new(9.0e8, 0.0), Point::new(9.0e8 + 10.0, 0.0), Point::new(9.0e8, 10.0)];
+        clip.nodes.push(Node::path(NodeId(3), PathData::single(SubPath::polyline(&far, true)), Default::default()));
+        let back = Clipboard::from_private(&clip.to_private()).unwrap();
+        assert_eq!(back.nodes.len(), 3, "the far path is kept");
+        assert_eq!(back, clip);
+        let version = |bytes: &[u8]| {
+            let side = u64::from_le_bytes(bytes[MAGIC.len() + 4..MAGIC.len() + 12].try_into().unwrap());
+            let doc = &bytes[HEADER + usize::try_from(side).unwrap()..];
+            vectorcraft_format::load_file(doc).unwrap().info.version
+        };
+        assert_eq!(version(&near), vectorcraft_format::LIVE_STAR_SINCE);
     }
 
     #[test]

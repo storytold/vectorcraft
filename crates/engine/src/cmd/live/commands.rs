@@ -10,6 +10,7 @@ use super::envelope::{
 };
 use super::mesh::{mesh_add_line, mesh_create, mesh_delete_point, mesh_expand, mesh_move_point, mesh_move_points, mesh_set_color, mesh_slide_point};
 use super::{CommandSpec, always, cmd, has_doc, has_multi, has_selection};
+use crate::cmd::oncanvas::{keeping_turn, on_canvas};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -227,7 +228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand",
             ["Object", "Envelope Distort"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selected envelopes by groups of their distorted content (type outlined), keeping name, effects, opacity, blend mode, isolation, knockout, opacity mask and object attributes; fails and changes nothing when Distort Appearance needs the outline of a stroke that is too complex to outline, or when a geometry effect the distorted content replaces can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_envelope,
             env_expand
         ),
@@ -245,7 +246,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Envelope Mesh Point",
             [],
             None,
-            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up} move a point of a mesh or warp envelope (its handles follow), or with `handle` place that handle end at (x, y); a warp's points are those of its grid (4×4 patches, or 8×8 or 16×16 where 4×4 draws more than 0.1% of its diagonal away from the warp), and its first edit makes it a mesh envelope on that grid in the same undo step (a warp no such grid follows is refused: Reset with Mesh first); object.mesh.movePoint, movePoints, addLine and deletePoint edit mesh and warp envelopes too",
+            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up, independent?: bool (default false)} move a point of a mesh or warp envelope (its handles follow), or with `handle` place that handle end at (x, y); on a top object envelope, an anchor of its outline (see object.mesh.movePoint); a warp's points are those of its grid (4×4 patches, or 8×8 or 16×16 where 4×4 draws more than 0.1% of its diagonal away from the warp), and its first edit makes it a mesh envelope on that grid in the same undo step (a warp no such grid follows is refused: Reset with Mesh first); object.mesh.movePoint, movePoints, addLine and deletePoint edit mesh and warp envelopes too",
             has_doc,
             env_set_mesh_point
         ),
@@ -273,25 +274,25 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Mesh Point",
             [],
             None,
-            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up} move a point of a gradient mesh or a mesh or warp envelope (its handles follow; a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or with `handle` place that handle end at (x, y)",
+            "{id, index, x, y, handle?: 0 right|1 left|2 down|3 up, independent?: bool (default false), drawn?: bool (false; true: as in path.moveAnchor)} move a point of a gradient mesh or a mesh or warp envelope (its handles follow; a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or with `handle` place that handle end at (x, y). On a top object envelope, `index` numbers the anchors of its outline from 0, through its subpaths in order, and `handle` is 0 (to the next anchor) or 1 (to the one before), except on the straight closing segment of an open outline; a smooth anchor's other handle stays in line if present, unless `independent`, which makes the anchor a corner (a mesh's handles always are independent). The content follows the new outline, its corners stay on the anchors they were on if they lie on anchors and the same subpath stays the outline's largest one, and otherwise are found from the outline again, the envelope stays a top object envelope, and for a top object envelope a call that moves nothing records no undo step; refused while the envelope's contents are edited or the object is hidden or locked",
             has_doc,
-            mesh_move_point
+            |s, p| on_canvas(s, p, "object.mesh.movePoint", mesh_move_point)
         ),
         cmd!(
             "object.mesh.slidePoint",
             "Slide Mesh Point",
             [],
             None,
-            "{id, index, x, y, line: row|column, tolerance?: pt (0.1; 0.001..1)} slide one interior point of a gradient mesh along its existing mesh line towards (x,y), refitting the adjacent curves without adding grid points; the line stays within tolerance in both directions, otherwise the edit is refused atomically; endpoints and envelopes are refused",
+            "{id, index, x, y, line: row|column, tolerance?: pt (0.1; 0.001..1), drawn?: bool (false; true: as in path.moveAnchor)} slide one interior point of a gradient mesh along its existing mesh line towards (x,y), refitting the adjacent curves without adding grid points; the line stays within tolerance in both directions, otherwise the edit is refused atomically; endpoints and envelopes are refused",
             has_doc,
-            mesh_slide_point
+            |s, p| on_canvas(s, p, "object.mesh.slidePoint", mesh_slide_point)
         ),
         cmd!(
             "object.mesh.movePoints",
             "Move Mesh Points",
             [],
             None,
-            "{id, points: [index…] | items: [{id, index | points}…], dx, dy} move points of gradient meshes or mesh or warp envelopes by (dx, dy), their handles with them (warps become mesh envelopes, see object.envelope.setMeshPoint; one undo step; an index out of range changes nothing, and so does a call that moves no point, with no undo step)",
+            "{id, points: [index…] | items: [{id, index | points}…], dx, dy, drawn?: bool (false; true: (dx, dy) is a move on the canvas, as in path.moveAnchors)} move points of gradient meshes or mesh or warp envelopes by (dx, dy), their handles with them, and anchors of top object envelopes' outlines as object.mesh.movePoint moves one (warps become mesh envelopes, see object.envelope.setMeshPoint; one undo step; an index out of range changes nothing, and so does a call that moves no point, with no undo step)",
             has_doc,
             mesh_move_points
         ),
@@ -302,16 +303,16 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{id, x, y, color? (#rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), swatch?, tint?: % (as object.mesh.setPointColor), tolerance?: pt (0)} add a row and a column through (x, y), inside or on the edge, to a gradient mesh (new point in `color` or `swatch`) or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint); a point outside within `tolerance` of the edge adds them through the nearest point of the edge; at a point that is already a mesh point it adds no line, and records no undo step unless `color` or `swatch` changes a gradient mesh's point (an envelope's points have no color) → {index}",
             has_doc,
-            mesh_add_line
+            |s, p| keeping_turn(s, p, "object.mesh.addLine", mesh_add_line)
         ),
         cmd!(
             "object.mesh.deletePoint",
             "Delete Mesh Point",
             [],
             None,
-            "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint)",
+            "{id, index} delete the mesh lines through a point of a gradient mesh or a mesh or warp envelope (a warp becomes a mesh envelope, see object.envelope.setMeshPoint), or an anchor of a top object envelope's outline (numbered as in object.mesh.movePoint), joining its neighbors; at least 3 anchors must be left in the outline's largest subpath, and another subpath left with one anchor is removed too; refused while the envelope's contents are edited",
             has_doc,
-            mesh_delete_point
+            |s, p| keeping_turn(s, p, "object.mesh.deletePoint", mesh_delete_point)
         ),
         cmd!(
             "object.mesh.expand",

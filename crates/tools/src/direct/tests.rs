@@ -505,6 +505,37 @@ fn an_object_center_takes_priority_over_an_unselected_mesh_point() {
     assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [rect.0]}))]);
 }
 
+/// #13042: with nothing selected, a press on the center point of an unfilled shape that shows it
+/// selects the whole shape to move it, while a press elsewhere in its interior draws a marquee.
+#[test]
+fn a_press_on_an_unselected_unfilled_shapes_center_point_selects_the_whole_shape() {
+    let (d, id) = doc_with_live_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    assert!(matches!(t.state, State::MoveObject { hold, .. } if hold == Point::new(150.0, 150.0)), "{:?}", t.state);
+
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 175.0)).is_empty());
+    assert!(matches!(t.state, State::Marquee { .. }), "{:?}", t.state);
+
+    for mods in [Mods { alt: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+        let mut t = DirectSelectionTool::new(false);
+        let down = PointerEvent { mods, ..PointerEvent::new(PointerKind::Down, 150.0, 150.0) };
+        assert!(t.pointer(&c, &down).is_empty(), "{mods:?}");
+        assert!(matches!(t.state, State::Marquee { .. }), "{mods:?} keeps its marquee: {:?}", t.state);
+    }
+
+    let mut hidden = d.clone();
+    hidden.node_mut(id).unwrap().edit_attrs(|a| a.show_center = Some(false));
+    let c = cx(&hidden, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    assert!(matches!(t.state, State::Marquee { .. }), "no center point is shown: {:?}", t.state);
+}
+
 #[test]
 fn a_type_frame_edge_takes_priority_over_an_unselected_mesh_point() {
     let (mut d, text) = doc_with_area_type();
@@ -2651,12 +2682,50 @@ fn turned_bar() -> (vectorcraft_doc::Document, NodeId, Affine) {
     (d, id, m)
 }
 
-/// The offset a drag's last preview sends.
+/// The offset on the canvas (`drawn`) a drag's last preview sends.
 fn previewed_offset(actions: &[Action], cmd: &str) -> Vec2 {
     match actions.last() {
-        Some(Action::Preview(c, v)) if c == cmd => Vec2::new(v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap()),
+        Some(Action::Preview(c, v)) if c == cmd && v["drawn"] == true => Vec2::new(v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap()),
         _ => panic!("no {cmd} preview: {actions:?}"),
     }
+}
+
+/// A marquee, the search for lone anchors and the list of a selected group's parts find what a
+/// turned blend key holds where it is drawn, and look the key up no more often for forty paths than
+/// for one.
+#[test]
+fn walks_read_a_turned_blend_key_as_often_whatever_it_holds() {
+    let lookups = |count: u32| {
+        let (d, group, rows, mesh) = doc_with_turned_rows(count);
+        let (none, p) = (Selection::default(), paint());
+        let c = cx(&d, &none, &p);
+        let read = || drawn::OBJECT_READS.get();
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 60.0, 125.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 140.0, 135.0));
+        let before = read();
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 140.0, 135.0));
+        let marquee = read() - before;
+        let mut items: Vec<Value> = rows.iter().map(|id| json!({"id": id.0, "anchors": [[0, 1]]})).collect();
+        items.push(json!({"id": mesh.0, "anchors": []}));
+        assert_eq!(a, [Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": "set"}))]);
+
+        let before = read();
+        assert!(lone_anchor_near(&c, Point::new(110.0, 80.0), 1.0, None), "the first path's, where it is drawn");
+        let lone = read() - before;
+        assert!(!lone_anchor_near(&c, Point::new(80.0, 90.0), 1.0, None), "where it is stored");
+
+        let mut s = Selection::default();
+        s.add(group);
+        let before = read();
+        let boxes = selected_part_boxes(&cx(&d, &s, &p));
+        let parts = read() - before;
+        assert_eq!(boxes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), rows.iter().rev().copied().collect::<Vec<_>>());
+        let first = boxes[boxes.len() - 1].1;
+        assert!((first.origin() - Point::new(110.0, 70.0)).hypot() < 1e-6 && (first.height() - 60.0).abs() < 1e-6, "{first:?}");
+        [marquee, lone, parts]
+    };
+    assert_eq!(lookups(40), lookups(1));
 }
 
 /// A press on a turned blend key's edge holds the drawn edge, the point that snaps.
@@ -2677,20 +2746,20 @@ fn a_press_on_a_turned_blend_key_holds_its_drawn_edge() {
 /// A drag of a turned blend key's segment follows the pointer where the key is drawn.
 #[test]
 fn a_segment_drag_on_a_turned_blend_key_follows_the_pointer() {
-    // A drag 20 pt to the right is 20 pt up where the key is stored.
     let drag = Vec2::new(20.0, 0.0);
-    let stored = Vec2::new(0.0, -20.0);
-    let (s, p) = (Selection::default(), paint());
-    let dragged = |d: &vectorcraft_doc::Document, at: Point| {
-        let c = cx(d, &s, &p);
+    let p = paint();
+    let dragged = |d: &vectorcraft_doc::Document, s: &Selection, at: Point| {
+        let c = cx(d, s, &p);
         let mut t = DirectSelectionTool::new(false);
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         let to = at + drag;
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y))
     };
-    let (d, _, m) = turned_bar();
-    let moved = previewed_offset(&dragged(&d, m * Point::new(130.0, 100.0)), "path.moveAnchors");
-    assert!((moved - stored).hypot() < 1e-6, "a straight segment moves by {moved:?}");
+    let (d, bar, m) = turned_bar();
+    let mut edge = anchors_of(bar, &[(0, 1), (0, 2)]);
+    edge.segments.insert(bar, [(0, 1)].into_iter().collect());
+    let moved = previewed_offset(&dragged(&d, &edge, m * Point::new(130.0, 100.0)), "path.moveAnchors");
+    assert!((moved - drag).hypot() < 1e-6, "a straight segment moves by {moved:?}");
 
     // A curve whose box is centered on (100, 100).
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -2699,8 +2768,8 @@ fn a_segment_drag_on_a_turned_blend_key_follows_the_pointer() {
     sp.anchors[0].h_out = Point::new(70.0, 75.0);
     sp.anchors[1].h_in = Point::new(130.0, 75.0);
     let m = add_turned_blend_key(&mut d, Node::path(id, PathData::single(sp), vectorcraft_doc::Appearance::default_art()));
-    let bent = previewed_offset(&dragged(&d, m * Point::new(100.0, 85.0)), "path.reshapeSegment");
-    assert!((bent - stored).hypot() < 1e-6, "a curved segment bends by {bent:?}");
+    let bent = previewed_offset(&dragged(&d, &Selection::default(), m * Point::new(100.0, 85.0)), "path.reshapeSegment");
+    assert!((bent - drag).hypot() < 1e-6, "a curved segment bends by {bent:?}");
 }
 
 /// With Snap to Grid, a drag of a turned blend key's segment lands the anchors it draws, and not
@@ -2717,7 +2786,80 @@ fn a_segment_drag_on_a_turned_blend_key_lands_its_drawn_anchors_on_the_grid() {
     t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 20.0, at.y + 3.0));
     let moved = previewed_offset(&a, "path.moveAnchors");
-    assert!((moved - Vec2::new(5.0, -18.0)).hypot() < 1e-6, "{moved:?}");
+    assert!((moved - Vec2::new(18.0, 5.0)).hypot() < 1e-6, "{moved:?}");
+}
+
+/// The anchors and handles of a turned blend key are picked, marked and dragged where the key is
+/// drawn, not where it is stored, and the drags send canvas coordinates.
+#[test]
+fn anchors_and_handles_of_a_turned_blend_key_are_picked_where_they_are_drawn() {
+    let (mut d, bar, m) = turned_bar();
+    let p = paint();
+    let whole = anchors_of(bar, &[]);
+    let press = |d: &vectorcraft_doc::Document, s: &Selection, at: Point| {
+        DirectSelectionTool::new(false).pointer(&cx(d, s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y))
+    };
+    let corner = Point::new(130.0, 90.0);
+    let picked = |actions: &[Action]| {
+        actions.iter().any(|a| matches!(a, Action::Exec(c, v) if c.starts_with("select.anchors") && v.to_string().contains("[[0,1]]")))
+    };
+    let at = press(&d, &whole, m * corner);
+    assert!(picked(&at), "the drawn corner: {at:?}");
+    let away = press(&d, &whole, corner);
+    assert!(!picked(&away), "the stored corner, where nothing is drawn: {away:?}");
+
+    // A marquee round the drawn bottom edge takes its two anchors.
+    let none = Selection::default();
+    let c = cx(&d, &none, &p);
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 85.0, 140.0));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 115.0, 125.0));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 115.0, 125.0));
+    let items = a.iter().find_map(|a| match a {
+        Action::Exec(c, v) if c == "select.anchorsMany" => Some(v["items"].clone()),
+        _ => None,
+    });
+    assert_eq!(items, Some(json!([{"id": bar.0, "anchors": [[0, 1], [0, 2]]}])), "{a:?}");
+
+    // The handle of a selected anchor.
+    let end = Point::new(130.0, 70.0);
+    if let Some(NodeKind::Path { path, .. }) = d.node_mut(bar).map(|n| &mut n.kind) {
+        path.subpaths[0].anchors[1].h_out = end;
+    }
+    let m = drawn_transform(&d, bar);
+    let (one, from) = (anchors_of(bar, &[(0, 1)]), m * end);
+    let c = cx(&d, &one, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, from.x, from.y)), vec![Action::Begin("Reshape".into())]);
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, from.x + 12.0, from.y + 7.0));
+    let Some(Action::Preview(cmd, v)) = a.last() else { panic!("{a:?}") };
+    assert_eq!((cmd.as_str(), &v["anchor"], &v["which"], &v["drawn"]), ("path.setHandle", &json!(1), &json!("out"), &json!(true)));
+    let to = Point::new(v["x"].as_f64().unwrap(), v["y"].as_f64().unwrap());
+    assert!(to.distance(from + Vec2::new(12.0, 7.0)) < 1e-6, "{to:?}");
+}
+
+/// One drag over anchors of a turned blend key and of a path no blend moves sends one canvas
+/// offset; a drag of that path alone sends the same params as ever.
+#[test]
+fn anchors_of_a_turned_blend_key_and_another_path_drag_by_the_canvas_offset() {
+    let (mut d, bar, _) = turned_bar();
+    let (layer, plain) = (d.layers[0].id, d.alloc_id());
+    let square = craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0));
+    d.insert(Some(layer), 0, Node::path(plain, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let p = paint();
+    let drag = |s: &Selection| {
+        let c = cx(&d, s, &p);
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 300.0, 300.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 320.0, 311.0))
+    };
+    let alone = anchors_of(plain, &[(0, 0)]);
+    assert_eq!(drag(&alone).last(), Some(&Action::Preview("path.moveAnchors".into(), json!({"dx": 20.0, "dy": 11.0}))));
+    let mut both = alone.clone();
+    both.objects.push(bar);
+    both.anchors.insert(bar, [(0, 1), (0, 2)].into_iter().collect());
+    let moved = previewed_offset(&drag(&both), "path.moveAnchors");
+    assert!((moved - Vec2::new(20.0, 11.0)).hypot() < 1e-6, "{moved:?}");
 }
 
 /// A double-click adds no anchor on a turned blend key's drawn corner, and adds one on its drawn
@@ -2788,7 +2930,7 @@ fn a_press_on_a_turned_blend_key_picks_the_symbol_part_and_mesh_point_drawn_ther
     let Some(Action::Preview(cmd, v)) = a.last() else { panic!("{a:?}") };
     assert_eq!((cmd.as_str(), &v["id"], &v["index"]), ("object.mesh.movePoint", &json!(id.0), &json!(index)));
     let to = Point::new(v["x"].as_f64().unwrap(), v["y"].as_f64().unwrap());
-    assert!(to.distance(corner + Vec2::new(0.0, -20.0)) < 1e-6, "{to:?}");
+    assert!(v["drawn"] == true && to.distance(at + Vec2::new(20.0, 0.0)) < 1e-6, "{v}");
 }
 
 /// Points of a turned blend key's mesh picked with those of a mesh no blend moves drag together by
@@ -2817,6 +2959,30 @@ fn mesh_points_of_a_turned_blend_key_and_another_mesh_drag_by_the_canvas_offset(
     assert!(matches!(a.last(), Some(Action::Preview(_, v)) if v["items"].as_array().is_some_and(|items| items.len() == 2)), "{a:?}");
     let moved = previewed_offset(&a, "object.mesh.movePoints");
     assert!((moved - Vec2::new(20.0, 0.0)).hypot() < 1e-6, "{moved:?}");
+}
+
+/// A Shift-drag with the Mesh tool slides a point of a turned key along the mesh line drawn nearest
+/// the pointer.
+#[test]
+fn a_mesh_point_of_a_turned_blend_key_slides_along_its_drawn_line() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let id = d.alloc_id();
+    let grid = vectorcraft_doc::live::GradientMesh::from_surface(4, 4, &|u, v| Point::new(70.0 + 60.0 * u, 90.0 + 20.0 * v), &|_, _| {
+        vectorcraft_color::Color::WHITE
+    });
+    let m = add_turned_blend_key(&mut d, Node::new(id, NodeKind::Mesh(grid)));
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = crate::meshblend::MeshTool::default();
+    let shift = Mods { shift: true, ..Default::default() };
+    let (at, to) = (m * Point::new(85.0, 95.0), m * Point::new(85.0, 98.5));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(shift));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(shift));
+    let Some(Action::Preview(cmd, v)) = a.last() else { panic!("{a:?}") };
+    assert_eq!((cmd.as_str(), &v["index"], &v["line"], &v["drawn"]), ("object.mesh.slidePoint", &json!(6), &json!("column"), &json!(true)));
+    assert_eq!((v["x"].as_f64(), v["y"].as_f64()), (Some(to.x), Some(to.y)));
 }
 
 #[test]

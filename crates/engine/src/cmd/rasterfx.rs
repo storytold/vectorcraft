@@ -187,10 +187,13 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
+/// The note for an image that couldn't be decoded and drew nothing.
+pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
-    (vectorcraft_render::decode_failures() > failed).then_some("an image couldn't be decoded and is missing from the picture")
+    (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
 }
 
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
@@ -759,8 +762,8 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
 
 /// `m` with `image` of its shadows and outer glows painted below its art: the image goes first in
 /// a plain group or a layer (after a layer's clipping path). Anything else, a clip group included,
-/// is grouped with the image under its id, name and transparency, and the clip group's clipping
-/// path does not clip the image.
+/// is grouped with the image under its id, name, visibility, lock and transparency, with the art in
+/// the group shown and unlocked, and the clip group's clipping path does not clip the image.
 pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
     match &mut m.kind {
         NodeKind::Group { children, clip: false } => children.insert(0, Arc::new(image)),
@@ -769,6 +772,7 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             let mut inner = m.clone();
             inner.id = d.alloc_id();
             (inner.name, inner.opacity, inner.blend, inner.isolate) = (None, 1.0, Default::default(), false);
+            (inner.visible, inner.locked) = (true, false);
             inner.extras_mut().mask = None;
             // Knockout is between the object's own parts (a blend's steps): it stays with them,
             // so the image doesn't knock out the art over it.

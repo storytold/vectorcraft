@@ -9,6 +9,7 @@ use craft_pathops::addons as po;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, Selection, SymbolBoxes};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::super::edit::outermost;
 use super::super::super::layer::{empty_artboards, remove_artboards};
@@ -480,7 +481,9 @@ fn close_ends(sp: &mut SubPath) -> Vec<Option<usize>> {
 
 /// Give path `id` the geometry `p` (it stops being a live shape).
 pub(super) fn set_path(d: &mut Document, id: NodeId, p: PathData) {
-    if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+    let Some(n) = d.node_mut(id) else { return };
+    CustomShape::anchors_edited(n);
+    if let NodeKind::Path { path, live, .. } = &mut n.kind {
         *path = p;
         *live = None;
     }
