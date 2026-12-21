@@ -727,6 +727,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("brushes", brushes),
     menu!("symbols", symbols),
     menu!("patternOptions", pattern_options),
+    menu!(repeater::ID, repeater),
     menu!("imageTrace", image_trace),
     menu!("openType", opentype),
     menu!("docInfo", doc_info),

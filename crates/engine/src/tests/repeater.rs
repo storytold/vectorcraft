@@ -69,6 +69,24 @@ fn make_takes_its_options_and_a_named_boundary() {
 }
 
 #[test]
+fn make_refuses_to_wrap_past_the_depth_limit() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
+    select(&mut s, &[boundary, source]);
+    let stopped = (0..=vectorcraft_doc::MAX_DEPTH).find_map(|_| s.execute("object.group", &json!({})).err());
+    let err = stopped.expect("grouping stops at the depth limit");
+    assert!(err.to_string().contains(TOO_DEEP), "{err}");
+
+    select(&mut s, &[boundary, source]);
+    let before = s.doc().unwrap().doc.clone();
+    assert_eq!(cmd::can_make_repeater(&s).unwrap_err(), TOO_DEEP);
+    let err = s.execute("object.repeater.make", &json!({})).unwrap_err();
+    assert!(err.to_string().contains(TOO_DEEP), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document is unchanged");
+}
+
+#[test]
 fn make_gives_a_small_source_a_cell_of_its_proportions() {
     let mut s = session();
     let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
