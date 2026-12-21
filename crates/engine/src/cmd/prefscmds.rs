@@ -235,6 +235,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!(
+        "highlightNearestScissorsCut",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Highlight Nearest Scissors Cut Point",
+        bool
+    ),
+    p!(
         "showHandlesMultipleAnchors",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
