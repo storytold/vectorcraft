@@ -1099,3 +1099,406 @@ fn a_document_added_before_the_first_check_gives_its_first_change() {
     s.deliver_plugin_events();
     assert_eq!(types(&given(&mut s, id)), ["selection.changed"]);
 }
+
+#[test]
+fn document_content_events_follow_settled_edits_and_history() {
+    let id = "test.events.content";
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    install(&mut s, id, r#"["document.changed"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    let uid = s.doc().unwrap().uid;
+    let expected = [json!({"type": "document.changed", "document": uid})];
+
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!(given(&mut s, id), expected);
+    for command in ["edit.undo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+        assert_eq!(given(&mut s, id), expected);
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    s.active_mut().unwrap().stamp_dates(|doc| std::sync::Arc::make_mut(doc).metadata.modified = Some(123));
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty(), "selection and non-content replacements");
+
+    for commit in [false, true] {
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 15, "dy": 0})).unwrap();
+        s.deliver_plugin_events();
+        assert!(given(&mut s, id).is_empty(), "still previewing");
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        s.deliver_plugin_events();
+        let got = given(&mut s, id);
+        if commit {
+            assert_eq!(got, expected);
+        } else {
+            assert!(got.is_empty());
+        }
+    }
+
+    s.plugin_event_frames = true;
+    for _ in 0..3 {
+        run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+    }
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), expected);
+    run(&mut s, "swatch.new", json!({"name": "Event color", "color": "#00ff00"}));
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), expected, "resource-only edit");
+    run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+    assert!(s.close_document(0));
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty());
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn document_content_handler_cannot_call_edits() {
+    let id = "test.events.content_readonly";
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    let (imports, handler) = calling("select.none", "{}");
+    install(&mut s, id, r#"["document.changed"]"#, &["doc.read", "commands"], &imports, &handler, &["select.none"]);
+    s.plugin_event_frames = true;
+    run(&mut s, "object.move", json!({"dx": 4, "dy": 0}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.deliver_plugin_events();
+    let notices = s.take_plugin_event_notices();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.plugin == id && n.text.contains("a document.changed handler only reads: `select.none` is not a command it may call")),
+        "{notices:?}"
+    );
+    let st = s.doc().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &st.doc));
+    assert_eq!(st.selection.objects, [r]);
+    assert_eq!(st.history.undo.len(), undo);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn document_panel_event_refuses_commands_before_state_or_document_changes() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    for (id, subscriptions) in [("test.events.panel_content", r#"["document"]"#), ("test.events.panel_quiet", "[]")] {
+        let manifest = tpl::panel(id, r#"["shape.rectangle"]"#, subscriptions);
+        let src = tpl::when_given_else(
+            &manifest,
+            tpl::Given::Input,
+            r#""type":"document""#,
+            r#"{"panel":{},"state":"changed","commands":[{"command":"shape.rectangle","params":{"x":20,"y":20,"width":10,"height":10}}]}"#,
+            r#"{"panel":{},"state":"initial"}"#,
+        );
+        let wasm = wat::parse_str(src).unwrap();
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant}));
+        run(&mut s, "plugin.panelEvent", json!({"id": id, "event": {"type": "open"}}));
+        let state = s.panel_states[id].clone();
+        let doc = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("plugin.panelEvent", &json!({"id": id, "event": {"type": "document"}})).unwrap_err().to_string();
+        let reason = if subscriptions == "[]" { "doesn't ask for document events" } else { "may not run commands in answer to a document event" };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(s.panel_states[id], state);
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
+#[test]
+fn content_events_coalesce_while_waiting_for_the_next_frame_and_drop_on_close() {
+    let mut s = local_session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    let id = "test.events.content_queue";
+    subscribe(&mut s, id, r#"["document.saved","document.changed"]"#, tpl::LOG_EVENT);
+    s.plugin_event_frames = true;
+    let uid = s.doc().unwrap().uid;
+    s.begin_plugin_event_frame();
+    for _ in 0..crate::plugin_events::MAX_FRAME_HANDLERS {
+        s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
+    }
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id).len(), crate::plugin_events::MAX_FRAME_HANDLERS);
+    for _ in 0..3 {
+        run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+        assert!(s.deliver_plugin_events(), "queued behind the frame budget");
+        assert!(given(&mut s, id).is_empty());
+    }
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type": "document.changed", "document": uid})]);
+    for _ in 1..crate::plugin_events::MAX_FRAME_HANDLERS {
+        s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
+    }
+    s.deliver_plugin_events();
+    given(&mut s, id);
+    run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+    assert!(s.deliver_plugin_events());
+    assert!(s.close_document(0));
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty());
+}
+
+#[test]
+fn document_lifecycle_tracks_settled_identity_even_without_a_frame() {
+    let id = "test.events.lifecycle";
+    let _held = crate::plugin_events::hold_event_plugins();
+    let mut s = Session::new();
+    s.allow_plugin_grants_from_requests();
+    install(&mut s, id, r#"["document.activated","document.closed"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    assert!(given(&mut s, id).is_empty());
+    s.plugin_event_frames = true;
+    run(&mut s, "file.new", json!({}));
+    let a = s.doc().unwrap().uid;
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type":"document.activated","document":a})]);
+    run(&mut s, "file.new", json!({}));
+    let b = s.doc().unwrap().uid;
+    run(&mut s, "document.activate", json!({"index":0}));
+    run(&mut s, "document.activate", json!({"index":0}));
+    run(&mut s, "document.move", json!({"from":0,"to":1}));
+    assert_eq!(s.doc().unwrap().uid, a);
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type":"document.activated","document":b}), json!({"type":"document.activated","document":a}),]);
+    run(&mut s, "file.close", json!({"index":0}));
+    assert_eq!(s.doc().unwrap().uid, a);
+    run(&mut s, "file.new", json!({}));
+    let c = s.doc().unwrap().uid;
+    run(&mut s, "file.close", json!({}));
+    assert_eq!(s.doc().unwrap().uid, a);
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(
+        given(&mut s, id),
+        [
+            json!({"type":"document.closed","document":b}),
+            json!({"type":"document.closed","document":c}),
+            json!({"type":"document.activated","document":a}),
+        ]
+    );
+    assert!(s.close_document(0));
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type":"document.closed","document":a})]);
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty());
+    run(&mut s, "plugin.remove", json!({"id":id}));
+}
+
+#[test]
+fn lifecycle_batches_commit_only_final_identities_and_keep_pending_events_on_failure() {
+    let id = "test.events.lifecycle_batch";
+    let mut s = session();
+    let a = s.doc().unwrap().uid;
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    // Enough known documents to overflow the event queue if each speculative close queued.
+    for _ in 0..crate::plugin_events::MAX_PENDING {
+        run(&mut s, "file.new", json!({}));
+    }
+    install(&mut s, id, r#"["document.activated","document.closed","document.opened","document.changed"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    assert!(given(&mut s, id).is_empty());
+    s.plugin_event_frames = true;
+    for x in 0..crate::plugin_events::MAX_FRAME_HANDLERS {
+        rect(&mut s, x as f64);
+        s.deliver_plugin_events();
+        assert_eq!(types(&given(&mut s, id)), ["document.changed"]);
+    }
+    run(&mut s, "document.open", json!({"name":"batch.vectorcraft","dataBase64":data}));
+    let b = s.doc().unwrap().uid;
+    rect(&mut s, 20.0);
+    assert!(s.deliver_plugin_events(), "open, activation and content wait for the next frame");
+    assert!(given(&mut s, id).is_empty());
+    // Preserve the queued open and content across the failed batch.
+    let count = s.documents().len();
+    let mut steps = vec![json!({"command":"document.activate","params":{"index":0}})];
+    for _ in 0..count {
+        steps.push(json!({"command":"file.close","params":{"index":0}}));
+    }
+    steps.push(json!({"command":"no.such.command","params":{}}));
+    let error = s.execute("command.batch", &json!({"commands":steps})).unwrap_err();
+    assert!(error.to_string().contains("no.such.command"), "{error}");
+    assert_eq!(s.documents().len(), count);
+    assert_eq!(s.doc().unwrap().uid, b);
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(
+        given(&mut s, id),
+        [
+            json!({"type":"document.opened","document":b}),
+            json!({"type":"document.activated","document":b}),
+            json!({"type":"document.changed","document":b}),
+        ]
+    );
+    run(
+        &mut s,
+        "command.batch",
+        json!({"commands":[
+            {"command":"file.new","params":{}},
+            {"command":"file.close","params":{}},
+            {"command":"file.close","params":{}},
+            {"command":"document.activate","params":{"index":0}}
+        ]}),
+    );
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type":"document.closed","document":b}), json!({"type":"document.activated","document":a}),]);
+    run(&mut s, "plugin.remove", json!({"id":id}));
+}
+
+#[test]
+fn lifecycle_scripts_observe_commits_and_frontend_changes_between_slices() {
+    let id = "test.events.lifecycle_script";
+    let mut s = session();
+    let a = s.doc().unwrap().uid;
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    run(&mut s, "file.new", json!({}));
+    let b = s.doc().unwrap().uid;
+    install(&mut s, id, r#"["document.activated","document.closed","document.opened","document.saved"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    s.plugin_event_frames = true;
+    s.script_frames = true;
+    let source = "vc.run('document.activate', {index:0}); vc.run('file.close', {}); \
+                  for (var i = 0; i < 3000000; i++) {} throw new Error('stop');";
+    assert_eq!(run(&mut s, "script.run", json!({"source":source,"name":"lifecycle.js"}))["running"], true);
+    assert!(s.script_pump().is_none(), "paused after the first slice");
+    assert_eq!(s.doc().unwrap().uid, b);
+    assert_eq!(s.documents().len(), 2);
+    let bytes = vectorcraft_format::base64_decode(&data).unwrap();
+    let index = crate::cmd::fileio::open_bytes(&mut s, "front.vectorcraft", &bytes, None).unwrap()["index"].as_u64().unwrap();
+    let front = s.documents()[index as usize].uid;
+    let dir = std::env::temp_dir().join(format!("vectorcraft-engine-lifecycle-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plan =
+        crate::cmd::fileio::save_plan(&s, crate::cmd::fileio::SaveMode::SaveAs, &json!({"path":dir.join("front.vectorcraft").to_string_lossy()}))
+            .unwrap();
+    let job = crate::cmd::fileio::save_job(&mut s, plan).unwrap();
+    job.write(|path, bytes| std::fs::write(path, bytes).map_err(|e| EngineError::Other(e.to_string()))).unwrap();
+    job.complete(&mut s, front);
+    s.deliver_plugin_events();
+    assert_eq!(
+        given(&mut s, id),
+        [
+            json!({"type":"document.opened","document":front}),
+            json!({"type":"document.saved","document":front}),
+            json!({"type":"document.activated","document":front}),
+        ]
+    );
+    let mut slices = 0;
+    loop {
+        slices += 1;
+        assert!(slices < 100_000);
+        if let Some(result) = s.script_pump() {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("stop"), "{error}");
+            break;
+        }
+    }
+    assert_eq!(s.documents().iter().map(|d| d.uid).collect::<Vec<_>>(), [a, b, front]);
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty());
+    s.script_frames = false;
+    run(
+        &mut s,
+        "script.run",
+        json!({"source":"vc.run('document.activate', {index:0}); vc.run('file.close', {}); vc.run('document.activate', {index:0});","name":"commit.js"}),
+    );
+    assert_eq!(s.doc().unwrap().uid, b);
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type":"document.closed","document":a}), json!({"type":"document.activated","document":b}),]);
+    std::fs::remove_dir_all(dir).ok();
+    run(&mut s, "plugin.remove", json!({"id":id}));
+}
+
+#[test]
+fn lifecycle_handlers_refuse_valid_edits() {
+    let id = "test.events.lifecycle_readonly";
+    let mut s = session();
+    let (imports, handler) = calling("shape.rectangle", r#"{"x":0,"y":0,"width":10,"height":10}"#);
+    install(&mut s, id, r#"["document.activated","document.closed"]"#, &["doc.read", "commands"], &imports, &handler, &["shape.rectangle"]);
+    s.plugin_event_frames = true;
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.close", json!({}));
+    s.deliver_plugin_events();
+    // The closed document's activation expires, but its close and the surviving activation run.
+    // Failure reporting is once per streak, so reset the installation to check each event alone.
+    let notices = s.take_plugin_event_notices();
+    assert_eq!(notices.iter().filter(|n| n.plugin == id && n.text.contains("a document.closed handler only reads: `shape.rectangle`")).count(), 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    run(&mut s, "plugin.remove", json!({"id":id}));
+    run(&mut s, "file.new", json!({}));
+    install(&mut s, id, r#"["document.activated"]"#, &["doc.read", "commands"], &imports, &handler, &["shape.rectangle"]);
+    run(&mut s, "document.activate", json!({"index":0}));
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    let notices = s.take_plugin_event_notices();
+    assert_eq!(notices.iter().filter(|n| n.plugin == id && n.text.contains("a document.activated handler only reads: `shape.rectangle`")).count(), 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    run(&mut s, "plugin.remove", json!({"id":id}));
+}
+
+#[test]
+fn lifecycle_installation_does_not_replay_transitions_or_lose_earlier_recipients() {
+    let (old, new) = ("test.events.lifecycle_old", "test.events.lifecycle_new");
+    let mut s = session();
+    let a = s.doc().unwrap().uid;
+    let events = r#"["document.activated","document.closed"]"#;
+    install(&mut s, old, events, &[], "", tpl::LOG_EVENT, &[]);
+    s.plugin_event_frames = true;
+    run(&mut s, "file.new", json!({}));
+    let b = s.doc().unwrap().uid;
+    run(&mut s, "file.close", json!({"index":0}));
+    install(&mut s, new, events, &[], "", tpl::LOG_EVENT, &[]);
+    s.deliver_plugin_events();
+    let notices = s.take_plugin_event_notices();
+    let got: Vec<Value> = notices.iter().filter(|n| n.plugin == old).map(|n| serde_json::from_str(&n.text).unwrap()).collect();
+    assert_eq!(got, [json!({"type":"document.activated","document":b}), json!({"type":"document.closed","document":a}),]);
+    assert!(!notices.iter().any(|n| n.plugin == new));
+    run(&mut s, "file.close", json!({}));
+    run(&mut s, "plugin.remove", json!({"id":new}));
+    install(&mut s, new, events, &[], "", tpl::LOG_EVENT, &[]);
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    let notices = s.take_plugin_event_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].plugin, old);
+    assert_eq!(serde_json::from_str::<Value>(&notices[0].text).unwrap(), json!({"type":"document.closed","document":b}));
+    run(&mut s, "plugin.remove", json!({"id":old}));
+    run(&mut s, "plugin.remove", json!({"id":new}));
+}
+
+#[test]
+fn lifecycle_subscriptions_require_events_permission_and_unique_names() {
+    for event in ["document.activated", "document.closed"] {
+        for (permissions, events, expected) in
+            [(r#"["progress"]"#, json!([event]), "needs the permission"), (r#"["progress","events"]"#, json!([event, event]), "twice")]
+        {
+            let manifest = format!(
+                r#"{{"id":"test.events.lifecycle_admission","name":"Test","kind":"filter","api":2,"permissions":{permissions},"events":{events}}}"#
+            );
+            let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+            let error = match vectorcraft_plugins::Plugin::load(&wasm, vectorcraft_plugins::Limits::default()) {
+                Ok(_) => panic!("invalid subscription accepted"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+}

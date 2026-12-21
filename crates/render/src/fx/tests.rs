@@ -846,6 +846,81 @@ fn cached_effect_geometry_draws_the_same_pixels() {
     assert!(edited.pixels == Renderer::new().render(&e, 400, 400, view, &opts).pixels, "and matches a fresh render");
 }
 
+/// A moved path's exact per-fill geometry is measured once for the changed bounds,
+/// then used to draw that same immutable node. No translated result is reused.
+#[test]
+fn measured_fill_geometry_is_reused_when_drawing_the_same_moved_path() {
+    let mut doc = doc_with(Rect::new(15.0, 20.0, 65.0, 50.0), Color::rgb(0.2, 0.4, 0.9), vec![]);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects = vec![
+        Effect { id: "path.offsetPath".into(), params: json!({"offset": 3, "joins": "miter", "miterLimit": 4}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"copies": 30, "scaleH": 99.5, "scaleV": 99.5, "moveV": 1}), visible: true },
+    ];
+    let opts = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let cold = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    let before = super::bounds::geometry_evaluations();
+    let warm = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), before, "unchanged geometry is already kept");
+    assert!(warm.pixels == cold.pixels);
+    let mut moved = doc.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((12.25, 8.5)), false);
+    let before = super::bounds::geometry_evaluations();
+    let area = renderer.changed(&doc, &moved, &opts);
+    assert_ne!(area, crate::Changed::Nothing);
+    assert_eq!(super::bounds::geometry_evaluations() - before, 1, "the new fill geometry is measured");
+    let moved_node = &moved.layers[0].children().unwrap()[0];
+    assert!(renderer.measured_fx_geom.contains_key(&(Arc::as_ptr(moved_node) as usize)), "the measured node owns the retained geometry");
+    assert!(renderer.measured_bytes() > 0);
+    let measured = super::bounds::geometry_evaluations();
+    let rendered = renderer.render(&moved, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), measured, "drawing the measured node must not evaluate it again");
+    assert!(rendered.pixels != cold.pixels);
+    let mut reference = Renderer::new();
+    reference.threads = 1;
+    reference.measured_budget = 0;
+    assert!(rendered.pixels == reference.render(&moved, 160, 160, Affine::IDENTITY, &opts).pixels);
+    assert_eq!(area, crate::changed(&doc, &moved), "the cached measure preserves the original changed area");
+    assert_eq!(renderer.measured_bytes(), 0, "the frame releases temporary geometry");
+
+    // Changing a parameter must measure the new geometry, rather than reuse the old result.
+    let mut edited = moved.clone();
+    edited.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects[0].params = json!({"offset": 7, "joins": "miter"});
+    let before = super::bounds::geometry_evaluations();
+    renderer.changed(&moved, &edited, &opts);
+    assert_eq!(super::bounds::geometry_evaluations() - before, 1);
+    let measured = super::bounds::geometry_evaluations();
+    let changed = renderer.render(&edited, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), measured);
+    assert!(changed.pixels != rendered.pixels);
+    assert!(changed.pixels == Renderer::new().render(&edited, 160, 160, Affine::IDENTITY, &opts).pixels);
+
+    // No budget: bounds are still measured exactly, and drawing evaluates its own geometry.
+    renderer.measured_budget = 0;
+    let mut without_budget = edited.clone();
+    without_budget.node_mut(id).unwrap().transform(Affine::translate((4.0, 2.0)), false);
+    renderer.changed(&edited, &without_budget, &opts);
+    assert_eq!(renderer.measured_bytes(), 0);
+    let measured = super::bounds::geometry_evaluations();
+    let drawn = renderer.render(&without_budget, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations() - measured, 1);
+    assert!(drawn.pixels == Renderer::new().render(&without_budget, 160, 160, Affine::IDENTITY, &opts).pixels);
+
+    // Measurement-only and culled geometry must not remain cached for the next frame.
+    renderer.measured_budget = crate::lru::MEASURED_BUDGET;
+    let mut offscreen = without_budget.clone();
+    offscreen.node_mut(id).unwrap().transform(Affine::translate((500.0, 500.0)), false);
+    renderer.changed(&without_budget, &offscreen, &opts);
+    assert!(renderer.measured_bytes() > 0);
+    let hidden = renderer.render(&offscreen, 160, 160, Affine::IDENTITY, &opts);
+    assert!(hidden.pixels == Renderer::new().render(&offscreen, 160, 160, Affine::IDENTITY, &opts).pixels);
+    assert_eq!(renderer.measured_bytes(), 0);
+    assert!(renderer.measured_fx_geom.is_empty());
+    let offscreen_node = &offscreen.layers[0].children().unwrap()[0];
+    assert!(!renderer.fx_geom.contains_key(&(Arc::as_ptr(offscreen_node) as usize)), "culled geometry stays out of the drawing cache");
+}
+
 /// A shadow over live geometry keeps the same painted bounds on an unchanged frame.
 #[test]
 fn mixed_live_effects_keep_their_painted_bounds_on_warm_frames() {

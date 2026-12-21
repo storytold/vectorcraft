@@ -23,7 +23,7 @@
 //! A path is checked, then opened: a process that can change the folders in between (swapping in
 //! a link) can still win that race. The roots keep an agent to the files it was given; they don't
 //! guard against other programs on the computer. Plug-in files are also checked once open, by the
-//! real path the system gives the open file on Linux, Android and Apple platforms
+//! real path the system gives the open file on Linux, Android, Apple platforms and Windows
 //! ([`check_read_real`]).
 //!
 //! [`ScriptScope`] holds the folders a running script's own files (its includes and `$.evalFile`)
@@ -120,7 +120,7 @@ impl AutomationRoots {
 
     /// [`AutomationRoots::check`] for `real`, a path whose links have been followed already: it is
     /// compared with the roots as it is, and not looked up again.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         let roots = self.of(access);
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
@@ -471,12 +471,12 @@ impl ScriptGate {
 
     /// [`ScriptGate::check`] for `real`, a path whose links have been followed already: it is
     /// compared as it is, and not looked up again.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
         if let Some(also) = &self.also {
             also.check_real(real, access)?;
         }
-        if !ScriptScope::refused_by_name(real) && self.allows_real(real, access) {
+        if !ScriptScope::refused_by_real_name(real) && self.allows_real(real, access) {
             Ok(())
         } else {
             Err(format!("Script file access denied: {}", real.display()))
@@ -558,13 +558,31 @@ pub fn check_read(path: &str) -> Result<(), String> {
 
 /// [`check_read`] for `real`, the real path of a file opened already, as the system names the open
 /// file: it is compared as it is, and not looked up again.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn check_read_real(real: &Path) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_real(real, Access::Read))?;
     if GATE_READS_EXEMPT.with(std::cell::Cell::get) {
         return Ok(());
     }
     GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Read))
+}
+
+/// What [`check_read_unnamed`] says about a file the system failed to name.
+#[cfg(any(unix, windows))]
+const UNNAMED_OPEN_FILE: &str = "the system did not give the real path of the open file";
+
+/// [`check_read_real`] for a file opened already whose real path the system failed to give: it is
+/// refused under read roots and under the running command's script gate (unless the gate exempts
+/// the read), as it can't be compared, and passes where reads are not checked.
+#[cfg(any(unix, windows))]
+pub(crate) fn check_read_unnamed() -> Result<(), String> {
+    if current().is_some() {
+        return Err(format!("automation path rejected: {UNNAMED_OPEN_FILE}"));
+    }
+    if GATE_READS_EXEMPT.with(std::cell::Cell::get) || GATE.with(|g| g.borrow().is_none()) {
+        return Ok(());
+    }
+    Err(format!("Script file access denied: {UNNAMED_OPEN_FILE}"))
 }
 
 /// Is `path`, under a read root, written as an absolute path of another platform: outside Windows, one
@@ -954,6 +972,16 @@ impl ScriptScope {
         text.contains('\0')
             || path.components().any(|c| c == Component::ParentDir)
             || (cfg!(windows) && (windows_name_refusal(&text).is_some() || network_path(&text)))
+    }
+
+    /// [`ScriptScope::refused_by_name`] for `real`, the real path the system gives a file or folder:
+    /// a `..` component, a NUL, or a Windows device name or stream. A real path on the network
+    /// (`\\?\UNC\…`, also for a mapped drive) is not refused by its name, as the real path
+    /// [`ScriptGate::check`] compares after following a path's links is not.
+    #[cfg(any(unix, windows))]
+    fn refused_by_real_name(real: &Path) -> bool {
+        let text = real.to_string_lossy();
+        text.contains('\0') || real.components().any(|c| c == Component::ParentDir) || (cfg!(windows) && windows_name_refusal(&text).is_some())
     }
 
     /// The real path of the file at `path` and its first `max` bytes, at most.
@@ -1803,18 +1831,20 @@ mod tests {
 
     /// A read of an opened file's real path passes only inside the read roots and the running
     /// command's script gate; a read the gate exempts still needs the roots.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_read_of_a_real_path_passes_the_roots_and_the_gate() {
         let (base, roots) = folders("read-real");
         let base = std::fs::canonicalize(&base).unwrap();
-        let (inside, sub, outside) = (base.join("in/a.svg"), base.join("in/sub/b.svg"), base.join("outside/secret.svg"));
+        // One name per `join`: a Windows `\\?\` path is not split at a `/`.
+        let (inside, sub, outside) =
+            (base.join("in").join("a.svg"), base.join("in").join("sub").join("b.svg"), base.join("outside").join("secret.svg"));
         assert_eq!(check_read_real(&outside), Ok(()), "nothing is checked without roots or a gate");
         let confined = |f: &dyn Fn() -> Result<(), String>| confine(Some(&roots), f);
         assert_eq!(confined(&|| check_read_real(&inside)), Ok(()));
         assert!(confined(&|| check_read_real(&outside)).is_err(), "outside the read root");
         let gate = ScriptGate {
-            read: ScriptScope::of_folder(&base.join("in/sub")),
+            read: ScriptScope::of_folder(&base.join("in").join("sub")),
             write: ScriptScope::default(),
             documents: vec![],
             held: vec![],
@@ -1823,10 +1853,54 @@ mod tests {
         };
         let gated = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || check_read_real(path)));
         assert_eq!(gated(&sub), Ok(()));
-        assert_eq!(gated(&inside), Err(format!("Script file access denied: {}", inside.display())), "outside the gate's folder");
+        // The refusal names the path it was given; compared as a `Path`, as Windows writes it with `\\?\`.
+        let refused = gated(&inside).expect_err("outside the gate's folder");
+        assert_eq!(refused.strip_prefix("Script file access denied: ").map(Path::new), Some(inside.as_path()), "{refused}");
         let exempt = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || app_folder_read(|| check_read_real(path))));
         assert_eq!(exempt(&inside), Ok(()), "an app-folder read skips the gate");
         assert!(exempt(&outside).is_err(), "but not the roots");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A real path on a network share, as Windows names a file opened on a share or a mapped drive,
+    /// passes a script gate that grants that share, and a device name in it is still refused. Only
+    /// the paths are compared: no share is reached.
+    #[cfg(windows)]
+    // test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
+    #[test]
+    fn a_real_path_on_a_share_passes_a_gate_that_grants_the_share() {
+        let mut read = ScriptScope::default();
+        read.add(PathBuf::from(r"\\?\UNC\server\share\plug-ins"));
+        let gate = ScriptGate { read, write: ScriptScope::default(), documents: vec![], held: vec![], linked: LinkedFiles::default(), also: None };
+        assert_eq!(gate.check_real(Path::new(r"\\?\UNC\server\share\plug-ins\a.wasm"), Access::Read), Ok(()));
+        let device = Path::new(r"\\?\UNC\server\share\plug-ins\NUL.wasm");
+        assert_eq!(gate.check_real(device, Access::Read), Err(format!("Script file access denied: {}", device.display())));
+        let elsewhere = Path::new(r"\\?\UNC\server\other\a.wasm");
+        assert_eq!(gate.check_real(elsewhere, Access::Read), Err(format!("Script file access denied: {}", elsewhere.display())));
+    }
+
+    /// A file opened already whose real path the system failed to give is refused under read roots
+    /// and under a script gate, passes a read the gate exempts when no roots are in force, and passes
+    /// where nothing is checked.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_read_of_an_unnamed_open_file_passes_only_where_reads_are_not_checked() {
+        let (base, roots) = folders("read-unnamed");
+        assert_eq!(check_read_unnamed(), Ok(()), "nothing is checked without roots or a gate");
+        let confined = confine(Some(&roots), check_read_unnamed);
+        assert_eq!(confined, Err(format!("automation path rejected: {UNNAMED_OPEN_FILE}")));
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        assert_eq!(with_script_gate(gate.clone(), check_read_unnamed), Err(format!("Script file access denied: {UNNAMED_OPEN_FILE}")));
+        assert_eq!(with_script_gate(gate.clone(), || app_folder_read(check_read_unnamed)), Ok(()), "an app-folder read skips the gate");
+        let exempt_confined = confine(Some(&roots), || with_script_gate(gate, || app_folder_read(check_read_unnamed)));
+        assert!(exempt_confined.is_err(), "but not the roots");
         let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
-use craft::font_manager::axes::{FontAxis, NamedInstance};
+use craft::font_manager::axes::{FontAxis, NamedInstance, OpticalSize};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
@@ -1724,6 +1724,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .axes_optical_size(OpticalSize::Slider)
         .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);
@@ -2208,6 +2209,13 @@ pub(crate) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     font_menu::font_fields(app, ui);
     size_field(app, ui, tl!("Font Size"));
+}
+
+/// What [`size_field`] shows and edits, besides the language and Font Preview: the size, the type unit, whether numbers
+/// without units are points, and the edit target.
+pub(crate) fn size_inputs(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 'static + use<> {
+    let bare_points = app.session.prefs.numbers_without_units_are_points;
+    (shared_effective(app, |s| s.size), app.session.type_unit(), bare_points, character_target(app, false))
 }
 
 /// The position kind (`normal`, `superscript` or `subscript`) that every character a Superscript

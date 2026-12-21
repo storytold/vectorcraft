@@ -2007,13 +2007,19 @@ pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
     selection_scope(s).map(|(id, start, end, _)| (id, start, end))
 }
 
-/// The current character range, with the flag for Select All across a threaded story.
+/// The current character range, with the flag for Select All across a threaded story. None when an
+/// earlier step of a batch took the edited type out of the selection: the tool ends the edit when the
+/// batch ends. Type that is no longer in the document is still named, so a reader can report it.
 pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
     if !s.tool_has_text_selection() {
         return None;
     }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
+    let st = s.active()?;
+    if st.doc.node(id).is_some() && !std::iter::successors(Some(id), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)) {
+        return None;
+    }
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
     let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
     Some((id, at("start"), at("end"), story))
