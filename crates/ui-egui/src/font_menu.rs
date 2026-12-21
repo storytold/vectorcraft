@@ -25,7 +25,7 @@ use craft::ui::fonts::{FaceBytes, FaceState};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacePaint, FacesCx as _};
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::memory::Remember;
+use craft::ui::runtime::memory::{Remember, SaveKey};
 use craft::ui::runtime::pending::{Job, Pending};
 use craft::ui::style::DataColor;
 use egui::{Color32, Rect, Ui, vec2};
@@ -130,7 +130,7 @@ pub(crate) fn family_sets<'a>(document: Option<&'a [String]>, recently_added: &'
     ]
 }
 
-/// The one font family picker of the app.
+/// The standalone font family picker of the app. Related text fields share their remembered dropdown size.
 pub(crate) fn family_picker<'a>(
     label: impl Into<Label>,
     family: Bind<'a, String>,
@@ -138,7 +138,7 @@ pub(crate) fn family_picker<'a>(
     filters: Bind<'a, FontFilters>,
     sets: &'a [FamilySet<'a>],
 ) -> FontPicker<'a> {
-    configured_picker(label, family, sets).settings(settings).filters(filters)
+    configured_picker(label, family, sets).settings(settings).filters(filters).remember_popup_size(SaveKey::new("vectorcraft.font_family_popup"))
 }
 
 /// The common picker over shared preferences, for returned table-cell components.
