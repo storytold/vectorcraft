@@ -745,17 +745,25 @@ fn listed(overrides: &Overrides, e: &Entry) -> bool {
         || overrides.get(&stored_key(&e.key)).is_some_and(|texts| texts.iter().any(|t| Trigger::parse(t).is_ok_and(|t| !t.is_hold())))
 }
 
-/// Commands whose params are all optional that do nothing, or fail, when a key press runs them
-/// with none, and that no item of the menu bar runs: Transparency and Opacity Mask Options need
-/// a value to set, Align and Distribute a direction, Delete Swatch and Move Swatch a swatch name,
-/// and the library, data set, text style and SVG filter loaders a file, which their menu items ask
-/// for. The commands after them have no menu path: the setters of panels and dialogs (Fill, Stroke
-/// Options, Character, Set Bounds), the exports and saves that give the file back without a `path`
-/// (Save Document gives the file back when the document has no file yet; File › Save takes a key
-/// instead), the undo group's begin and end, and the commands that need a point, a value or a name
-/// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick Pen). New
-/// Symbol is left out because the Symbols panel runs it through the Symbol Options dialog.
-const NEEDS_A_PARAM: [&str; 77] = [
+/// Commands with only optional params that do nothing, fail, or have only an unwanted effect when
+/// a key press runs them with none, and that no item of the menu bar runs: Transparency and
+/// Opacity Mask Options need a value to set, Align and Distribute a direction, Delete Swatch and
+/// Move Swatch a swatch name, and the library, data set, text style and SVG filter loaders a file,
+/// which their menu items ask for. The four library saves (Save Swatch Library…, Save Graphic Style Library…, Save Brush
+/// Library… and Save Symbol Library…) write nothing without a `path` or `user`, and their panels'
+/// menu items open the save dialog through a UI command instead; Export for Screens run with no
+/// params writes no file and replaces the document's remembered export settings with empty ones.
+/// File › Export › Export for Screens… opens its dialog. The commands after them have no menu
+/// path: the setters of panels and dialogs (Fill, Stroke Options, Character, Set Bounds, Set New
+/// Art Appearance), the exports and saves that give the file back without a `path` (Save Document
+/// gives the file back when the document has no file yet; File › Save takes a key instead; Save
+/// Color Table does the same, as does Save Metadata Template without a `path` or `name`), the
+/// undo group's begin and end, and the commands that need a point, a value or a name
+/// (Create Dimension, Edit Freeform Point, Select by Color, Move Brush, Paintbrush, Map Art, Quick
+/// Pen, Automatic Plane Positioning, which changes nothing without `at` or `clear`, and Apply
+/// Repeater Geometry, which fails without a `name` or `data`). New Symbol is left out because the
+/// Symbols panel runs it through the Symbol Options dialog.
+const NEEDS_A_PARAM: [&str; 87] = [
     "transparency.set",
     "transparency.setOpacityMask",
     "stroke.set",
@@ -776,9 +784,15 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "paraStyle.load",
     "textStyle.loadAll",
     "svgFilter.import",
+    "swatch.library.save",
+    "graphicStyle.saveLibrary",
+    "brush.saveLibrary",
+    "symbol.saveLibrary",
+    "document.exportForScreens",
     "addon.pathtools.setAnchor",
     "addon.shapes.configure",
     "appearance.addEffect",
+    "appearance.setNewArt",
     "artboard.align",
     "artboard.distribute",
     "assets.export",
@@ -793,12 +807,14 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "document.exportDxf",
     "document.exportEps",
     "document.exportForWeb",
+    "document.exportForWeb.saveColorTable",
     "document.exportPdf",
     "document.save",
     "document.setup",
     "edit.undoGroup.begin",
     "edit.undoGroup.end",
     "eyedropper.setOptions",
+    "file.info.saveTemplate",
     "file.package",
     "library.createGroup",
     "links.placementOptions",
@@ -809,6 +825,7 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "object.intertwine.arrange",
     "object.objectsOnPath.options",
     "object.puppetWarp.pins",
+    "object.repeater.geometry.apply",
     "object.setBounds",
     "object.setLiveShape",
     "object.setOverprint",
@@ -821,6 +838,7 @@ const NEEDS_A_PARAM: [&str; 77] = [
     "path.quickPen",
     "perspective.grid.define",
     "perspective.grid.set",
+    "perspective.plane.infer",
     "perspective.plane.move",
     "print.setup",
     "select.color",
