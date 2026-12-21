@@ -1873,7 +1873,7 @@ fn as_art_opts(
     // Type and symbols in perspective: the art projected onto their plane.
     if let Some(h) = n.projection() {
         project_leaves(&mut art, &h, paint_doc);
-        if supplied_type {
+        if supplied_type || matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             project_instances(&mut art, &h);
         }
     }
@@ -2086,8 +2086,14 @@ pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&D
 /// Draw the symbol instances in `n`, at any depth of its groups, through `h`.
 fn project_instances(n: &mut Node, h: &craft_geom::Homography) {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(h.to_array()), ..Default::default() }));
-    } else if matches!(n.kind, NodeKind::Group { .. }) {
+        let projection = match n.projection() {
+            Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
+            None => Some(*h),
+        };
+        if let Some(projection) = projection {
+            n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection.to_array()), ..Default::default() }));
+        }
+    } else if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         for c in n.children_mut().into_iter().flatten() {
             project_instances(Arc::make_mut(c), h);
         }
@@ -5110,6 +5116,23 @@ mod row_effect_transfer_tests {
                 assert!(result.is_ok() && inlines.get() == 1, "affordable runs reach the inline placement");
             }
         }
+    }
+
+    #[test]
+    fn projected_symbol_keeps_nested_instance_on_its_plane() {
+        let child = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "inner".into(), xf: Affine::IDENTITY });
+        let art = Node::group(NodeId(3), vec![Arc::new(child)]);
+        let mut outer = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "outer".into(), xf: Affine::IDENTITY });
+        let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+        outer.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection), ..Default::default() }));
+        let result = reshape(None, &outer, Some(&art)).unwrap();
+        let mut nested = Vec::new();
+        result.walk(&mut |node| {
+            if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                nested.push(node.projection().map(|h| h.to_array()));
+            }
+        });
+        assert_eq!(nested, vec![Some(projection)]);
     }
 
     #[test]
