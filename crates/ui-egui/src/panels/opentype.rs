@@ -487,7 +487,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
 /// every character the item changes has it, else on, through the Character panel's format route
 /// ([`super::character::run_format`]). With no type it changes nothing.
 fn proportional_metrics(app: &mut VectorcraftApp) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     super::character::text_editing_kept(app)?;
     if text_style(app).is_none() {
         return Err(format!("{METRICS} is not available now"));
@@ -502,7 +502,7 @@ fn toggle(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let tag = p.get("tag").and_then(Value::as_str).ok_or("`tag` must be an OpenType feature tag")?;
     let tag = EXTRA_FEATURES.iter().copied().find(|t| *t == tag).ok_or_else(|| format!("`{tag}` is not an OpenType feature the panel sets"))?;
     let flag = Flag::Extra(tag);
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     super::character::text_editing_kept(app)?;
     let on = shown_flag(app, flag) == Some(true);
     edit(app, Change::Toggle(flag, !on));
@@ -1116,11 +1116,11 @@ mod tests {
         assert_eq!(text_where(&runs, |on, _| on), "かなAB", "{runs:?}");
     }
 
-    /// With Real-time Drawing off, Proportional Metrics and H or V Style decide from the text with
-    /// the typing applied: after a Backspace not yet applied takes out the one character without
-    /// the setting, the rest has it, so running the item turns it off.
+    /// Proportional Metrics and H or V Style decide from the text with the typing in progress, with
+    /// Real-time Drawing off too: after a Backspace takes out the one character without the
+    /// setting, the rest has it, so running the item turns it off.
     #[test]
-    fn east_asian_items_decide_from_the_text_with_the_typing_applied() {
+    fn east_asian_items_decide_from_the_text_with_the_typing() {
         type Get = fn(&CharStyle) -> bool;
         let items: [(&str, &str, Value, Value, Get); 2] = [
             ("Proportional Metrics", METRICS, json!({}), json!({"proportionalMetrics": true}), |s| s.proportional_metrics),
@@ -1153,7 +1153,7 @@ mod tests {
                 NodeKind::Text(t) => (t.plain_text(), t.runs.iter().map(|r| get(&r.style)).collect::<Vec<_>>()),
                 _ => panic!("text"),
             };
-            assert_eq!(node(&app).0, "aか", "{label}: the Backspace is not applied yet");
+            assert_eq!(node(&app).0, "か", "{label}: the Backspace takes out the first character");
             run(&mut app, cmd, &params).unwrap().unwrap();
             assert_eq!(node(&app), ("か".to_string(), vec![false]), "{label}");
         }

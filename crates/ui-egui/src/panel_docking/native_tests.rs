@@ -207,7 +207,7 @@ impl Harness {
             (host.infos(), host.focus == ViewportId::ROOT, host.time)
         };
         let input = egui::RawInput { time: Some(time), events, screen_rect: Some(SCREEN), viewports, focused, ..Default::default() };
-        let full = crate::testing::sound_app_frame(&mut self.app, &self.ctx, input);
+        let full = crate::testing::app_frame(&mut self.app, &self.ctx, input);
         self.host.borrow_mut().apply(&full);
         full
     }
@@ -480,7 +480,7 @@ fn screenshots_waiting_for_first_draw_paint_while_main_window_is_hidden() {
             assert_eq!(opened.try_recv().unwrap()["ok"], true);
             // Honor the host request: draw the UI with the main window still hidden.
             for _ in 0..3 {
-                crate::testing::sound_app_frame(&mut h.app, &h.ctx, input.clone());
+                crate::testing::app_frame(&mut h.app, &h.ctx, input.clone());
             }
             let viewport = crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap().unwrap();
             assert_ne!(viewport, ViewportId::ROOT);

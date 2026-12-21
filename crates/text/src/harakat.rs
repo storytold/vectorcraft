@@ -106,6 +106,8 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         warichu_gap,
         warichu_scale,
         warichu_align,
+        warichu_chars_before,
+        warichu_chars_after,
         digits,
         diacritic_horizontal: _,
         diacritic_vertical: _,
@@ -163,6 +165,8 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         && warichu_gap == &b.warichu_gap
         && warichu_scale == &b.warichu_scale
         && warichu_align == &b.warichu_align
+        && warichu_chars_before == &b.warichu_chars_before
+        && warichu_chars_after == &b.warichu_chars_after
         && digits == &b.digits
         && font_height_reference == &b.font_height_reference
         && no_break == &b.no_break

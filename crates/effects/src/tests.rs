@@ -424,13 +424,13 @@ fn warped_images_stay_within_the_object_budget() {
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
     let warped = warp(&mut art, 1);
     let max = art.count() + cost;
-    crate::reshape::cut_warped_images_within(&mut art, &warped, max);
+    assert!(!crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (2, k()));
     // With room for both, each is cut into 200 pieces once, however many warps it took.
     let mut art = Node::group(NodeId(1), vec![warp_test_image(2), warp_test_image(3)]);
     let warped = warp(&mut art, 3);
     let max = art.count() + 2 * cost;
-    crate::reshape::cut_warped_images_within(&mut art, &warped, max);
+    assert!(crate::reshape::cut_warped_images_within(&mut art, &warped, max));
     assert_eq!(warp_test_images(&art), (400, k()));
     // Images clipped by their frames: the second frame (the second path) kept its shape, so its
     // image stays whole, and the first is cut. The third's frame is a group of two paths, the
@@ -452,6 +452,69 @@ fn warped_images_stay_within_the_object_budget() {
     assert_eq!(at, 4);
     crate::reshape::cut_warped_images_within(&mut art, &warped, usize::MAX);
     assert_eq!(warp_test_images(&art), (203, k()));
+}
+
+/// A projected type node for tests that supply its outline art directly.
+fn projected_type_for_warp() -> Node {
+    use vectorcraft_doc::{NodeId, PerspectiveAttachment, text::TextObject};
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "A", Default::default()))));
+    let mut attachment = PerspectiveAttachment::new("right", 0.0);
+    attachment.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    n.extras_mut().perspective = Some(Box::new(attachment));
+    n
+}
+
+/// Supplied bitmap glyphs can all fit as Transform copies yet exceed the mesh-warp budget.
+#[test]
+fn checked_type_outlines_refuse_warped_bitmap_copies_over_budget() {
+    let mut type_node = projected_type_for_warp();
+    let outlines = Node::group(type_node.id, (2..6).map(warp_test_image).collect());
+    type_node.appearance.effects.push(fx("distort.transform", json!({"copies": 1000, "moveH": 1})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_some(), "the copies alone fit");
+    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none(), "the mesh pieces do not fit");
+}
+
+/// A Warp refused because a supplied image has a linked mask is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_warp_that_leaves_a_linked_mask() {
+    let mut type_node = projected_type_for_warp();
+    let mut image = (*warp_test_image(2)).clone();
+    let mask = Node::path(image.id, square(), Appearance::default());
+    image.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(image)]);
+    type_node.appearance.effects.push(fx("warp.arc", json!({"bend": 50})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
+}
+
+/// An Outline Stroke effect whose stroke is too complex to outline completely is incomplete too.
+#[test]
+fn checked_type_outlines_refuse_a_stroke_too_complex_to_outline() {
+    use vectorcraft_doc::WidthProfile;
+    use vectorcraft_doc::color::{Color, Paint};
+    for (subpaths, fits) in [(1, true), (2048, false)] {
+        let mut type_node = projected_type_for_warp();
+        let mut path = craft_geom::BezPath::new();
+        for _ in 0..subpaths {
+            path.move_to((0.0, 0.0));
+            path.line_to((1.0, 0.0));
+            path.line_to((1.0, 1.0));
+        }
+        let mut letter = Node::path(type_node.id, PathData::from_bezpath(&path), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0));
+        letter.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        let outlines = Node::group(type_node.id, vec![std::sync::Arc::new(letter)]);
+        type_node.appearance.effects.push(fx("path.outlineStroke", json!({})));
+        assert_eq!(reshape_type_checked(None, &type_node, &outlines).is_some(), fits, "{subpaths} subpaths");
+    }
+}
+
+/// Bitmap-only outlines have no path on which a missing plug-in run could report failure.
+#[test]
+fn checked_bitmap_type_outlines_refuse_a_missing_plugin() {
+    let mut type_node = projected_type_for_warp();
+    let outlines = Node::group(type_node.id, vec![warp_test_image(2)]);
+    type_node.appearance.effects.push(fx("plugin.test.effects.absentbitmap", json!({})));
+    assert!(reshape_type_checked(None, &type_node, &outlines).is_none());
 }
 
 /// An image key from the document that looks like a key of the table is not read as one, and a
@@ -824,6 +887,54 @@ fn within(effects: &[Effect], path: &PathData, budget: Budget) -> PathData {
 /// What `effects` make of `path` within a budget of `max` anchors (and any number of lines).
 fn anchors_within(effects: &[Effect], path: &PathData, max: usize) -> PathData {
     within(effects, path, Budget { anchors: max, lines: usize::MAX })
+}
+
+/// An evaluation that requires whole effects fails when one does not fit its budget, makes fewer
+/// copies than it asks for, can't work on the path or is a missing plug-in, and passes when the
+/// same effect fits.
+#[test]
+fn an_evaluation_of_whole_effects_reports_one_left_incomplete() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let zigzag: Vec<Point> = (0..50_001).map(|i| Point::new(f64::from(i), f64::from(i % 2))).collect();
+    let long = PathData::single(SubPath::polyline(&zigzag, false));
+    let far = square.transformed(Affine::translate((1e13, 0.0)));
+    let endless = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1e9, 0.0)], false));
+    let (all, few) = (Budget::EFFECTS, Budget { anchors: 10, lines: usize::MAX });
+    for (effect, path, budget, whole) in [
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, all, true),
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, few, false),
+        (fx("distort.transform", json!({"copies": 3, "moveH": 20, "objects": false})), &square, few, true),
+        (fx("convertToShape.ellipse", json!({})), &square, Budget { anchors: 0, lines: 4 }, false),
+        (fx(crate::addons::path::ADD_ANCHORS, json!({"count": 1})), &square, few, true),
+        (fx(crate::addons::path::ADD_ANCHORS, json!({"count": 5})), &square, few, false),
+        (fx(crate::addons::path::SIMPLIFY, json!({})), &square, all, true),
+        (fx(crate::addons::path::SIMPLIFY, json!({})), &long, all, false),
+        (fx(crate::addons::path::REVERSE, json!({})), &far, all, false),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 2, "gap1": 1})), &square, all, true),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 0, "gap1": 0})), &square, all, true),
+        (fx(crate::addons::path::DASHES, json!({"dash1": 1, "gap1": 1})), &endless, all, false),
+        (fx("plugin.test.effects.absent", json!({})), &square, all, false),
+    ] {
+        let drawn = within(std::slice::from_ref(&effect), path, budget);
+        let got = crate::try_whole_effects(|| within(std::slice::from_ref(&effect), path, budget));
+        assert_eq!(got, if whole { Ok(drawn) } else { Err(crate::IncompleteEffect) }, "{effect:?} within {budget:?}");
+    }
+}
+
+/// An incomplete effect in a trial, or in an evaluation of whole effects inside another, does not
+/// fail the evaluation around it.
+#[test]
+fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let absent = [fx("plugin.test.effects.absent", json!({}))];
+    let draw = || within(&absent, &square, Budget::EFFECTS);
+    let outer = crate::try_whole_effects(|| {
+        assert_eq!(crate::trial_effects(draw), (square.clone(), true));
+        assert_eq!(crate::try_whole_effects(draw), Err(crate::IncompleteEffect));
+    });
+    assert_eq!(outer, Ok(()));
+    assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
+    assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
 }
 
 /// #3578: stacked Roughens multiply their points (up to 2000 a segment); the anchors they make

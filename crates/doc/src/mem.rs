@@ -100,6 +100,7 @@ impl Document {
         n += shared(&self.graphic_styles, &newer.graphic_styles, |g| {
             vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
         });
+        n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
         let styles = |s: &Vec<TextStyleDef>| vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs)).sum::<usize>();
         n += shared(&self.char_styles, &newer.char_styles, styles);
         n += shared(&self.para_styles, &newer.para_styles, styles);
@@ -314,7 +315,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         | NodeKind::Group { children, .. }
         | NodeKind::Compound { children, .. }
         | NodeKind::Intertwine { children } => vec_bytes(children),
-        NodeKind::Blend { children, .. } => vec_bytes(children) + ALLOC + size_of::<BlendSpec>(),
+        NodeKind::Blend { children, spec } => vec_bytes(children) + blend_spec_bytes(spec),
         NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
         NodeKind::Text(t) => ALLOC + text_bytes(t),
@@ -323,6 +324,22 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         _ => OTHER_KIND,
     };
     b
+}
+
+fn blend_spec_bytes(spec: &BlendSpec) -> usize {
+    ALLOC
+        + size_of::<BlendSpec>()
+        + vec_bytes(&spec.matches)
+        + spec
+            .matches
+            .iter()
+            .map(|pair| {
+                vec_bytes(&pair.layout)
+                    + vec_bytes(&pair.members)
+                    + vec_bytes(&pair.contours)
+                    + pair.contours.iter().map(|m| vec_bytes(&m.parts) + m.splits.iter().map(vec_bytes).sum::<usize>()).sum::<usize>()
+            })
+            .sum::<usize>()
 }
 
 fn path_bytes(p: &PathData) -> usize {
@@ -492,6 +509,32 @@ mod tests {
         // Only the document itself and its own lists: no node, no shared resource.
         assert!(d.retained_bytes(&copy) < 2048, "{}", d.retained_bytes(&copy));
         assert_eq!(d.retained_bytes(&d), 0);
+    }
+
+    #[test]
+    fn a_blend_with_stored_matches_retains_more_memory() {
+        let mut before = Document::new(1000.0, 1000.0);
+        let layer = before.layers[0].id;
+        let mut group = |path| {
+            let member = Arc::new(Node::path(before.alloc_id(), path, Appearance::default_art()));
+            Arc::new(Node::group(before.alloc_id(), vec![member]))
+        };
+        let triangle = SubPath::polyline(&[kurbo::Point::new(0.0, 0.0), kurbo::Point::new(10.0, 0.0), kurbo::Point::new(5.0, 10.0)], true);
+        let children = vec![group(PathData::single(triangle)), group(shapes::rectangle(kurbo::Rect::new(20.0, 0.0, 30.0, 10.0)))];
+        let id = before.alloc_id();
+        let matches = crate::blend::blend_matches(&children, &BlendSpec::default());
+        before.insert(Some(layer), 0, Node::new(id, NodeKind::Blend { children, spec: Box::default() })).unwrap();
+        let mut after = before.clone();
+        let NodeKind::Blend { spec, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("expected a blend") };
+        assert!(!matches[0].members.is_empty());
+        assert!(matches[0].contours[0].splits.iter().any(|s| !s.is_empty()));
+        let spec_with = |matches| super::blend_spec_bytes(&BlendSpec { matches, ..BlendSpec::default() });
+        let mut unsplit = matches.clone();
+        unsplit[0].contours[0].splits = Default::default();
+        assert!(spec_with(matches.clone()) > spec_with(unsplit), "the splits are counted");
+        spec.matches = matches;
+        let (without, with) = before.retained_bytes_each(&after);
+        assert!(with > without, "the stored matches own heap memory");
     }
 
     /// Moving every rectangle: each keeps its old node and anchors (its appearance stays shared).

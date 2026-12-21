@@ -89,6 +89,15 @@ pub(crate) struct GState {
     pub(super) show_center: Option<bool>,
 }
 
+impl GState {
+    /// Take the fill, the stroke, its attributes and the fill rule of `from`.
+    pub(super) fn take_paint(&mut self, from: &Self) {
+        (self.fill, self.stroke, self.dash) = (from.fill.clone(), from.stroke.clone(), from.dash.clone());
+        (self.width, self.cap, self.join, self.miter, self.rule) = (from.width, from.cap, from.join, from.miter, from.rule);
+        (self.overprint_fill, self.overprint_stroke) = (from.overprint_fill, from.overprint_stroke);
+    }
+}
+
 impl Default for GState {
     fn default() -> Self {
         let black = Paint::solid(vectorcraft_color::Color::BLACK);
@@ -389,7 +398,7 @@ pub(super) const MAX_PLACED_DOCUMENT: usize = 256 << 20;
 pub(super) const EPS_MIME: &str = "application/postscript";
 
 /// What the open result says of placed files: they show the preview the file keeps of them.
-pub(crate) const LINKED_PREVIEWS: &str =
+pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
 
 /// What the open result says of linked images the data keeps no pixels of (`XF`): they show a

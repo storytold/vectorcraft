@@ -62,6 +62,35 @@ impl Renderer {
     pub(super) fn draw_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         let control = self.control_box(n, bp);
         if !drawable(control, f.view, n) {
+            // A finite solid fill can be cut in document space before rasterization. Other
+            // paint and effects still require their full control bounds to be drawable.
+            if f.doc.canvas.is_infinite()
+                && !f.opts.outline
+                && matches!(n.kind, vectorcraft_doc::NodeKind::Path { guide: false, .. } | vectorcraft_doc::NodeKind::Compound { .. })
+                && crate::node_checks::opaque_knockout_fill(n)
+                && [control.x0, control.y0, control.x1, control.y1].into_iter().all(f64::is_finite)
+                && f.view.as_coeffs().into_iter().all(f64::is_finite)
+                && let Some(fill) = n.appearance.items.iter().find_map(|item| match item {
+                    AppearanceItem::Fill(fill) if fill.visible && !fill.paint.is_none() => Some(fill),
+                    _ => None,
+                })
+            {
+                let band = guard::band(f.visible, 0.0);
+                let clipped = guard::clip_fill(bp, band, cut_tolerance(f));
+                if clipped.elements().iter().all(|el| match *el {
+                    kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => p.is_finite(),
+                    kurbo::PathEl::ClosePath => true,
+                    _ => false,
+                }) && crate::node_checks::device_bounds(f.view.transform_rect_bbox(clipped.control_box()))
+                {
+                    ctx.set_transform(f.view);
+                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, &mut self.stats.contour_fallbacks) {
+                        self.fold_alpha(ctx, f.ink, &fill.paint);
+                        ctx.set_fill_rule(fill_rule(rule));
+                        ctx.fill_path(&clipped);
+                    }
+                }
+            }
             return;
         }
         if fx::has_fx(n) {

@@ -238,6 +238,9 @@ pub struct CanvasCache {
     /// The identity of the last pass in which the Type tool's editor held the focus, so that the edit took its keys:
     /// the menus check what those keys changed in the text (`menus::model::last_press`).
     pub(crate) type_keys_at: Option<InputPass>,
+    /// The Type tool's editor the last canvas pass showed ([`crate::type_editing::show`]), `None` while no type is
+    /// edited. Its focus is the canvas's own, wherever the caret is.
+    pub(crate) type_editor: Option<egui::Id>,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,
@@ -276,6 +279,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// What the Contextual Task Bar keeps of its members between passes.
+    pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
     /// Recolor row reads it.
     pub multi_color: Option<((u64, u64), bool)>,

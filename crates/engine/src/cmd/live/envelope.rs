@@ -1,7 +1,10 @@
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
 use super::common::{fix_ids, ids_json, is_envelope, keep_own_look, roots_param, selected_of, wrap};
-use super::mesh::{envelope_edit_grid, handle_param, index_param, mesh_envelope, warp_point_stays, whole};
+use super::mesh::{
+    check_edited_mesh_bounds, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point, warp_point_stays,
+    whole,
+};
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
     PathData, Point, PreserveShape, Result, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or, text_param,
@@ -340,15 +343,21 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
 pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
 
+/// The error for an envelope whose content has a geometry effect that could not be applied in full.
+pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
+
 /// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
 /// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
 /// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
-/// Appearance needs the outline of a stroke too complex to outline completely.
+/// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
+/// effect that the distorted content replaces could not be applied in full.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let doc = &*d;
-    let mut g = vectorcraft_render::effects::try_live_outlines(|| vectorcraft_render::effects::expanded_live_group(Some(doc), &n))
-        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?;
+    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
+        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
     keep_own_look(&n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
@@ -450,6 +459,12 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
     let index = index_param(p, "index", C)?;
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let handle = handle_param(p, C)?;
+    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
+        place_outline_point(s, id, (index, handle), q, p, C)?;
+        return ok();
+    }
+    // A mesh's handles are always independent.
+    switch_or(p, "independent", false, C)?;
     // A warp whose point or handle stays where it is stays a warp.
     if warp_point_stays(&s.doc()?.doc, id, index, handle, q, C)? {
         return ok();
@@ -484,7 +499,7 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        Ok(())
+        check_edited_mesh_bounds(d, &[id], C)
     })?;
     ok()
 }

@@ -30,6 +30,9 @@ pub struct PaintDefaults {
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
+    /// The patterns taken out of these paints while the document in front lacks them
+    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
@@ -45,6 +48,7 @@ impl Default for PaintDefaults {
             style: None,
             style_doc: None,
             inherited: false,
+            patterns: Default::default(),
         }
     }
 }
@@ -240,7 +244,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
-    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
+    /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
@@ -342,6 +347,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
+    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
+    /// width profile, which drags where the profile starts.
+    pub width_start_arrow: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,

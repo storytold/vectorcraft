@@ -12,6 +12,7 @@ use super::{
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
 use vectorcraft_doc::{Node, NodeId};
+use vectorcraft_tools::meshedit::EditPoints;
 
 pub(crate) enum EditValidation<'a> {
     /// Check an outline replacement before Global Edit applies it and snaps the result.
@@ -75,7 +76,7 @@ pub(super) fn refresh_repeater_dependents(
     before: &Document,
     placed_backdrops: &HashSet<NodeId>,
     wrap: &mut cmd::textwrap::WrapRefreshBudget,
-    fonts_changed: bool,
+    inputs: Option<cmd::repeater::RenderInputs>,
 ) -> Result<()> {
     let same_symbol_editor = doc.symbol_edit.as_ref().is_some_and(|edit| before.symbol_edit.as_ref().is_some_and(|old| old.layer == edit.layer));
     let mut previous = None;
@@ -85,7 +86,7 @@ pub(super) fn refresh_repeater_dependents(
         let baseline = previous.as_deref().unwrap_or(before);
         // Sampling needs the earlier artwork to detect invalidation. Layout has already
         // caught up and only needs to follow changes made by this pass.
-        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, fonts_changed)? {
+        let laid_out = match cmd::repeater::refresh_backdrops(baseline, doc, placed_backdrops, wrap, inputs)? {
             Some(doc) => doc,
             None if previous.is_some() => doc.clone(),
             None => return Ok(()),
@@ -312,6 +313,57 @@ fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
     siblings.get(index).cloned()
 }
 
+/// Save the matches worked out for keys changed since `before`, so that the edit enters history
+/// with them. Returns whether any blend's matches changed.
+fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
+    fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, Vec<vectorcraft_doc::BlendPairMatches>)>) {
+        for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
+            let Some(children) = node.children() else { continue };
+            let old_children = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
+            collect(old_children, children, updates);
+            if let (NodeKind::Blend { spec, .. }, Some(NodeKind::Blend { .. })) = (&node.kind, old.map(|n| &n.kind))
+                && (old_children.len() != children.len() || old_children.iter().zip(children).any(|(a, b)| !Arc::ptr_eq(a, b)))
+            {
+                let matches = vectorcraft_doc::blend::blend_matches(children, spec);
+                if matches != spec.matches {
+                    updates.push((node.id, matches));
+                }
+            }
+        }
+    }
+
+    let mut updates = vec![];
+    collect(&before.layers, &doc.layers, &mut updates);
+    if updates.is_empty() {
+        return false;
+    }
+    let doc = Arc::make_mut(doc);
+    for (id, matches) in updates {
+        if let Some(NodeKind::Blend { spec, .. }) = doc.node_mut(id).map(|node| &mut node.kind) {
+            spec.matches = matches;
+        }
+    }
+    true
+}
+
+/// [`refresh_blend_matches`], and write the new matches to the symbol or opacity mask being
+/// edited. Returns whether writing the symbol back snapped its geometry.
+fn save_blend_matches(before: &Document, doc: &mut Arc<Document>, wrap: &mut cmd::textwrap::WrapRefreshBudget) -> Result<bool> {
+    let settled = doc.symbol_edit.is_some().then(|| doc.clone());
+    if !refresh_blend_matches(before, doc) {
+        return Ok(false);
+    }
+    let doc = Arc::make_mut(doc);
+    let snapped = match &settled {
+        Some(settled) => cmd::symboledit::sync(settled, doc, wrap)?,
+        None => false,
+    };
+    if doc.mask_edit.is_some() {
+        cmd::maskedit::sync(doc);
+    }
+    Ok(snapped)
+}
+
 fn refresh_after_edit(
     before: &Document,
     before_sel: &Selection,
@@ -331,13 +383,16 @@ fn refresh_after_edit(
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
     let bound_art = bound_art.into_iter().map(|id| (id, bound_node(doc, id))).collect::<Vec<_>>();
     let (rebuilt, rebuilt_snap) = refresh_rebuilt_art(before, Arc::make_mut(doc))?;
+    refresh_blend_matches(before, doc);
     snapped |= rebuilt_snap;
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
     let mut resolved = None;
     let synced_art = (|| -> Result<()> {
         if doc.symbol_edit.is_some() && rebuilt && bound_art_changed(doc, &bound_art) {
             // Route internal connectors before measuring and distributing the symbol.
+            let before_route = doc.clone();
             snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
+            refresh_blend_matches(&before_route, doc);
         }
         let (laid_out, layout_snap) = refresh_edit_text_layout(doc, inline_resolved, before, &mut wrap)?;
         resolved = laid_out;
@@ -346,6 +401,8 @@ fn refresh_after_edit(
         if doc.symbol_edit.is_some() || (rebuilt && bound_art_changed(doc, &bound_art)) {
             let before_route = doc.clone();
             snapped |= refresh_connectors_after_art(doc, selection, &mut wrap)?;
+            // The new routes can be in blend keys.
+            refresh_blend_matches(&before_route, doc);
             let doc = Arc::make_mut(doc);
             if doc.symbol_edit.is_some() {
                 snapped |= cmd::symboledit::sync(&before_route, doc, &mut wrap)?;
@@ -365,7 +422,12 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
-    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, false)?;
+    let before_samples = doc.clone();
+    refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
+    // A connector that follows a new sample can be in a blend key.
+    if !Arc::ptr_eq(&before_samples, doc) {
+        snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
+    }
     Ok((resolved, snapped))
 }
 
@@ -648,6 +710,8 @@ impl Session {
         if std::mem::take(&mut self.checking_before_edit) {
             return Err(EngineError::Cancelled);
         }
+        // Taken before the typing settles, whose own edit would use them up.
+        let held_keys = self.held_keys.take();
         // An edit made while typing (the Transform panel) is a step of its own: inside the typing
         // session, the next keystroke's preview would start again from before it (#1881).
         if !self.previewing && cmd::typing_in_progress(self) {
@@ -669,9 +733,14 @@ impl Session {
         let mut commit = true;
         // Generated Repeaters whose placed samples belong to this edit.
         let mut placed_backdrops = HashSet::new();
+        // Checks made without the document use its limit (an infinite canvas reaches further).
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
+            // An edit that makes the canvas infinite is laid out with its limit; one that makes it
+            // standard keeps the infinite limit, so the checks see what ends past the standard one.
+            let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(doc.coord_limit()));
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if trimmed.is_none() { before_sel.objects.as_slice() } else { &[] };
@@ -680,6 +749,9 @@ impl Session {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
             }
+            // The whole key moves, with the objects in it that the edit did not name. A clipping
+            // group measures as its mask, so each object inside the key is checked on its own.
+            let held_ids = held_keys.as_ref().map(|keys| keys.hold(doc)).unwrap_or_default();
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;
@@ -690,6 +762,7 @@ impl Session {
             spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, mesh_effect);
             if !doc_sane(&st.doc, &st.selection)
                 || !objects_in_range(&st.doc, &spread.edited)
+                || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
             {
@@ -1182,6 +1255,9 @@ impl Session {
         });
         if previewed {
             self.sync_front_profiles();
+            if let Some(held) = self.held_interaction.as_mut() {
+                held.paint.clone_from(&self.paint);
+            }
         }
         let r = f(self);
         if let Some(held) = self.held_interaction.as_mut().filter(|_| r.is_err()) {
@@ -1189,6 +1265,15 @@ impl Session {
         }
         self.put_back_interaction();
         r
+    }
+
+    /// A live preview's document is on show again: follow its profiles and, when it is in front
+    /// (`active`), give new art back the pattern that only that document has.
+    fn sync_shown_preview(&mut self, active: bool) {
+        if active {
+            self.settle_new_art_patterns(true);
+        }
+        self.sync_front_profiles();
     }
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
@@ -1245,8 +1330,10 @@ impl Session {
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
         // added to `PaintDefaults` does not compile until it is handled here. The paints a preview
         // took its new-art paints over from take the change as well.
-        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited } = &self.paint;
+        let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } =
+            &self.paint;
         for start in std::iter::once(&mut it.paint).chain(it.inherited_preview_paint.as_mut()) {
+            start.patterns.take(patterns, &paint.patterns, *fill != paint.fill, *stroke != paint.stroke, *appearance != paint.appearance);
             if *fill != paint.fill {
                 start.fill.clone_from(fill);
             }
@@ -1318,7 +1405,7 @@ impl Session {
                 self.journal_in_undo_groups(Some(uid), &grouped, from);
             }
             if previewed {
-                self.sync_front_profiles();
+                self.sync_shown_preview(active);
             }
             return;
         }
@@ -1397,6 +1484,7 @@ impl Session {
             st.revision += 1;
         }
         st.interaction = Some(it);
+        self.restore_interaction_mesh_picks(uid);
         if let Some(steps) = reselect {
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
             for step in steps {
@@ -1572,12 +1660,17 @@ impl Session {
         r.map(|()| settled)
     }
 
-    /// Keep typing in progress as one undo step, applying the preview Real-time Drawing off left
-    /// unapplied, and end the Type tool's typing session → the applied preview's warnings. Nothing
+    /// Keep typing in progress as one undo step, applying its edit first when the document does not
+    /// hold it yet, and end the Type tool's typing session → the applied edit's warnings. Nothing
     /// changes when no typing is in progress.
     pub fn keep_typing(&mut self) -> Result<Vec<String>> {
         let (r, settled) = self.collect_settled_warnings(|s| if cmd::typing_in_progress(s) { cmd::settle_interaction(s) } else { Ok(()) });
         r.map(|()| settled)
+    }
+
+    /// Whether the active document has typing in progress that [`Session::keep_typing`] keeps.
+    pub fn typing_in_progress(&self) -> bool {
+        cmd::typing_in_progress(self)
     }
 
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
@@ -1617,6 +1710,7 @@ impl Session {
             suppress_subject: false,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
+            mesh_picks_before_drop: [None, None],
             active_appearance_item: None,
             appearance_item_baseline,
             appearance_rows_changed: false,
@@ -1746,6 +1840,7 @@ impl Session {
             st.take_freed_svg_source_targets(undone.peek_next_id());
             (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };
+        self.restore_interaction_mesh_picks(discarded_uid);
         if let Some((uid, edits)) = discarded_swatches {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
@@ -1859,6 +1954,9 @@ impl Session {
         if batch_paint.is_some() && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.preview_paint.is_some()) {
             self.paint = paint;
         }
+        if r.is_err() {
+            self.restore_interaction_mesh_picks(discarded_uid);
+        }
         r
     }
 
@@ -1967,6 +2065,7 @@ impl Session {
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            st.history.follow_current(&st.doc);
             st.history.join_swatch_edits(it.swatch_edits);
             return Ok(());
         };
@@ -2027,7 +2126,7 @@ impl Session {
             // selected): Transform Again moves the selected anchors and the objects selected whole
             // by the same distance. A drag that ends where it began leaves the last transform.
             let mut options = serde_json::json!({ "copy": false });
-            for key in ["patterns", "interpolate"] {
+            for key in ["patterns", "interpolate", "drawn"] {
                 if let Some(v) = preview.1.get(key) {
                     options[key] = v.clone();
                 }
@@ -2158,6 +2257,29 @@ impl Session {
         self.cancel_interaction_with(true)
     }
 
+    /// Give back the picks dropped by a preview when restoring the baseline of the interaction of
+    /// document `uid`, if that is the active one: only those whose point layout still matches the
+    /// baseline at the first drop.
+    pub(crate) fn restore_interaction_mesh_picks(&mut self, uid: u64) {
+        let Some(it) = self.active_mut().filter(|st| st.uid == uid).and_then(|st| st.interaction.as_mut()) else { return };
+        let picks = std::mem::take(&mut it.mesh_picks_before_drop).map(|snapshot| {
+            let (before, picked) = snapshot?;
+            let renumbered = super::execute::renumbered_mesh_picks(&before, &it.doc, &picked);
+            let valid = picked
+                .iter()
+                .copied()
+                .filter(|(id, _)| !renumbered.contains(id))
+                .filter(|(id, index)| it.doc.node(*id).and_then(EditPoints::of).is_some_and(|points| *index < points.count()))
+                .collect();
+            Some(Arc::new(valid))
+        });
+        for (tool, picked) in std::iter::once(&mut self.tool).chain(self.lender.as_mut()).zip(picks) {
+            if let Some(picked) = picked {
+                tool.keep_mesh_points(picked);
+            }
+        }
+    }
+
     /// Cancel the interaction in progress. With `journal_dropped`, the commands run inside its preview
     /// are journaled first ([`Session::journal_dropped_preview_commands`]); without it, the caller has
     /// journaled them.
@@ -2186,8 +2308,9 @@ impl Session {
             self.paint = paint;
         }
         let menu = self.menu.clone();
+        let uid = self.doc()?.uid;
+        self.restore_interaction_mesh_picks(uid);
         let st = self.doc_mut()?;
-        let uid = st.uid;
         let swatch_edits = st.interaction.as_ref().map(|it| it.delivered_swatch_edits.clone()).unwrap_or_default();
         st.undo_interaction();
         // Guides locked and slices locked or hidden during the interaction stay deselected.
@@ -2230,7 +2353,8 @@ fn take_changed_paints(
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
 ) {
-    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited } = now;
+    let vectorcraft_tools::PaintDefaults { fill, stroke, stroke_width, appearance, opacity, blend, style, style_doc, inherited, patterns } = now;
+    target.patterns.take(patterns, &left.patterns, left.fill != *fill, left.stroke != *stroke, left.appearance != *appearance);
     if left.fill != *fill {
         target.fill.clone_from(fill);
     }
@@ -2407,7 +2531,8 @@ fn previewed_meshes(cmd: &str, params: &Value) -> Vec<NodeId> {
 }
 
 /// Whether a mesh or an envelope whose points the drag `it` names by index has other rows or columns
-/// in `doc` than in the document the drag began from, or a grid in only one of them. The tool gives
+/// (or other numbers of anchors in its top object's outline) in `doc` than in the document the drag
+/// began from, or points to edit in only one of them. The tool gives
 /// the meshes it drags points of (`dragged`) from the press on, before the drag's first preview.
 /// After a second press during a drag, the preview can still name points of another mesh.
 fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Document) -> bool {
@@ -2418,8 +2543,8 @@ fn mesh_drag_renumbered(mut dragged: Vec<NodeId>, it: &Interaction, doc: &Docume
         dragged.extend(previewed_meshes(cmd, p));
     }
     dragged.into_iter().any(|id| {
-        let size = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::grid_of).map(|g| (g.rows, g.cols));
-        size(&it.doc) != size(doc)
+        let layout = |d: &Document| d.node(id).and_then(vectorcraft_tools::meshedit::EditPoints::of).map(|points| points.layout());
+        layout(&it.doc) != layout(doc)
     })
 }
 

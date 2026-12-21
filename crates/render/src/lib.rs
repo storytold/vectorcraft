@@ -289,7 +289,10 @@ pub struct Renderer {
     /// outside the object when it was made (`None`: nothing): drawing one keeps it in `fx_arts`
     /// while that is unchanged; the frame's end lets go of the rest.
     measured: PtrMap<usize, MeasuredArt>,
-    /// The bytes of the art in `measured` ([`lru::node_bytes`]), within `measured_budget`
+    /// Exact per-fill geometry made to measure a path, kept only until drawing it or the end of
+    /// the measurement pass. The size is charged to the same temporary art budget.
+    measured_fx_geom: PtrMap<usize, (fx::FxGeom, usize)>,
+    /// The bytes of the art in `measured` and `measured_fx_geom`, within `measured_budget`
     /// ([`lru::MEASURED_BUDGET`]).
     measured_bytes: usize,
     measured_budget: usize,
@@ -405,6 +408,8 @@ pub struct Renderer {
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
+    /// The same art prepared for overprints only, without mapping the source paints to plates.
+    proof_source_art: Option<proof::Prepared>,
     /// Plate lookups for the current canvas, retained through other documents' redraws.
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.

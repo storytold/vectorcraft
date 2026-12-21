@@ -58,6 +58,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "usePreviewBounds",
                     "alignOpticalCenters",
                     "alignOutsideEdges",
+                    "alignPushTogether",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",
@@ -70,9 +71,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "openPathfinderOptions",
                 ],
             ),
+            section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section("Repeat", &["radialRepeatCenterHandle"]),
+            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror"]),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -122,6 +124,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
                     "selectWidthEditedPaths",
+                    "widthToolStartArrow",
                     "highlightSimilarObjects",
                     "snapToPointTolerance",
                     "ctrlClickSelectsBehind",
@@ -216,7 +219,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
         sections: &[
             section("Appearance", &["uiBrightness", "uiColorScheme", "uiContrast", "uiAccent"]),
             section("Canvas", &["canvasColor", "showArtboardShadows", "monitorProfileDisplay", "smoothBitmaps", "antiAliasedBitmaps"]),
-            section("Panels and Tools", &["autoCollapseIconPanels", "toolGroupLabels", "toolStripsInRow", "uiToolIcons", "__taskBar"]),
+            section(
+                "Panels and Tools",
+                &["autoCollapseIconPanels", "toolGroupLabels", "toolStripsInRow", "uiToolIcons", "__taskBar", "taskBarPaintPopover"],
+            ),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
             section("Window", &["systemTitleBar", "appTitleBar", "linuxDisplayServer"]),
             section("UI Scaling", &["uiScaling", "scaleCursorWithUi"]),
@@ -251,6 +257,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs"]),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
             section("Folders", &["templatesFolder"]),
+            section("File Explorer", &["explorerAppIcon"]),
         ],
     },
     Page {
@@ -265,6 +272,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
 const SYNONYMS: &[(&str, &str)] = &[
     ("doubleClickToIsolate", "double click"),
     ("linuxDisplayServer", "Wayland X11 XWayland"),
+    ("explorerAppIcon", "thumbnail preview Windows"),
     ("historyStates", "undo redo memory"),
     ("snapToPointTolerance", "snap snapping"),
     ("snapToLastLocation", "snap"),

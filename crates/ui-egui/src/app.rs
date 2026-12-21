@@ -195,6 +195,7 @@ impl VectorcraftApp {
                 pointer_presses_at: None,
                 keys_at: None,
                 type_keys_at: None,
+                type_editor: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
                 scroll_bar_strips: (0.0, 0.0),
@@ -210,6 +211,7 @@ impl VectorcraftApp {
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
                 smooth_paths: None,
+                task_bar_members: Default::default(),
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
@@ -554,7 +556,10 @@ impl VectorcraftApp {
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
+        // Before any of its keys is taken out.
+        menus::model::note_input(self, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        self.check_text_pastes(ctx, raw);
     }
 
     /// Saves the input that reached the Windows router's output, before the runtime filters it.
@@ -596,7 +601,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            menus::model::refresh(self, &ctx);
+            menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
@@ -612,7 +617,12 @@ impl VectorcraftApp {
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        // The current window's document sets the zoom range: an infinite canvas zooms further.
+        let canvas = self.canvas_of(None);
+        if canvas.is_infinite() {
+            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas));
+        }
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -651,9 +661,17 @@ impl VectorcraftApp {
     pub fn tick(&mut self, ctx: &egui::Context) {
         let confined = self.automation_scope(ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic(|| self.tick_frame(ctx))) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
+    }
+
+    /// Shows the panic `msg`, which [`Self::tick`] or [`Self::ui`] caught, in the status bar. In this crate's
+    /// tests it fails the test.
+    fn caught_panic(&mut self, msg: &str) {
+        self.session.set_replaying(false);
+        self.status(format!("Internal error: {msg} (please report this bug)"));
+        #[cfg(test)]
+        crate::testing::fail_on_caught_panic(msg);
     }
 
     /// [`Self::tick`]'s work.
@@ -760,7 +778,6 @@ impl VectorcraftApp {
         if self.session.mark_missing_links_in_place() {
             ctx.request_repaint();
         }
-        crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
             || self.background.looking_up()
             || !self.opening.pending.is_empty()
@@ -787,6 +804,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::agents::sync(self, ctx);
         self.run_control(ctx);
+        crate::addons::select::link_status::refresh(self, now);
         // Plug-ins loading on other threads since launch install as their loads finish; until then
         // the host keeps coming back to look again, and once more when the last one installs, for
         // what waits for them. They install after the control requests are drained, so the frame
@@ -800,7 +818,12 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        self.session.poll_fonts();
+        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
+            self.status(warning);
+        }
+        // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
+        // same way. One that installs below is followed in the frame it asks for.
+        self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
@@ -938,8 +961,7 @@ impl VectorcraftApp {
                 }
             })
         }) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
         // After the pass's UI, which reads whether the pass carries injected input.
         self.poll_input(&ctx);
@@ -1124,7 +1146,7 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
     root.sizes = theme::app_sizes();
-    root.values.set(view::zoom_scheme(print, native_ppp));
+    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
     // whole and lengths to a thousandth of a point (357.114 pt).

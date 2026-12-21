@@ -8414,6 +8414,21 @@ breakText	Glyphs	字符
 	Release Type on a Path	釋放路徑文字
 	Text and Path	文字和路徑
 	Path Only	僅路徑
+	Make Numbers Sequence…	建立編號序列…
+	Make Numbers Sequence	建立編號序列
+	Step:	增量：
+	Number to Last Text	編號至最後文字
+	Remove Unused Texts	移除未使用的文字
+	Shuffle Numbers	隨機排列編號
+	Zeros	補零
+	Leading Zeros	前導零
+	Fixed Number of Digits	固定位數
+	Digits:	位數：
+	Trailing Zeros	尾隨零
+	By Stacking Order	依堆疊順序
+	Whole Text	整個文字
+	Numbers in Text	文字中的數字
+	Only {%n} Placeholder	僅 {%n} 預留位置
 @msg	The art is too large to copy as a picture: other apps get no PNG of it	圖稿太大，無法作為圖片複製：其他應用程式不會取得它的 PNG
 
 # Selection Tools add-on: Select by Artboards (Object › Plug-ins › Selection Tools, #5548).
@@ -10740,3 +10755,352 @@ breakText	Glyphs	字符
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	編輯原稿所用應用程式：
 file-filter	Applications	應用程式
+
+# Menu bar dropdown and submenu labels missing from this catalog.
+	Add Artboard Guides	新增工作區域參考線
+	Add Artboard Guides…	新增工作區域參考線…
+	Add Inscribed Circle	新增內切圓
+	Add Registration Marks	新增對位標記
+	Apply Last Filter	套用上次使用的濾鏡
+	Arrow Marks	箭頭標記
+	Centerline…	中心線…
+	Compact Tools	精簡工具
+	Concept to Vector	概念轉向量
+	Concept to Vector…	概念轉向量…
+	Crafting Stations	製作站
+	Create Font…	建立字體…
+	Create Font Sheet	建立字體樣張
+	Create Font Sheet…	建立字體樣張…
+	Create Screen Print Marks	建立網版印刷標記
+	Create Screen Print Marks…	建立網版印刷標記…
+	Currency Tokens	貨幣代幣
+	Cut…	切割…
+	Cutting	切割
+	Dialogue UI	對話介面
+	Edit Generated Art…	編輯產生的圖稿…
+	Edit Points Only	僅編輯錨點
+	Edit Points Only…	僅編輯錨點…
+	Emboss	浮雕
+	Export All Open Documents	匯出所有開啟的文件
+	Flood Fill Artboards	填滿工作區域
+	Flood Fill Artboards…	填滿工作區域…
+	Glow	光暈
+	Group by Row	依列群組
+	Group by Row…	依列群組…
+	Hairline Slivers…	細線碎片…
+	Hazard Signs	危險標誌
+	Heavy Blur	重度模糊
+	Hide Curvature Comb	隱藏曲率梳
+	Hide Missing Links	隱藏遺失的連結
+	Impact Bursts	衝擊爆裂
+	Import SVG Filter…	匯入 SVG 濾鏡…
+	Last Filter…	上次使用的濾鏡…
+	Loot Chests	戰利品寶箱
+	Make…	製作…
+	Mark Bounds of Each	標記各物件的邊界
+	Mark Bounds of Each…	標記各物件的邊界…
+	Match Objects	符合物件
+	Match Objects…	符合物件…
+	Neon & Glow	霓虹與光暈
+	No Recent Fonts	沒有最近使用的字體
+	Offset Objects	位移物件
+	Offset Objects…	位移物件…
+	Party Roles	隊伍角色
+	Plug-ins That Didn't Load…	未載入的增效模組…
+	Production Preflight	印前檢查
+	Quest Marks	任務標記
+	Randomize Fill Colors	隨機排列填色
+	Randomize Fill Colors…	隨機排列填色…
+	Release All Containers…	釋放所有容器…
+	Repeater	重複器
+	Resource Nodes	資源節點
+	Rough Edges	粗糙邊緣
+	SVG Filter	SVG 濾鏡
+	SVG Source	SVG 原始碼
+	Saved Selection	已儲存的選取範圍
+	Saved View	已儲存的檢視
+	Save Changes to File Automatically	自動將變更儲存至檔案
+	Show Curvature Comb	顯示曲率梳
+	Show Missing Links	顯示遺失的連結
+	Smart Connector	智慧型連接線
+	Soft Blur	柔和模糊
+	Status Pips	狀態指示點
+	Step and Repeat…	步進與重複…
+	Swatch Strip	色票列
+	Thicken	增厚
+	Thin	變細
+	Tool Icons	工具圖示
+	UI Badges	UI 徽章
+	Use Profile Defaults	使用描述檔預設值
+	Vehicle Icons	載具圖示
+	Workspace Options…	工作區選項…
+	World Props	世界場景道具
+	Check for Updates…	檢查更新…
+	Mobile	行動裝置
+	Film & Video	影片與視訊
+	Art & Illustration	藝術與插畫
+	Branding	品牌
+	Social	社群
+
+# Docked panel menus (craft-ui-panels DockCommands and menu words).
+	Float	浮動
+	Float Tab Group	浮動分頁群組
+	Move Panel To…	將面板移至…
+	Move Panel To	將面板移至
+	Move Group To…	將面板群組移至…
+	Close Other Panels in Group	關閉群組內其他面板
+	Close Tab Group	關閉分頁群組
+	Move Group Up	上移面板群組
+	Move Group Down	下移面板群組
+	Maximize Frame	最大化框架
+	Restore Frame	還原框架
+	Show All Menu Items	顯示所有選單項目
+	Tab Group	分頁群組
+	Undock Panel	取消停駐面板
+	Undock Panel Group	取消停駐面板群組
+	Close Panel Group	關閉面板群組
+	Commands	指令
+	Menu	選單
+	Menu bar	選單列
+	No matching commands	沒有符合的指令
+	Search menus	搜尋選單
+
+# Preferences dialog: labels, choices, descriptions, and the Language Packs and AI Integrations pages.
+	0 picks a free port; AI apps find it by themselves	填 0 會選擇可用連接埠；AI 應用程式會自行找到它
+	A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.	當按一下沒有填充的閉合形狀內部且該處沒有其他物件時，會選取該形狀；如果開啟了「僅依路徑選取物件」或檢視為外框，則不會這樣。關閉此項後，按一下未命中其他物件的位置會開始框選。
+	AI Integrations	AI 整合
+	AI apps such as Claude can open, edit and save documents in this window while ArtCraft Launcher › Settings › AI agents › Let AI agents use Craft apps is on. Only programs on this computer can connect.	開啟 ArtCraft Launcher › 設定 › AI 代理 › 允許 AI 代理使用 Craft 應用程式後，Claude 等 AI 應用程式可以在此視窗中開啟、編輯和儲存文件。只有本機上的程式才能連線。
+	Agents can connect on 127.0.0.1:{port}.	代理可透過 127.0.0.1:{port} 連線。
+	Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.	代理無法變更代理設定：這些設定由使用者在偏好設定 › AI 整合中設定。
+	Agents can't connect: Allow Agent Control is off in the preferences file.	代理無法連線：偏好設定檔案中的「允許代理控制」已關閉。
+	Agents can't connect: the control port {port} is outside 0 to 65535.	代理無法連線：控制連接埠 {port} 超出 0 到 65535 的範圍。
+	Agents can't connect: the token file could not be written: {error}	代理無法連線：無法寫入權杖檔案：{error}
+	Agents can't connect: {app} has no settings folder (no home folder).	代理無法連線：{app} 沒有設定資料夾（沒有主資料夾）。
+	Align by Optical Center	按視覺中心對齊
+	Alignment buttons and shortcuts leave the longest line of point type where it is; off, the lines move about the point the type was placed at.	對齊按鈕和快速鍵會讓最長的一行點文字保持原位；關閉後，各行會圍繞文字的放置點移動。
+	Allow Agent Control	允許代理控制
+	Alt Key Selects the Menu Bar	Alt 鍵選取選單列
+	Alt pressed alone gives the menu bar the keyboard, and Alt with a letter opens a menu; off, F10 and clicks still do, and Alt shortcuts still run.	單獨按下 Alt 會把鍵盤焦點交給選單列，按 Alt 加字母會開啟選單；關閉後，F10 和按一下仍可操作，Alt 快速鍵也仍會執行。
+	Anchor Points, Handles, and Bounding Box Display	錨點、控制把手與邊框顯示
+	Anchor Size	錨點大小
+	Angle Ticks While Rotating	旋轉時的角度刻度
+	Angle Ticks for Type on a Path	路徑文字的角度刻度
+	Anti-Aliased Artwork	消除鋸齒的圖稿
+	Applies at next launch.	將在下次啟動時生效。
+	Artboard Guides with Command + Ruler Drag	按住 Command 從尺標拖曳建立工作區域參考線
+	Artboard Guides with Ctrl + Ruler Drag	按住 Ctrl 從尺標拖曳建立工作區域參考線
+	Ask to open {app}	詢問是否開啟 {app}
+	Automatic Render Threads	自動算圖執行緒
+	Available	可用
+	Before Global Edit starts, with the Selection tool active and one object selected, the other objects Start Global Edit would take are outlined, except while a drag edits the document; off, they are outlined only while Global Edit is on.	開始整體編輯前，若使用選取工具且選中了一個物件，則會為「開始整體編輯」將納入的其他物件顯示輪廓，但拖曳編輯文件期間除外；關閉後，僅在整體編輯開啟時顯示這些輪廓。
+	Browser storage	瀏覽器儲存空間
+	Bulgarian	保加利亞文
+	CMYK and Gray percent fields show and take whole numbers, and a color the Color panel's CMYK sliders convert to CMYK (such as a spectrum pick or a hex value) stores whole percents. When off, they show up to two decimals.	CMYK 和灰階百分比欄位會以整數顯示並接受整數輸入；由「顏色」面板的 CMYK 滑桿轉換為 CMYK 的顏色（如光譜選取值或十六進位值）也會以整數百分比儲存。關閉後，最多顯示兩位小數。
+	Catalan	加泰隆尼亞文
+	Chinese	中文
+	Clear search	清除搜尋
+	Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.	使用繪圖筆刷工具按一下而不拖曳時，如果沒有套用命名繪圖筆刷，會以目前筆畫繪製一個點。關閉後，按一下不會繪製任何內容。
+	Cmd/Ctrl-Click to Select Objects Behind	按住 Cmd/Ctrl 按一下選取後方物件
+	Command-Click to Select Objects Behind	按住 Command 按一下選取後方物件
+	Construction Guide Angles	建構參考線角度
+	Control Port	控制連接埠
+	Couldn't get the list of Language packs: {error}	無法取得語言套件清單：{error}
+	Couldn't install the {language} Language pack: {error}	無法安裝 {language} 語言套件：{error}
+	Couldn't listen on 127.0.0.1:{port}: {error}	無法在 127.0.0.1:{port} 上接聽：{error}
+	Couldn't publish the agent connection: {error}	無法發佈代理連線：{error}
+	Couldn't remove the {language} Language pack: {error}	無法移除 {language} 語言套件：{error}
+	Croatian	克羅埃西亞文
+	Ctrl-Click to Select Objects Behind	按住 Ctrl 按一下選取後方物件
+	Current	目前
+	Czech	捷克文
+	Danish	丹麥文
+	Display Bitmaps as Anti-Aliased Images	將點陣圖顯示為消除鋸齒的影像
+	Display Bitmaps as Anti-Aliased Images in Pixel Preview	在像素預視中將點陣圖顯示為消除鋸齒的影像
+	Document Tabs	文件分頁
+	Don't show again	不再顯示
+	Double-Click Adds Anchor Points	按兩下新增錨點
+	Double-Click to Isolate	按兩下進入隔離模式
+	Double-clicking a path segment with the Direct Selection tool adds an anchor point there.	使用直接選取工具按兩下路徑段時，會在該處新增錨點。
+	Downloading is off. Install or Refresh List turns it on, for every Craft app.	下載已關閉。安裝或重新整理清單會為所有 Craft 應用程式開啟下載。
+	Drawing	繪圖
+	Drawing and Editing Paths	繪製與編輯路徑
+	Ease Arc Ends Toward the Chord	圓弧端點向弦線平滑過渡
+	Enable In-Menu Font Previews	啟用選單內字型預覽
+	Enable Rubber Band For	為下列項目啟用橡皮筋
+	Escape Deselects	Esc 取消選取
+	Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it.	沒有工具、拖曳、模式、旋轉檢視或全螢幕模式正在使用 Esc 時，無修飾鍵的 Esc 會取消選取所有內容。
+	Exceptions	例外
+	Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.	「匯出為螢幕適用」還會在格式行中顯示帶「儲存」和「刪除」按鈕的匯出預設、「資料夾」而非「建立子資料夾」、「插入」檔名標記、「起始於」、範例檔名和預設清單；關閉後，僅顯示標準控制項。
+	Export for Screens: Show Extended Options	匯出為螢幕適用：顯示擴充選項
+	Eyedropper Options…	滴管選項…
+	Finnish	芬蘭文
+	Folder agents can open from	代理可開啟的資料夾
+	Folder agents can save to	代理可儲存到的資料夾
+	Folders	資料夾
+	Font Size and Baseline Shift in the Character controls use this unit when the workspace follows Preferences. Bare numbers use the displayed unit unless Numbers Without Units Are Points is on for picas.	當工作區跟隨偏好設定時，「字元」控制項中的字體大小和基線位移使用此單位。除非針對派卡開啟了「無單位的數字視為 pt」，否則直接輸入的數字使用所顯示的單位。
+	Force Snap to Grid	強制對齊格點
+	German: Swiss	德文：瑞士
+	Getting the list of languages…	正在取得語言清單…
+	Graphic Styles Override Character Color	繪圖樣式覆寫字元顏色
+	Grid Color	格點顏色
+	Grid Color 1	格點顏色 1
+	Grid Color 2	格點顏色 2
+	Grid Style	格點樣式
+	Gridline Every	格線間隔
+	Grids in Back	格點置於後方
+	Guide Color	參考線顏色
+	Guide Style	參考線樣式
+	Handle Style	控制把手樣式
+	Hex color	十六進位色彩
+	Hide Corner Widget for Angles Greater Than	角度大於以下數值時隱藏轉角 Widget
+	Highlight Anchors on Mouse Over	滑鼠移過時醒目提示錨點
+	Highlight Similar Objects	醒目提示相似物件
+	Highlights and Labels	醒目提示與標籤
+	How many minutes pass between automatic saves while Save Changes to File Automatically is on.	開啟「自動將變更儲存至檔案」後，兩次自動儲存之間間隔的分鐘數。
+	How many worker threads draw the artwork; with Automatic Render Threads on, the count VECTORCRAFT_RENDER_THREADS gives when it is set, otherwise one for each processor thread VectorCraft may use, at most 64 (none when it may use only one), and with 0, none. The web version always uses none.	繪製圖稿的工作執行緒數；開啟「自動算圖執行緒」時，若設定了 VECTORCRAFT_RENDER_THREADS，則採用該值，否則為 VectorCraft 可使用的每個處理器執行緒指派一個，最多 64 個（只能使用一個處理器執行緒時則不使用工作執行緒），設為 0 時不使用。Web 版本一律不使用工作執行緒。
+	Import PDF Text As	匯入 PDF 文字為
+	Include PDF	包含 PDF
+	Increments	增量
+	Install	安裝
+	Installed	已安裝
+	Installing… {percent}%	正在安裝… {percent}%
+	Keep Handle Angles When Reshaping Segments	重塑線段時保持控制把手角度
+	Keep Point Type in Place When Changing Alignment	變更對齊方式時保持點文字位置
+	Language Packs	語言套件
+	Language packs add spelling and hyphenation for languages other than English. They are shared with the other Craft apps.	語言套件為英文以外的語言新增拼字與連字號支援。它們與其他 Craft 應用程式共用。
+	Language packs aren't available: there is no font store folder for this user.	語言套件無法使用：此使用者沒有字型存放區資料夾。
+	Language packs can't be installed in the browser yet: only English is spell-checked here.	瀏覽器中尚無法安裝語言套件：此處僅提供英文拼字檢查。
+	Language unavailable	語言無法使用
+	Leading in the Character controls shows in this unit. Bare numbers use it unless Numbers Without Units Are Points is on for picas.	「字元」控制項中的行距使用此單位顯示。除非針對派卡開啟了「無單位的數字視為 pt」，否則直接輸入的數字將使用此單位。
+	Legacy Vector Clipboard	舊版向量剪貼簿
+	Legacy Vector Clipboard (No Transparency)	舊版向量剪貼簿 (無透明度)
+	Let AI agents use this window	允許 AI 代理使用此視窗
+	Managed by the launch options (--control).	由啟動選項 (--control) 管理。
+	Memory	記憶體
+	Mouse, Trackpad and Keyboard	滑鼠、觸控板和鍵盤
+	Move the pointer to pan while holding Space. When off, hold Space and drag with the primary button.	按住空白鍵並移動指標即可平移。關閉後，需按住空白鍵並使用主要按鈕拖曳。
+	No Language packs are installed.	未安裝任何語言套件。
+	No matching settings	沒有符合的設定
+	No results found for "{text}"	找不到「{text}」的結果
+	Norwegian	挪威文
+	Object Identification	物件識別
+	Objects and Transform	物件與變形
+	Off: turn on AI agents in ArtCraft Launcher › Settings › AI agents.	已關閉：請在 ArtCraft Launcher › 設定 › AI 代理中開啟 AI 代理。
+	Offers a gradient type that follows the outline of the painted shape.	提供一種沿所繪製形狀輪廓延伸的漸層類型。
+	On the desktop, Copy and Cut also give other apps a PDF of the art.	在桌面版中，「複製」和「剪下」還會向其他應用程式提供圖稿的 PDF。
+	On the desktop, every few minutes saves the document in front to its own .vectorcraft file when it has unsaved changes; documents never saved, in another format, converted from an older version (marked [Converted]) or recovered still need File › Save. A document whose changed-on-disk question was canceled waits until its file changes again.	在桌面版中，目前文件有未儲存的變更時，每隔幾分鐘會自動將其儲存到自己的 .vectorcraft 檔案；從未儲存過的文件、其他格式的文件、從舊版本轉換而來（標記為 [Converted]）的文件或復原的文件仍需要使用「檔案 › 儲存」。如果在「檔案已在磁碟上變更」的詢問中選取了取消，則該文件會等到檔案再次變更後再自動儲存。
+	Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.	斜率在 0 到 100 之間或 0 到 −100 之間的開放圓弧，會讓其端點沿兩端點連線方向稍微延伸，因此該處轉彎不那麼急，粗筆畫也不會出現明顯的鉤狀。關閉後，每個端點都會沿其基礎軸離開。
+	Open {app}	開啟 {app}
+	Opening Files	開啟檔案
+	Override Per-Document Transparency Grid Settings	覆寫各文件的透明度格點設定
+	Packs come from a test list: {source}	語言套件來自測試清單：{source}
+	Paintbrush Click Draws a Dot	繪圖筆刷按一下繪製圓點
+	Pan Without Clicking While Holding Space	按住空白鍵時無需按一下即可平移
+	Panels and Tools	面板和工具
+	Perspective Grid Options…	透視格點選項…
+	Polish	波蘭文
+	Preferences File	偏好設定檔案
+	Prev	上一個
+	Preview Warichu Settings as Values Change	數值變更時預覽割註設定
+	Real-Time Drawing and Editing	即時繪圖與編輯
+	Recording	正在錄製
+	Recovery Folder	復原資料夾
+	Refresh List	重新整理清單
+	Regular-Width Tab Titles	一般寬度分頁標題
+	Render Threads	算圖執行緒
+	Reset All Preferences…	重設所有偏好設定…
+	Reset All Warning Dialogs	重設所有警告對話方塊
+	Reset Section	重設區段
+	Reset to default: {value}	重設為預設值：{value}
+	Reset…	重設…
+	Run Startup Scripts	執行啟動指令碼
+	Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.	在 VectorCraft 啟動時以及執行「檔案 › 指令碼」中的每個指令碼之前，執行「啟動指令碼」資料夾中的指令碼；安全模式下不執行。
+	Russian	俄文
+	Save Every	儲存間隔
+	Save Files Opened by the Host Page Back Under Their Name	將託管頁面開啟的檔案依原檔名存回
+	Save sends a document the hosting page opened back to the page under the file's name and in its format; a file VectorCraft can't save back still asks. Off, the first Save asks for a name and a format.	「儲存」會將宿主頁面開啟的文件以原檔名和原格式傳送回該頁面；無法儲存回去的檔案仍會詢問。關閉後，首次「儲存」會詢問名稱和格式。
+	Save to File Every	儲存到檔案間隔
+	Scroll Sideways with Command + Wheel	使用 Command + 滾輪水平捲動
+	Scroll Sideways with Ctrl + Wheel	使用 Ctrl + 滾輪水平捲動
+	Search settings	搜尋設定
+	Select Inside Unfilled Shapes	選取未填色形狀的內部
+	Select Newly Drawn Objects	選取新繪製的物件
+	Select Paths Edited with Width Tool	選取用寬度工具編輯過的路徑
+	Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.	當寬度工具或其「寬度點編輯」對話方塊變更未選中路徑的可變寬度筆畫時，選取該路徑。關閉後，則保留之前的選取。
+	Select what the drawing and type tools make: shapes, arcs, spirals, flares, Pencil, Paintbrush and Blob Brush strokes, Smart Connector lines, Pen and Curvature paths once you finish them, and type once you stop typing, including from a size dialog. Turn this off to keep the previous selection instead.	選取繪圖和文字工具建立的物件：形狀、圓弧、螺旋線、星芒，鉛筆、繪圖筆刷和點滴筆刷的筆畫，智慧型連接線，完成後的筆型和曲率路徑，以及停止輸入後的文字（包括在大小對話方塊中輸入的文字）。關閉後，則保留之前的選取。
+	Separate the words with commas.	請用逗號分隔各個詞語。
+	Serbian: Cyrillic	塞爾維亞文：西里爾字母
+	Serbian: Latin	塞爾維亞文：拉丁字母
+	Setting description	設定說明
+	Show Artboard Shadows	顯示工作區域陰影
+	Show CMYK and Gray Percents as Whole Numbers	以整數顯示 CMYK 和灰階百分比
+	Show Centerline Command	顯示中心線指令
+	Show Contour Gradient Type	顯示輪廓漸層類型
+	Show Handles When Multiple Anchors Are Selected	選取多個錨點時顯示控制把手
+	Show Pixel Grid Above 600% Zoom	縮放超過 600% 時顯示像素格點
+	Show Samples on White	在白色背景上顯示樣本
+	Show a Center Handle on Radial Repeats	在放射狀重複上顯示中心控制把手
+	Show the Home Screen When No Documents Are Open	沒有開啟文件時顯示首頁
+	Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden.	在「路徑精確工具」選單中顯示「中心線」；即使隱藏，自動化仍可使用此指令。
+	Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.	當放射狀重複物件是唯一選取的物件時，在其中心顯示一個控制把手；拖曳該把手可移動實例所在的圓形。
+	Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.	以一般半粗體介面字型顯示文件分頁名稱，而不是較窄的壓縮字型。「大型頁籤」不受影響。
+	Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.	在圖稿與邊緣或中心對齊的位置顯示線條，並在圖稿與格線相交的位置顯示虛線參考線。關閉此項後，「靠齊字符」不適用。
+	Shows the shadows around artboards in normal Preview.	在正常預視中顯示工作區域周圍的陰影。
+	Slice Line Color	切片線顏色
+	Smart Guide Color	智慧型參考線顏色
+	Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. When off, image pixels have hard edges.	平滑影像，除非「像素預視」自行繪製像素點陣並使用下面的設定。關閉後，影像像素具有硬邊緣。
+	Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. When off, image pixels have hard edges.	當「像素預視」自行繪製像素點陣時平滑影像；否則適用上面的設定。關閉後，影像像素具有硬邊緣。
+	Snap to Glyph Options…	靠齊字符選項…
+	Spelling and hyphenation	拼字與連字號
+	Suggested settings	建議的設定
+	Swedish	瑞典文
+	Switch Selection Tools Keeps the Drawing Tool During a Cmd/Ctrl Hold	按住 Cmd/Ctrl 時切換選取工具保留繪圖工具
+	Switch Selection Tools Keeps the Drawing Tool During a Command Hold	按住 Command 時切換選取工具保留繪圖工具
+	Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold	按住 Ctrl 時切換選取工具保留繪圖工具
+	Tap a key to run its usual shortcut. Hold it past the delay to run the action assigned in Edit › Keyboard Shortcuts once. A Hold assignment takes priority over temporarily switching tools.	輕按按鍵可執行其一般快速鍵。按住超過延遲時間後，會執行一次「編輯 › 鍵盤快速鍵」中指派的操作。「按住」指派優先於暫時切換工具。
+	Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.	輕按工具快速鍵可選取工具。按住它可在釋放前一直使用該工具，釋放後返回上一個工具。「編輯 › 鍵盤快速鍵」中的定時「按住」指派具有更高優先順序。
+	Text Highlights	文字醒目提示
+	The agent settings were changed while automation used this window, so they were put back: only the person at the keyboard can change them. Close Preferences and open it again to change them.	自動化使用此視窗期間，代理設定發生了變更，因此已還原：只有坐在鍵盤前的人才能變更這些設定。請關閉偏好設定並重新開啟後再變更。
+	The first transparency grid color. Set both colors the same for a solid background.	第一個透明度格點顏色。將兩種顏色設為相同可得到純色背景。
+	The list of Language packs hasn't been fetched yet: Refresh List gets it.	尚未取得語言套件清單：按一下「重新整理清單」即可取得。
+	The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current.	工具圖示所使用的影像：經典（0.24 版的工具圖示）或目前。
+	The second transparency grid color. Set both colors the same for a solid background.	第二個透明度格點顏色。將兩種顏色設為相同可得到純色背景。
+	The size of each transparency grid square on screen.	螢幕上每個透明度格點方格的大小。
+	The {language} Language pack is installed.	已安裝 {language} 語言套件。
+	The {language} Language pack is removed.	{language} 語言套件已移除。
+	There is no Language pack for {language} yet.	尚無適用於 {language} 的語言套件。
+	These settings aren't available yet.	這些設定尚無法使用。
+	These settings can't be applied yet.	這些設定尚無法套用。
+	These settings can't be applied: {error}	無法套用這些設定：{error}
+	Transparency Grid Preview	透明度格點預覽
+	Trim Inner Stroke Lobes on Tight Curves	修剪急彎處筆畫的內側凸起
+	Turn Off Data Recovery for Complex Documents	對複雜文件關閉資料復原
+	Type Objects	文字物件
+	Ungroup Keeps Clipping Masks	取消群組時保留剪裁遮色片
+	Ungroup leaves clipping masks whole. Object › Clipping Mask › Release still removes the mask.	取消群組時，剪裁遮色片會保持完整。「物件 › 剪裁遮色片 › 釋放」仍會移除遮色片。
+	Use Fonts Embedded in Imported PDFs	使用匯入 PDF 內嵌的字型
+	Use Standard Sizing When Opening SVG Files	開啟 SVG 檔案時使用標準尺寸
+	Use these colors and size in every document that shows the transparency grid.	在顯示透明度格點的每個文件中使用這些顏色和大小。
+	Uses 96 SVG pixels per inch. Pixel-sized and unitless artwork opens at 75% of its legacy size when neither root dimension is physical.	每英吋使用 96 個 SVG 像素。當兩個根尺寸都不是物理單位時，以像素為單位及無單位的圖稿會按舊版大小的 75% 開啟。
+	Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font.	字型遺失時，為匯入的文字使用 PDF 內嵌的字符；關閉後，使用後備字型。
+	Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute.	使用封閉形狀和字符外框為「對齊」和「均分」尋找視覺中心。
+	Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls.	為介面文字、鍵盤焦點指示符和所選控制項的輪廓使用更高對比度。
+	Warichu Settings opens with Preview on, so the text shows each change as you make it. When the dialog closes, its Preview box is saved to this setting.	「割註設定」開啟時會開啟「預覽」，以便在變更時顯示文字效果。關閉對話方塊時，其「預覽」核取方塊會儲存到此設定。
+	When Pasting Text	貼上文字時
+	When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen.	開啟「靠齊格點」時，一律使用最近的格線。關閉此項後，僅在螢幕上兩個像素範圍內吸附。
+	When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.	拖曳曲線段時，其兩個控制把手都保持方向不變，只變更長度；將控制把手推過錨點會使該錨點變為尖角。按住 Shift 拖曳會覆寫此行為，並沿垂直於弦線的方向彎曲，這可能會變更兩個控制把手的方向。
+	When {app} is closed	當 {app} 關閉時
+	Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.	當筆畫寬度超過曲線的緊繃程度時，筆畫內側會在曲線的中心處停止；此行為適用於畫布、「外框筆畫」以及 PDF、EPS 和 SVG 匯出。
+	Which way the interface is laid out: Language follows the interface language, right to left for Arabic, Hebrew and Persian; Left to Right and Right to Left keep one direction for every language.	介面的排版方向：「跟隨語言」會隨介面語言調整，阿拉伯語、希伯來語和波斯語由右至左排列；「由左至右」和「由右至左」會為所有語言固定一種方向。
+	While Let AI agents use this window and Allow Agent Control are on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft.	開啟「允許 AI 代理使用此視窗」和「允許代理控制」後，此電腦上的 AI 應用程式可以透過 vectorcraft-cli mcp 使用此視窗。代理只能在其代理資料夾中開啟和儲存檔案，預設位置為 Documents/ArtCraft/Agents/VectorCraft。
+	While you drag a bracket of type on a circle or an ellipse, shows a tick every 5 degrees around it and snaps the bracket to a nearby tick.	在圓或橢圓上拖曳文字括號時，會在其周圍每隔 5 度顯示一個刻度，並將括號吸附到附近的刻度。
+	While you hold Cmd/Ctrl with a drawing tool, Switch Selection Tools changes the temporary selection tool. Release Cmd/Ctrl to reset the choice.	使用繪圖工具時按住 Cmd/Ctrl，「切換選取工具」會變更暫時選取工具。釋放 Cmd/Ctrl 即可重設該選取。
+	While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.	拖曳旋轉圖稿或參考線時，會在旋轉中心周圍每隔 5° 顯示一個刻度，並在指標靠近時將旋轉吸附到刻度。
+	Work without a window	無視窗執行
+	not an application	不是應用程式
+	spelling dictionary hyphenation language download install remove	拼字 詞典 連字號 語言 下載 安裝 移除
+	{language} spelling and hyphenation need a Language pack.	{language} 的拼字和連字號需要語言套件。
+	{n} match	{n} 個匹配項
+	{n} matches	{n} 個匹配項
+	{setting}: {page} page	{setting}：{page} 頁面
+	{text} - see all results	{text} - 查看所有結果

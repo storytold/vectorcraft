@@ -284,7 +284,7 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
     }
     // Bad parameters and a missing document fail here, before anything runs.
     let run = FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?;
-    // Typing Real-time Drawing off left out of the document is kept next, so the plug-in is given it.
+    // Typing that isn't in the document yet is kept next, so the plug-in is given it.
     let run = match plugin::keep_unapplied_typing(&mut app.session).map_err(|e| e.to_string())? {
         true => FilterRun::prepare(&app.session, &p).map_err(|e| e.to_string())?,
         false => run,
@@ -694,7 +694,7 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
             return;
         }
     };
-    // Typing started meanwhile with Real-time Drawing off isn't in what the plug-in was given.
+    // Typing started meanwhile isn't in what the plug-in was given.
     if !run.current(&app.session) || plugin::unapplied_typing(&app.session) {
         app.status(format!("{} finished, but the document or the plug-in changed meanwhile: run it again", r.who));
         return;
@@ -768,6 +768,25 @@ pub fn hide_all(app: &mut VectorcraftApp) -> Value {
         n += 1;
     }
     json!({ "hidden": n })
+}
+
+/// The filter runs still pending on this UI, without polling or applying their results. A module
+/// may have several runs; its `plugin` is not a run handle. Cancellation is a request, not an end.
+pub(crate) fn inspect(app: &VectorcraftApp) -> Value {
+    json!(
+        app.plugin_runs
+            .running
+            .iter()
+            .map(|run| json!({
+                "plugin": run.plugin,
+                "label": run.label,
+                "progress": run.progress.fraction(),
+                "hidden": run.hidden,
+                "cancelRequested": run.progress.cancelled(),
+                "holdsDocuments": run.holds(),
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 /// Is a filter running, or an install being checked? The frames go on then, to read their results

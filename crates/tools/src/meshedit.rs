@@ -1,28 +1,32 @@
 //! Picking and dragging mesh points and their handles on the canvas, shared by the Mesh tool and
-//! Direct Selection: gradient meshes, mesh envelopes and warp envelopes alike. A click on a point picks it alone
+//! Direct Selection: gradient meshes, mesh envelopes and warp envelopes alike, and the anchors of a
+//! top object envelope's outline ([`EditPoints`]). A click on a point picks it alone
 //! and focuses it: its handles show and can be dragged too. Shift-clicks add points to the picked
 //! ones or take them away, and Direct Selection's marquee and its clicks on a gradient mesh's line
 //! or patch pick points too ([`part_points`]). The picked points show filled; a drag of one of
 //! them moves them all (`object.mesh.movePoint` for one, `object.mesh.movePoints` for several)
-//! and the arrow keys nudge them. On a gradient mesh a solid fill colour recolours them and the
-//! Transparency panel's opacity fades them (the tool's `meshPoints` option).
+//! and the arrow keys nudge them. On a gradient mesh a solid fill color recolors them and the
+//! Transparency panel's opacity fades them (the tool's `meshPoints` option). Delete removes the
+//! picked anchors of an outline (`edit.clear`).
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use craft_geom::{Point, Vec2};
+use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::live::{GradientMesh, envelope_grid, warp_grid};
-use vectorcraft_doc::{EnvelopeKind, Node, NodeId, NodeKind};
+use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::live::{GradientMesh, envelope_grid, envelope_outline, outline_anchor, outline_handles, warp_grid};
+use vectorcraft_doc::{Document, EnvelopeKind, Node, NodeId, NodeKind};
 
+use crate::drawn::on_canvas;
 use crate::{Action, Mods, Overlay, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
 
 /// The editable grid of `n`: a gradient mesh, a mesh envelope's grid or a warp envelope's
 /// ([`warp_grid`], which its first edit makes a mesh envelope of); not while an envelope's contents
-/// are being edited.
+/// are being edited. A top object envelope has an outline instead ([`EditPoints`]).
 pub fn grid_of(n: &Node) -> Option<Cow<'_, GradientMesh>> {
     match &n.kind {
         NodeKind::Mesh(m) => Some(Cow::Borrowed(m)),
@@ -33,6 +37,23 @@ pub fn grid_of(n: &Node) -> Option<Cow<'_, GradientMesh>> {
         },
         _ => None,
     }
+}
+
+/// The editable grid of object `id` ([`grid_of`]) where the canvas draws it.
+pub(crate) fn drawn_grid(doc: &Document, id: NodeId) -> Option<Cow<'_, GradientMesh>> {
+    let n = doc.node(id).filter(|n| may_have_grid(n))?;
+    #[cfg(test)]
+    crate::drawn::OBJECT_READS.with(|n| n.set(n.get() + 1));
+    grid_drawn_by(n, drawn_transform(doc, id))
+}
+
+/// The editable grid of `n` ([`grid_of`]) taken by `m` from where it is stored to where it is drawn.
+pub(crate) fn grid_drawn_by(n: &Node, m: Affine) -> Option<Cow<'_, GradientMesh>> {
+    let mut grid = grid_of(n)?;
+    if m != Affine::IDENTITY {
+        grid.to_mut().transform(m);
+    }
+    Some(grid)
 }
 
 /// The `{id, index}` entries of a `meshPoints` option ([`MeshEdit::options`]); malformed entries
@@ -48,6 +69,103 @@ pub fn may_have_grid(n: &Node) -> bool {
         NodeKind::Mesh(_) => true,
         NodeKind::Envelope { kind, editing: false, .. } => matches!(**kind, EnvelopeKind::Mesh { .. } | EnvelopeKind::Warp { .. }),
         _ => false,
+    }
+}
+
+/// The points of a node that [`MeshEdit`] picks and drags by number: those of its grid
+/// ([`grid_of`]), or the anchors of a top object envelope's outline
+/// ([`vectorcraft_doc::live::outline_anchor`]).
+pub enum EditPoints<'a> {
+    /// The points of a gradient mesh or an envelope's grid.
+    Grid(Cow<'a, GradientMesh>),
+    /// The anchors of a top object envelope's outline.
+    Outline(Cow<'a, PathData>),
+}
+
+/// What the numbers of a node's [`EditPoints`] depend on: in two versions of the node with equal
+/// layouts they name the same points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PointLayout {
+    /// A grid's rows and columns of patches.
+    Grid(u32, u32),
+    /// The anchors in each subpath of an outline.
+    Outline(Vec<usize>),
+}
+
+impl<'a> EditPoints<'a> {
+    /// The points of `n`; none while an envelope's contents are edited.
+    pub fn of(n: &'a Node) -> Option<Self> {
+        grid_of(n).map(Self::Grid).or_else(|| envelope_outline(n).map(Cow::Borrowed).map(Self::Outline))
+    }
+
+    /// The points of object `id` of `doc` ([`Self::of`]) where the canvas draws them.
+    pub(crate) fn drawn(doc: &'a Document, id: NodeId) -> Option<Self> {
+        let n = doc.node(id).filter(|n| Self::may_be_on(n))?;
+        Self::drawn_by(n, drawn_transform(doc, id))
+    }
+
+    /// The points of `n` ([`Self::of`]) taken by `m` from where they are stored to where they are drawn.
+    pub(crate) fn drawn_by(n: &'a Node, m: Affine) -> Option<Self> {
+        let mut points = Self::of(n)?;
+        if m != Affine::IDENTITY {
+            match &mut points {
+                Self::Grid(g) => g.to_mut().transform(m),
+                Self::Outline(path) => path.to_mut().transform(m),
+            }
+        }
+        Some(points)
+    }
+
+    /// Can `n` have points to edit ([`Self::of`])? Its kind alone answers.
+    pub fn may_be_on(n: &Node) -> bool {
+        may_have_grid(n) || envelope_outline(n).is_some()
+    }
+
+    /// How many points there are.
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Grid(g) => g.points.len(),
+            Self::Outline(path) => path.anchor_count(),
+        }
+    }
+
+    /// Where point `index` is, and its handles as offsets from it.
+    pub fn get(&self, index: usize) -> Option<(Point, [Vec2; 4])> {
+        match self {
+            Self::Grid(g) => g.points.get(index).map(|q| (q.p, q.handles)),
+            Self::Outline(path) => {
+                let (si, ai) = outline_anchor(path, index)?;
+                let sp = path.subpaths.get(si)?;
+                sp.anchors.get(ai).map(|a| (a.p, outline_handles(sp, ai)))
+            }
+        }
+    }
+
+    /// Every point, in the order of their numbers.
+    fn each(&self) -> Box<dyn Iterator<Item = Point> + '_> {
+        match self {
+            Self::Grid(g) => Box::new(g.points.iter().map(|q| q.p)),
+            Self::Outline(path) => Box::new(path.anchors().map(|(.., a)| a.p)),
+        }
+    }
+
+    /// The numbers of the points `keep` accepts.
+    pub fn filter(&self, mut keep: impl FnMut(Point) -> bool) -> Vec<usize> {
+        self.each().enumerate().filter(|(_, q)| keep(*q)).map(|(i, _)| i).collect()
+    }
+
+    /// The point nearest `p` within `tol`.
+    fn near(&self, p: Point, tol: f64) -> Option<usize> {
+        let near = self.each().enumerate().map(|(i, q)| (i, q.distance(p))).filter(|(_, d)| *d <= tol);
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    }
+
+    /// The layout the points' numbers depend on.
+    pub fn layout(&self) -> PointLayout {
+        match self {
+            Self::Grid(g) => PointLayout::Grid(g.rows, g.cols),
+            Self::Outline(path) => PointLayout::Outline(path.subpaths.iter().map(|sp| sp.anchors.len()).collect()),
+        }
     }
 }
 
@@ -111,17 +229,20 @@ struct ActiveDrag {
     /// The picked points, when the drag moves several of them by its offset; empty when it moves
     /// `grab` alone to the pointer.
     many: MeshPoints,
+    /// A handle of a top object envelope's outline is dragged: Alt frees it from the other one.
+    outline_handle: bool,
 }
 
-/// The params of `object.mesh.movePoints` moving `items` by `d`.
-fn move_params(items: &[(NodeId, Vec<usize>)], d: Vec2) -> Value {
-    match items {
+/// The params of `object.mesh.movePoints` moving `items` by `d` on the canvas.
+fn move_params(cx: &ToolContext, items: &[(NodeId, Vec<usize>)], d: Vec2) -> Value {
+    let params = match items {
         [(id, points)] => json!({"id": id.0, "points": points, "dx": d.x, "dy": d.y}),
         _ => {
             let items: Vec<Value> = items.iter().map(|(id, v)| json!({"id": id.0, "points": v})).collect();
             json!({"items": items, "dx": d.x, "dy": d.y})
         }
-    }
+    };
+    on_canvas(cx, items.iter().map(|(id, _)| *id), params)
 }
 
 /// Mesh point picks and point and handle drags on meshes.
@@ -129,12 +250,16 @@ fn move_params(items: &[(NodeId, Vec<usize>)], d: Vec2) -> Value {
 pub struct MeshEdit {
     /// The point last clicked: its handles show and can be dragged.
     focus: Option<(NodeId, usize)>,
+    /// The focused point dropped by a change to the picks.
+    lost_focus: Option<(NodeId, usize)>,
     /// The picked points (the focused one among them).
     picked: MeshPointSelection,
     drag: Option<ActiveDrag>,
     /// Pressed without Shift on points already picked among others: a click (no drag) picks
     /// these alone, as a drag moves every picked point.
     click: Option<(NodeId, Vec<usize>)>,
+    /// A pending click dropped by a change to the picks.
+    lost_click: Option<(NodeId, Vec<usize>)>,
 }
 
 impl MeshEdit {
@@ -149,15 +274,15 @@ impl MeshEdit {
         let tol = cx.tol(5.0);
         if let Some((id, index)) = self.focus
             && ids.contains(&id)
-            && let Some(grid) = cx.doc.node(id).and_then(grid_of)
-            && let Some(q) = grid.points.get(index)
-            && let Some(h) = (0..4).find(|h| q.handles[*h].hypot() > 1e-6 && (q.p + q.handles[*h]).distance(p) <= tol)
+            && let Some(points) = EditPoints::drawn(cx.doc, id)
+            && let Some((q, handles)) = points.get(index)
+            && let Some(h) = handles.iter().position(|h| h.hypot() > 1e-6 && (q + *h).distance(p) <= tol)
         {
             return Some(MeshGrab { id, index, handle: Some(h) });
         }
         let editable = cx.doc.editable();
         ids.iter().filter(|id| editable(**id)).find_map(|id| {
-            let index = grid_of(cx.doc.node(*id)?)?.point_near(p, tol)?;
+            let index = EditPoints::drawn(cx.doc, *id)?.near(p, tol)?;
             Some(MeshGrab { id: *id, index, handle: None })
         })
     }
@@ -168,7 +293,7 @@ impl MeshEdit {
         let mut out: Vec<(NodeId, usize, Vec<usize>)> = vec![];
         for &(id, i) in self.picked.iter() {
             if out.last().is_none_or(|(last, ..)| *last != id) {
-                let len = if shown(id) && editable(id) { cx.doc.node(id).and_then(grid_of).map_or(0, |g| g.points.len()) } else { 0 };
+                let len = if shown(id) && editable(id) { cx.doc.node(id).and_then(EditPoints::of).map_or(0, |q| q.count()) } else { 0 };
                 out.push((id, len, vec![]));
             }
             if let Some((_, len, v)) = out.last_mut()
@@ -184,9 +309,12 @@ impl MeshEdit {
     /// [`Self::press_points`] picks it.
     pub fn press(&mut self, cx: &ToolContext, ids: &[NodeId], grab: MeshGrab, p: Point, shift: bool) -> Vec<Action> {
         let Some(h) = grab.handle else { return self.press_points(cx, ids, grab.id, &[grab.index], p, shift) };
-        let Some(q) = cx.doc.node(grab.id).and_then(grid_of).and_then(|g| g.points.get(grab.index).cloned()) else { return vec![] };
-        let origin = q.p + q.handles.get(h).copied().unwrap_or_default();
-        self.start(ActiveDrag { grab, start: p, origin, at: None, many: vec![] })
+        let Some(points) = EditPoints::drawn(cx.doc, grab.id) else { return vec![] };
+        let Some((q, handles)) = points.get(grab.index) else { return vec![] };
+        let Some(offset) = handles.get(h).filter(|h| h.hypot() > 1e-6) else { return vec![] };
+        let origin = q + *offset;
+        let outline_handle = matches!(points, EditPoints::Outline(_));
+        self.start(ActiveDrag { grab, start: p, origin, at: None, many: vec![], outline_handle })
     }
 
     /// A press at `p` on the points `points` of mesh `id` (one point, a mesh line's ends or a
@@ -194,6 +322,8 @@ impl MeshEdit {
     /// all of them are picked (no drag), else adds them; without it they are picked alone unless
     /// all of them already are. A drag then moves every picked point.
     pub fn press_points(&mut self, cx: &ToolContext, ids: &[NodeId], id: NodeId, points: &[usize], p: Point, shift: bool) -> Vec<Action> {
+        self.lost_focus = None;
+        self.lost_click = None;
         let keys: Vec<(NodeId, usize)> = points.iter().map(|i| (id, *i)).collect();
         let all = keys.iter().all(|k| self.picked.contains(k));
         self.click = None;
@@ -222,11 +352,11 @@ impl MeshEdit {
         let grab = MeshGrab { id, index: points.first().copied().unwrap_or_default(), handle: None };
         // One point goes where the pointer takes it; a line or a patch moves by the drag's offset.
         let origin = match points {
-            [i] => cx.doc.node(id).and_then(grid_of).and_then(|g| g.points.get(*i).map(|q| q.p)).unwrap_or(p),
+            [i] => EditPoints::drawn(cx.doc, id).and_then(|q| q.get(*i)).map_or(p, |(q, _)| q),
             _ => p,
         };
         let many = if count == 1 && keys.len() == 1 { vec![] } else { many };
-        self.start(ActiveDrag { grab, start: p, origin, at: None, many })
+        self.start(ActiveDrag { grab, start: p, origin, at: None, many, outline_handle: false })
     }
 
     fn start(&mut self, d: ActiveDrag) -> Vec<Action> {
@@ -235,24 +365,29 @@ impl MeshEdit {
         vec![Action::Begin(label.into())]
     }
 
-    /// The preview of a drag to `p` (`None` when nothing is being dragged).
-    pub fn drag_to(&mut self, p: Point) -> Option<Vec<Action>> {
+    /// The preview of a drag to `p` (`None` when nothing is being dragged). With `alt`, a handle of
+    /// an outline's smooth anchor moves without turning the other one.
+    pub fn drag_to(&mut self, cx: &ToolContext, p: Point, alt: bool) -> Option<Vec<Action>> {
         let d = self.drag.as_mut()?;
         d.at = Some(p);
         if !d.many.is_empty() {
-            return Some(vec![Action::Preview("object.mesh.movePoints".into(), move_params(&d.many, p - d.origin))]);
+            return Some(vec![Action::Preview("object.mesh.movePoints".into(), move_params(cx, &d.many, p - d.origin))]);
         }
         let g = d.grab;
         let mut params = json!({"id": g.id.0, "index": g.index, "x": p.x, "y": p.y});
         if let Some(h) = g.handle {
             params["handle"] = json!(h);
         }
-        Some(vec![Action::Preview("object.mesh.movePoint".into(), params)])
+        if alt && d.outline_handle {
+            params["independent"] = json!(true);
+        }
+        Some(vec![Action::Preview("object.mesh.movePoint".into(), on_canvas(cx, [g.id], params))])
     }
 
     /// End a drag (`None` when nothing was being dragged). A click on one of several picked
     /// points picks it alone.
     pub fn release(&mut self, cx: &ToolContext) -> Option<Vec<Action>> {
+        self.lost_click = None;
         let d = self.drag.take()?;
         if let Some((id, points)) = self.click.take()
             && d.at.is_none_or(|a| a.distance(d.start) < cx.tol(3.0))
@@ -265,6 +400,7 @@ impl MeshEdit {
     /// Cancel a drag: the point or handle goes back (`None` when nothing was being dragged).
     pub fn cancel(&mut self) -> Option<Vec<Action>> {
         self.click = None;
+        self.lost_click = None;
         self.drag.take().map(|_| vec![Action::Cancel])
     }
 
@@ -280,7 +416,7 @@ impl MeshEdit {
 
     /// Forget the focused and the picked points.
     pub fn unfocus(&mut self) {
-        (self.focus, self.click) = (None, None);
+        (self.focus, self.lost_focus, self.click, self.lost_click) = (None, None, None, None);
         if !self.picked.is_empty() {
             self.picked = Arc::default();
         }
@@ -290,6 +426,8 @@ impl MeshEdit {
     /// taken away and the others added). Returns each mesh with points inside and whether any of
     /// its points are picked now.
     pub fn marquee(&mut self, inside: &[(NodeId, usize)], toggle: bool) -> Vec<(NodeId, bool)> {
+        self.lost_focus = None;
+        self.lost_click = None;
         if !toggle {
             self.picked = Arc::new(inside.iter().copied().collect());
         } else if !inside.is_empty() {
@@ -310,6 +448,8 @@ impl MeshEdit {
     /// (`add`), or taken away from them (`sub`). Returns each mesh with points inside and whether
     /// any of its points are picked now.
     pub fn lasso(&mut self, inside: &[(NodeId, usize)], add: bool, sub: bool) -> Vec<(NodeId, bool)> {
+        self.lost_focus = None;
+        self.lost_click = None;
         if !add && !sub {
             return self.marquee(inside, false);
         }
@@ -348,7 +488,7 @@ impl MeshEdit {
         }
         let d = cx.arrow_nudge(key, mods)?;
         let live = self.live(cx, shown);
-        (!live.is_empty()).then(|| vec![Action::Exec("object.mesh.movePoints".into(), move_params(&live, d))])
+        (!live.is_empty()).then(|| vec![Action::Exec("object.mesh.movePoints".into(), move_params(cx, &live, d))])
     }
 
     /// `{meshPoints: [{id, index}…]}`: the picked points, which a solid fill colour recolours
@@ -365,7 +505,28 @@ impl MeshEdit {
             return;
         }
         self.picked = Arc::new(points_of(value).into_iter().collect());
-        (self.focus, self.click) = (None, None);
+        (self.focus, self.lost_focus, self.click, self.lost_click) = (None, None, None, None);
+    }
+
+    /// Pick the points `picked` alone, during a drag too. The focused point and a click that waits
+    /// for its release stay when their points are among them. A dropped focus comes back when
+    /// the picks grow to include it again and no other point is focused, and a dropped click comes
+    /// back during the same drag when its points come back.
+    pub fn keep(&mut self, picked: MeshPointSelection) {
+        if self.focus.is_some_and(|point| !picked.contains(&point)) {
+            self.lost_focus = self.focus.take();
+        }
+        if picked.len() > self.picked.len() && self.focus.is_none() && self.lost_focus.is_some_and(|point| picked.contains(&point)) {
+            self.focus = self.lost_focus.take();
+        }
+        let contains_click = |(id, points): &(NodeId, Vec<usize>)| points.iter().all(|i| picked.contains(&(*id, *i)));
+        if self.click.as_ref().is_some_and(|click| !contains_click(click)) {
+            self.lost_click = self.click.take();
+        }
+        if self.drag.is_some() && self.click.is_none() && self.lost_click.as_ref().is_some_and(contains_click) {
+            self.click = self.lost_click.take();
+        }
+        self.picked = picked;
     }
 
     /// The picked points of the meshes `shown` accepts, filled, and the focused point's handles
@@ -373,21 +534,21 @@ impl MeshEdit {
     pub fn overlays(&self, cx: &ToolContext, shown: &dyn Fn(NodeId) -> bool) -> Vec<Overlay> {
         let mut out = vec![];
         for (id, points) in self.live(cx, shown) {
-            let Some(grid) = cx.doc.node(id).and_then(grid_of) else { continue };
-            out.extend(points.iter().filter_map(|i| grid.points.get(*i)).map(|q| Overlay::Anchor {
-                p: q.p,
-                color: FEEDBACK,
-                filled: true,
-                size: 5.0,
-            }));
+            let Some(at) = EditPoints::drawn(cx.doc, id) else { continue };
+            let mut anchors = at.each();
+            let mut next = 0;
+            for i in points {
+                let Some(p) = anchors.nth(i - next) else { break };
+                out.push(Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 5.0 });
+                next = i + 1;
+            }
         }
         if let Some((id, index)) = self.focus.filter(|(id, _)| shown(*id))
-            && let Some(grid) = cx.doc.node(id).and_then(grid_of)
-            && let Some(q) = grid.points.get(index)
+            && let Some((q, handles)) = EditPoints::drawn(cx.doc, id).and_then(|at| at.get(index))
         {
-            for h in q.handles.iter().filter(|h| h.hypot() > 1e-6) {
-                out.push(Overlay::Line { a: q.p, b: q.p + *h, color: FEEDBACK, dashed: false });
-                out.push(Overlay::Handle { p: q.p + *h, color: FEEDBACK });
+            for h in handles.iter().filter(|h| h.hypot() > 1e-6) {
+                out.push(Overlay::Line { a: q, b: q + *h, color: FEEDBACK, dashed: false });
+                out.push(Overlay::Handle { p: q + *h, color: FEEDBACK });
             }
         }
         if cx.measurement_labels
@@ -411,6 +572,35 @@ mod tests {
     use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
+
+    #[test]
+    fn keep_restores_focus_when_picks_come_back() {
+        let point = (NodeId(1), 2);
+        let mut edit = MeshEdit::default();
+        edit.marquee(&[point], false);
+        let picked = edit.selection().clone();
+        assert_eq!(edit.focus, Some(point));
+        edit.keep(Arc::default());
+        assert_eq!(edit.focus, None);
+        edit.keep(picked);
+        assert_eq!(edit.focus, Some(point));
+        assert_eq!(edit.lost_focus, None);
+    }
+
+    #[test]
+    fn keep_restores_click_when_picks_come_back() {
+        let (d, e) = doc_with_envelope();
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut edit = MeshEdit::default();
+        edit.marquee(&[(e, 0), (e, 1)], false);
+        let picked = edit.selection().clone();
+        edit.press_points(&c, &[e], e, &[0], Point::new(100.0, 100.0), false);
+        edit.keep(Arc::new([(e, 1)].into()));
+        edit.keep(picked);
+        assert_eq!(edit.release(&c), Some(vec![Action::Commit]));
+        assert_eq!(edit.options()["meshPoints"], json!([{"id": e.0, "index": 0}]));
+    }
 
     /// The rectangle of [`doc_with_rect`] (100..200 square) in a 1×1 mesh envelope.
     fn doc_with_envelope() -> (Document, NodeId) {

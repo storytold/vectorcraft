@@ -13,6 +13,10 @@ use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
+mod drawn;
+pub use drawn::{HeldKeys, drawn_object, placed_within};
+use drawn::{lineage, places_keys};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitKind {
     Fill,
@@ -144,6 +148,17 @@ static IMAGE_PAINT: OnceLock<ImagePaint> = OnceLock::new();
 pub fn set_image_paint(f: ImagePaint) {
     // Already set: the same engine, registered by another session.
     let _ = IMAGE_PAINT.set(f);
+}
+
+/// Converts text into its painted glyph paths for hits beyond its geometric box.
+/// Text shaping and outlining are supplied by the effects crate.
+pub type TextOutline = fn(&SymbolBoxes<'_>, &Node, &dyn Fn(usize) -> bool) -> Option<Node>;
+
+static TEXT_OUTLINE: OnceLock<TextOutline> = OnceLock::new();
+
+/// Register the text outliner used to test character strokes outside a symbol's box.
+pub fn set_text_outline(f: TextOutline) {
+    let _ = TEXT_OUTLINE.set(f);
 }
 
 /// Adds the geometry and raster effects of a symbol instance's active fill and stroke to the fills
@@ -469,6 +484,72 @@ fn outline_live_source(n: &Node) -> Option<Node> {
     Some(copy)
 }
 
+/// Mark pre-existing converted outlines before evaluation. The evaluator copies
+/// the node extras with the art, so even identical generated glyph groups keep
+/// their distinct provenance. In a generated source, already classified live
+/// glyphs inherit their retention from the enclosing evaluation.
+fn mark_source_outlines(n: &Node, inherited: bool) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) {
+        return None;
+    }
+    let mut copy = None;
+    if n.extras().type_outlines && !n.extras().converted_type && !(inherited && keeps_masks(n)) {
+        let mut marked = n.clone();
+        marked.extras_mut().converted_type = true;
+        copy = Some(marked);
+    }
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(marked) = mark_source_outlines(child, inherited)
+            && let Some(children) = copy.get_or_insert_with(|| n.clone()).children_mut()
+        {
+            children[i] = Arc::new(marked);
+        }
+    }
+    copy
+}
+
+/// Mark converted groups in the definitions a live evaluation can read. A copy of
+/// the document preserves the original symbol definitions and their cache keys.
+fn outline_live_document(doc: &Document, source: &Node) -> Option<Document> {
+    let symbols = doc.symbol_boxes();
+    let mut pending = vec![source];
+    let mut seen = HashSet::new();
+    let mut marked = HashMap::new();
+    let mut left = crate::MAX_SYMBOL_NODES;
+    while let Some(n) = pending.pop() {
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            if seen.insert(symbol.as_str())
+                && let Some(s) = symbols.symbol(symbol)
+            {
+                let size = walk_size(&s.art);
+                if size > left {
+                    break;
+                }
+                if let Some(art) = mark_source_outlines(&s.art, false) {
+                    marked.insert(s.name.as_str(), Arc::new(art));
+                }
+                pending.push(&s.art);
+            }
+        } else if let Some(children) = n.children() {
+            pending.extend(children.iter().map(Arc::as_ref));
+        }
+    }
+    if marked.is_empty() {
+        return None;
+    }
+    let mut copy = doc.clone();
+    for s in &mut copy.symbols {
+        if let Some(art) = marked.remove(s.name.as_str()) {
+            s.art = art;
+        }
+    }
+    Some(copy)
+}
+
 /// The art live object `n` of `doc` draws ([`set_live_art`]); [`crate::live::expand_live`] while
 /// nothing is registered. The art is evaluated again when `n`, a symbol of `doc` or its 9-slice
 /// guides or natural size, a pattern of `doc`, its swatches or color groups, or the
@@ -477,6 +558,8 @@ fn outline_live_source(n: &Node) -> Option<Node> {
 fn live_art(doc: &Document, n: &Node, outline: bool) -> Rc<Vec<Node>> {
     let inputs = live_inputs();
     let store = if outline { &EVALUATED_OUTLINE } else { &EVALUATED };
+    let marked = outline.then(|| mark_source_outlines(n, true)).flatten();
+    let n = marked.as_ref().unwrap_or(n);
     if let Some(art) = kept(store, doc, n, inputs) {
         return art;
     }
@@ -484,9 +567,11 @@ fn live_art(doc: &Document, n: &Node, outline: bool) -> Rc<Vec<Node>> {
     LIVE_EVALUATED.with(|c| c.set(c.get() + 1));
     let plain = outline.then(|| outline_live_source(n)).flatten();
     let source = plain.as_ref().unwrap_or(n);
+    let marked_doc = outline.then(|| outline_live_document(doc, source)).flatten();
+    let evaluation_doc = marked_doc.as_ref().unwrap_or(doc);
     let art = Rc::new(match &source.kind {
-        NodeKind::Repeat(r) => r.expand(Some(doc)),
-        _ => LIVE_ART.get().map_or_else(|| crate::live::expand_live(source), |(f, _)| f(Some(doc), source)),
+        NodeKind::Repeat(r) => r.expand(Some(evaluation_doc)),
+        _ => LIVE_ART.get().map_or_else(|| crate::live::expand_live(source), |(f, _)| f(Some(evaluation_doc), source)),
     });
     keep(store, doc, n, inputs, &art, art_size(&art), LIVE_KEPT);
     art
@@ -871,8 +956,10 @@ impl SourceAnchor<'_, '_> {
         if *self.budget == 0 {
             return false;
         }
+        let mut kept = MaskChain(Vec::new());
         for (i, &n) in source.iter().enumerate() {
             opt.outline |= !opt.ignore_layer_preview && opt.scope != Some(n.id) && previews_off(n);
+            kept.0.push(MasksKept::enter(n, opt.ignore_layer_preview));
             if n.clips() && opt.clip_outlines && edits_inside(n, opt.scope) {
                 continue;
             }
@@ -887,7 +974,8 @@ impl SourceAnchor<'_, '_> {
                 && n.clips()
                 && let Some(mask) = n.children().and_then(|children| children.first())
                 && mask.id != next.id
-                && !self.inside_clip(mask, opt.outline)
+                && (!opt.outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get())
+                && !self.inside_clip(mask, mask_outline(opt.outline))
             {
                 return false;
             }
@@ -919,6 +1007,7 @@ impl SourceAnchor<'_, '_> {
             return false;
         }
         opt.outline |= !opt.ignore_layer_preview && opt.scope != Some(n.id) && previews_off(n);
+        let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
         if owns_art && let Some(path) = n.anchor_path() {
             for (_, _, a) in path.anchors().take(*self.budget) {
                 *self.budget -= 1;
@@ -937,8 +1026,9 @@ impl SourceAnchor<'_, '_> {
                 // so effects on the clip group can move the boundary with its contents.
                 return i == 0
                     || !n.clips()
+                    || opt.outline && !(MASKS_KEPT.get() || TEMPLATE_MASKS.get())
                     || opt.clip_outlines && edits_inside(n, opt.scope)
-                    || children.first().is_some_and(|mask| self.inside_clip(mask, opt.outline));
+                    || children.first().is_some_and(|mask| self.inside_clip(mask, mask_outline(opt.outline)));
             }
         }
         false
@@ -1498,9 +1588,10 @@ thread_local! {
 /// or Align to Path, moves and turns each key from where it is stored
 /// ([`crate::blend::blend_key_transforms`], as [`crate::blend::blend_expand`] places them). The
 /// keys keep their ids, so Direct and Group Selection still pick them. `None` when no key moves,
-/// and for objects other than blends. Test the blend's own art ([`hit_leaf`]) on `n`, not on this
-/// copy. The placement is kept as [`placed_blend`] says.
-fn placed_keys(n: &Node) -> Option<Rc<Node>> {
+/// and for objects other than blends. Test the blend's own art (`hit_leaf`) on `n`, not on this
+/// copy. The placement is kept as `placed_blend` says. A copy's keys are placed already: do not
+/// place them again.
+pub fn placed_keys(n: &Node) -> Option<Rc<Node>> {
     placed_blend(n)?.node.clone()
 }
 
@@ -1510,8 +1601,7 @@ fn placed_keys(n: &Node) -> Option<Rc<Node>> {
 /// as long as they and their placed copies add up to [`LIVE_KEPT_SIZE`] at most ([`art_size`]).
 fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     let NodeKind::Blend { children, spec } = &n.kind else { return None };
-    // A stored spine or Align to Path can move the keys.
-    if (spec.spine.is_none() || spec.no_spine) && spec.orientation != crate::live::BlendOrientation::AlignToPath {
+    if !places_keys(n) {
         return None;
     }
     let kept = PLACED.with_borrow_mut(|kept| {
@@ -1593,10 +1683,14 @@ fn placed_key_transform(blend: &Node, placement: &PlacedBlend, key: NodeId) -> O
 /// after blend key placement. Returns the identity for a missing object or one unaffected by
 /// blend placement. A nested blend places its keys from where the outer blend draws them.
 pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
-    let Some(nodes) = doc.ancestry(id).and_then(|chain| chain.iter().map(|a| doc.node(*a)).collect::<Option<Vec<&Node>>>()) else {
+    let Some(nodes) = lineage(doc, id).filter(|nodes| nodes.iter().any(|n| places_keys(n))) else {
         return craft_geom::Affine::IDENTITY;
     };
-    let placed = placed_chain(&nodes);
+    chain_transform(&placed_chain(&nodes))
+}
+
+/// The transform from where the last object of a [`placed_chain`] is stored to where it is drawn.
+fn chain_transform(placed: &[(Cow<'_, Node>, Option<Rc<PlacedBlend>>)]) -> craft_geom::Affine {
     let mut m = craft_geom::Affine::IDENTITY;
     for pair in placed.windows(2) {
         let [(outer, placement), (key, _)] = pair else { continue };
@@ -1607,6 +1701,63 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
         }
     }
     m
+}
+
+/// Gives `f` the objects of `doc` that `reads` accepts as stored, depth first in paint order: each
+/// as stored, then where the blends that hold it draw it, with the transform between the two
+/// ([`drawn_transform`]). A blend comes with its own keys as stored; they follow it where it draws
+/// them. With `scope` (isolation mode) only that object and what it holds are visited, and none when
+/// `doc` does not hold it. A Shaper Group's original shapes, its first child, are left out unless
+/// `scope` is that child or inside it. A walk places each blend once, and only when it holds an
+/// object `reads` accepts, so it costs less than [`drawn_object`] for each of many objects.
+pub fn walk_drawn<'a>(
+    doc: &'a Document,
+    scope: Option<NodeId>,
+    reads: impl Fn(&Node) -> bool,
+    mut f: impl FnMut(&'a Node, &Node, craft_geom::Affine),
+) {
+    fn shown(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+        n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some()))
+    }
+    fn holds(n: &Node, reads: &impl Fn(&Node) -> bool) -> bool {
+        shown(n).any(|c| reads(c) || holds(c, reads))
+    }
+    fn walk<'a>(
+        n: &'a Node,
+        drawn: &Node,
+        m: craft_geom::Affine,
+        reads: &impl Fn(&Node) -> bool,
+        f: &mut impl FnMut(&'a Node, &Node, craft_geom::Affine),
+    ) {
+        if reads(n) {
+            f(n, drawn, m);
+        }
+        if places_keys(n) && !holds(n, reads) {
+            return;
+        }
+        let placement = placed_blend(drawn);
+        let placed = placement.as_ref().and_then(|placement| placement.node.as_deref()).unwrap_or(drawn);
+        for (i, (child, here)) in shown(n).zip(shown(placed)).enumerate() {
+            let turn = placement.as_ref().and_then(|placement| placement.transforms.get(i));
+            walk(child, here, turn.map_or(m, |t| *t * m), reads, f);
+        }
+    }
+    let Some(id) = scope else {
+        for l in &doc.layers {
+            walk(l, l, craft_geom::Affine::IDENTITY, &reads, &mut f);
+        }
+        return;
+    };
+    let Some(nodes) = lineage(doc, id) else { return };
+    let Some((node, holders)) = nodes.split_last() else { return };
+    if !holders.iter().any(|n| places_keys(n)) {
+        walk(node, node, craft_geom::Affine::IDENTITY, &reads, &mut f);
+    } else if reads(node) || holds(node, &reads) {
+        let placed = placed_chain(&nodes);
+        if let Some((here, _)) = placed.last() {
+            walk(node, here, chain_transform(&placed), &reads, &mut f);
+        }
+    }
 }
 
 /// [`compound_part_at`] for object `id` of `doc` hit at `p` where it is drawn: inside a blend's
@@ -1734,6 +1885,7 @@ fn edits_contents(n: &Node) -> bool {
 thread_local! {
     /// Whether the art being tested keeps its masks in Outline view ([`MasksKept`]).
     static MASKS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEMPLATE_MASKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The live text ids of each source whose evaluated art is being tested in Outline view.
     static OUTLINE_TYPE_IDS: RefCell<Vec<HashSet<NodeId>>> = const { RefCell::new(Vec::new()) };
 }
@@ -1747,7 +1899,20 @@ impl OutlineTypeIds {
         let mut outlined_in_symbols = HashSet::new();
         let mut seen = HashSet::new();
         let mut pending: Vec<(&[Arc<Node>], bool)> = Vec::new();
-        let (mut n, mut in_symbol) = (source, false);
+        // A root instance's definition is the source itself; only instances
+        // encountered inside that source introduce a foreign symbol.
+        let mut n = source;
+        if let NodeKind::SymbolInstance { symbol, .. } = &source.kind
+            && let Some(s) = symbols.symbol(symbol)
+        {
+            if !ArtWalk::take(1) {
+                OUTLINE_TYPE_IDS.with_borrow_mut(|stack| stack.push(live));
+                return Self;
+            }
+            seen.insert(s.name.as_str());
+            n = &s.art;
+        }
+        let mut in_symbol = false;
         loop {
             if !ArtWalk::take(1) {
                 break;
@@ -1783,8 +1948,8 @@ impl OutlineTypeIds {
             }
             (n, in_symbol) = (next, inside);
         }
-
-        // The renderer leaves these ids out when converted type in symbol art shares them.
+        // Match the renderer's fallback for converted type in nested symbols.
+        // Converted groups in the source itself carry their mark through evaluation.
         live.retain(|id| !outlined_in_symbols.contains(id));
         OUTLINE_TYPE_IDS.with_borrow_mut(|stack| stack.push(live));
         Self
@@ -1804,27 +1969,53 @@ impl Drop for OutlineTypeIds {
 /// type, whose color glyphs still clip their filled layers by their clip boxes.
 struct MasksKept {
     was: bool,
+    template: bool,
 }
 
 impl MasksKept {
-    /// A guard when `n` keeps its masks in Outline view ([`keeps_masks`]), otherwise none.
-    fn enter(n: &Node) -> Option<Self> {
-        keeps_masks(n).then(|| Self { was: MASKS_KEPT.replace(true) })
+    /// Inherit glyph retention and update the template state for this node.
+    fn enter(n: &Node, ignore_layer_preview: bool) -> Self {
+        let template = TEMPLATE_MASKS.get();
+        if n.is_template() {
+            TEMPLATE_MASKS.set(true);
+        } else if !ignore_layer_preview && previews_off(n) {
+            TEMPLATE_MASKS.set(false);
+        }
+        let was = MASKS_KEPT.get();
+        if keeps_masks(n) {
+            MASKS_KEPT.set(true);
+        }
+        Self { was, template }
+    }
+
+    /// No mask is kept, as in a layer whose Preview is off.
+    fn none() -> Self {
+        Self { was: MASKS_KEPT.replace(false), template: TEMPLATE_MASKS.replace(false) }
     }
 }
 
 impl Drop for MasksKept {
     fn drop(&mut self) {
         MASKS_KEPT.set(self.was);
+        TEMPLATE_MASKS.set(self.template);
     }
 }
 
-/// Does `n` keep the masks in it in Outline view? A template layer does, and so does a group of
+// Restore the nested state from the innermost node outward.
+struct MaskChain(Vec<MasksKept>);
+
+impl Drop for MaskChain {
+    fn drop(&mut self) {
+        while self.0.pop().is_some() {}
+    }
+}
+
+/// Does `n` retain live glyph masks in Outline view? A group of
 /// live type's glyph outlines in evaluated art (marked as type's outlines, not as converted type,
 /// and sharing its id with live text in the source).
 fn keeps_masks(n: &Node) -> bool {
     if n.is_layer() {
-        return n.is_template();
+        return false;
     }
     let extras = n.extras();
     extras.type_outlines && !extras.converted_type && OUTLINE_TYPE_IDS.with_borrow(|stack| stack.iter().any(|ids| ids.contains(&n.id)))
@@ -1835,7 +2026,13 @@ fn keeps_masks(n: &Node) -> bool {
 /// path too, so a click reaches it anywhere there, except where the art keeps its masks
 /// ([`MasksKept`]). Elsewhere only inside the clipping path ([`clip_contains`]).
 fn click_reaches_clipped(clip: &Node, p: Point, outline: bool) -> bool {
-    outline && !MASKS_KEPT.get() || clip_contains(clip, p, outline)
+    outline && !(MASKS_KEPT.get() || TEMPLATE_MASKS.get()) || clip_contains(clip, p, mask_outline(outline))
+}
+
+/// Does a clipping path in art tested in outline (`outline`) clip by its plain shapes, without its
+/// live effects? Not in a template layer, which Outline view draws in Preview.
+fn mask_outline(outline: bool) -> bool {
+    outline && !TEMPLATE_MASKS.get()
 }
 
 /// Is `p` inside the computed clipping region, or one shape of every plain part?
@@ -1926,15 +2123,25 @@ impl AncestorClips {
     pub fn new(doc: &Document, id: NodeId, opt: HitOptions) -> Self {
         let chain = doc.ancestry(id).unwrap_or_default();
         let nodes: Vec<&Node> = chain.iter().filter_map(|id| doc.node(*id)).collect();
-        let below = opt.scope.and_then(|s| chain.iter().position(|id| *id == s)).map_or(0, |i| i + 1);
+        Self::of_lineage(&nodes, opt)
+    }
+
+    /// The clipping ancestors of the last of `nodes`, an object and the containers that hold it, the
+    /// layer first. With the nodes inside a blend's key where the blend draws them ([`placed_keys`]),
+    /// the masks are there too.
+    pub fn of_lineage(nodes: &[&Node], opt: HitOptions) -> Self {
+        let below = opt.scope.and_then(|s| nodes.iter().position(|n| n.id == s)).map_or(0, |i| i + 1);
+        let mut kept = MaskChain(Vec::new());
         let clips = nodes
             .windows(2)
             .enumerate()
             .filter_map(|(k, pair)| {
                 let parent = pair[0];
+                kept.0.push(MasksKept::enter(parent, opt.ignore_layer_preview));
                 let outline = opt.outline || !opt.ignore_layer_preview && nodes.get(below..=k).is_some_and(|ns| ns.iter().any(|n| previews_off(n)));
                 let mask = parent.children()?.first()?;
-                (parent.clips() && mask.id != pair[1].id).then(|| PreparedClip::new(mask, outline))
+                (parent.clips() && mask.id != pair[1].id && (!outline || MASKS_KEPT.get() || TEMPLATE_MASKS.get()))
+                    .then(|| PreparedClip::new(mask, mask_outline(outline)))
             })
             .collect();
         Self(clips)
@@ -2206,22 +2413,70 @@ fn may_hit(parent: &Node, i: usize, c: &Node, p: Point, opt: HitOptions, symbols
         || click_reach(c, symbols, opt).is_none_or(|b| b.inflate(opt.tol, opt.tol).contains(p))
 }
 
+/// Most symbol admission classifications retained per thread.
+const SYMBOL_OUTLINE_KEPT: usize = 256;
+
+// Classification depends only on the definition's own tree. Any nested
+// instance requires conservative placement, regardless of its current definition.
+// Weak identities invalidate on copy-on-write edits without retaining old art.
+thread_local! {
+    static SYMBOL_OUTLINE_REACH: RefCell<Vec<(std::sync::Weak<Node>, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn symbol_extends_outline(source: &Arc<Node>) -> Option<bool> {
+    if let Some(extended) = SYMBOL_OUTLINE_REACH.with_borrow_mut(|cache| {
+        let i = cache.iter().position(|(art, _)| std::ptr::eq(art.as_ptr(), Arc::as_ptr(source)))?;
+        let entry = cache.remove(i);
+        let extended = entry.1;
+        cache.insert(0, entry);
+        Some(extended)
+    }) {
+        return Some(extended);
+    }
+    let mut extended = false;
+    let mut left = crate::MAX_SYMBOL_NODES;
+    let complete = source
+        .try_walk(&mut |n| {
+            if left == 0 || !ArtWalk::take(1) {
+                return ControlFlow::Break(());
+            }
+            left -= 1;
+            extended |= n.clips()
+                || matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
+            ControlFlow::Continue(())
+        })
+        .is_continue();
+    if !complete {
+        return None;
+    }
+    SYMBOL_OUTLINE_REACH.with_borrow_mut(|cache| {
+        cache.insert(0, (Arc::downgrade(source), extended));
+        cache.truncate(SYMBOL_OUTLINE_KEPT);
+    });
+    Some(extended)
+}
+
 /// [`cull_reach`], except where a click is tested in outline (`opt`, and below a layer whose
 /// Preview is off): there groups and layers reach as far as their art, including art past a
 /// clipping path ([`click_reaches_clipped`]). Blends and envelopes whose sources hold a mask are
 /// measured from their evaluated art. Outline reach leaves out geometry effects ([`plain_reach`]).
-/// A layer in Preview also reaches as far as its sublayers do, which may draw in outline. Art
-/// that keeps its masks ([`MasksKept`]) reaches as [`cull_reach`] measures it.
+/// A layer in Preview also reaches as far as its sublayers do, which may draw in outline, and other
+/// art in Preview as far as the layers of symbols in it do ([`with_outlined`]). Art that keeps its
+/// masks ([`MasksKept`]) reaches as [`cull_reach`] measures it.
 fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect> {
-    if MASKS_KEPT.get() || keeps_masks(c) {
+    let opt = HitOptions { outline: opt.outline || !opt.ignore_layer_preview && previews_off(c), ..opt };
+    let _kept = MasksKept::enter(c, opt.ignore_layer_preview);
+    if opt.outline && MASKS_KEPT.get() {
         return cull_reach(c, symbols);
     }
-    let opt = HitOptions { outline: opt.outline || !opt.ignore_layer_preview && previews_off(c), ..opt };
+    if opt.outline && TEMPLATE_MASKS.get() && (!c.is_layer() || c.clips()) {
+        return with_outlined(c, symbols, opt, cull_reach(c, symbols));
+    }
     let members = |children: &[Arc<Node>]| children.iter().fold(None, |acc, m| craft_geom::union_opt(acc, click_reach(m, symbols, opt)));
     // Live art is evaluated only when its sources hold a mask that Outline view draws past;
     // otherwise its plain box holds what it draws.
     let evaluated = || {
-        if !holds_mask(c) {
+        if !holds_mask(c, symbols) {
             return plain_reach(c, symbols);
         }
         live_art(symbols.document(), c, true).iter().fold(None, |acc, n| craft_geom::union_opt(acc, click_reach(n, symbols, opt)))
@@ -2245,9 +2500,108 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
             let base = members(children).map(|b| b.inflate(o, o));
             if evaluates(c) { drawn_reach(symbols, c, base) } else { base }
         }
+        NodeKind::Repeat(r) if opt.outline => {
+            let plain = outline_live_source(c);
+            let r = match plain.as_ref().map(|n| &n.kind) {
+                Some(NodeKind::Repeat(r)) => r,
+                _ => r,
+            };
+            r.unclipped_copy_reach(symbols, |nodes, m| {
+                nodes.iter().fold(None, |acc, n| {
+                    let b = if m == craft_geom::Affine::IDENTITY {
+                        click_reach(n, symbols, opt)
+                    } else {
+                        let rebuilds = n
+                            .try_walk(&mut |part| {
+                                if matches!(
+                                    part.kind,
+                                    NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::SymbolInstance { .. }
+                                ) {
+                                    ControlFlow::Break(())
+                                } else {
+                                    ControlFlow::Continue(())
+                                }
+                            })
+                            .is_break();
+                        if rebuilds {
+                            let mut placed = (**n).clone();
+                            crate::pattern::place_art(&mut placed, m, false);
+                            click_reach(&placed, symbols, opt)
+                        } else {
+                            click_reach(n, symbols, opt).map(|b| m.transform_rect_bbox(b))
+                        }
+                    };
+                    craft_geom::union_opt(acc, b)
+                })
+            })
+        }
+        NodeKind::SymbolInstance { symbol, xf } if opt.outline && symbols.places_art(symbol) => {
+            let source = symbols.symbol_art(symbol)?;
+            let base = plain_reach(c, symbols);
+            // An interrupted measurement must not cull art using its clipped box.
+            let unknown = || Some(Rect::new(-f64::MAX, -f64::MAX, f64::MAX, f64::MAX));
+            match symbol_extends_outline(source) {
+                None => return unknown(),
+                Some(false) => return base,
+                Some(true) => {}
+            }
+            // Plain art is bounded without placing it, which leaves the allowance to the
+            // instances the click is on.
+            if let Some(b) = symbols.unclipped_placement(c) {
+                return craft_geom::union_opt(base, Some(b));
+            }
+            // The same placement and allowance as the symbol part walk. In particular, a
+            // transformed nested Grid lays out along the document axes after placement.
+            if symbols.slice_map(symbol, *xf).is_some() {
+                // A part can cross cells which the original clipped group does not reach.
+                // Its per-part placement below decides the hit within the existing limit.
+                return unknown();
+            }
+            let placed = symbols.outline_placement(c, opt.ignore_layer_preview, || {
+                ArtWalk::measuring(|| {
+                    let size = walk_size(source);
+                    if size > crate::MAX_SYMBOL_NODES || !ArtWalk::take(size) {
+                        return None;
+                    }
+                    let art = InstanceArt::of(symbols.document(), c)?;
+                    let reach = click_reach(&art.place(&art.art, None)?, symbols, opt);
+                    (!ArtWalk::used_up()).then_some(reach)
+                })
+            });
+            let Some(placed) = placed else { return unknown() };
+            craft_geom::union_opt(base, placed)
+        }
         _ if opt.outline => plain_reach(c, symbols),
-        _ => cull_reach(c, symbols),
+        _ => with_outlined(c, symbols, opt, cull_reach(c, symbols)),
     }
+}
+
+/// `base`, how far `n` reaches in Preview, grown by the reach in outline of art that holds a layer
+/// whose Preview is off ([`draws_outlined`]): that layer shows its art past the clipping paths in
+/// it. What a clipping path of `n` itself hides stays hidden, and with
+/// [`HitOptions::ignore_layer_preview`] no layer counts.
+fn with_outlined(n: &Node, symbols: &SymbolBoxes, opt: HitOptions, base: Option<Rect>) -> Option<Rect> {
+    if opt.ignore_layer_preview || n.clips() || !draws_outlined(n, symbols) {
+        return base;
+    }
+    let _none = MasksKept::none();
+    craft_geom::union_opt(base, click_reach(n, symbols, HitOptions { outline: true, ..opt }))
+}
+
+/// Does `n` hold a layer whose Preview is off, itself or in the art of a symbol it shows? Template
+/// layers draw in Preview.
+fn draws_outlined(n: &Node, symbols: &SymbolBoxes) -> bool {
+    if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_)) {
+        return false;
+    }
+    n.try_walk(&mut |m| {
+        let outlined = match &m.kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbols.outlines_a_layer(symbol),
+            _ => previews_off(m) && !m.is_template(),
+        };
+        if outlined { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })
+    .is_break()
 }
 
 /// Can a click hit `c`, the child `i` of `parent`, or something inside it, wherever it is? Not
@@ -2277,9 +2631,14 @@ fn cull_reach(c: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     drawn_reach(symbols, c, plain_reach(c, symbols))
 }
 
-/// Do the sources of live object `n` hold a clip group or a layer with a clipping mask at any depth?
-fn holds_mask(n: &Node) -> bool {
-    n.children().is_some_and(|c| c.iter().any(|m| m.clips() || holds_mask(m)))
+/// Do the sources of live object `n` hold a clip group or a layer with a clipping mask at any depth,
+/// or a symbol instance whose art may draw past its box in outline ([`symbol_extends_outline`])?
+fn holds_mask(n: &Node, symbols: &SymbolBoxes) -> bool {
+    let extends = |m: &Node| match &m.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.symbol_art(symbol).is_some_and(|art| symbol_extends_outline(art) != Some(false)),
+        _ => m.clips() || holds_mask(m, symbols),
+    };
+    n.children().is_some_and(|c| c.iter().any(|m| extends(m)))
 }
 
 /// [`cull_reach`] without the art that geometry effects draw.
@@ -2394,7 +2753,7 @@ fn hit_children(
     let children = parent.children()?;
     let clip = children.first().filter(|_| parent.clips());
     // A template layer keeps its masks in Outline view ([`MasksKept`]).
-    let _kept = opt.outline.then(|| MasksKept::enter(parent)).flatten();
+    let _kept = MasksKept::enter(parent, opt.ignore_layer_preview);
     // The selection tools in isolation mode within a clip group (or a layer with a clipping mask)
     // hit what it holds outside its clipping mask too.
     let edited = clip.is_some() && opt.clip_outlines && editable_only && edits_inside(parent, opt.scope);
@@ -2587,7 +2946,7 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
     // In Outline view (here, also on a layer whose Preview is off) a clip group's art reaches past
     // its clipping path ([`click_reach`]).
     let outline = opt.outline || !opt.ignore_layer_preview && previews_off(n);
-    let reach = if outline { click_reach(n, symbols, opt) } else { n.reach_bounds_with(symbols) };
+    let reach = if outline { click_reach(n, symbols, opt) } else { with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)) };
     if !edits_contents(n) && n.extras().shaper.is_none() && reach.is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p)) {
         return false;
     }
@@ -2595,7 +2954,7 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
             // A layer with Preview off is clicked in outline, as [`hit_children`] clicks it.
             let opt = HitOptions { outline, ..opt };
-            let _kept = outline.then(|| MasksKept::enter(n)).flatten();
+            let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
             if n.clips()
                 && let Some(clip) = children.first()
             {
@@ -2782,6 +3141,11 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             if let Some(k) = hit_stroke(n, &bp, *rule, p, opt) {
                 return Some(k);
             }
+            // Nonuniform text placement outlines a character stroke into a filled path.
+            // That temporary artwork still represents a stroke for Path Only selection.
+            if ArtOnly::on() && n.extras().outlined_text_stroke && !opt.outline && has_fill && fill_contains(&bp, *rule, p) {
+                return Some(HitKind::Stroke);
+            }
             if !opt.outline && !opt.path_only && has_fill && fill_contains(&bp, *rule, p) {
                 return Some(HitKind::Fill);
             }
@@ -2852,7 +3216,21 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
                     return Some(hit);
                 }
             }
-            n.geometric_bounds_with(symbols).filter(|b| b.inflate(opt.tol, opt.tol).contains(p))?;
+            if !n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+                // In a symbol's art, the character strokes can paint beyond the text's box.
+                // Test the painted glyph paths there rather than accepting the whole reach box.
+                if ArtOnly::on()
+                    && !opt.outline
+                    && !opt.fill_only
+                    && n.projection().is_none()
+                    && let NodeKind::Text(t) = &n.kind
+                    && t.char_stroke_reach() > 0.0
+                    && let Some(art) = TEXT_OUTLINE.get().and_then(|outline| outline(symbols, n, &|count| ArtWalk::take(count as u64)))
+                {
+                    return hit_any(&art, p, HitOptions { unfilled_interiors: false, ..opt }, symbols);
+                }
+                return None;
+            }
             match &n.kind {
                 NodeKind::Text(t) if matches!(t.kind, crate::TextKind::Point) => within_point_type(n, t, p, opt.tol).then_some(HitKind::Bounds),
                 NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
@@ -3063,12 +3441,12 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
     if !opt.reaches_visible(n, false) || ArtWalk::charged() && !ArtWalk::take(1) {
         return None;
     }
+    let opt = HitOptions { outline: opt.outline || !opt.ignore_layer_preview && previews_off(n), ..opt };
     // As in [`may_hit`], skip art whose reach does not hold `p` before testing its outline or fill.
-    if !edits_contents(n)
-        && n.extras().shaper.is_none()
-        && (if opt.outline { click_reach(n, symbols, opt) } else { drawn_reach(symbols, n, n.reach_bounds_with(symbols)) })
-            .is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p))
-    {
+    let reach = || {
+        if opt.outline { click_reach(n, symbols, opt) } else { with_outlined(n, symbols, opt, drawn_reach(symbols, n, n.reach_bounds_with(symbols))) }
+    };
+    if !edits_contents(n) && n.extras().shaper.is_none() && reach().is_some_and(|b| !b.inflate(opt.tol, opt.tol).contains(p)) {
         return None;
     }
     // A group whose own geometry effects reshape its members hits where that art is drawn.
@@ -3080,8 +3458,8 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
     }
     match &n.kind {
         // A frame background paints outside its own glyph clip, as in hit_children.
-        NodeKind::Group { children, clip } => {
-            let _kept = opt.outline.then(|| MasksKept::enter(n)).flatten();
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+            let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
             if *clip && let Some(c) = children.first() {
                 if let Some(kind) = clip_background_hit(c, p, opt, symbols, false) {
                     return Some(kind);
@@ -3316,7 +3694,7 @@ impl FindPart<'_> {
             return None;
         }
         // A template layer in the art keeps its masks in Outline view ([`MasksKept`]).
-        let _kept = outline.then(|| MasksKept::enter(n)).flatten();
+        let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
         let whole = self.art.whole(n, whole);
         if n.clips()
             && let Some(first) = children.first()
@@ -3359,28 +3737,40 @@ impl FindPart<'_> {
     }
 }
 
-/// What a click at `p` hits of symbol instance `n`'s art where the canvas draws it (`None` in
-/// Outline, [`HitOptions::outline`]): its strokes, and the art that the live geometry effects of a
+/// What a click at `p` hits of symbol instance `n`'s art where the canvas draws it: its
+/// outlines in Outline view, and in Preview its strokes and the art that the live geometry effects of a
 /// clipping path in it show past the art's box. `None` for an instance of a missing symbol, of a
 /// symbol that holds an instance of itself or nests too deep ([`SymbolBoxes::art`]), and of art past
 /// the 9-slice object limit ([`InstanceArt::of`]), when `p` is outside the instance's reach
-/// ([`Node::reach_bounds_with`]), and once the click has visited as many objects of symbol art as
-/// [`ArtWalk`] allows.
+/// ([`Node::reach_bounds_with`], with the layers of its art whose Preview is off: [`with_outlined`])
+/// in Preview, and once the click has visited as many objects of symbol art as [`ArtWalk`] allows.
 fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    if opt.outline || symbols.art(symbol).is_none() || !n.reach_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
+    let in_reach = || with_outlined(n, symbols, opt, n.reach_bounds_with(symbols)).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p));
+    let shows = || symbols.art(symbol).is_some() || symbols.outlines_a_layer(symbol);
+    if !symbols.places_art(symbol) || !opt.outline && !(shows() && in_reach()) {
         return None;
     }
     let _walk = ArtWalk::open();
     if ArtWalk::used_up() {
         return None;
     }
-    let art = InstanceArt::of(symbols.document(), n)?;
+    let art = if opt.outline {
+        let source = symbols.symbol_art(symbol)?;
+        let NodeKind::SymbolInstance { xf, .. } = &n.kind else { return None };
+        let size = symbols.slice_map(symbol, *xf).map_or_else(|| walk_size(source), |m| m.most_placed_with(source, symbols));
+        if !ArtWalk::take(size) {
+            return None;
+        }
+        InstanceArt::of(symbols.document(), n)?
+    } else {
+        InstanceArt::of(symbols.document(), n)?
+    };
     #[cfg(test)]
     ARTS_WALKED.with(|c| c.set(c.get() + 1));
     let opt = HitOptions { clip_outlines: false, ..opt };
     let _art_only = ArtOnly::set();
-    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: false }.find(&art.art, &mut vec![], None, false)
+    FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: false }.find(&art.art, &mut vec![], None, opt.outline)
 }
 
 /// Coverage keeps the symbol hierarchy so its members inherit opacity and visibility. The walk
@@ -3482,6 +3872,9 @@ thread_local! {
     /// How many more objects the click or marquee may visit under the art walk limit
     /// ([`ArtWalk`]), or `None` outside one.
     static ART_WALK_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// How many more objects it may place to measure reaches ([`ArtWalk::measuring`]), or `None`
+    /// outside a walk and while measuring.
+    static ART_REACH_LEFT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Whether [`hit_any`] is testing symbol art that [`FindPart`] placed ([`ArtWalk::charge`]).
     static ART_WALK_CHARGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3519,7 +3912,20 @@ impl ArtWalk {
             #[cfg(not(test))]
             let limit = crate::MAX_SYMBOL_NODES;
             ART_WALK_LEFT.set(Some(limit));
+            ART_REACH_LEFT.set(Some(crate::MAX_SYMBOL_NODES));
         }
+    }
+
+    /// Runs `measure`, which places symbol art only to find how far it reaches, with an allowance
+    /// of its own: [`crate::MAX_SYMBOL_NODES`] objects in all for the click or marquee. Measuring
+    /// instances far from it then leaves the limit to the art under it.
+    fn measuring<R>(measure: impl FnOnce() -> R) -> R {
+        // Already measuring, or no walk under way.
+        let Some(left) = ART_REACH_LEFT.take() else { return measure() };
+        let walk = ART_WALK_LEFT.replace(Some(left));
+        let measured = measure();
+        ART_REACH_LEFT.set(ART_WALK_LEFT.replace(walk));
+        measured
     }
 
     /// Is nothing left?
@@ -3553,6 +3959,7 @@ impl Drop for ArtWalk {
     fn drop(&mut self) {
         if self.outermost {
             ART_WALK_LEFT.set(None);
+            ART_REACH_LEFT.set(None);
         }
     }
 }
@@ -3594,9 +4001,9 @@ pub fn symbol_part_outline(doc: &Document, inst: &Node, path: &[u32]) -> Option<
 /// ([`HitOptions::outline`]) and below a layer whose Preview is off, in the art or around the
 /// instance (the isolated container [`HitOptions::scope`] and the layers around it apart), the
 /// outlines are not cut by clipping paths, as the canvas draws the clipped art whole there and
-/// [`symbol_part_at`] picks it there; in a template layer they are cut to the bounds of the plain
-/// clipping paths, without their live effects ([`MasksKept`]). The outline is empty when the effects of a clipping path around
-/// the object leave no region. Elsewhere the outlines follow the geometry effects of the instance's
+/// [`symbol_part_at`] picks it there; in a template layer they are cut as in Preview
+/// ([`MasksKept`]). The outline is empty when the effects of a clipping path around the object
+/// leave no region. Elsewhere the outlines follow the geometry effects of the instance's
 /// active fill and stroke, as [`symbol_part_at`] does. Outlining visits at most as many objects of
 /// symbol art as one click does ([`ArtWalk`]), the art of the instances nested in the part included,
 /// and leaves out what is past that limit.
@@ -3612,14 +4019,12 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
     let mut n = &art.art;
     let mut mask = false;
     // A template layer in the art keeps its masks in Outline view, for the part and what it holds.
-    let mut kept = None;
+    let mut kept = MaskChain(Vec::new());
     for &i in path {
         let children = n.children()?;
         whole = art.whole(n, whole);
-        outline = outline || previews_off(n);
-        if outline && kept.is_none() {
-            kept = MasksKept::enter(n);
-        }
+        outline |= !opt.ignore_layer_preview && previews_off(n);
+        kept.0.push(MasksKept::enter(n, opt.ignore_layer_preview));
         if i != 0
             && n.clips()
             && let Some(first) = children.first()
@@ -3643,10 +4048,10 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
 /// the effects leave no region, or the box is outside `limit`.
 fn limit_within(clip: &Node, limit: Option<Rect>, outline: bool) -> Option<Option<Rect>> {
     use craft_geom::kurbo::Shape;
-    if outline && !MASKS_KEPT.get() {
+    if outline && !(MASKS_KEPT.get() || TEMPLATE_MASKS.get()) {
         return Some(limit);
     }
-    let region = if outline { None } else { clip_region(clip) };
+    let region = if mask_outline(outline) { None } else { clip_region(clip) };
     let bounds = match region.as_deref() {
         Some(Some((bp, _))) if !bp.elements().is_empty() => Some(bp.bounding_box()),
         Some(_) => return None,
@@ -3718,7 +4123,7 @@ fn outline_within(n: &Node, symbols: &SymbolBoxes, limit: Option<Rect>, outline:
     let Some(children) = n.children() else { return };
     let outline = outline || previews_off(n);
     // A template layer keeps its masks in Outline view ([`MasksKept`]).
-    let _kept = outline.then(|| MasksKept::enter(n)).flatten();
+    let _kept = MasksKept::enter(n, false);
     if n.clips()
         && let Some((first, rest)) = children.split_first()
     {
@@ -3818,7 +4223,7 @@ pub fn marquee(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool) -> 
 }
 
 /// [`marquee`] in the view the canvas shows: with `outline` (Outline view), and below a layer
-/// whose Preview is off, a clipping path counts by its plain shapes, without its live effects, as
+/// whose Preview is off, ordinary masks do not restrict the drawn contours, as
 /// the clicks of [`HitOptions::outline`] do. With `skip_guides` (Lock Guides is on or the guides
 /// are hidden, as [`HitOptions::skip_guides`]), the paths made into guides are not touched, at the
 /// top or inside a group, so a group is not taken for a guide in it (#8538).
@@ -4671,7 +5076,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         let mut out = vec![];
         let outline = outline || previews_off(l);
         let drawn = drawn.or_else(|| touched_in_art(l, s, probe, rules, outline));
-        let inner = probe_in_parent(l, probe, outline);
+        let inner = probe_in_view_parent(l, probe, outline);
         for (i, c) in l.children().into_iter().flatten().enumerate() {
             if c.is_layer() {
                 if let Some(inner) = if drawn.is_some() { Some(probe.clone()) } else { inner.clone() }
@@ -4753,6 +5158,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     /// path is touched by its own geometry under outer masks alone, and on the edge of its region
     /// ([`clip_edge_touches`]).
     fn touches(n: &Node, s: &SymbolBoxes, probe: &Probe, scope: Option<NodeId>, rules: Rules, outline: bool) -> bool {
+        let _kept = MasksKept::enter(n, false);
         // Locked or hidden guides are not touched ([`Rules::skips`]).
         if rules.skips(n) {
             return false;
@@ -4824,7 +5230,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             },
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
                 let outline = outline || previews_off(n);
-                let inner = probe_in_parent(n, probe, outline);
+                let inner = probe_in_view_parent(n, probe, outline);
                 children.iter().enumerate().any(|(i, c)| {
                     c.visible
                         && !shaper_hides(n, i, scope)
@@ -4858,7 +5264,15 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 }
             },
             NodeKind::Compound { children, .. } => children.iter().any(|c| c.visible && touches(c, s, probe, scope, rules, outline)),
-            NodeKind::Repeat(spec) => spec.expand(Some(s.document())).iter().any(|copy| touches(copy, s, probe, scope, rules, outline)),
+            NodeKind::Repeat(spec) => {
+                if outline {
+                    let art = live_art(s.document(), n, true);
+                    let _ids = OutlineTypeIds::enter(n, s);
+                    art.iter().any(|copy| touches(copy, s, probe, scope, rules, true))
+                } else {
+                    spec.expand(Some(s.document())).iter().any(|copy| touches(copy, s, probe, scope, rules, false))
+                }
+            }
             // A symbol instance is touched by its box, and outside it where the live geometry
             // effects of a clipping path in its art show the art, or where the geometry effects of
             // its active fill or stroke reshape the art ([`painted_touches`]). In the art of another
@@ -4866,7 +5280,8 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             // ([`ArtOnly`]) and those shapes.
             NodeKind::SymbolInstance { .. } => {
                 !ArtOnly::on() && box_touches(n, s, probe)
-                    || !outline && (instance_art_touches(n, s, probe, rules) || painted_touches(n, s, probe, rules.ignore_fills))
+                    || instance_art_touches(n, s, probe, rules, outline)
+                    || !outline && painted_touches(n, s, probe, rules.ignore_fills)
             }
             // An image is touched by its frame (exact quad on path probes; outline-only when
             // ignoring fill areas or in Outline mode with Show Images in Outline Mode off), and
@@ -4916,6 +5331,18 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 }
                 Probe::Rect(_) | Probe::ClippedRect { .. } => box_touches(n, s, probe),
             },
+            // A blend or an envelope is touched by its box, and in outline also where its evaluated
+            // art draws past the clipping paths in its sources. In Preview only the layers of
+            // symbols in that art whose Preview is off draw so.
+            NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. } => {
+                box_touches(n, s, probe)
+                    || !mask_outline(outline) && outlined_touches(n, s, probe, rules)
+                    || mask_outline(outline) && holds_mask(n, s) && {
+                        let art = live_art(s.document(), n, true);
+                        let _ids = OutlineTypeIds::enter(n, s);
+                        art.iter().any(|a| a.visible && touches(a, s, probe, None, rules, true))
+                    }
+            }
             _ => box_touches(n, s, probe),
         }
     }
@@ -4941,27 +5368,76 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     /// Does `probe` touch the art of symbol instance `n` placed as the canvas draws it, as
     /// it touches a group of that art? Only for art whose clipping paths have live geometry effects
     /// ([`SymbolBoxes::art`]), or for any art while [`ArtOnly`] is on, and only when `probe` meets the
-    /// instance's reach ([`Node::reach_bounds_with`]): elsewhere the art lies within the instance's
-    /// box. Not once the marquee has placed as many objects of symbol art as [`ArtWalk`] allows.
-    fn instance_art_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules) -> bool {
+    /// instance's reach ([`Node::reach_bounds_with`], [`with_outlined`]): elsewhere the art lies
+    /// within the instance's box, except in layers whose Preview is off, which are then touched
+    /// alone ([`outlined_touches`]). Not once the marquee has placed as many objects of symbol art
+    /// as [`ArtWalk`] allows.
+    fn instance_art_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules, outline: bool) -> bool {
         let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
-        if s.art(symbol).is_none_or(|a| a.reshaped.is_none() && !ArtOnly::on()) || !n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b)) {
+        if !s.places_art(symbol) {
+            return false;
+        }
+        let whole = outline || s.art(symbol).is_some_and(|a| a.reshaped.is_some() || ArtOnly::on());
+        if !whole && !s.outlines_a_layer(symbol) {
+            return false;
+        }
+        let opt = HitOptions { outline, ..HitOptions::default() };
+        let reach = if outline { click_reach(n, s, opt) } else { with_outlined(n, s, opt, n.reach_bounds_with(s)) };
+        if !reach.is_some_and(|b| probe.meets_reach(b)) {
             return false;
         }
         let _walk = ArtWalk::open();
         if ArtWalk::used_up() {
             return false;
         }
+        if outline {
+            let Some(source) = s.symbol_art(symbol) else { return false };
+            let NodeKind::SymbolInstance { xf, .. } = &n.kind else { return false };
+            let size = s.slice_map(symbol, *xf).map_or_else(|| walk_size(source), |m| m.most_placed_with(source, s));
+            if !ArtWalk::take(size) {
+                return false;
+            }
+        }
         let Some(art) = InstanceArt::of(s.document(), n) else { return false };
-        if !ArtWalk::take(art.size()) {
+        if !outline && !ArtWalk::take(art.size()) {
             return false;
         }
         #[cfg(test)]
         ARTS_WALKED.with(|c| c.set(c.get() + 1));
+        let Some(placed) = art.place(&art.art, None).filter(|placed| placed.visible) else { return false };
+        if !whole {
+            return outlined_touches(&placed, s, probe, rules);
+        }
         let _art_only = ArtOnly::set();
-        art.place(&art.art, None).is_some_and(|placed| placed.visible && touches(&placed, s, probe, None, rules, false))
+        touches(&placed, s, probe, None, rules, outline)
+    }
+    /// Does `probe` touch the art of a layer in `n` whose Preview is off, where no clipping path
+    /// around that layer hides it? `n` is placed symbol art in Preview. The art beside the layer
+    /// is left out: the instance's box holds it.
+    fn outlined_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, rules: Rules) -> bool {
+        match &n.kind {
+            NodeKind::Layer { .. } if previews_off(n) && !n.is_template() => {
+                let _art_only = ArtOnly::set();
+                touches(n, s, probe, None, rules, true)
+            }
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
+                let _kept = MasksKept::enter(n, false);
+                let Some(inner) = probe_in_view_parent(n, probe, false) else { return false };
+                children
+                    .iter()
+                    .enumerate()
+                    .skip(usize::from(n.clips()))
+                    .any(|(i, c)| c.visible && !shaper_hides(n, i, None) && outlined_touches(c, s, &inner, rules))
+            }
+            NodeKind::SymbolInstance { .. } => instance_art_touches(n, s, probe, rules, false),
+            NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. } => {
+                draws_outlined(n, s) && live_art(s.document(), n, false).iter().any(|a| a.visible && outlined_touches(a, s, probe, rules))
+            }
+            _ => false,
+        }
     }
     fn collect_leaves(n: &Node, s: &SymbolBoxes, probe: &Probe, scope: Option<NodeId>, rules: Rules, outline: bool, out: &mut Vec<NodeId>) {
+        let _kept = MasksKept::enter(n, false);
         match &n.kind {
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } => {
                 let outline = outline || previews_off(n);
@@ -4974,7 +5450,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     collect_drawn(n, &drawn, scope, out);
                     return;
                 }
-                let inner = probe_in_parent(n, probe, outline);
+                let inner = probe_in_view_parent(n, probe, outline);
                 for (i, c) in children.iter().enumerate() {
                     if !c.visible || c.locked || shaper_hides(n, i, scope) {
                         continue;
@@ -5061,9 +5537,16 @@ pub fn marquee_in(parent: &Node, r: Rect) -> Option<Rect> {
     }
 }
 
-/// The part of `probe` in which it can touch the children of `parent`, by the region its
-/// clipping path clips to ([`clip_region`]), or by that path's plain parts with `outline`
-/// ([`marquee_in_view`]).
+/// Restrict a view-aware probe only by masks that the view draws.
+fn probe_in_view_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
+    if outline && !(MASKS_KEPT.get() || TEMPLATE_MASKS.get()) && !keeps_masks(parent) && !parent.is_template() {
+        Some(probe.clone())
+    } else {
+        probe_in_parent(parent, probe, mask_outline(outline) && !parent.is_template())
+    }
+}
+
+/// Geometric probe restriction, including the legacy plain-mask query.
 fn probe_in_parent(parent: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
     match parent.children().and_then(|c| c.first()) {
         Some(clip) if parent.clips() => probe_in_clip(clip, probe, outline),

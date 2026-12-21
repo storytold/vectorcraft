@@ -28,8 +28,11 @@
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
-//!   a path, or with `data: true`, as `pngBase64`; `warnings` when an image couldn't be decoded or a
-//!   Rasterize image was made at the resolution of the drawing around it, as a PNG export says)
+//!   a path, or with `data: true`, as `pngBase64`; linked images and placed documents drawn from
+//!   their files; `warnings` as a PNG export gives them: type that doesn't fit its frame, a stroke
+//!   outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made
+//!   at the resolution of the drawing around it, type in a missing font or style, and linked files
+//!   drawn from their previews)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -53,7 +56,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::rasterfx::with_render_warnings;
+use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -256,6 +259,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "nativeMenuBar": app.services.native_menu.is_some(),
         // Saves and exports still being written in the background (Background Save / Export).
         "background": app.background.jobs.iter().filter(|j| !j.label.is_empty()).map(|j| j.label.as_str()).collect::<Vec<_>>(),
+        // Current plug-in filter runs, separate from background saves and exports. Reading them
+        // does not poll a worker or apply its output.
+        "pluginRuns": crate::plugin_runs::inspect(app),
         // Documents still being read off the UI thread (File › Open, Open Recent): their paths, without
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
@@ -1841,15 +1847,16 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
             let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
             opts.trace_views = trace_views == Some(true);
-            let (img, warnings) = with_render_warnings(|| app.canvas.renderer.render_region_with(&doc, r, scale, &opts));
+            // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+            let renderer = &mut app.canvas.renderer;
+            let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
             };
             let data = data == Some(true);
             let mut out = json!({"width": img.width, "height": img.height});
-            // As a PNG export says: an image that couldn't be decoded is missing from the picture, and
-            // a Rasterize image was made at the resolution of the drawing around it.
+            // The notes a PNG export of the artboard gives, in its order.
             if !warnings.is_empty() {
                 out["warnings"] = json!(warnings);
             }

@@ -679,10 +679,10 @@ fn an_unfinished_character_value_does_not_reach_text_that_takes_a_canceled_previ
     assert_eq!(run_values(&p.app(), second, |s| s.tracking), [("Ab".to_string(), 1.0)], "the new text takes 1, not 3+1");
 }
 
-/// With Real-time Drawing off, a Type tool range that reaches into typing not applied yet is
-/// another range than the applied text it starts in.
+/// A Type tool range that reaches into the typing in progress is another range than the text it
+/// starts in, with Real-time Drawing off too.
 #[test]
-fn an_unfinished_character_value_does_not_reach_a_range_with_unapplied_typing() {
+fn an_unfinished_character_value_does_not_reach_a_range_with_new_typing() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
@@ -699,7 +699,7 @@ fn an_unfinished_character_value_does_not_reach_a_range_with_unapplied_typing() 
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
     assert_eq!(app.session.tool_options()["typing"], json!(true));
     let tracking = |s: &CharStyle| s.tracking;
-    assert_eq!(run_values(&app, id, tracking), [("Ab".to_string(), 0.0)], "the typing is not applied yet");
+    assert_eq!(run_values(&app, id, tracking), [("AbCd".to_string(), 0.0)]);
     app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
     let mut p = Panel::new(app, show);
     type_unfinished(&mut p, "Tracking");
@@ -708,7 +708,7 @@ fn an_unfinished_character_value_does_not_reach_a_range_with_unapplied_typing() 
     assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 1.0)], "the longer range takes 1, not 3+1");
 }
 
-/// Settling unapplied typing keeps an unfinished Character value for the Select All range.
+/// Settling typing in progress keeps an unfinished Character value for the Select All range.
 #[test]
 fn an_unfinished_character_value_survives_select_all_typing_settling() {
     use crate::tests::panel_harness::Panel;
@@ -727,13 +727,13 @@ fn an_unfinished_character_value_survives_select_all_typing_settling() {
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
     assert_eq!(app.session.tool_options()["typing"], json!(true));
     let tracking = |s: &CharStyle| s.tracking;
-    assert_eq!(run_values(&app, id, tracking), [("Ab".to_string(), 0.0)], "the typing is not applied yet");
+    assert_eq!(run_values(&app, id, tracking), [("AbCd".to_string(), 0.0)]);
     app.run("select.all", json!({})).unwrap();
     assert_eq!(app.session.tool_options()["typing"], json!(true));
     let mut p = Panel::new(app, show);
     type_unfinished(&mut p, "Tracking");
     end_typing(&mut p.app());
-    assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 0.0)], "the typing is applied");
+    assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 0.0)], "the typing is kept");
     finish_typing(&mut p);
     assert_eq!(run_values(&p.app(), id, tracking), [("AbCd".to_string(), 4.0)], "settling the typing keeps 3+");
 }
@@ -784,6 +784,51 @@ fn variable_fonts_get_a_slider_per_axis() {
     assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(Some(500.0)));
     app.session.set_tool_option("select", &json!({"start": 1, "end": 3}));
     assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(None), "only the selected range changed");
+}
+
+/// A variable font with an `opsz` axis shows its Optical size slider and numeric field with the
+/// selected instance's value in both the Character panel and Properties panel, and editing it sets
+/// `fontAxes.opsz` without disturbing the other axes.
+#[test]
+fn variable_font_popover_shows_and_edits_optical_size() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    vectorcraft_text::FontDb::global().add_font(optical_size_font().unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": "Opt", "font": OPTICAL_SIZE_FAMILY, "style": "10pt Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    // Properties panel shows the same Character controls and Variable Font popover.
+    let mut props = Panel::new(app, crate::panels::properties::show);
+    props.click("Variable Font");
+    assert!(props.shows_role("Optical size", Role::SLIDER), "Properties Variable Font popover shows the Optical size slider");
+    assert!(props.shows_role("Optical size", Role::SPIN_BUTTON), "Properties Variable Font popover shows the Optical size field");
+    assert_eq!(props.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(10.0));
+
+    // Character panel shows Optical size and commits an edit to `fontAxes.opsz` alone.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": "Opt", "font": OPTICAL_SIZE_FAMILY, "style": "10pt Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click("Variable Font");
+    assert!(p.shows_role("Optical size", Role::SLIDER), "Character Variable Font popover shows the Optical size slider");
+    assert_eq!(p.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(10.0));
+    assert_eq!(p.numeric_role("Weight", Role::SPIN_BUTTON).and_then(|n| n.value), Some(700.0));
+    p.click_role("Optical size", Role::SPIN_BUTTON);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("24");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let axes = story_frame(&p.app(), id).runs[0].style.font_axes.clone();
+    assert_eq!(axes.get("opsz").copied(), Some(24.0), "editing Optical size sets fontAxes.opsz");
+    assert_eq!(axes.get("wght").copied(), None, "other axes keep the instance's setting");
+    assert_eq!(p.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(24.0));
 }
 
 /// The number fields of the Variable Font popover keep a value typed and not yet committed while the
@@ -960,11 +1005,11 @@ fn superscript_and_subscript_decide_from_the_characters_they_change() {
     assert!(scripts(&app, &id).iter().all(|(_, p)| *p == "normal"), "{:?}", scripts(&app, &id));
 }
 
-/// With Real-time Drawing off, Superscript, Subscript and Underline decide from the text with the
-/// typing applied: after a Backspace not yet applied takes out the one plain character, the rest
-/// is all superscript (or underlined), so a press turns it off.
+/// Superscript, Subscript and Underline decide from the text with the typing in progress, with
+/// Real-time Drawing off too: after a Backspace takes out the one plain character, the rest is
+/// all superscript (or underlined), so a press turns it off.
 #[test]
-fn superscript_and_underline_decide_from_the_text_with_the_typing_applied() {
+fn superscript_and_underline_decide_from_the_text_with_the_typing() {
     for (command, set, off) in
         [("type.superscript", json!({"position": "superscript"}), json!("normal")), ("type.underline", json!({"underline": true}), json!(false))]
     {
@@ -993,7 +1038,7 @@ fn superscript_and_underline_decide_from_the_text_with_the_typing_applied() {
             NodeKind::Text(t) => (t.plain_text(), t.runs.iter().map(|r| (r.style.position.id(), r.style.underline)).collect::<Vec<_>>()),
             _ => panic!("text"),
         };
-        assert_eq!(node(&app).0, "x2", "{command}: the Backspace is not applied yet");
+        assert_eq!(node(&app).0, "2", "{command}: the Backspace takes out the first character");
         assert_eq!(app.run(command, json!({})).unwrap(), off, "{command}");
         assert_eq!(node(&app), ("2".to_string(), vec![("normal", false)]), "{command}");
     }
@@ -1203,6 +1248,24 @@ fn reset_panel_closes_only_its_own_undo_group() {
     app.run("text.setFormat", json!({"id": a, "antiAlias": "crisp"})).unwrap();
     app.run("edit.undoGroup.end", json!({})).unwrap();
     assert_eq!(steps(app.session.active().unwrap()), a_steps, "the later edit is part of the Batch step");
+}
+
+/// Reset Panel sets the Warichu Settings Line Breaking Options back to their defaults.
+#[test]
+fn reset_panel_resets_the_warichu_line_breaking_options() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "abcd"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setFormat", json!({"warichuCharsBefore": 3, "warichuCharsAfter": 4})).unwrap();
+    let breaks = |app: &VectorcraftApp| {
+        let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
+        t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>()
+    };
+    assert_eq!(breaks(&app), [(3, 4)]);
+    reset_panel(&mut app).unwrap();
+    let d = CharStyle::default();
+    assert_eq!(breaks(&app), [(d.warichu_chars_before, d.warichu_chars_after)]);
 }
 
 #[test]
@@ -2430,7 +2493,7 @@ fn a_scrub_in_threaded_text_keeps_the_typing_during_it() {
 /// With Real-time Drawing off, two keystrokes on a blank line survive a Kerning scrub that has no pair to adjust.
 /// Releasing the scrub leaves typing open and adds no undo step.
 #[test]
-fn a_kerning_scrub_at_a_blank_line_keeps_deferred_typing() {
+fn a_kerning_scrub_at_a_blank_line_keeps_typing() {
     let (mut app, a, b, c) = three_frames_of("First\n\nLast", 100);
     app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
     let caret = "First\n".len();
@@ -3256,10 +3319,10 @@ fn an_unfinished_font_size_is_dropped_by_undo() {
     assert_eq!(run_sizes(&p.app(), b), [("Cd".to_string(), 1.0)], "Undo drops the unfinished value");
 }
 
-/// With Real-time Drawing off, a Type tool range that reaches into typing not applied yet is
-/// another range than the applied text it starts in.
+/// A Type tool range that reaches into the typing in progress is another range than the text it
+/// starts in, with Real-time Drawing off too.
 #[test]
-fn an_unfinished_font_size_does_not_reach_a_range_with_unapplied_typing() {
+fn an_unfinished_font_size_does_not_reach_a_range_with_new_typing() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
@@ -3275,7 +3338,7 @@ fn an_unfinished_font_size_does_not_reach_a_range_with_unapplied_typing() {
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
     assert_eq!(app.session.tool_options()["typing"], json!(true));
-    assert_eq!(run_sizes(&app, id), [("Ab".to_string(), 12.0)], "the typing is not applied yet");
+    assert_eq!(run_sizes(&app, id), [("AbCd".to_string(), 12.0)]);
     app.session.set_tool_option("select", &json!({"start": 0, "end": 2}));
     let mut p = Panel::new(app, task_bar);
     unfinished_size(&mut p);
@@ -3284,10 +3347,10 @@ fn an_unfinished_font_size_does_not_reach_a_range_with_unapplied_typing() {
     assert_eq!(run_sizes(&p.app(), id), [("AbCd".to_string(), 1.0)], "the longer range takes 1 pt, not 3+1");
 }
 
-/// With Real-time Drawing off, deleting a paragraph break pulls text from the next frame when
-/// typing is applied. A different range drops the unfinished size before that reflow.
+/// Deleting a paragraph break pulls text from the next frame as it is typed, with Real-time
+/// Drawing off too. A different range drops the unfinished size.
 #[test]
-fn an_unfinished_font_size_does_not_reach_a_range_in_threaded_text_with_unapplied_typing() {
+fn an_unfinished_font_size_does_not_reach_a_range_in_threaded_text_with_new_typing() {
     use crate::tests::panel_harness::Panel;
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
@@ -3314,7 +3377,7 @@ fn an_unfinished_font_size_does_not_reach_a_range_in_threaded_text_with_unapplie
     };
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![backspace(true), backspace(false)]);
     assert_eq!(app.session.tool_options()["typing"], json!(true));
-    assert_eq!(story_frame(&app, a).plain_text(), "a\n", "the deletion is not applied yet");
+    assert_eq!(story_frame(&app, a).plain_text(), "ab", "the deletion pulls the following text in");
     app.session.set_tool_option("select", &json!({"start": 0, "end": 1}));
     let mut p = Panel::new(app, task_bar);
     unfinished_size(&mut p);
@@ -3342,8 +3405,7 @@ fn an_unfinished_font_size_stays_when_typing_is_kept() {
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
         crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
         assert_eq!(app.session.tool_options()["typing"], json!(true), "realTimeDrawing={real_time_drawing}");
-        let stored_text = if real_time_drawing { "AbCd" } else { "Ab" };
-        assert_eq!(run_sizes(&app, id), [(stored_text.to_string(), 12.0)], "typing before keeping, realTimeDrawing={real_time_drawing}");
+        assert_eq!(run_sizes(&app, id), [("AbCd".to_string(), 12.0)], "typing before keeping, realTimeDrawing={real_time_drawing}");
         app.run("select.all", json!({})).unwrap();
         let mut p = Panel::new(app, task_bar);
         unfinished_size(&mut p);

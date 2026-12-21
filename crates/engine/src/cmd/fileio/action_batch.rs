@@ -286,7 +286,7 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
 /// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
-/// Export Selection, Export Font, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
+/// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
@@ -336,7 +336,21 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
 /// Is `id` an export that writes one file at its `path`, which Override Export points into the
 /// destination folder?
 fn redirects_export_file(id: &str) -> bool {
-    matches!(id, "document.export" | "document.exportSelection" | "document.exportFont" | crate::font_specimen::COMMAND)
+    matches!(
+        id,
+        "document.export"
+            | "document.exportSelection"
+            | "document.exportFont"
+            | "document.exportFontFeatures"
+            | "document.exportFontCollection"
+            | crate::font_specimen::COMMAND
+    )
+}
+
+/// Is `id` a font export, which refuses an open drawing's file as its destination?
+#[cfg(not(target_arch = "wasm32"))]
+fn exports_font_file(id: &str) -> bool {
+    matches!(id, "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND)
 }
 
 /// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
@@ -1113,8 +1127,8 @@ struct DatasetOutput {
 /// the step writes one file ([`writes_one_file`]). A legacy AI save counts them for two or more
 /// artboards whatever `separateArtboards` says ([`writes_legacy_ai`]). A JPEG export whose `imageMap`
 /// is `client` or `server` also reserves the `.html` or `.map` file beside each image, when the
-/// document has an object with a URL and an Image Map shape ([`super::imagemap::has_areas`]). An
-/// Export for Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). The
+/// export shows an object with a URL and an Image Map shape ([`image_map`]), or, for an export after
+/// a step or data set that can change the art, when the document has one anywhere. An Export for Screens or Export Assets step reserves the folder `{stem}` ([`rewrite_paths`]). The
 /// Folder destination writes `default_ext` (`vectorcraft` when it is empty), with the artboard files
 /// [`destination_writes_artboards`] counts; `saved` holds the options the document remembers.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1129,7 +1143,8 @@ fn dataset_output_extensions(
 }
 
 /// Predict redirected outputs from the starting artboards to choose a source or data set stem. `saved`
-/// is as [`dataset_output_extensions`] reads it.
+/// is as [`dataset_output_extensions`] reads it. An export shows the starting art when only saves and
+/// exports come before it and the document has no data sets.
 #[cfg(not(target_arch = "wasm32"))]
 fn allocate_outputs(
     run: &Run<'_>,
@@ -1139,7 +1154,16 @@ fn allocate_outputs(
 ) -> (Option<DatasetOutput>, Vec<Option<DatasetOutput>>) {
     let destination_ext = output_extension(default_ext);
     let destination = destination_output(run, doc, saved, destination_ext);
-    let mut steps: Vec<_> = run.steps.iter().map(|step| redirected_output(run, step, doc, destination_ext)).collect();
+    let mut settled = doc.variables.datasets.is_empty();
+    let mut steps: Vec<_> = run
+        .steps
+        .iter()
+        .map(|step| {
+            let output = redirected_output(run, step, doc, destination_ext, settled);
+            settled &= is_save(step) || step.get("command").and_then(Value::as_str).is_some_and(|id| exports_folder(id) || redirects_export_file(id));
+            output
+        })
+        .collect();
     let parts = if destination.iter().chain(steps.iter().flatten()).any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
     // Every name shares the same source stem, so compare only the suffixes that follow it.
     let mut reserved: HashSet<_> = destination
@@ -1159,6 +1183,12 @@ fn allocate_outputs(
 #[cfg(not(target_arch = "wasm32"))]
 fn is_save(step: &Value) -> bool {
     matches!(step.get("command").and_then(Value::as_str), Some("document.save" | "file.saveAs"))
+}
+
+/// Whether `id` is an export that writes its files into a folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn exports_folder(id: &str) -> bool {
+    matches!(id, "document.exportForScreens" | "assets.export")
 }
 
 /// The Folder destination's final output in extension `ext`.
@@ -1236,11 +1266,12 @@ fn destination_writes_artboards(steps: &[Value], doc: &vectorcraft_doc::Document
     artboards
 }
 
-/// The unnumbered output of a step that Batch redirects.
+/// The unnumbered output of a step that Batch redirects. `settled`: the step writes the art as it is
+/// in `doc`, which no step or data set changes before it runs.
 #[cfg(not(target_arch = "wasm32"))]
-fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Document, default_ext: &str) -> Option<DatasetOutput> {
+fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Document, default_ext: &str, settled: bool) -> Option<DatasetOutput> {
     let id = step.get("command").and_then(Value::as_str).unwrap_or("");
-    if run.override_export && matches!(id, "document.exportForScreens" | "assets.export") {
+    if run.override_export && exports_folder(id) {
         return Some(DatasetOutput {
             ext: String::new(),
             step_number: 1,
@@ -1298,16 +1329,25 @@ fn redirected_output(run: &Run<'_>, step: &Value, doc: &vectorcraft_doc::Documen
             && !writes_one_file(format_id, step)
     };
     let picked = if artboards { picked_artboard_parts(step, doc) } else { Vec::new() };
-    // A JPEG export with an image map also writes `{image stem}.html` or `.map` when the document has
-    // an object the map makes an area of. Export Selection writes no map.
-    let map = (id == "document.export" && format_id == "jpg")
-        .then(|| step_value(step, "imageMap"))
-        .flatten()
-        .and_then(Value::as_str)
-        .and_then(super::imagemap::MapKind::from_id)
-        .filter(|kind| *kind != super::imagemap::MapKind::None && super::imagemap::has_areas(doc))
-        .map(super::imagemap::MapKind::ext);
+    // Export Selection writes no map.
+    let map = if id == "document.export" && format_id == "jpg" { image_map(step, doc, settled) } else { None };
     Some(DatasetOutput { ext, step_number: 1, artboards, joiner: if format_id == "eps" { "_" } else { "-" }, folder: false, picked, map })
+}
+
+/// The extension of the image map (`{image stem}.html` or `.map`) that the JPEG export `step` writes
+/// beside an image that shows an object the map makes an area of ([`super::imagemap::has_areas`]).
+/// Unless `settled` ([`redirected_output`]), such an object anywhere in `doc` counts, as it can be in
+/// the exported area when the step runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn image_map(step: &Value, doc: &vectorcraft_doc::Document, settled: bool) -> Option<&'static str> {
+    use super::imagemap::{MapKind, has_areas};
+
+    let kind = step_value(step, "imageMap").and_then(Value::as_str).and_then(MapKind::from_id)?;
+    if kind == MapKind::None {
+        return None;
+    }
+    let regions = if settled { super::encode::raster_regions(doc, super::format("jpg")?, step.get("params")?) } else { None };
+    has_areas(doc, regions.as_deref()).then(|| kind.ext())
 }
 
 /// Whether the options of the `document.export` step `step` in format `format_id` make it write one file
@@ -1677,13 +1717,13 @@ fn rewrite_paths<'a>(
 ) -> Option<PathBuf> {
     let PassNames { stem, ext, ref saved } = *pass;
     let folder = run.dest_folder?;
-    let mut output = redirected_output(run, step, doc, ext)?;
+    let mut output = redirected_output(run, step, doc, ext, true)?;
     if !output.folder && !is_save(step) {
-        let saves = run.steps.iter().filter(|step| is_save(step)).filter_map(|step| redirected_output(run, step, doc, ext));
+        let saves = run.steps.iter().filter(|step| is_save(step)).filter_map(|step| redirected_output(run, step, doc, ext, true));
         let reserved: Vec<_> = destination_output(run, doc, saved, ext).into_iter().chain(saves).collect();
         let parts = if output.artboards || reserved.iter().any(|output| output.artboards) { artboard_output_parts(doc) } else { Vec::new() };
         let reserved: HashSet<_> = reserved.iter().flat_map(|output| output.file_names(stem, &parts)).collect();
-        let open: Vec<_> = if matches!(step["command"].as_str(), Some("document.exportFont" | crate::font_specimen::COMMAND)) {
+        let open: Vec<_> = if step["command"].as_str().is_some_and(exports_font_file) {
             sources.filter_map(|source| open_font_source(source, folder)).collect()
         } else {
             Vec::new()
@@ -1746,6 +1786,8 @@ fn file_step_stem(stem: &str, number: usize) -> Cow<'_, str> {
 fn step_extension(id: &str, format: Option<&str>, default_ext: &str) -> Option<String> {
     match id {
         crate::font_specimen::COMMAND => Some("pdf".into()),
+        "document.exportFontFeatures" => Some("fea".into()),
+        "document.exportFontCollection" => format.filter(|f| matches!(*f, "ttc" | "otc")).map(str::to_owned),
         // A web font package is one ZIP archive.
         "document.exportFont" => format.filter(|f| crate::font_export::is_export_format(f)).map(|f| if f == "web" { "zip" } else { f }.to_owned()),
         _ => match format {
@@ -1976,6 +2018,80 @@ mod tests {
         assert_eq!(result["failed"], 0, "{result}");
         assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.svg"))), "{result}");
         assert!(dest.join("Alpha-2.svg").is_file());
+    }
+
+    /// A session whose active drawing has data sets `Alpha` and `Beta` and the Regular face of the
+    /// `Proof` family, beside a second open drawing with its Bold face.
+    fn font_family_with_data_sets() -> Session {
+        let mut s = with_data_sets(&["Alpha", "Beta"]);
+        for style in ["regular", "bold"] {
+            if style != "regular" {
+                s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+            }
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+            s.execute("document.setFontSettings", &json!({"family": "Proof", "sequence": "A", "features": {"style": style}})).unwrap();
+        }
+        assert!(s.set_active(0));
+        s
+    }
+
+    /// Override Export points a font collection step at the destination folder, so each data set
+    /// writes its own collection instead of replacing the recorded file.
+    #[test]
+    fn batch_redirects_font_collection_exports_for_each_data_set() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-collection");
+        let elsewhere = vectorcraft_testkit::TempDir::new("batch-font-collection-recorded");
+        let recorded = elsewhere.join("Recorded.ttc");
+        let mut s = font_family_with_data_sets();
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [
+                        {"command": "document.exportFontCollection", "params": {"format": "ttc", "path": (recorded.to_string_lossy())}},
+                        {"command": "document.exportFontCollection", "params": {"format": "ttc", "path": (recorded.to_string_lossy())}},
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        for (index, name) in ["Alpha", "Beta"].into_iter().enumerate() {
+            let results = &result["processed"][index]["result"]["results"];
+            assert_eq!(results[0]["path"], json!((dest.join(format!("{name}.ttc")))), "{name} collection: {result}");
+            assert_eq!(results[1]["path"], json!((dest.join(format!("{name}-2.ttc")))), "{name} second collection: {result}");
+            assert!(dest.join(format!("{name}.ttc")).is_file(), "{name}.ttc written");
+        }
+        assert!(!recorded.exists(), "the recorded collection path is not written");
+    }
+
+    /// A redirected font collection is numbered past the file of an open drawing in the
+    /// destination folder, which the collection refuses as its destination.
+    #[test]
+    fn batch_numbers_font_collection_exports_past_an_open_drawings_file() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-font-collection-open-drawing");
+        let mut s = font_family_with_data_sets();
+        s.docs[1].path = Some(dest.join("Alpha.otc").to_string_lossy().into_owned());
+
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "overrideExport": true,
+                    "commands": [{"command": "document.exportFontCollection", "params": {"format": "otc"}}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        assert_eq!(result["processed"][0]["result"]["results"][0]["path"], json!((dest.join("Alpha-2.otc"))), "{result}");
+        assert!(dest.join("Alpha-2.otc").is_file());
     }
 
     /// A Save As step that moves the document elsewhere does not free its input file's name.
@@ -2851,6 +2967,45 @@ mod tests {
         assert_eq!(r["failed"], 0, "{r}");
         assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{r}");
         assert_eq!(file_names(&dest), written, "{r}");
+    }
+
+    /// A JPEG export writes an image map only for an image that shows an object with a URL and an Image
+    /// Map shape, so an `a.html` in the destination folder numbers the source file's name when the step
+    /// exports the artboard or the `rect` that shows the object, and not when it exports another one.
+    /// After a step that can change the art, an object anywhere in the document numbers the name.
+    #[test]
+    fn batch_reserves_an_image_map_only_where_the_export_shows_a_mapped_object() {
+        let src = tmp("keep-map-region-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "artboards": 2})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let select = json!({"command": "select.all", "params": {}});
+        let shift = json!({"command": "object.move", "params": {"dx": 100, "dy": 100}});
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, before, options, expected) in [
+            ("first", vec![], json!({}), numbered),
+            ("second", vec![], json!({"artboard": 1}), plain),
+            ("range", vec![], json!({"range": "2"}), plain),
+            ("rect-on", vec![], json!({"rect": [0, 0, 10, 10]}), numbered),
+            ("rect-off", vec![], json!({"rect": [10, 10, 10, 10]}), plain),
+            ("art", vec![], json!({"useArtboards": false}), numbered),
+            // A step before the export moves the object into the exported area.
+            ("moved", vec![select, shift], json!({"rect": [100, 100, 10, 10]}), numbered),
+        ] {
+            let dest = tmp(&format!("keep-map-region-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            let mut params = json!({"format": "jpg", "imageMap": "client"});
+            params.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            let mut commands = before;
+            commands.push(json!({"command": "document.export", "params": params}));
+            let r = batch_into(&src, &dest, json!({}), Value::Array(commands));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
     }
 
     /// A later number of an export counts what is already in the destination folder as the first one
@@ -4296,8 +4451,10 @@ mod tests {
         let dest = tmp("recorded-font-exports");
         let folder = dest.to_string_lossy();
         let doc = vectorcraft_doc::Document::new(100., 80.);
-        for (id, format, ext) in std::iter::once((crate::font_specimen::COMMAND, None, "pdf"))
+        for (id, format, ext) in [(crate::font_specimen::COMMAND, None, "pdf"), ("document.exportFontFeatures", None, "fea")]
+            .into_iter()
             .chain(["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png"].map(|ext| ("document.exportFont", Some(ext), ext)))
+            .chain(["ttc", "otc"].map(|ext| ("document.exportFontCollection", Some(ext), ext)))
         {
             let recorded = format!("original/Recorded.{ext}");
             let mut params = json!({"path": recorded, "family": "Proof"});
@@ -4743,6 +4900,81 @@ mod tests {
         let export = |index: usize| result["processed"][index]["result"]["results"][1]["path"].clone();
         assert_eq!(export(0), json!((dest.join("Alpha.pdf"))), "{result}");
         assert_eq!(export(1), json!((dest.join("Beta-2.pdf"))), "the second data set keeps the file the first pass wrote: {result}");
+    }
+
+    /// In a pass with a redirected save step, whose checks keep their own write record, a file a later
+    /// step writes at a path of its own still counts as written: the redirected export after it takes
+    /// the next number.
+    #[test]
+    fn batch_redirected_export_after_a_redirected_save_keeps_a_file_written_at_its_own_path() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-save-then-own-path");
+        let own = dest.join("Alpha.pdf");
+        let mut s = with_data_sets(&["Alpha"]);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        let result = s
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [
+                        {"command": "file.saveAs", "params": {"format": "svg"}},
+                        {"command": "document.exportPdf", "params": {"path": own}},
+                        {"command": "document.export", "params": {"format": "pdf"}}
+                    ],
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["failed"], 0, "{result}");
+        let results = &result["processed"][0]["result"]["results"];
+        assert_eq!(results[0]["path"], json!((dest.join("Alpha.svg"))), "{result}");
+        assert_eq!(results[2]["path"], json!((dest.join("Alpha-2.pdf"))), "the export keeps the PDF the earlier step wrote: {result}");
+        assert_eq!(file_names(&dest), ["Alpha-2.pdf", "Alpha.pdf", "Alpha.svg"], "{result}");
+    }
+
+    /// A step that fails after it wrote one of its files keeps that file counted as written: a later
+    /// data set whose redirected export would write it takes the next number.
+    #[test]
+    fn batch_keeps_the_files_a_failed_step_wrote_before_it_stopped() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-failed-step-writes");
+        let mut s = with_data_sets(&["Alpha", "Beta"]);
+        s.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 60})).unwrap();
+        // The copy's artboard file is refused once as it is written, after the copy itself is in
+        // place; later writes of it are allowed.
+        let (copy, artboard) = (dest.join("Beta.ai"), dest.join("Beta-A.ai"));
+        let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+        let once = refused.clone();
+        let guard: crate::file_access::WriteGuard = std::rc::Rc::new(move |path: &Path| {
+            if once.get() || path.file_name() != artboard.file_name() || !copy.is_file() {
+                return Ok(());
+            }
+            once.set(true);
+            Err("refused".to_string())
+        });
+        let result = crate::file_access::with_write_guard(guard, || {
+            s.execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "datasetFileNaming": "dataSetName",
+                    "stopOnError": false,
+                    "destinationFolder": (dest.to_string_lossy()),
+                    "commands": [
+                        {"command": "document.export", "params": {"format": "ai"}},
+                        {"command": "file.saveCopy", "params": {"path": (dest.join("Beta.ai")), "separateArtboards": true}}
+                    ],
+                }),
+            )
+            .unwrap()
+        });
+        assert!(refused.get(), "{result}");
+        assert_eq!(result["failed"], 1, "{result}");
+        let error = result["processed"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("action step 2 (`file.saveCopy`) failed:"), "{result}");
+        let export = &result["processed"][1]["result"]["results"][0];
+        assert_eq!(export["path"], json!((dest.join("Beta-2.ai"))), "the export keeps the file the failed step wrote: {result}");
     }
 
     #[test]
@@ -5392,6 +5624,8 @@ mod tests {
         for (id, step) in [
             (crate::font_specimen::COMMAND, json!({"path": "/x/example.pdf"})),
             ("document.exportFont", json!({"path": "/x/example.woff2", "format": "woff2"})),
+            ("document.exportFontFeatures", json!({"path": "/x/example.fea"})),
+            ("document.exportFontCollection", json!({"path": "/x/example.ttc", "format": "ttc"})),
         ] {
             let mut params = json!({
                 "source": "datasets", "destination": "folder", "destinationFolder": "/out", "overrideExport": false,
@@ -5688,6 +5922,7 @@ mod tests {
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "pairs": "AV nope"}),
                 "Enter pairs as AV -60, To -30 using mapped characters.",
             ),
+            ("document.exportFontFeatures", json!({"sequence": "A", "pairs": "AV nope"}), "Enter pairs as AV -60, To -30 using mapped characters."),
             (
                 "document.exportFont",
                 json!({"format": "ttf", "family": "Proof", "sequence": "A", "features": {"previewWeight": 399}}),
@@ -5730,6 +5965,11 @@ mod tests {
             ),
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "}), "Specify a nonempty path."),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": ""}), "Specify a nonempty path."),
+            ("document.exportFontCollection", json!({}), "Specify a font collection format."),
+            ("document.exportFontCollection", json!({"format": "ttf"}), "Choose TTC or OTC for a font collection."),
+            ("document.exportFontCollection", json!({"format": "ttc", "acknowledgeLoss": "true"}), "acknowledgeLoss must be a boolean."),
+            ("document.exportFontCollection", json!({"format": "otc", "documents": [0, 0]}), "List each drawing once."),
+            ("document.exportFontCollection", json!({"format": "ttc", "path": " "}), "Specify a nonempty path."),
         ] {
             let mut batch = Session::new();
             let result = batch.execute(
@@ -5756,6 +5996,7 @@ mod tests {
         for (command, params) in [
             ("document.exportFont", json!({"format": "ttf", "family": "Proof", "path": " "})),
             (crate::font_specimen::COMMAND, json!({"family": "Proof", "path": " "})),
+            ("document.exportFontCollection", json!({"format": "ttc", "path": " "})),
         ] {
             let step = json!({"command": command, "params": params});
             let batch = |extra: Value| {

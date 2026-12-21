@@ -951,14 +951,18 @@ fn upright_glyphs_follow_the_fonts_vertical_metrics() {
 
 /// At a variable font's instance, an upright glyph's cell follows the instance's vertical metrics:
 /// its advance down the column and its vertical origin move by their variation deltas, from `VVAR`
-/// (with `VORG`, or with top side bearing deltas) or from the `gvar` deltas of its top and bottom
-/// phantom points.
+/// (with `VORG`, or with top side bearing deltas, which add to the glyph's top at the instance when
+/// its outline moves too) or from the `gvar` deltas of its top and bottom phantom points.
 #[test]
 fn upright_glyphs_take_a_variable_instances_vertical_metrics() {
-    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, VerticalVariations, varied_vertical_metrics_font};
+    use crate::test_fonts::{
+        VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, VARIED_VERTICAL_OUTLINE_RISE, VerticalVariations, varied_vertical_metrics_font,
+    };
     // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the origin by +100.
     let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
-    for kind in [VerticalVariations::VvarOrigin, VerticalVariations::VvarSideBearing, VerticalVariations::Gvar] {
+    let kinds =
+        [VerticalVariations::VvarOrigin, VerticalVariations::VvarSideBearing, VerticalVariations::VvarSideBearingOutline, VerticalVariations::Gvar];
+    for kind in kinds {
         let db = FontDb::with_font_dirs(vec![]);
         assert_eq!(db.add_font(varied_vertical_metrics_font(-200, 100, kind).expect("the test font builds")), 2, "Regular and Bold");
         let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
@@ -966,6 +970,10 @@ fn upright_glyphs_take_a_variable_instances_vertical_metrics() {
         let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
         assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "{kind:?}: the default weight: {advance} {origin}");
         let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        let expected_rise =
+            if matches!(kind, VerticalVariations::VvarSideBearingOutline) { 0.7 * f64::from(VARIED_VERTICAL_OUTLINE_RISE) } else { 0.0 };
+        assert!((rise - expected_rise).abs() < 0.5, "{kind:?}: the outline's rise at 610: {rise}");
         let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
         assert!((advance - 860.0).abs() < 0.01, "{kind:?}: the advance down the column at 610: {advance}");
         assert!((origin - 950.0).abs() < 1.0, "{kind:?}: the vertical origin at 610: {origin}");
@@ -1011,6 +1019,46 @@ fn an_upright_composite_keeps_its_origin_when_only_a_components_outline_varies()
     let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
     let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
     assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "ink top {} against {expected}", ink(&l, 0).y0);
+}
+
+/// At the instance of a variable font with `CFF2` outlines, whose upright glyphs have neither `VVAR`
+/// top side bearing deltas nor `gvar` phantom points, the vertical origin is the glyph's top at the
+/// instance plus its top side bearing, and the advance down the column takes `VVAR`'s advance delta
+/// when the font has one.
+#[test]
+fn an_upright_cff2_glyph_takes_its_origin_from_its_top_at_the_instance() {
+    use crate::test_fonts::{VARIABLE_LIGATURE_CARET_FAMILY, VARIED_VERTICAL_GLYPH, cff2_vertical_metrics_font};
+    // Weight 610 is 0.7 of the way to 700, where the advance changes by −200 and the glyph's top by +100.
+    let axes = std::collections::BTreeMap::from([("wght".to_string(), 610.0)]);
+    for vvar in [true, false] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(cff2_vertical_metrics_font(-200, 100, vvar).expect("the test font builds")), 2, "Regular and Bold");
+        let regular = db.face(VARIABLE_LIGATURE_CARET_FAMILY, "Regular").expect("the test font is added");
+        let gid = regular.glyph_for(VARIED_VERTICAL_GLYPH);
+        let (advance, origin) = regular.vertical_glyph(gid).expect("the font has vertical metrics");
+        assert!((advance - 1000.0).abs() < 1e-9 && (origin - 880.0).abs() < 1.0, "VVAR {vvar}: the default weight: {advance} {origin}");
+        let face = db.instance(&regular, &axes);
+        let rise = db.outline(&regular, gid).bounding_box().y0 - db.outline(&face, gid).bounding_box().y0;
+        assert!((rise - 70.0).abs() < 0.5, "VVAR {vvar}: the top rises 0.7 of 100 units at 610: {rise}");
+        let (advance, origin) = face.vertical_glyph(gid).expect("the instance has vertical metrics");
+        // Without VVAR nothing changes the advance down the column.
+        let em = if vvar { 0.86 } else { 1.0 };
+        assert!((advance - em * 1000.0).abs() < 0.01, "VVAR {vvar}: the advance down the column at 610: {advance}");
+        assert!((origin - 950.0).abs() < 1.0, "VVAR {vvar}: the vertical origin at 610: {origin}");
+        let text: String = [VARIED_VERTICAL_GLYPH; 2].iter().collect();
+        let mut t = vertical(&text);
+        t.runs[0].style.font_family = VARIABLE_LIGATURE_CARET_FAMILY.into();
+        t.runs[0].style.standard_vertical_roman = true;
+        t.runs[0].style.font_axes = axes.clone();
+        let l = layout(&db, &t);
+        let step = l.glyphs[1].origin.y - l.glyphs[0].origin.y;
+        assert!((step - em * 20.0).abs() < 0.01, "VVAR {vvar}: {em} em down the column at 20 pt: {step}");
+        // The glyph hangs from its vertical origin: its top is (the origin − its own top) below the
+        // top of its cell.
+        let top = db.outline(&face, gid).bounding_box().y0; // y-down: −yMax
+        let expected = l.glyphs[0].origin.y + (origin + top) / 1000.0 * 20.0;
+        assert!((ink(&l, 0).y0 - expected).abs() < 0.05, "VVAR {vvar}: ink top {} against {expected}", ink(&l, 0).y0);
+    }
 }
 
 /// Mojikumi (JLREQ 3.1): with Line-end Punctuation Half Width, a closing mark ending a line is set

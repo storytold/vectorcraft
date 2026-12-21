@@ -7,7 +7,7 @@ use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_ou
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
     doc_raster_ppi, effect_paint, effect_rgb, frame_banded_pixel_budget, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette,
+    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette, transparent_bitmap,
 };
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
@@ -445,6 +445,73 @@ impl Renderer {
         }
     }
 
+    /// Measure the same path and per-fill operations that the drawing stage will use. These two
+    /// built-in geometry effects on solid fills don't read external art, and there are no
+    /// object-level effects to change the drawing stage's appearance context. Keep the already
+    /// evaluated item geometry only within the normal temporary measurement budget.
+    pub(crate) fn measured_fill_effect_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Option<Rect>> {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::AppearanceItem;
+        if !matches!(a.kind, NodeKind::Path { guide: false, .. })
+            || !super::predicates::has_fx(a)
+            || super::predicates::has_object_fx(a)
+            || !a.appearance.effects.is_empty()
+            || !a.appearance.items.iter().all(|item| {
+                // Effect-free rows that don't paint (including the default no-paint stroke)
+                // contribute no additional geometry or external inputs.
+                (item.effects().is_empty() && (!item.visible() || item.paint().is_none()))
+                    || (matches!(item, AppearanceItem::Fill(_))
+                        && matches!(item.paint(), Paint::Solid { .. } | Paint::None)
+                        && item.effects().iter().all(|fx| matches!(fx.id.as_str(), "path.offsetPath" | "distort.transform")))
+            })
+        {
+            return None;
+        }
+        let bp = node_bezpath(a)?;
+        let key = Arc::as_ptr(a) as usize;
+        // A kept entry already has the drawing geometry. There is no need to retain a second
+        // copy from the bounds call, or to capture geometry with no temporary budget left.
+        if self.fx_geom.contains_key(&key) {
+            return None;
+        }
+        if let Some((_, old_bytes)) = self.measured_fx_geom.remove(&key) {
+            self.measured_bytes = self.measured_bytes.saturating_sub(old_bytes);
+        }
+        let available = self.measured_budget.saturating_sub(self.measured_bytes);
+        let mut remaining = available.checked_sub(
+            std::mem::size_of::<FxGeom>()
+                + std::mem::size_of::<BezPath>()
+                + crate::lru::path_bytes(&bp)
+                + a.appearance.items.len() * std::mem::size_of::<Option<super::entries::ItemGeom>>(),
+        )?;
+        let mut items = vec![None; a.appearance.items.len()];
+        let bounds = super::bounds::visual_path_bounds(symbols, a, &bp, Some((&mut items, &mut remaining)));
+        if items.iter().any(Option::is_some) {
+            let bytes = available - remaining;
+            self.measured_bytes += bytes;
+            self.measured_fx_geom.insert(
+                key,
+                (
+                    FxGeom { node: a.clone(), g: Arc::new(bp), lobe_fallback: false, carried: None, items, painted_bounds: None, stamp: self.stamp },
+                    bytes,
+                ),
+            );
+        }
+        Some(bounds.map(|b| {
+            let pad = crate::brush_fx::pad(symbols, a);
+            b.inflate(pad, pad)
+        }))
+    }
+
+    /// Take the exact node's measured effect geometry. The path comparison also ensures the
+    /// drawing stage has the same source path; a different path uses the usual evaluator.
+    fn take_measured_fx_geom(&mut self, node: &Arc<Node>, bp: &BezPath) -> Option<FxGeom> {
+        let key = Arc::as_ptr(node) as usize;
+        let (entry, bytes) = self.measured_fx_geom.remove(&key)?;
+        self.measured_bytes = self.measured_bytes.saturating_sub(bytes);
+        (Arc::ptr_eq(&entry.node, node) && entry.g.as_ref() == bp).then_some(entry)
+    }
+
     /// `draw_shape` for nodes with live effects.
     pub(crate) fn draw_shape_fx(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         if !f.opts.outline
@@ -467,6 +534,9 @@ impl Renderer {
                     e
                 }
                 _ => {
+                    if let Some(e) = self.take_measured_fx_geom(&o, bp) {
+                        return (key, FxGeom { stamp, ..e });
+                    }
                     let ((g, carry), lobe_fallback) = with_lobe_fallback(|| effected_path_carrying(f.symbols.document(), n, bp));
                     FxGeom {
                         g: Arc::new(g),
@@ -677,8 +747,11 @@ impl Renderer {
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
-        let mut art = self.fx_art(f.symbols, a, cache);
+        let bitmap = separations.is_some() && super::raster::draws_transparent_bitmap(effects::outer_effects(a));
+        let symbols = if bitmap { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
+        let mut art = self.fx_art(symbols, a, cache);
         if let Some(proof) = separations
+            && !bitmap
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
             // Symbol effects outline their type before drawing, so live foreground
@@ -691,6 +764,7 @@ impl Renderer {
                     let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
+                None if super::raster::draws_transparent_bitmap(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
             if !Arc::ptr_eq(&made, &art) {
@@ -1177,7 +1251,12 @@ impl Renderer {
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                 };
-                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, false, paint));
+                let bitmap = split > at && matches!(&rfx[at], RasterFx::Rasterize(r) if transparent_bitmap(r));
+                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| {
+                    // Darkness shades the finished Bitmap (black and transparent), never the colors deciding its cutoff.
+                    let frame = Frame { ink: if bitmap { fr.ink.base() } else { fr.ink }, ..*fr };
+                    r.raster_fx(c, &frame, &inner, before, false, paint);
+                });
                 // The image made on its own grid is the one the other placements draw.
                 if let (Some(shared), Some(kept)) = (placements, &kept) {
                     shared.copy_grids_from(kept);
@@ -1491,6 +1570,8 @@ mod tests {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            bitmap_source: None,
+            mask_source: None,
             brush_plate: None,
             blended_editor_marks: None,
             editor_probe: None,

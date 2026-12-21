@@ -1440,6 +1440,62 @@ fn cap_graphic_fills(art: &Node) -> Vec<FillLayer> {
     fills
 }
 
+/// The colors `art`'s fills show, in drawing order: a solid fill's, and each stop's of a gradient.
+fn shown_fills(art: &Node) -> Vec<[f32; 3]> {
+    let mut shown = vec![];
+    art.walk(&mut |n| {
+        for item in &n.appearance.items {
+            match item.paint() {
+                Paint::Solid { color, .. } => shown.push(color.to_rgb()),
+                Paint::Gradient(g) => shown.extend(g.gradient.stops.iter().map(|s| s.color.to_rgb())),
+                _ => {}
+            }
+        }
+    });
+    shown
+}
+
+/// Under a working RGB space other than sRGB, the faces, highlights and graphics of a solid show
+/// the colors they show in sRGB for a source that shows the same color: the light scales what the
+/// source shows, and is converted into the working space once.
+#[test]
+fn shaded_colors_show_the_same_under_a_wide_working_space() {
+    use vectorcraft_color::cms;
+    let settings = |rgb: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+    let (srgb, wide) = (settings(cms::SRGB), settings(cms::PROPHOTO_RGB));
+    let source = Color::rgb(0.5, 0.3, 0.4);
+    let shown = cms::with_active(wide.clone(), || source.to_rgb());
+    let graphics = json!([{"symbol": "Mark", "scale": 400.0}]);
+    let turned = json!({"rotationX": -20.0, "rotationY": 35.0, "shade": true, "ambient": 30.0});
+    for (what, id, extra) in [
+        ("extrude with a material", EXTRUDE, json!({"graphics": graphics, "material": {"roughness": 0.5}})),
+        ("inflate with a material", INFLATE, json!({"graphics": graphics, "material": {"roughness": 0.5}})),
+        ("extrude with a bevel", EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10.0})),
+        ("classic extrude", super::super::CLASSIC_EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10.0})),
+        ("revolve", crate::revolve::REVOLVE, json!({"graphics": graphics})),
+        ("revolve with flat cut sides", crate::revolve::REVOLVE, json!({"angle": 200.0, "cap": true})),
+        ("revolve under a colored light", crate::revolve::REVOLVE, json!({"graphics": graphics, "lightColor": "#ffb060"})),
+    ] {
+        let mut params = turned.clone();
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let fills = |color: Color| {
+            let mut d = document();
+            Arc::make_mut(&mut d.symbols[0].art).appearance.set_fill(Paint::solid(color));
+            let mut n = object(id, params.clone());
+            n.appearance.set_fill(Paint::solid(color));
+            let art = if id == crate::revolve::REVOLVE { crate::revolve::revolve_art_in(Some(&d), &n) } else { solid_art_in(Some(&d), &n) };
+            shown_fills(&art.unwrap())
+        };
+        let want = cms::with_active(srgb.clone(), || fills(Color::rgb(shown[0], shown[1], shown[2])));
+        let got = cms::with_active(wide.clone(), || fills(source));
+        assert!(want.iter().any(|c| c.iter().zip(shown).any(|(a, b)| (a - b).abs() > 0.05)), "{what}: the light changes the color");
+        assert_eq!(got.len(), want.len(), "{what}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() < 1.5 / 255.0), "{what}: {g:?}, not {w:?}");
+        }
+    }
+}
+
 /// Cap graphics take the material's reflected light in their paint, keep their opacity, and
 /// leave the surface's highlight paths in place, including on overlapping fill and stroke caps.
 #[test]

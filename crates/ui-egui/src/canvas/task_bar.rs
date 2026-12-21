@@ -1,17 +1,10 @@
 use craft::behavior::CanvasView;
-use craft::behavior::{IconId, Mixed};
-use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::i18n::WordSet as _;
-use craft::theme::{Srgba, Variant};
 use craft::ui::bars::BarEdge;
-use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{CanvasControlWords, TaskBar, TaskBarGrip, TaskBarHang};
-use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Trigger};
-use craft::ui::display::Text;
+use craft::ui::contract::{Bind, Gap};
 use craft::ui::menu::PanelRow;
-use craft::ui::popover::Popover;
-use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use craft_geom::{Point, Rect};
@@ -19,6 +12,9 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
 
 use super::{Ui, VectorcraftApp, json};
+use members::Picked;
+
+pub(crate) mod members;
 
 /// A memo of a check on the selection, kept for the document's `(uid, revision)`.
 type Memo = Option<((u64, u64), bool)>;
@@ -281,7 +277,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         if n == 1 && is_image {
             items.push((tl!("Image Trace"), "image", TASK_BAR_IMAGE_TRACE, none()));
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
-            items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            if crate::menus::enabled(app, crate::addons::image::REMOVE_BACKGROUND) {
+                items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            }
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
             // A linked image also offers Embed, Relink and Edit Original, and an embedded image Relink, as the help
             // page describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
@@ -505,11 +503,16 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let mut local = app.ui.task_bar_place.for_key(key);
     let before = local;
     let paints = chip_paints(app, ui.ctx());
-    let has_shape = offer.shape.is_some();
-    let mut run: Option<(&'static str, serde_json::Value)> = None;
-    // Whether Alt was held for the click that set `run`.
-    let mut alt = false;
-    let mut show_swatches = false;
+    let paint_popover = app.session.prefs.task_bar_paint_popover;
+    crate::panels::retain_task_bar_paint_popover(
+        app,
+        ui,
+        paint_popover && offer.chips.contains(&Chip::Fill),
+        paint_popover && offer.chips.contains(&Chip::Stroke),
+    );
+    // What the members show, read once for the runs of the bar's body in this pass.
+    let members = members::Shown::of(app, ui.ctx(), &offer, paints);
+    let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
@@ -518,88 +521,18 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
-            for (label, icon, cmd, params) in &offer.actions {
-                if *cmd == TASK_BAR_FIDELITY {
-                    // The Smooth tool's Fidelity, labeled, sets the tool's option once a typed or stepped value is
-                    // committed; Escape leaves the option as it was.
-                    if let Some(v) = offer.fidelity {
-                        Text::new(*label).show(ui);
-                        let events = crate::dialogs::freehand::fidelity_field(ui, "task-bar-fidelity", v, "smooth");
-                        if let Some(x) = events.committed().and_then(|typed| typed.to_owned()).filter(|x| *x != v) {
-                            run = Some(("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": x}})));
-                        }
-                    }
-                } else if icon_only(cmd) {
-                    // Convert to Corner and to Smooth show their icon alone, named by their label, as production's did.
-                    if IconButton::new(IconSpec::svg(IconId::new(icon))).label(*label).show(ui).clicked() {
-                        run = Some((*cmd, params.clone()));
-                    }
-                } else {
-                    let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).show(ui);
-                    if button.clicked() {
-                        run = Some((*cmd, params.clone()));
-                        alt = button.mods.alt;
-                    }
-                }
-            }
-            // Type's font family, font style and Font Size, which act as the Character panel's do: on the
-            // characters a Type tool selects, else on the selected type.
-            if offer.fonts {
-                crate::panels::character::task_bar(app, ui);
-            }
-            for chip in &offer.chips {
-                match chip {
-                    Chip::Fill | Chip::Stroke => {
-                        let stroke = *chip == Chip::Stroke;
-                        let (paint, mixed) = if stroke { (&paints.1, paints.3) } else { (&paints.0, paints.2) };
-                        let display = crate::panels::color::indicator_paint(app, paint);
-                        let value = if mixed { Mixed::Mixed } else { Mixed::Same(crate::paint_preview::well_paint(&display, &|_| None)) };
-                        // The fallback is unused: without the popover a click never switches the paint to Solid.
-                        let chip = PaintChip::new(chip.label(has_shape), Bind::given(value), Srgba::BLACK)
-                            .popover(false)
-                            .ring(stroke)
-                            .chip_size(PaintChipSize::Compact)
-                            .selected(app.session.fill_active != stroke)
-                            .show(ui);
-                        if chip.clicked.is_some() {
-                            app.session.fill_active = !stroke;
-                            show_swatches = true;
-                        }
-                    }
-                    Chip::Recolor => {
-                        if IconButton::new(IconSpec::svg(IconId::new("palette"))).label(tl!("Recolor Artwork")).show(ui).clicked() {
-                            run = Some(("ui.recolorDialog", json!({})));
-                        }
-                    }
-                    Chip::Lock => {
-                        if let Some(shape) = &offer.shape
-                            && let NodeKind::Path { live: Some(live), .. } = &shape.kind
-                        {
-                            // The shape's properties in a popover that stays open while its fields and its
-                            // Corner dropdown are used; the popover keeps its own open state.
-                            let props = IconButton::new(IconSpec::svg(IconId::new("shapes"))).label(tl!("Shape Properties")).show(ui);
-                            let _ = Popover::new(tl!("Shape Properties"), Bind::kept())
-                                .overlay(|overlay| overlay.opened_by(&props.response, Trigger::Click))
-                                .show(ui, |ui, _| crate::panels::transform::live_shape_rows(app, ui, shape, live, true));
-                        } else {
-                            // The Lock button is off in isolation mode, as Object › Lock › Selection is. Its tip
-                            // names the key Object › Lock › Selection has on this platform, as the menus write it.
-                            let label = match crate::menus::shortcut_of(app, "object.lock") {
-                                Some(chord) => format!("{} ({})", tl!("Lock"), chord.display(crate::keymap::platform())),
-                                None => tl!("Lock").to_string(),
-                            };
-                            let lock = IconButton::new(IconSpec::svg(IconId::new("lock")))
-                                .label(label)
-                                .enabled(crate::menus::enabled(app, "object.lock"))
-                                .show(ui);
-                            if lock.clicked() {
-                                run = Some(("object.lock", json!({})));
-                            }
-                        }
-                    }
-                }
-            }
+            members::show(app, ui, &offer, &members, &mut picked);
         });
+    let mut run: Option<(&'static str, serde_json::Value)> = None;
+    // Whether Alt was held for the click that set `run`.
+    let mut alt = false;
+    let mut show_swatches = false;
+    for pick in picked {
+        match pick {
+            Picked::Run(cmd, params, held) => (run, alt) = (Some((cmd, params)), held),
+            Picked::Swatches => show_swatches = true,
+        }
+    }
     let (rect, hide) = (shown.output.rect, shown.output.hide);
     if local != before {
         app.ui.task_bar_place.set(key, local);
@@ -810,6 +743,9 @@ fn link_items(app: &VectorcraftApp, id: u64, linked: bool, items: &mut Vec<Actio
             LinkAction::EditOriginal => {
                 if can_relink {
                     items.push(relink());
+                }
+                if !action.enabled(app, id) {
+                    continue;
                 }
                 ("external-link", "links.editOriginal")
             }

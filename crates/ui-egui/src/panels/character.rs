@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
-use craft::font_manager::axes::{FontAxis, NamedInstance};
+use craft::font_manager::axes::{FontAxis, NamedInstance, OpticalSize};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
@@ -402,8 +402,8 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
 /// where the new text has the same value.
 pub(crate) fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
-    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
-    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // The range [`text_editing`] clamps to the stored text, or, while typing isn't in the document
+    // yet, the Type tool's own offsets, which can reach into that typing, clamped to
     // the length the text has with it ([`pending_text_len`]). The same characters key the same
     // whether a drag or Select All, whose end lies past the text, selected them.
     let o = app.session.tool_options();
@@ -481,12 +481,15 @@ pub(crate) fn shared_tcy_offsets(app: &VectorcraftApp) -> (Option<f64>, Option<f
 }
 
 /// The Warichu Settings the characters the panels act on share: Lines, Line Gap (document
-/// points), Scale (percent) and Alignment; `None` for each that differs, or with no type.
+/// points), Scale (percent), Alignment and the Line Breaking Options (characters before and after a
+/// break); `None` for each that differs, or with no type.
 pub(crate) struct SharedWarichu {
     pub lines: Option<u8>,
     pub gap: Option<f64>,
     pub scale: Option<f64>,
     pub align: Option<vectorcraft_doc::WarichuAlign>,
+    pub chars_before: Option<u8>,
+    pub chars_after: Option<u8>,
 }
 
 pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
@@ -495,6 +498,8 @@ pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
         gap: shared_effective(app, |s| s.warichu_gap),
         scale: shared(app, |s| s.warichu_scale),
         align: shared(app, |s| s.warichu_align),
+        chars_before: shared(app, |s| s.warichu_chars_before),
+        chars_after: shared(app, |s| s.warichu_chars_after),
     }
 }
 
@@ -647,7 +652,7 @@ pub(crate) fn toggle_face(app: &mut VectorcraftApp, face: Face) -> Result<Value,
     if let Some(st) = app.session.active().filter(|st| gesture_base(st).is_some()) {
         toggled_face(text_style_in(app, st, &st.doc), face)?;
     }
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     let name = toggled_face(text_style(app), face)?;
     style(app, json!({ "style": name }));
@@ -732,7 +737,7 @@ pub(crate) fn highlight(app: &mut VectorcraftApp, field: Field) -> Result<Value,
 /// `type.underline` (Cmd+Shift+U): what the Underline button does, on the text the panels act on.
 /// Returns whether the text is now underlined: off only when every character was underlined.
 pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let on = shared(app, |s| s.underline) != Some(true);
@@ -744,7 +749,7 @@ pub(crate) fn toggle_underline(app: &mut VectorcraftApp) -> Result<Value, String
 /// or Subscript button does, on the text the panels act on. Returns the position the text now
 /// has: `"normal"` only when every character had `position`, else `position`.
 pub(crate) fn toggle_position(app: &mut VectorcraftApp, position: &str) -> Result<Value, String> {
-    // The typing Real-time Drawing off left unapplied is applied before the text is read.
+    // Typing that isn't in the document yet is applied before the text is read.
     text_editing_kept(app)?;
     text_style(app).ok_or("select some type first")?;
     let change = position_toggle(shared_position(app), position);
@@ -986,7 +991,7 @@ pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, 
 /// starts from again (`Session::preview`), else the document. A preview reflows a threaded story, so a
 /// frame can hold fewer characters while it shows. The Type tool's own typing interaction is not one a
 /// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
-/// first, which keeps the typing in the document, Real-time Drawing off included.
+/// first, which keeps the typing in the document.
 pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
     Some(preview_base_with_selection(app.session.active()?).0)
 }
@@ -1055,14 +1060,16 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
         app.session.poll_fonts();
         return Ok(());
     };
-    let o = app.session.tool_options();
-    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
     app.session.poll_fonts();
     let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
     let at_story = crate::menus::story_start(&before, text) + start;
-    crate::menus::select_in_story(app, text, at_story, end - start, backward);
     let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
-    if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
+    if selected {
+        Ok(())
+    } else {
+        let (_, warning) = app.session.poll_fonts_with_warning();
+        Err(warning.unwrap_or("The selected characters moved to another frame when the fonts changed. Select them again."))
+    }
 }
 
 /// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.
@@ -1198,8 +1205,8 @@ fn story_style(app: &mut VectorcraftApp, first: NodeId, mut p: Value) -> Result<
     app.run("text.setRangeStyle", p)
 }
 
-/// Close the Type tool's typing session (one undo step) before another command edits the text. The
-/// typing Real-time Drawing off left unapplied is applied first; when it can't be kept, the error
+/// Close the Type tool's typing session (one undo step) before another command edits the text.
+/// Typing that isn't in the document yet is applied first; when it can't be kept, the error
 /// shows and the session goes on.
 pub(crate) fn end_typing(app: &mut VectorcraftApp) {
     try_end_typing(app).ok();
@@ -1717,6 +1724,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .axes_optical_size(OpticalSize::Slider)
         .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);
@@ -1871,8 +1879,8 @@ fn paragraph_index(parts: &[&[u8]], at: usize) -> usize {
         .sum()
 }
 
-/// Whether the Type tool's typing is not applied yet: Real-time Drawing off previews it, so the
-/// tool's offsets can reach past the stored text.
+/// Whether the Type tool's typing is not in the document yet, so the tool's offsets can reach past
+/// the stored text.
 fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
     app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
         && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && Arc::ptr_eq(&it.doc, &st.doc))
@@ -2032,8 +2040,8 @@ fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64,
 /// content (after which a node id can name another object), and the paragraphs the changes go to
 /// ([`format_target`]): the first and last paragraph the Type tool's selection or caret touches,
 /// counted from the start of the story across frame breaks, the story after Select All, else the
-/// selected stories. While Real-time Drawing off leaves typing unapplied, the paragraphs are read
-/// in the frame's text with that typing ([`preview_parts`]).
+/// selected stories. While typing isn't in the document yet, the paragraphs are read in the frame's
+/// text with that typing ([`preview_parts`]).
 /// A hash of the story's text from its start through the last targeted paragraph's terminating
 /// `\n`, read across frame breaks, is a separate part of the target. Reflow that only moves text
 /// between frames leaves it unchanged; an edit to the text before or in the targeted paragraphs
@@ -2201,6 +2209,13 @@ pub(crate) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     font_menu::font_fields(app, ui);
     size_field(app, ui, tl!("Font Size"));
+}
+
+/// What [`size_field`] shows and edits, besides the language and Font Preview: the size, the type unit, whether numbers
+/// without units are points, and the edit target.
+pub(crate) fn size_inputs(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 'static + use<> {
+    let bare_points = app.session.prefs.numbers_without_units_are_points;
+    (shared_effective(app, |s| s.size), app.session.type_unit(), bare_points, character_target(app, false))
 }
 
 /// The position kind (`normal`, `superscript` or `subscript`) that every character a Superscript
@@ -2473,7 +2488,9 @@ fn run_action(app: &mut VectorcraftApp, action: &str, params: &Value) -> Result<
         #[cfg(not(target_arch = "wasm32"))]
         "refreshFonts" => {
             let r = app.run("text.rescanFonts", json!({}))?;
-            app.status(format!("{} font families available", r["families"]));
+            if r["warning"].is_null() {
+                app.status(format!("{} font families available", r["families"]));
+            }
             Ok(r)
         }
         other => Err(format!("unknown command ui.character.{other}")),
@@ -2497,7 +2514,7 @@ fn fractional_widths_on(app: &VectorcraftApp) -> bool {
 /// and Small Caps off, the normal position (neither superscript nor subscript), Roman Baseline
 /// character alignment, Proportional Metrics, Tate-chu-yoko, Warichu, Standard Vertical Roman Alignment and
 /// No Break off, Tate-chu-yoko Settings Up/Down and Left/Right 0, the default Warichu Settings (2 lines, no
-/// line gap, 50%, Auto alignment), Insert Aki Left and Right 0, Tsume 0, the Default character direction,
+/// line gap, 50%, Auto alignment, 1 character before and after a break), Insert Aki Left and Right 0, Tsume 0, the Default character direction,
 /// Kashidas on, the Default digits, Adjust Horizontal and Vertical Diacritic Position 0 and the Em Box
 /// font height reference, whether or not Show East Asian
 /// Options, Show Indic Options and Show Font Height Options are on. Area type with Dynamic Text
@@ -2520,7 +2537,7 @@ fn reset_panel(app: &mut VectorcraftApp) -> Result<(), String> {
             "proportionalMetrics": d.proportional_metrics, "tateChuYoko": d.tate_chu_yoko,
             "tcyUpDown": d.tcy_up_down, "tcyLeftRight": d.tcy_left_right, "akiLeft": d.aki_left, "akiRight": d.aki_right,
             "tsume": d.tsume, "warichu": d.warichu, "warichuLines": d.warichu_lines, "warichuGap": d.warichu_gap, "warichuScale": d.warichu_scale,
-            "warichuAlign": d.warichu_align,
+            "warichuAlign": d.warichu_align, "warichuCharsBefore": d.warichu_chars_before, "warichuCharsAfter": d.warichu_chars_after,
             "standardVerticalRoman": d.standard_vertical_roman, "noBreak": d.no_break, "charDirection": "default", "kashidas": d.kashidas,
             "digits": d.digits, "diacriticHorizontal": d.diacritic_horizontal, "diacriticVertical": d.diacritic_vertical,
             "fontHeightReference": d.font_height_reference

@@ -338,6 +338,7 @@ pub(crate) fn command_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&
         Button::Distribute(axis, v) => in_table(&align::DISTRIBUTE, axis, v),
         Button::Spacing("vertical") => Some("dc-dist-vspace"),
         Button::Spacing(_) => Some("dc-dist-hspace"),
+        Button::Push(axis) => align::PUSH.iter().find(|r| r.1 == axis).map(|r| r.0),
     }
 }
 
@@ -1384,6 +1385,39 @@ pub struct PaintPopover {
     chip: egui::Id,
     /// The panel it shows.
     view: ChipView,
+    host: PaintPopoverHost,
+}
+
+/// Only a Task Bar palette needs to follow the bar and its individually visible chips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaintPopoverHost {
+    Panel,
+    TaskBar { document: u64, view: u32, viewport: egui::ViewportId, stroke: bool },
+}
+
+pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, fill_visible: bool, stroke_visible: bool) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    let hidden = match app.ui.paint_popover.map(|p| p.host) {
+        Some(PaintPopoverHost::TaskBar { document, view, viewport, stroke }) => {
+            let visible = if stroke { stroke_visible } else { fill_visible };
+            !visible
+                || app.session.fill_active == stroke
+                || app.session.active().is_none_or(|st| st.uid != document)
+                || crate::doc_windows::current(app).is_none_or(|(_, current)| current != view)
+                || ui.ctx().viewport_id() != viewport
+        }
+        _ => false,
+    };
+    if hidden {
+        app.ui.paint_popover = None;
+    }
+}
+
+/// Whether the palette of a Contextual Task Bar chip is open.
+pub(crate) fn task_bar_paint_popover_open(app: &VectorcraftApp) -> bool {
+    app.ui.paint_popover.is_some_and(|p| matches!(p.host, PaintPopoverHost::TaskBar { .. }))
 }
 
 /// The panel a Fill/Stroke chip popover shows.
@@ -1405,6 +1439,11 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     let (fill, stroke_paint) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
     let (paint, mixed) = if stroke { (stroke_paint, mixed.1) } else { (fill, mixed.0) };
+    paint_chip_for(app, ui, stroke, &paint, mixed, false);
+}
+
+/// A chip using the supplied paint and mixed state, including the character-aware paint of the Task Bar.
+pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, paint: &Paint, mixed: bool, task_bar: bool) {
     let gradient = !mixed && matches!(paint, Paint::Gradient(_));
     let (label, tip) = match (stroke, gradient) {
         (true, false) => (tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer")),
@@ -1412,17 +1451,31 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         (false, false) => (tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer")),
         (false, true) => (tl!("Fill"), tl!("Fill: click to edit the gradient, Shift-click for the color mixer")),
     };
-    let shown_paint = crate::panels::color::indicator_paint(app, &paint);
+    let shown_paint = crate::panels::color::indicator_paint(app, paint);
     let shown = if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(&shown_paint, &|_| None)) };
     let fallback = srgba(&shown_paint.color().unwrap_or(Color::BLACK));
     let out = PaintChip::new(label, Bind::given(shown), fallback)
         .chip_size(PaintChipSize::Compact)
         .popover(false)
         .ring(stroke)
+        .selected(task_bar && app.session.fill_active != stroke)
         .popup_mark(PopupMark::Menu)
         .tooltip(tip)
         .show(ui);
+    // The Task Bar measures its members before drawing them at their actual location. Only the
+    // drawn chip owns the palette, so a measuring chip must leave its state alone.
+    if task_bar && (ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
+        return;
+    }
     let chip = out.edit.response.id;
+    if task_bar
+        && app
+            .ui
+            .paint_popover
+            .is_some_and(|p| matches!(p.host, PaintPopoverHost::TaskBar { stroke: opened, .. } if opened == stroke) && p.chip != chip)
+    {
+        app.ui.paint_popover = None;
+    }
     if let Some(mods) = out.clicked {
         let view = match (mods.shift, gradient) {
             (true, _) => ChipView::Mixer,
@@ -1431,7 +1484,14 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         };
         // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
         // for another panel, or on the other chip, switches to that one.
-        let wanted = PaintPopover { chip, view };
+        let host = if task_bar {
+            let Some(st) = app.session.active() else { return };
+            let Some((_, view)) = crate::doc_windows::current(app) else { return };
+            PaintPopoverHost::TaskBar { document: st.uid, view, viewport: ui.ctx().viewport_id(), stroke }
+        } else {
+            PaintPopoverHost::Panel
+        };
+        let wanted = PaintPopover { chip, view, host };
         if app.ui.paint_popover.is_none_or(|p| p.chip != chip) {
             app.ui.paint_popover_size = (app.ui.color_popup, HeldSize::default());
         }
@@ -1710,12 +1770,12 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
-/// to apply. A secondary click must press and release the same cell. A cell is named by its color's values in the
-/// color's own model ([`libraries::own_value`]), also in its tooltip, and drags its color as a solid paint, which the
-/// Swatches panel makes a swatch of.
+/// to apply. A secondary click must press and release the same cell. A cell shows its color as
+/// [`color::indicator_color`] gives it, is named by the color's values in its own model ([`libraries::own_value`]), also
+/// in its tooltip, and drags the color as a solid paint, which the Swatches panel makes a swatch of.
 pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(c))).collect();
+    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(&color::indicator_color(app, *c)))).collect();
     let dragged = stored.clone();
     // The row holds no selection between frames, so every click is a pick.
     let mut current = Selection::default();

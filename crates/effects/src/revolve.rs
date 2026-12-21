@@ -573,7 +573,9 @@ fn surface(
     let order = crate::solids::surface_order(faces.iter().map(|f| (f.points.as_slice(), f.plane, f.depth)));
     let faces = in_order(faces, &order);
     let graphics = crate::solids::mapped_graphics(&merged_params(&fx.id, &fx.params));
-    let shade = |face: &vectorcraft_three_d::Face, c: Color| graphic_paint(face, c, colored);
+    let shade = |face: &vectorcraft_three_d::Face, c: Color| {
+        if colored { lit_paint(c, face.illumination, face.light_gradient) } else { shaded_paint(c, face.brightness, face.gradient) }
+    };
     // Graphics past the limits are left out, and the surface draws without them and their paints'
     // copies.
     let mut used = copies.graphics;
@@ -642,14 +644,8 @@ fn surface(
             let mut fill = FillLayer::new(paint.clone());
             let mut items = vec![];
             if let Some(c) = paint.color() {
-                let [r, g, b] = c.to_rgb();
-                let color = |s: f64| Color::rgb(r * s as f32, g * s as f32, b * s as f32);
-                fill.paint = if colored {
-                    face.light_gradient
-                        .map_or_else(|| Paint::solid(crate::lighting::shade(c, face.illumination)), |g| crate::lighting::smooth_paint(g, c))
-                } else {
-                    face.gradient.map_or_else(|| Paint::solid(color(face.brightness)), |g| shading_paint(g, color, |_| 1.0))
-                };
+                fill.paint =
+                    if colored { lit_paint(c, face.illumination, face.light_gradient) } else { shaded_paint(c, face.brightness, face.gradient) };
                 items.push(AppearanceItem::Fill(fill));
             } else if colored && matches!(paint, Paint::Gradient(_)) {
                 items = crate::lighting::fills(&paint, face.illumination, face.brightness, true);
@@ -810,18 +806,17 @@ fn rule_options(fx: &Effect, rule: FillRule) -> Revolve {
     Revolve { fill_rule: rule, ..fx_options(fx) }
 }
 
-/// The paint of a graphic's solid color `c` on `face`, shaded as the face shades a solid fill of
-/// that color: across the face with its smooth shading, under colored lights (`colored`) with
-/// their color.
-fn graphic_paint(face: &vectorcraft_three_d::Face, c: Color, colored: bool) -> Paint {
-    if colored {
-        return face
-            .light_gradient
-            .map_or_else(|| Paint::solid(crate::lighting::shade(c, face.illumination)), |g| crate::lighting::smooth_paint(g, c));
-    }
-    let [r, g, b] = c.to_rgb();
-    let color = |s: f64| Color::rgb(r * s as f32, g * s as f32, b * s as f32);
-    face.gradient.map_or_else(|| Paint::solid(color(face.brightness)), |g| shading_paint(g, color, |_| 1.0))
+/// The paint of solid color `c`, the surface's fill or a graphic's, on a face of `brightness`, across
+/// the face with its smooth shading `gradient`.
+fn shaded_paint(c: Color, brightness: f64, gradient: Option<vectorcraft_three_d::ShadeGradient>) -> Paint {
+    let shown = c.to_rgb();
+    let color = |s: f64| Color::from_display_rgb(crate::lighting::lit_rgb(shown, [s; 3]));
+    gradient.map_or_else(|| Paint::solid(color(brightness)), |g| shading_paint(g, color, |_| 1.0))
+}
+
+/// [`shaded_paint`] under colored lights: `illumination`, and across the face `gradient`.
+fn lit_paint(c: Color, illumination: [f64; 3], gradient: Option<vectorcraft_three_d::LightGradient>) -> Paint {
+    gradient.map_or_else(|| Paint::solid(crate::lighting::shade(c, illumination)), |g| crate::lighting::smooth_paint(g, c))
 }
 
 fn shading_paint(g: vectorcraft_three_d::ShadeGradient, color: impl Fn(f64) -> Color, opacity: impl Fn(f64) -> f32) -> Paint {
@@ -924,10 +919,12 @@ fn surface_meshes(
     (paint, opacity, member, blend): (&Paint, f32, f32, vectorcraft_doc::color::BlendMode),
     graphics: bool,
 ) -> Result<Vec<crate::SolidMesh>, String> {
-    let material = crate::solids::material::of(&fx.id, &merged_params(&fx.id, &fx.params));
+    let params = merged_params(&fx.id, &fx.params);
+    let material = crate::solids::material::of(&fx.id, &params);
+    let surface = crate::solids::material::surface(&fx.id, &params).map(Arc::new);
     let projection = Some(vectorcraft_three_d::revolve_mesh_projection(b, options));
     surface_meshes_of(path, rule, b, fx, options, (paint, opacity, member), graphics)
-        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, projection, blend, ..m }).collect())
+        .map(|meshes| meshes.into_iter().map(|m| crate::SolidMesh { material, surface: surface.clone(), projection, blend, ..m }).collect())
 }
 
 /// [`surface_meshes`] in the default material.

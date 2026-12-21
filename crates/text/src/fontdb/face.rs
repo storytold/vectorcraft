@@ -631,15 +631,16 @@ impl FontFace {
         inside.then(|| carets.iter().rev().map(|y| top - y).collect())
     }
     /// Glyph `gid` set upright in vertical type, from the font's vertical metrics: (its advance down
-    /// the column, the height above the baseline of its vertical origin, the top of its cell), in
-    /// font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// the column, the height above the baseline of its vertical origin, which is the top of its
+    /// cell), in font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
     /// At a variable font's non-default location both take their variation deltas unrounded. The
     /// advance takes the `VVAR` table's advance height delta. The origin takes `VVAR`'s origin delta
     /// with `VORG`, else the glyph's top at the location plus its top side bearing and `VVAR`'s
     /// delta for it. A font without `VVAR` takes the advance delta from the `gvar` deltas of the
     /// glyph's top and bottom phantom points, and a font whose `VVAR` has no top side bearing deltas
     /// takes the origin from the top phantom point: the default top plus the top side bearing, moved
-    /// by its delta
+    /// by its delta. A font with neither top side bearing deltas nor phantom points (`CFF2`
+    /// outlines) takes the glyph's top at the location plus its top side bearing
     /// (<https://learn.microsoft.com/en-us/typography/opentype/spec/vvar>,
     /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gvar>).
     /// `None` when the font has no vertical metrics (`vhea`/`vmtx`), or they make no sense.

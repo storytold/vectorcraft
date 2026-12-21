@@ -196,9 +196,9 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
 - The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
-  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS` in CI's build
-  job. The text library tests read the build's font folder, and the CLI test checks that a missing
-  folder is reported in JSON and on stderr.
+  `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
+  `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
+  that a missing folder is reported in JSON and on stderr.
 - Web (wasm32) builds embed only BIZ UDPGothic Regular (+4.7 MB of `.wasm`), to stay well under
   static hosts' per-file limits (Cloudflare Pages: 25 MiB). Shippori Mincho, which this repo used to
   embed everywhere, was 8.7 MB, so the web build is still smaller than before.
@@ -271,9 +271,10 @@ context. It replaces the context's font definitions, so an embedder's own faces 
   configuration without them. `cargo xtask ci` runs it in its `no-bundled-fonts-tests` step, and its
   `no-bundled-fonts` step also lints `vectorcraft-ui-egui` without its default features. A test of
   `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
-  `vectorcraft-testkit` turns the fonts back on. In CI the gate's `build` job runs the test (`cargo xtask ci
-  after-archive`), skipping it on a pull request that selects only some tests and touches no fonts
-  code, and the `lint` leg runs the rest (`cargo xtask ci checks`).
+  `vectorcraft-testkit` turns the fonts back on. In CI the `font-tests` job runs the test and the
+  `font-folder-tests` step (`cargo xtask ci font-tests`) beside the gate. It skips both on a pull
+  request that selects no tests, or that selects only some and touches no fonts code. The gate's
+  `lint` leg runs the `no-bundled-fonts` step (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
 
@@ -347,7 +348,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
-  `tl!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
+  `tl!` and `tl_later!` literals, undo step names, menu labels, render-site labels, status and error messages, PostScript
   error meanings, default swatch names, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
@@ -358,7 +359,11 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   control channel, MCP and tests read them) and are translated only where the status bar draws them
   (`i18n::msg`). `@msg` catalog rows hold a whole message or a template such as
   `Couldn't open {name}: {e}`; `{_1}`, `{_2}` … stand for the format string's `{}`, and the values in the
-  placeholders are translated in turn (the reason after `: {e}` is often a message too). A template needs text
+  placeholders are translated in turn (the reason after `: {e}` is often a message too). The names of
+  the features a paste dropped are UI labels written `tl_later!("…")`, which keeps them in English in the status
+  message and its notes; the paste message and the notes' hover list show them by their plain rows,
+  or by an exact `@msg` row when the catalog has one (`i18n::note`). A feature the app does not know is the
+  message `Unknown feature: {name}`, whose name is not translated. A template needs text
   between any two placeholders, since the catalog cannot tell where `{a}{b}` splits: make the message with the
   side-by-side values joined into one (`unknown parameter `{key}``, where `key` is `marks.ofset`). The catalog
   leaves out a row whose template has two placeholders in a row or no text; `i18n::tests` fails on such a row
