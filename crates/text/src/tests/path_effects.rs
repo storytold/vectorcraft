@@ -294,6 +294,7 @@ fn ribbon_keeps_joined_words_on_one_baseline() {
         let bs = blocks(TEXT, &point, &l);
         assert_eq!(bs.len(), 2, "one unit a word");
         for b in &bs {
+            assert!(!b.1.is_empty(), "a unit holds the glyphs of its word");
             assert!(b.1.iter().all(|(g, _)| word(TEXT, g.byte) == word(TEXT, b.1[0].0.byte)), "a unit is one word");
             let off = off_path(&curve, baseline_middle(b));
             assert!(off < 0.05, "the middle of a word's baseline is {off} pt off the path");
@@ -307,6 +308,7 @@ fn ribbon_keeps_joined_words_on_one_baseline() {
 fn skew_bends_joined_glyphs_so_their_joins_meet() {
     let [_, circle] = paths();
     let (_, latin) = point_and_on_path("Skewed", CharStyle { size: 24.0, ..CharStyle::default() }, &circle, PathEffect::Skew);
+    assert!(!latin.glyphs.is_empty(), "the Latin text is laid out");
     assert!(latin.glyphs.iter().all(|g| g.bend.is_none()));
     let Some(face) = arabic_face() else {
         eprintln!("no Arabic font installed: skipped");
@@ -344,7 +346,7 @@ fn gravity_stays_finite_on_flat_and_s_shaped_paths() {
             let (_, l) = point_and_on_path(text, style, path, PathEffect::Gravity);
             assert!(l.bounds.x0.is_finite() && l.bounds.y1.is_finite(), "{name} {text}: {:?}", l.bounds);
             for g in &l.glyphs {
-                assert!(g.xf.as_coeffs().iter().all(|c| c.is_finite()) && g.xf.determinant().abs() > 0.0, "{name} {text}: {:?}", g.xf);
+                assert!(g.xf.is_finite() && g.xf.determinant().abs() > 0.0, "{name} {text}: {:?}", g.xf);
                 if g.outline.elements().is_empty() {
                     continue;
                 }
