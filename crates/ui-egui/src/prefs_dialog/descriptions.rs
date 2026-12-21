@@ -29,6 +29,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
     ),
     (
+        "repeaterReleaseSelectsShapes",
+        "Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.",
+    ),
+    (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),

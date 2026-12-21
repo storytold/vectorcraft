@@ -164,6 +164,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
     p!("showContourGradient", "General", "Gradients", "Show Contour Gradient Type", bool),
     p!("radialRepeatCenterHandle", "General", "Repeat", "Show a Center Handle on Radial Repeats", bool),
+    p!("repeaterReleaseSelectsShapes", "General", "Repeat", "Select Only the Shapes When Releasing a Repeater", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),

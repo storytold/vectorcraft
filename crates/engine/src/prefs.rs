@@ -211,6 +211,11 @@ pub struct Prefs {
     /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
     /// `center`), and the instance count and radius stay the same.
     pub radial_repeat_center_handle: bool,
+    /// General › Repeat › Select Only the Shapes When Releasing a Repeater (VectorCraft's own, off
+    /// by default): the default of `object.repeat.release`'s `selectShapesOnly` param. On, Release
+    /// selects each Repeater's shapes and leaves its boundary unselected. Off, it selects the
+    /// shapes and the boundary, or the group that keeps the Repeater's effects or transparency.
+    pub repeater_release_selects_shapes: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -844,6 +849,7 @@ impl Default for Prefs {
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             radial_repeat_center_handle: false,
+            repeater_release_selects_shapes: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),

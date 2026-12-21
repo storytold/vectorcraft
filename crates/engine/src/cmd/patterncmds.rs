@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{ids?: Repeat ids (default: selection)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout and opacity mask (on a single object, or on a group around several) → {ids}",
+            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout and opacity mask (on a single object, or on a group around several), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
             has_repeat,
             repeat_release
         ),
@@ -1072,20 +1072,39 @@ fn repeat_mirror(s: &mut Session, p: &Value) -> Result<Value> {
     make_repeat(s, p, "object.repeat.mirror", "Mirror Repeat", |src| RepeatSpec::mirror(src, angle, offset))
 }
 
+/// Does Release leave each Repeater's boundary unselected, selecting only its shapes
+/// (`selectShapesOnly` param, else General › Repeat › Select Only the Shapes When Releasing a
+/// Repeater)? Noted in the journal, so a replay selects the same objects whatever the preference
+/// is at the time. A saved step without `selectShapesOnly` was recorded before the preference
+/// existed, so it selects the boundary too, as it did then.
+fn selects_shapes_only(s: &mut Session, p: &Value) -> Result<bool> {
+    let default = s.prefs.repeater_release_selects_shapes && !s.replaying();
+    let on = switch_or(p, "selectShapesOnly", default, "object.repeat.release")?;
+    s.note_journal("selectShapesOnly", json!(on));
+    Ok(on)
+}
+
 fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
+    let shapes_only = selects_shapes_only(s, p)?;
     let reps = repeat_targets(s, p, "object.repeat.release")?;
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
+        let mut selected = vec![];
         let mut released = Beside::replacing(d, &reps);
         for r in &reps {
             let Some(n) = d.node(*r).cloned() else { continue };
             let art = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
             let art = super::live::carry_look(d, &n, art);
             out.extend(art.iter().map(|c| c.id));
+            match &n.kind {
+                // The shapes keep their ids, in the group that carries the Repeater's look too.
+                NodeKind::Repeat(spec) if shapes_only && spec.boundary().is_some() => selected.extend(spec.repeated().iter().map(|c| c.id)),
+                _ => selected.extend(art.iter().map(|c| c.id)),
+            }
             released.put(d, *r, art)?;
         }
         released.finish(d)?;
-        sel.set(out.iter().copied());
+        sel.set(selected);
         Ok(out)
     })?;
     Ok(ids_json(&ids))
