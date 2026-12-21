@@ -285,6 +285,80 @@ fn a_line_kept_as_outlines_for_another_glyph_names_the_glyph_conflict() {
     assert!(warnings.iter().all(|w| !is_outlines_note(w) || w == CONFLICTING_GLYPHS_NOTE), "{warnings:?}");
 }
 
+/// A page of lines in the embedded font, each `(y, glyphs, text, ranges)`: the glyphs of the
+/// characters `glyphs`, at `y` pt from the top, standing for `text`, glyph `i` for the bytes
+/// `ranges[i]` of it. The writer names a glyph's characters in the ToUnicode map the first time it
+/// draws the glyph, and wraps a later use for other characters, or a cluster of glyphs for one
+/// stretch of text, in a span with those characters as its ActualText.
+fn tagged_pdf(lines: &[(f32, &str, &str, &[std::ops::Range<usize>])]) -> Vec<u8> {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+    let mut s = page.surface();
+    let font = Font::new(uninstalled_serif().into(), 0).unwrap();
+    for &(y, glyphs, text, ranges) in lines {
+        let glyphs: Vec<KrillaGlyph> = glyphs
+            .chars()
+            .zip(ranges)
+            .map(|(c, r)| {
+                let g = face.glyph_for(c);
+                KrillaGlyph::new(GlyphId::new(g), (face.advance(g) / face.units_per_em()) as f32, 0.0, 0.0, 0.0, r.clone(), None)
+            })
+            .collect();
+        s.draw_glyphs(KPoint::from_xy(20.0, y), &glyphs, font.clone(), text, 30.0, false);
+    }
+    s.finish();
+    page.finish();
+    pdf.finish().unwrap()
+}
+
+/// One glyph per character of a three-letter text.
+const EACH: &[std::ops::Range<usize>] = &[0..1, 1..2, 2..3];
+
+/// Capitals whose spans name lowercase letters (type set in All Caps, its text kept in lowercase),
+/// in a font the file carries whose lowercase letters are drawn too: the font kept with the document
+/// would draw that line with the lowercase glyphs, so the line comes in as the capitals' outlines,
+/// where the file draws them, with the glyph conflict warning; the lines around it stay live type.
+#[test]
+fn capitals_named_as_lowercase_by_their_actual_text_keep_their_outlines() {
+    let db = FontDb::global();
+    // Drawn in this order so the capitals' own characters are named before the tagged line.
+    let bytes = tagged_pdf(&[(40.0, "abc", "abc", EACH), (160.0, "ABC", "ABC", EACH), (100.0, "ABC", "abc", EACH)]);
+    let reference = glyph_ink(db, &import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document);
+    assert_eq!(reference.len(), 3, "the file draws three lines: {reference:?}");
+
+    let imported = import(&bytes);
+    let mut text: Vec<String> = texts(&imported.document).iter().map(|t| t.plain_text()).collect();
+    text.sort();
+    assert_eq!(text, ["ABC", "abc"], "the tagged line is not live type");
+    assert!(imported.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", imported.warnings);
+    let got = glyph_ink(db, &imported.document);
+    assert_eq!(got.len(), reference.len(), "{got:?}");
+    for (got, want) in got.iter().zip(&reference) {
+        let off = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(off < 0.25, "{got:?} is {off} pt from the file's {want:?}");
+    }
+}
+
+/// A span whose ActualText names the characters its glyphs draw (two glyphs set as one cluster)
+/// stays live type in the font kept with the document; one whose ActualText names a character its
+/// glyphs don't draw comes in as outlines, since the kept font would draw that character too.
+#[test]
+fn a_span_keeps_its_type_only_when_its_glyphs_draw_its_actual_text() {
+    let cluster = tagged_pdf(&[(40.0, "ab", "ab", &[0..1, 1..2]), (100.0, "ab", "ab", &[0..2, 0..2])]);
+    let r = import(&cluster);
+    let text: Vec<String> = texts(&r.document).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(text, ["ab", "ab"], "both lines stay live type");
+    assert!(texts(&r.document).iter().all(|t| t.file_fonts.is_some()), "in the file's font");
+    assert!(!r.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", r.warnings);
+
+    let longer = tagged_pdf(&[(40.0, "ab", "ab", &[0..1, 1..2]), (100.0, "a", "ab", std::slice::from_ref(&(0..2)))]);
+    let r = import(&longer);
+    let text: Vec<String> = texts(&r.document).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(text, ["ab"], "the line whose span names an undrawn `b` is not live type");
+    assert!(r.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", r.warnings);
+}
+
 /// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:
 /// a restricted font (0x0002) still draws its type, and a PDF saved from the document draws that
 /// type as outlines with the license warning instead of embedding the font again.

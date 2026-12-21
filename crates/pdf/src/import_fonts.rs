@@ -8,7 +8,8 @@
 //! font program: Type 1, CFF or TrueType, simple or CID-keyed) with the width the file gives it, for
 //! the character the file says it shows (its `ToUnicode` map, or what the import reads from the
 //! font program). The first glyph of each character is kept; a line using a different glyph for
-//! that character is imported as outlines instead.
+//! that character is imported as outlines instead, as is a line whose glyphs sit in a span with
+//! ActualText naming characters other than the ones the glyphs stand for.
 
 use std::collections::HashMap;
 

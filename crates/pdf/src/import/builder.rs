@@ -1,3 +1,4 @@
+use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
@@ -819,14 +820,20 @@ impl<'p> Builder<'p> {
     /// it was kept as them ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
-        let (line_conflict, line_type3) = (line.file_conflict, line.has_type3);
+        // A line ending inside a span whose replacement names characters its glyphs haven't drawn
+        // (a path in the span, or its next glyph on another line, ends it) shows them though the
+        // file doesn't draw them here (#13142).
+        let line_file_font = line.file_font;
+        let line_conflict = line.file_conflict || (line_file_font && self.actual.undrawn());
+        let line_type3 = line.has_type3;
+        let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
-        let checked = !glyphs.is_empty() && line.mapped() && !line.has_type3;
+        let checked = can_outline && line.mapped();
         let mut outlined = false;
+        // A line with a glyph the file's font can't keep (another glyph for the same character)
+        // is kept as outlines too, so each glyph draws as the file does.
+        let conflict = line_conflict && can_outline;
         if let Some((t, opacity, facts)) = line.finish() {
-            // A line with a glyph the file's font can't keep (another glyph for the same character)
-            // is kept as outlines too, so each glyph draws as the file does.
-            let conflict = line_conflict && !glyphs.is_empty() && !line_type3;
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
@@ -835,44 +842,18 @@ impl<'p> Builder<'p> {
             };
             if let Some(note) = note {
                 outlined = true;
-                if self.mask.is_some() {
-                    self.flush_glyphs();
-                    self.flush_masked();
-                }
-                for g in glyphs {
-                    // Glyphs the file fills one by one composite where they overlap: only opaque
-                    // ones, drawn alike down to the stroke, and not under a soft mask (which
-                    // would be applied once to all of them), share a path.
-                    let same = g.opacity >= 0.999
-                        && self.mask.is_none()
-                        && self.glyphs.as_ref().is_some_and(|r| {
-                            r.paint == g.paint
-                                && r.opacity == g.opacity
-                                && r.overprint == g.overprint
-                                && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
-                                && (r.scale - g.scale).abs() < 1e-9
-                        });
-                    match &mut self.glyphs {
-                        Some(r) if same => r.path.extend(g.path.iter()),
-                        _ => {
-                            self.flush_glyphs();
-                            self.glyphs = Some(g);
-                        }
-                    }
-                    // Under a soft mask each glyph is masked on its own: the art queued for the
-                    // mask is drained at each glyph, or one group of them all takes it once.
-                    if self.mask.is_some() {
-                        self.flush_glyphs();
-                        self.flush_masked();
-                    }
-                }
-                self.warn(note);
+                self.outline_line(glyphs, note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
                 self.lines.insert(n.id, facts);
                 self.push_node(n);
             }
+        } else if can_outline && (line_conflict || line_file_font) {
+            // No text of its own: in a kept font, the rest of a span whose replacement went to an
+            // earlier line, which came in as outlines (#13142). Its glyphs come in so too.
+            outlined = true;
+            self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
         }
         if outlined && !held.is_empty() {
             self.flush_glyphs();
@@ -882,6 +863,42 @@ impl<'p> Builder<'p> {
             self.push_node(n);
         }
         outlined
+    }
+
+    /// Emit the line's kept glyph outlines as paths and add `note` to the warnings.
+    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &str) {
+        if self.mask.is_some() {
+            self.flush_glyphs();
+            self.flush_masked();
+        }
+        for g in glyphs {
+            // Glyphs the file fills one by one composite where they overlap: only opaque
+            // ones, drawn alike down to the stroke, and not under a soft mask (which
+            // would be applied once to all of them), share a path.
+            let same = g.opacity >= 0.999
+                && self.mask.is_none()
+                && self.glyphs.as_ref().is_some_and(|r| {
+                    r.paint == g.paint
+                        && r.opacity == g.opacity
+                        && r.overprint == g.overprint
+                        && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
+                        && (r.scale - g.scale).abs() < 1e-9
+                });
+            match &mut self.glyphs {
+                Some(r) if same => r.path.extend(g.path.iter()),
+                _ => {
+                    self.flush_glyphs();
+                    self.glyphs = Some(g);
+                }
+            }
+            // Under a soft mask each glyph is masked on its own: the art queued for the
+            // mask is drained at each glyph, or one group of them all takes it once.
+            if self.mask.is_some() {
+                self.flush_glyphs();
+                self.flush_masked();
+            }
+        }
+        self.warn(note);
     }
 
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
@@ -1373,7 +1390,7 @@ impl<'p> Builder<'p> {
     /// Glyph `o` of the open line of type, placed by `m` and drawn with `drawn` (its paint, and its
     /// stroke when it is stroked), as the outline it is kept as if the line is
     /// ([`Self::end_text`]). Nothing for a glyph that shows nothing.
-    fn keep_glyph(
+    pub(super) fn keep_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
@@ -1631,7 +1648,7 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity);
+            return self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: &text, drawn, scale, overprint, upright });
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position
@@ -1723,7 +1740,7 @@ impl<'p> Builder<'p> {
     /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
     /// face has its PostScript name, and its family and style aren't available as named. Decided
     /// once per font.
-    fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
@@ -1752,7 +1769,7 @@ impl<'p> Builder<'p> {
 
 /// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as
 /// ([`Builder::keep_glyph`]). Nothing for a glyph that shows nothing.
-fn glyph_run(
+pub(super) fn glyph_run(
     o: &craft::pdf::interpret::font::OutlineGlyph,
     m: Affine,
     drawn: Option<(Paint, Option<StrokeProps>)>,
