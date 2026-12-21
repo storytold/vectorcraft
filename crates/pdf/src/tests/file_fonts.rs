@@ -222,14 +222,41 @@ fn two_glyphs_pdf() -> Vec<u8> {
 /// top) as `d` draws it: type laid out by `db` and outline paths, which an import may merge into
 /// one path for the page, so their subpaths are told apart by the line they lie on.
 fn glyph_ink(db: &FontDb, d: &Document) -> Vec<Rect> {
-    let mut lines: [Option<Rect>; 3] = [None; 3];
+    line_subpaths(db, d).into_iter().filter_map(|l| l.into_iter().reduce(|a, b| a.union(b))).collect()
+}
+
+/// The ink boxes of the separate glyphs on each of the page's three lines as `d` draws them (see
+/// [`glyph_ink`]), left to right. Subpaths whose boxes overlap belong to one glyph (a letter and its
+/// counters).
+fn glyph_boxes(db: &FontDb, d: &Document) -> Vec<Vec<Rect>> {
+    let overlaps = |a: &Rect, b: &Rect| a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+    line_subpaths(db, d)
+        .into_iter()
+        .filter(|l| !l.is_empty())
+        .map(|subpaths| {
+            let mut glyphs: Vec<Rect> = Vec::new();
+            for mut ink in subpaths {
+                while let Some(i) = glyphs.iter().position(|g| overlaps(g, &ink)) {
+                    ink = ink.union(glyphs.swap_remove(i));
+                }
+                glyphs.push(ink);
+            }
+            glyphs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+            glyphs
+        })
+        .collect()
+}
+
+/// The ink box of each subpath `d` draws, by the line of the page it lies on (see [`glyph_ink`]).
+fn line_subpaths(db: &FontDb, d: &Document) -> [Vec<Rect>; 3] {
+    let mut lines: [Vec<Rect>; 3] = Default::default();
     let mut add = |path: &kurbo::BezPath| {
         let mut start = 0;
         let els = path.elements();
         for end in (1..=els.len()).filter(|&e| e == els.len() || matches!(els[e], kurbo::PathEl::MoveTo(_))) {
             let ink = kurbo::BezPath::from_vec(els[start..end].to_vec()).bounding_box();
             let line = usize::from(ink.center().y > 70.0) + usize::from(ink.center().y > 130.0);
-            lines[line] = Some(lines[line].map_or(ink, |l| l.union(ink)));
+            lines[line].push(ink);
             start = end;
         }
     };
@@ -243,7 +270,7 @@ fn glyph_ink(db: &FontDb, d: &Document) -> Vec<Rect> {
             add(&path.to_bezpath());
         }
     });
-    lines.into_iter().flatten().collect()
+    lines
 }
 
 /// Two different glyphs of the embedded font that map to one character (a normal and an alternate
@@ -337,6 +364,15 @@ fn capitals_named_as_lowercase_by_their_actual_text_keep_their_outlines() {
     for (got, want) in got.iter().zip(&reference) {
         let off = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
         assert!(off < 0.25, "{got:?} is {off} pt from the file's {want:?}");
+    }
+    // Each glyph, not only each line's ink, is where the file draws it.
+    let want = glyph_boxes(db, &import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document);
+    assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 3], "the file draws three glyphs on each line: {want:?}");
+    let got = glyph_boxes(db, &imported.document);
+    assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 3], "{got:?}");
+    for (got, want) in got.iter().flatten().zip(want.iter().flatten()) {
+        let off = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(off < 0.25, "glyph {got:?} is {off} pt from the file's {want:?}");
     }
 }
 
