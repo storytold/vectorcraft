@@ -18,6 +18,10 @@
 //! source, whose pointer feed turns the primary button of a contact that went down with it held
 //! into the secondary button.
 //!
+//! Coalesced pointer updates also carry prior pen readings. Their history is read before winit
+//! handles the update, and queued oldest first to accompany the coalesced pointer positions
+//! (<https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getpointerpeninfohistory>).
+//!
 //! The same `POINTER_PEN_INFO` gives the pen's tilt and barrel rotation (#372: a 6D Art Pen turns a
 //! Calligraphic brush's nib with its barrel), each only where its `PEN_MASK_*` bit says the pen
 //! reports it (<https://learn.microsoft.com/en-us/windows/win32/inputmsg/pen-mask-constants>):
@@ -92,7 +96,7 @@ pub fn start() -> PenSource {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
-    use windows::Win32::UI::Input::Pointer::{GetPointerPenInfo, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO};
+    use windows::Win32::UI::Input::Pointer::{GetPointerPenInfo, GetPointerPenInfoHistory, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO};
     use windows::Win32::UI::WindowsAndMessaging::{GetMessageExtraInfo, MSG};
     // SAFETY: winit passes the `MSG` that `PeekMessageW` has just filled, which lives for this
     // call; `as_ref` gives `None` for a null pointer.
@@ -106,27 +110,54 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
     if forgets_wheel(msg.message, msg.wParam.0, WHEEL_PEN.get()) {
         crate::windows_wintab::forget();
     }
+    let mut previous = Vec::new();
     let read_pen = || {
         let mut info = POINTER_PEN_INFO::default();
         let id = (msg.wParam.0 & 0xffff) as u32;
         // SAFETY: `info` is a `POINTER_PEN_INFO` that lives for the call. The call fails for a
         // pointer that is not a pen.
         unsafe { GetPointerPenInfo(id, &mut info) }.ok()?;
-        let in_contact = info.pointerInfo.pointerFlags.0 & POINTER_FLAG_INCONTACT.0 != 0;
         let eraser = info.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0;
+        // A normal update needs no allocation. Bound the history of an unusually delayed update.
+        const MAX_HISTORY: u32 = 256;
+        let mut count = info.pointerInfo.historyCount.min(MAX_HISTORY);
+        let mut history = Vec::new();
+        if msg.message == WM_POINTERUPDATE && count > 1 {
+            history.resize(count as usize, POINTER_PEN_INFO::default());
+            // SAFETY: history contains count initialized writable structures; Windows may report
+            // a larger available count but writes at most the supplied capacity.
+            if unsafe { GetPointerPenInfoHistory(id, &mut count, Some(history.as_mut_ptr())) }.is_err() {
+                history.clear();
+            }
+        }
         let wheel = crate::windows_wintab::pen_wheel(msg.hwnd, msg.time, id, eraser);
         WHEEL_PEN.set(Some(crate::windows_wintab::wheel_pen(id)));
-        let pose = pen_pose(info.penMask, info.tiltX, info.tiltY, info.rotation);
-        Some(pen_sample(info.pressure, info.penMask, info.penFlags, in_contact, pose, wheel))
+        let sample = |info: &POINTER_PEN_INFO| {
+            let in_contact = info.pointerInfo.pointerFlags.0 & POINTER_FLAG_INCONTACT.0 != 0;
+            let pose = pen_pose(info.penMask, info.tiltX, info.tiltY, info.rotation);
+            pen_sample(info.pressure, info.penMask, info.penFlags, in_contact, pose, wheel)
+        };
+        previous.extend(earlier_readings(&history, count).map(sample));
+        Some(sample(&info))
     };
     // SAFETY: `GetMessageExtraInfo` reads the extra information of the thread's last message.
     let from_mouse = || is_mouse(unsafe { GetMessageExtraInfo() }.0 as u32);
     if let Some(sample) = feed_update(msg.message, msg.wParam.0, read_pen, from_mouse) {
         // The barrel goes first: the contact's press reads it with the sample.
         pen.set_barrel(sample.is_some() && (msg.wParam.0 >> 16) & POINTER_MESSAGE_FLAG_SECONDBUTTON != 0);
+        for reading in previous {
+            pen.set(Some(reading));
+        }
         pen.set(sample);
     }
     false
+}
+
+/// Windows returns newest first, and its first history entry duplicates the separate current
+/// reading. A reported count greater than the buffer capacity describes available entries, not
+/// the number written.
+fn earlier_readings<T>(history: &[T], count: u32) -> impl Iterator<Item = &T> {
+    history.iter().take(count as usize).skip(1).rev()
 }
 
 /// What a pen whose `POINTER_PEN_INFO` holds `pressure` (0..1024), `pen_mask` and `pen_flags`
@@ -233,6 +264,15 @@ mod tests {
         let mut sample = PointerSample::new(pressure);
         sample.eraser = true;
         sample
+    }
+
+    #[test]
+    fn coalesced_readings_are_queued_oldest_first_without_repeating_the_latest() {
+        let history = [900, 600, 200, 0];
+        assert_eq!(earlier_readings(&history, 3).copied().collect::<Vec<_>>(), [200, 600]);
+        assert_eq!(earlier_readings(&history[..3], 12).copied().collect::<Vec<_>>(), [200, 600]);
+        assert!(earlier_readings(&history, 1).next().is_none());
+        assert!(earlier_readings::<u32>(&[], 5).next().is_none());
     }
 
     #[test]

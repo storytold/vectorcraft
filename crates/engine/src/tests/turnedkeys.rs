@@ -532,6 +532,171 @@ fn a_join_connects_a_turned_key_where_it_is_drawn() {
     }
 }
 
+/// The small square of a group (50, 50)–(450, 450), `dx` further right, that its blend draws turned
+/// a quarter turn, the other way with `back`. The group's large square holds its center in place
+/// while the anchors averaged stay inside it.
+fn small_square_in_a_turned_key(s: &mut Session, dx: f64, back: bool) -> NodeId {
+    let a = rect(s, (50.0 + dx, 50.0), (20.0, 20.0));
+    let large = rect(s, (250.0 + dx, 250.0), (400.0, 400.0));
+    let small = rect(s, (270.0 + dx, 250.0), (10.0, 10.0));
+    let key = id_of(&s.execute("object.group", &json!({"ids": [large.0, small.0]})).unwrap());
+    let bend = if back { Point::new(50.0 + dx, 250.0) } else { Point::new(250.0 + dx, 50.0) };
+    blend_round(s, (a, Point::new(50.0 + dx, 50.0)), (key, Point::new(250.0 + dx, 250.0)), &[bend]);
+    let y = if back { 230.0 } else { 270.0 };
+    let middle = drawn(s, small).iter().fold(craft_geom::Vec2::ZERO, |sum, p| sum + p.to_vec2()) / 4.0;
+    assert_at(&[middle.to_point()], &[Point::new(250.0 + dx, y)], "a quarter turn");
+    small
+}
+
+/// Average brings the anchors of keys turned either way and of a path outside the blends to the
+/// average of the places the canvas shows them at, along each axis, in one undo step. A key anchor
+/// among them moves too and stays the key anchor.
+#[test]
+fn average_meets_where_the_anchors_of_turned_keys_are_drawn() {
+    for axis in [Some("horizontal"), Some("vertical"), Some("both"), None] {
+        let mut s = session();
+        let one = small_square_in_a_turned_key(&mut s, 0.0, false);
+        let other = small_square_in_a_turned_key(&mut s, 300.0, true);
+        let plain = rect(&mut s, (400.0, 450.0), (40.0, 40.0));
+        let picked: [(NodeId, &[usize]); 3] = [(one, &[0, 1]), (other, &[2]), (plain, &[2])];
+        let mut want: Vec<Vec<Point>> = picked.iter().map(|(id, _)| drawn(&s, *id)).collect();
+        // Drawn at (255, 265), (255, 275), (555, 225) and (420, 470).
+        let all: Vec<Point> = want.iter().zip(&picked).flat_map(|(at, (_, refs))| refs.iter().map(|i| at[*i])).collect();
+        let mean = |of: fn(&Point) -> f64| all.iter().map(of).sum::<f64>() / 4.0;
+        let (x, y) = (mean(|p| p.x), mean(|p| p.y));
+        for (at, (_, refs)) in want.iter_mut().zip(&picked) {
+            for i in *refs {
+                at[*i] = Point::new(if axis == Some("horizontal") { at[*i].x } else { x }, if axis == Some("vertical") { at[*i].y } else { y });
+            }
+        }
+        pick(&mut s, &picked);
+        s.execute("select.key", &json!({"id": one.0, "anchor": [0, 1]})).unwrap();
+        let (before, steps) = (picked.map(|(id, _)| stored(&s, id)), undo_steps(&s));
+        s.execute("path.average", &axis.map_or_else(|| json!({}), |axis| json!({ "axis": axis }))).unwrap();
+        for (want, (id, _)) in want.iter().zip(&picked) {
+            assert_at(&drawn(&s, *id), want, &format!("{axis:?}, path {}", id.0));
+        }
+        assert_eq!(s.doc().unwrap().selection.key_anchor, Some((one, (0, 1))), "{axis:?}");
+        assert_eq!(undo_steps(&s), steps + 1, "{axis:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(picked.map(|(id, _)| stored(&s, id)), before, "{axis:?}: one undo step");
+    }
+}
+
+/// Averaging an edge of a turned key leaves its other edge in place. Anchors that are level already
+/// stay as they are, with no undo step.
+#[test]
+fn average_leaves_the_rest_of_a_turned_key_in_place() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    let (mut want, mut plain_want) = (drawn(&s, bar), drawn(&s, plain));
+    pick(&mut s, &[(bar, &[1, 2]), (plain, &[2])]);
+    s.execute("path.average", &json!({"axis": "horizontal"})).unwrap();
+    // The drawn bottom edge at 280, twice, and the corner at 320.
+    let y = (280.0 + 280.0 + 320.0) / 3.0;
+    (want[1].y, want[2].y, plain_want[2].y) = (y, y, y);
+    assert_at(&drawn(&s, bar), &want, "the turned key");
+    assert_at(&drawn(&s, plain), &plain_want, "the path outside the blend");
+    let (before, steps) = ([bar, plain].map(|id| stored(&s, id)), undo_steps(&s));
+    s.execute("path.average", &json!({"axis": "horizontal"})).unwrap();
+    assert_eq!(([bar, plain].map(|id| stored(&s, id)), undo_steps(&s)), (before, steps), "level already");
+}
+
+/// A key that its blend does not turn averages as a path outside a blend does.
+#[test]
+fn average_of_a_key_that_is_not_turned_is_that_of_a_plain_path() {
+    let averaged = |blend: bool| {
+        let mut s = session();
+        let a = rect(&mut s, (50.0, 250.0), (20.0, 20.0));
+        let bar = rect(&mut s, (250.3, 250.7), (60.1, 20.0));
+        let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+        if blend {
+            s.execute("object.blend.make", &json!({"ids": [a.0, bar.0], "steps": 1})).unwrap();
+            assert_eq!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, bar), craft_geom::Affine::IDENTITY);
+        }
+        pick(&mut s, &[(bar, &[1, 2]), (plain, &[2])]);
+        s.execute("path.average", &json!({"axis": "both"})).unwrap();
+        [bar, plain].map(|id| stored(&s, id).path_data().unwrap().clone())
+    };
+    assert_eq!(averaged(true), averaged(false));
+}
+
+/// Average & Join takes the ends nearest on the canvas, moves them to their midpoint there and
+/// joins them, with the turned key or the path outside the blend kept.
+#[test]
+fn average_join_meets_at_the_midpoint_where_the_ends_are_drawn() {
+    let path = |s: &mut Session, d: &str| id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let line = path(&mut s, "M220 250 L280 250");
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (line, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    assert_at(&drawn(&s, line), &[Point::new(250.0, 220.0), Point::new(250.0, 280.0)], "a quarter turn");
+    let below = path(&mut s, "M250 330 L250 400");
+    let above = path(&mut s, "M250 170 L250 100");
+    let before = [line, below, above].map(|id| stored(&s, id));
+    // The tail, the ends to pick, and the heights of the joined path's anchors from the line on.
+    for (tail, ends, want) in [(below, [1, 0], [220.0, 305.0, 400.0]), (above, [0, 0], [280.0, 195.0, 100.0])] {
+        for first in [line, tail] {
+            let ids = if first == line { [line, tail] } else { [tail, line] };
+            let steps = undo_steps(&s);
+            s.execute("path.averageJoin", &json!({"to": "corner", "ids": [ids[0].0, ids[1].0]})).unwrap();
+            let mut want = want.map(|y| Point::new(250.0, y));
+            if first == tail {
+                want.reverse();
+            }
+            assert_at(&drawn(&s, first), &want, &format!("{ids:?}"));
+            assert_eq!((undo_steps(&s), s.doc().unwrap().history.undo.last().unwrap().label.as_str()), (steps + 1, "Average & Join"));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!([line, below, above].map(|id| stored(&s, id)), before, "one undo step");
+        }
+        pick(&mut s, &[(line, &ends[..1]), (tail, &ends[1..])]);
+        s.execute("path.averageJoin", &json!({"to": "corner"})).unwrap();
+        assert_at(&drawn(&s, line), &want.map(|y| Point::new(250.0, y)), "the picked ends");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// Flattening the bulge of a turned key, with each command that can, changes its bounds. The anchors
+/// at its ends stay where they are drawn.
+#[test]
+fn flattening_a_turned_key_leaves_its_anchors_in_place() {
+    // The curve bulges out to 287.5 and the bent line to 262, along the spine on the canvas.
+    let (curve, bent) = ("M250 220 C300 220 300 280 250 280", "M250 220 L262 250 L250 280");
+    for (command, params, d, middle) in [
+        ("path.convertAnchors", json!({"to": "corner"}), curve, 268.75),
+        ("path.editSegment", json!({"segment": 0, "operation": "straighten"}), curve, 268.75),
+        ("object.path.simplify", json!({"tolerance": 100, "cornerAngle": 60}), bent, 256.0),
+    ] {
+        let mut s = session();
+        let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+        let arch = id_of(&s.execute("path.create", &json!({ "d": d })).unwrap());
+        blend_round(&mut s, (a, Point::new(50.0, 50.0)), (arch, Point::new(middle, 250.0)), &[Point::new(middle, 50.0)]);
+        let ends = |s: &Session| {
+            let at = drawn(s, arch);
+            [at[0], at[at.len() - 1]]
+        };
+        let at = ends(&s);
+        assert_at(
+            &at,
+            &[Point::new(middle + 30.0, 500.0 - middle), Point::new(middle - 30.0, 500.0 - middle)],
+            &format!("{command}: a quarter turn"),
+        );
+        s.execute("select.set", &json!({"ids": [arch.0]})).unwrap();
+        let steps = undo_steps(&s);
+        let mut p = params;
+        if command == "path.editSegment" {
+            p["id"] = json!(arch.0);
+        }
+        let width = |s: &Session| stored(s, arch).path_data().unwrap().bounds().unwrap().width();
+        let wide = width(&s);
+        s.execute(command, &p).unwrap();
+        assert!(width(&s) < wide - 0.5, "{command}: {} wide, not flatter than {wide}", width(&s));
+        assert_at(&ends(&s), &at, command);
+        assert_eq!(undo_steps(&s), steps + 1, "{command}");
+    }
+}
+
 /// A key inside a blend that is itself a turned key: both turns apply, and the edit still lands
 /// where it is drawn.
 #[test]
@@ -651,6 +816,8 @@ fn one_offset_moves_mesh_points_of_keys_placed_in_different_ways() {
     }
     assert_eq!(undo_steps(&s), steps + 1);
 }
+
+mod objects;
 
 /// Align to a key anchor of a turned key puts the other points where the canvas marks that anchor.
 /// A point of the key that is drawn level with it stays exactly as it is stored.

@@ -858,8 +858,96 @@ fn delete_refuses_outline_picks_inside_a_selected_group() {
     let g = id_of(&s.execute("object.group", &json!({})).unwrap());
     let before = (node(&s, g), undo_len(&s));
     let err = s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 1}]})).unwrap_err();
-    assert!(err.to_string().contains("`points` names an envelope inside a selected object"), "{err}");
+    assert!(err.to_string().contains("`points` names an object inside a selected object"), "{err}");
     assert_eq!((node(&s, g), undo_len(&s)), before);
+}
+
+/// Delete with points of a mesh or a warp envelope picked removes the mesh lines through them all in
+/// one undo step and keeps the envelope, its content and its selection; a warp becomes a mesh
+/// envelope. While the contents are edited, every command that edits the points is an error.
+#[test]
+fn delete_removes_the_picked_points_of_mesh_and_warp_envelopes() {
+    for (cmd, params) in
+        [("object.envelope.makeWithMesh", json!({"rows": 4, "cols": 4})), ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 30}))]
+    {
+        let mut s = session();
+        let (a, e) = enveloped(&mut s, cmd, params);
+        let before = node(&s, e);
+        let grid = vectorcraft_tools::meshedit::grid_of(&before).unwrap().into_owned();
+        assert_eq!((grid.rows, grid.cols), (4, 4), "{cmd}");
+        s.select_tool("directSelection", ViewInfo::default()).unwrap();
+        let n = undo_len(&s);
+        // (1, 1) and (2, 3): rows 1 and 2, columns 1 and 3.
+        let at = |i: usize| (grid.points[i].p.x, grid.points[i].p.y);
+        click(&mut s, at(6), false);
+        click(&mut s, at(13), true);
+        s.execute("edit.clear", &json!({})).unwrap();
+        let (rows, cols, points, _) = mesh(&s, e);
+        assert_eq!((rows, cols), (2, 2), "{cmd}");
+        let kept: Vec<Point> = [0, 2, 4, 15, 17, 19, 20, 22, 24].iter().map(|i| grid.points[*i].p).collect();
+        assert_eq!(points, kept, "{cmd}: the other points stay");
+        assert_eq!((undo_len(&s), &s.doc().unwrap().selection.objects), (n + 1, &vec![e]));
+        assert!(s.doc().unwrap().doc.node(a).is_some(), "the content stays");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, e), before);
+
+        s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+        let (before, n) = (node(&s, e), undo_len(&s));
+        for (cmd, p) in [
+            ("edit.clear", json!({"meshPoints": [{"id": e.0, "index": 6}]})),
+            ("object.mesh.deletePoint", json!({"id": e.0, "index": 6})),
+            ("object.mesh.movePoint", json!({"id": e.0, "index": 6, "x": 160, "y": 130})),
+            ("object.mesh.movePoints", json!({"id": e.0, "points": [6], "dx": 5, "dy": 5})),
+            ("object.mesh.addLine", json!({"id": e.0, "x": 160, "y": 130})),
+            ("object.envelope.setMeshPoint", json!({"id": e.0, "index": 6, "x": 160, "y": 130})),
+        ] {
+            let r = s.execute(cmd, &p);
+            assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains("Edit Contents")), "{cmd}: {r:?}");
+        }
+        assert_eq!((node(&s, e), undo_len(&s)), (before, n));
+    }
+}
+
+/// The Mesh tool's click on a point of an envelope that is not selected selects the envelope, so
+/// Delete removes the lines through that point and leaves the object selected before.
+#[test]
+fn delete_after_the_mesh_tool_picks_a_point_of_an_unselected_envelope() {
+    let mut s = session();
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let other = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 400, "width": 20, "height": 20})).unwrap());
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    let at = mesh(&s, e).2[4];
+    click(&mut s, (at.x, at.y), false);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!((mesh(&s, e).0, mesh(&s, e).1), (1, 1));
+    assert!(s.doc().unwrap().doc.node(other).is_some());
+}
+
+/// Delete takes a mesh envelope's points with the direct-selected anchor of a path in one undo
+/// step, and an index past the grid changes neither.
+#[test]
+fn delete_takes_mesh_points_with_a_paths_anchors() {
+    let mut s = session();
+    let line = id_of(&s.execute("path.create", &json!({"d": "M400 300 L450 300 L500 300"})).unwrap());
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.execute("select.anchors", &json!({"id": line.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
+    s.execute("object.lock", &json!({"ids": [e.0]})).unwrap();
+    let r = s.execute("edit.clear", &json!({"meshPoints": [{"id": e.0, "index": 4}]}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains("locked")), "{r:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.execute("select.anchors", &json!({"id": line.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
+    let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    assert!(s.execute("edit.clear", &json!({"meshPoints": [{"id": e.0, "index": 9}]})).is_err());
+    assert_eq!((&s.doc().unwrap().doc, undo_len(&s)), (&before, n));
+    s.execute("edit.clear", &json!({"meshPoints": [{"id": e.0, "index": 4}]})).unwrap();
+    assert_eq!((mesh(&s, e).0, mesh(&s, e).1, undo_len(&s)), (1, 1, n + 1));
+    assert!(s.doc().unwrap().selection.objects.contains(&e), "the envelope stays selected");
+    let d = &s.doc().unwrap().doc;
+    let left = d.layers[0].children().unwrap().iter().filter_map(|c| c.path_data()).map(|p| p.anchor_count()).sum::<usize>();
+    assert_eq!(left, 2, "the line lost its last anchor");
 }
 
 /// An index past one envelope's outline fails the whole removal, the other envelope's included.
