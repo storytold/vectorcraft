@@ -213,6 +213,11 @@ fn mesh_drags_end_when_outside_commands_renumber_the_points() {
     }
     assert_eq!([sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p], still);
     assert_eq!(s.doc().unwrap().selection.objects, [id], "the stationary gesture selects only the clicked mesh");
+
+    s.execute("select.set", &json!({"ids": [id.0, other.0]})).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 4}, {"id": other.0, "index": 0}]));
+    press(&mut s, id, 4, Mods { shift: true, ..Mods::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, [other], "unselecting the last point deselects its mesh");
 }
 
 /// One `command.batch` that adds a row and removes another leaves the grid the size it was. The

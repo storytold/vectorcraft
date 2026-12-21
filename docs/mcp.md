@@ -22559,9 +22559,9 @@ drag of mesh points or handles. `command.batch` keeps a drag in progress as its 
 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
 object envelope's outline. A click picks one point
-(its handles show); Shift-click adds a point or takes a picked one away. A Mesh tool click on a point of a mesh or
-envelope that is not selected selects it (Shift adds it to the selection). Dragging picked points across multiple meshes or
-envelopes keeps their objects selected. Direct Selection's marquee picks the points
+(its handles show); Shift-click adds a point or takes a picked one away. A Mesh tool click on a point selects its mesh or
+envelope. Shift-click adds the object to the selection or removes it when its last point is unpicked. Dragging picked
+points across multiple meshes or envelopes keeps their objects selected. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them

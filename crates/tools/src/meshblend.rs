@@ -537,8 +537,13 @@ impl Tool for MeshTool {
                         return self.edit.cancel().unwrap_or_default();
                     }
                     if !slide.started {
+                        let id = slide.grab.id;
+                        let had_picks = self.edit.picks(id);
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
                         out.extend(self.edit.release(cx).unwrap_or_default());
+                        if had_picks && !self.edit.picks(id) && cx.selection.contains(id) {
+                            out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
+                        }
                         return out;
                     }
                 }
