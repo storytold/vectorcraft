@@ -2604,8 +2604,8 @@ mod tests {
             boxes.iter().copied().min_by(|a, b| a.center().distance(Point::new(3.0, 3.0)).total_cmp(&b.center().distance(Point::new(3.0, 3.0))));
         let Some(middle) = middle else { panic!("the boundary holds copies") };
         let gap = |next: fn(&Rect, &Rect) -> Option<f64>| boxes.iter().filter_map(|b| next(&middle, b)).filter(|d| *d > 0.0).min_by(f64::total_cmp);
-        let across = gap(|m, b| ((b.center().y - m.center().y).abs() < 1e-9).then(|| b.x0 - m.x1));
-        let down = gap(|m, b| ((b.center().x - m.center().x).abs() < 1e-9).then(|| b.y0 - m.y1));
+        let across = gap(|m, b| ((b.center().y - m.center().y).abs() < 1e-9).then_some(b.x0 - m.x1));
+        let down = gap(|m, b| ((b.center().x - m.center().x).abs() < 1e-9).then_some(b.y0 - m.y1));
         let (Some(across), Some(down)) = (across, down) else { panic!("the middle copy has neighbors across and down") };
         assert!((across - down).abs() < 1e-9, "gap across {across}, gap down {down}");
     }
