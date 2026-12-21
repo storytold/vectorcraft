@@ -4024,7 +4024,8 @@ mod tests {
             s.edit("Translucent type", |d, _| {
                 d.node_mut(NodeId(text)).unwrap().opacity = 0.5;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             s.execute("object.group", &json!({})).unwrap();
             let repeat = s.execute("object.repeat.grid", &json!({"rows": 1, "cols": 2, "hSpacing": -24})).unwrap()["id"].as_u64().unwrap();
             (s, repeat, text)
