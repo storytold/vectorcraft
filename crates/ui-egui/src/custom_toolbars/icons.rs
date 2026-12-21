@@ -612,26 +612,6 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("ui.warichuSettings", "dc-warichu-settings"),
 ];
 
-/// The icons of numbered Command Palette results of one family (Open Recent File 1, 2 and so on),
-/// by the button id without its number. Every result of a family shows the family's icon, which no
-/// button in [`ICONS`] shows.
-pub(crate) const NUMBERED: &[(&str, &str)] = &[("file.openRecent", "dc-open-recent")];
-
-/// The icon of the button for `id` in [`ICONS`], or in [`NUMBERED`] when `id` is a family's id
-/// followed by a number from 1 with no leading zero and the Command Palette has that result (Open
-/// Recent File goes up to 30). None for any other id.
-pub(crate) fn listed_icon(id: &str) -> Option<&'static str> {
-    if let Some((_, icon)) = ICONS.iter().find(|(command, _)| *command == id) {
-        return Some(icon);
-    }
-    let icon = NUMBERED.iter().find_map(|(family, icon)| {
-        let number = id.strip_prefix(family)?;
-        let numbered = number.starts_with(|c: char| ('1'..='9').contains(&c)) && number.bytes().all(|b| b.is_ascii_digit());
-        numbered.then_some(*icon)
-    })?;
-    crate::palette::is_command(id).then_some(icon)
-}
-
 /// The drawings of [`COMMAND_ICONS`], by icon name, in the order of the names.
 const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-action-button-mode", include_bytes!("../../../../assets/icons/dc-action-button-mode.svg")),
@@ -909,7 +889,6 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-opacity-mask-unlink", include_bytes!("../../../../assets/icons/dc-opacity-mask-unlink.svg")),
     ("dc-opacity-mask-view", include_bytes!("../../../../assets/icons/dc-opacity-mask-view.svg")),
     ("dc-open-in-background", include_bytes!("../../../../assets/icons/dc-open-in-background.svg")),
-    ("dc-open-recent", include_bytes!("../../../../assets/icons/dc-open-recent.svg")),
     ("dc-other-script", include_bytes!("../../../../assets/icons/dc-other-script.svg")),
     ("dc-outline-stroke", include_bytes!("../../../../assets/icons/dc-outline-stroke.svg")),
     ("dc-overprint-black", include_bytes!("../../../../assets/icons/dc-overprint-black.svg")),
@@ -1161,7 +1140,7 @@ static REGISTERED: Once = Once::new();
 
 /// Whether the button for `id` shows an icon of [`COMMAND_ICONS`].
 pub(crate) fn uses_command_icon(id: &str) -> bool {
-    listed_icon(id).is_some_and(|icon| COMMAND_DRAWINGS.iter().any(|(name, _)| *name == icon))
+    ICONS.iter().any(|(command, icon)| *command == id && COMMAND_DRAWINGS.iter().any(|(name, _)| name == icon))
 }
 
 /// Registers [`COMMAND_ICONS`] when one of the button ids `ids` shows one of its icons. The set

@@ -863,11 +863,17 @@ impl CommandLook {
         self.own.as_deref().unwrap_or_else(|| self.text.as_ref().map_or(self.id.as_str(), |t| t.label.as_str()))
     }
 
+    fn recent_slot_label(&self) -> Option<String> {
+        self.text.as_ref()?;
+        self.id.strip_prefix("file.openRecent").map(|slot| format!("#{slot}"))
+    }
+
     /// The name a screen reader says for the button: its label, followed by the command's full name
     /// when the button has a label of its own that is neither the command's label nor its name.
     fn said(&self) -> String {
         match &self.own {
             Some(own) if own != self.name() && self.text.as_ref().is_none_or(|t| &t.label != own) => format!("{own}, {}", self.name()),
+            None => self.recent_slot_label().map_or_else(|| self.label().to_owned(), |slot| format!("{slot}, {}", self.name())),
             _ => self.label().to_owned(),
         }
     }
@@ -961,8 +967,11 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                 Some(on) => button.selected(on),
                 None => button,
             };
-            // The face paints the label; the accessible name stays `said`.
-            let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };
+            let button = match (&look.own, look.recent_slot_label()) {
+                (Some(label), _) => button.painted(label.clone()),
+                (None, Some(slot)) => button.painted(slot).tight(),
+                (None, None) => button,
+            };
             response = Some(button.tooltip(tip.clone()).show(ui).response);
         })
         .output;
