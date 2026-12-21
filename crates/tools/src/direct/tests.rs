@@ -107,6 +107,133 @@ fn anchors_are_picked_before_the_segments_through_them() {
     assert_ne!(press(&zoomed, 102.6, 100.2), corner);
 }
 
+/// The hover mark and cursor also reach an unselected endpoint outside the
+/// artwork's ordinary hit tolerance, just as the press does.
+#[test]
+fn unselected_anchor_hover_reaches_the_click_radius() {
+    let (d, id) = arch_doc();
+    let (selection, paint) = (Selection::default(), paint());
+    let anchor = Point::new(100.0, 300.0);
+    for outline in [false, true] {
+        let c = ToolContext { outline, ..cx(&d, &selection, &paint) };
+        let p = Point::new(95.75, 300.0);
+        assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+        let mut tool = DirectSelectionTool::new(false);
+        assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), Some((id, anchor)));
+        assert_eq!(
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+            vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+        );
+        let p = Point::new(94.0, 300.0);
+        assert_eq!(hovered_anchor(&c, p), None);
+    }
+}
+
+#[test]
+fn expanded_hover_uses_a_lower_anchor_when_upper_art_has_no_nearby_anchor() {
+    let (mut d, id) = arch_doc();
+    let layer = d.layers[0].id;
+    let upper = d.alloc_id();
+    let path = PathData::single(craft_geom::SubPath::polyline(&[Point::new(99.75, 280.0), Point::new(99.75, 320.0)], false));
+    d.insert(Some(layer), 2, Node::path(upper, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    let p = Point::new(95.75, 300.0);
+    assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+    let wide = vectorcraft_doc::hit::HitOptions { tol: c.point_tol(), ..c.selection_hit_options() };
+    assert_eq!(hit_test(&d, p, wide).map(|h| h.leaf), Some(upper));
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(tool.hover_mark(&c), Some((id, Point::new(100.0, 300.0))));
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+}
+
+#[test]
+fn expanded_anchor_hover_yields_to_a_visible_direction_handle() {
+    let (mut d, _) = arch_doc();
+    let layer = d.layers[0].id;
+    let selected = d.alloc_id();
+    let p = Point::new(95.75, 300.0);
+    let mut path = craft_geom::SubPath::polyline(&[Point::new(150.0, 350.0), Point::new(180.0, 350.0)], false);
+    path.anchors[0].h_out = p;
+    d.insert(Some(layer), 2, Node::path(selected, PathData::single(path), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let selection = anchors_of(selected, &[(0, 0)]);
+    let paint = paint();
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+    assert!(hit_handle(&c, p, c.point_tol()).is_some());
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(tool.hover_mark(&c), None);
+    assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)), vec![Action::Begin("Reshape".into())]);
+}
+
+#[test]
+fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
+    for focused_handle in [false, true] {
+        let (mut d, blend) = blend_doc_with_three_spine_points();
+        let middle = Point::new(160.0, 310.0);
+        let handle = Point::new(160.0, 250.0);
+        let Some(NodeKind::Blend { spec, .. }) = d.node_mut(blend).map(|n| &mut n.kind) else { panic!("blend") };
+        spec.spacing = vectorcraft_doc::live::BlendSpacing::Steps(1);
+        if focused_handle {
+            spec.spine.as_mut().unwrap().subpaths[0].anchors[1].h_out = handle;
+        }
+        let p = if focused_handle { handle } else { middle };
+        let layer = d.layers[0].id;
+        let path_id = d.alloc_id();
+        let path = PathData::single(craft_geom::SubPath::polyline(&[p + Vec2::new(4.25, 0.0), p + Vec2::new(40.0, 0.0)], false));
+        d.insert(Some(layer), 2, Node::path(path_id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        if focused_handle {
+            d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, p.y));
+        }
+        let mut selection = Selection::default();
+        selection.set([blend]);
+        let paint = paint();
+        let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+        assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+        let wide = vectorcraft_doc::hit::HitOptions { tol: c.point_tol(), ..c.selection_hit_options() };
+        assert_eq!(hit_test(&d, p, wide).map(|h| h.leaf), Some(path_id));
+        let mut tool = DirectSelectionTool::new(false);
+        if focused_handle {
+            tool.spine = Some((blend, 1));
+            assert!(hit_spine_handle(&c, (blend, 1), p, c.point_tol()).is_some());
+        } else {
+            assert!(hit_spine_point(&c, p, c.point_tol()).is_some());
+        }
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), None);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y));
+        if focused_handle {
+            assert!(matches!(tool.state, State::SpineHandle { id, .. } if id == blend));
+            // Deselecting the blend can leave its last focus stored in the tool,
+            // but the hidden handle must no longer suppress an anchor hover or press.
+            let none = Selection::default();
+            let c = ToolContext { selection: &none, ..c };
+            let mut tool = DirectSelectionTool::new(false);
+            tool.spine = Some((blend, 1));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+            assert_eq!(tool.hover_mark(&c), Some((path_id, p + Vec2::new(4.25, 0.0))));
+            let reselected = ToolContext { selection: &selection, ..c };
+            assert_eq!(tool.hover_mark(&reselected), None, "the now-visible focused handle hides the cached anchor ring");
+            assert!(tool.guide.cursor(&reselected, p).is_some(), "a ruler guide is also at the pointer");
+            assert_eq!(tool.cursor(&reselected, p, Mods::default()), Cursor::ArrowHollow, "the focused handle takes the press before the guide");
+            assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
+            assert_eq!(
+                tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+                vec![Action::Exec("select.anchors".into(), json!({"id": path_id.0, "anchors": [[0, 0]], "mode": "set"}))]
+            );
+        } else {
+            assert!(matches!(tool.state, State::SpinePoint { id, .. } if id == blend));
+        }
+    }
+}
+
 /// A press on a clip group's clipping path, where the art it clips lies over its edge, takes
 /// the clipping path's segment, so the mask can be reshaped on the canvas; inside the mask the
 /// art is taken, as before.
