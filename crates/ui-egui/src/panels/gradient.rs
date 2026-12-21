@@ -2010,7 +2010,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
 
 /// The editor's stops of `stops`, a gradient's in the colours the slider shows ([`shown_stops`]): each stop's tag is
 /// its index plus one, which [`app_stops`] reads back; the opacity is the colour's alpha.
-fn editor_stops(stops: &[GradientStop]) -> GradientStops {
+pub(crate) fn editor_stops(stops: &[GradientStop]) -> GradientStops {
     let stops = stops.iter().zip(1_u64..);
     GradientStops::new(stops.map(|(s, tag)| ColorStop::new(s.offset, srgba(&s.color, s.opacity)).with_midpoint(s.midpoint).with_tag(tag)).collect())
 }
@@ -2037,7 +2037,7 @@ fn given_stops(shown: &[GradientStop], previewed: Option<&GradientStops>) -> Gra
 /// midpoint; a tag that appears twice (an Alt copy) keeps its source's for both, and a colour swap
 /// moves the tags with the colours. An added stop (tag 0) takes the colour `insert_stop` samples
 /// from `base` at its location, unlinked.
-fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops) -> Vec<GradientStop> {
+pub(crate) fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops) -> Vec<GradientStop> {
     let mut from = g.clone();
     from.stops = base.to_vec();
     s.color
