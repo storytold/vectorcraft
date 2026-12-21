@@ -166,7 +166,7 @@ mod tests {
 
         let fragment = |text: &str, x, family: &str, key: &str| {
             let mut node = piece(text, x, 0.0);
-            let NodeKind::Text(t) = &mut Arc::make_mut(&mut node).kind else { unreachable!() };
+            let NodeKind::Text(t) = &mut Arc::make_mut(&mut node).kind else { panic!("piece makes a text node") };
             t.runs[0].style.font_family = family.into();
             let font = FileFont { family: family.into(), style: t.runs[0].style.font_style.clone(), key: key.into() };
             t.file_fonts = Some(Box::new(FileFonts::new(vec![font], text)));
@@ -178,7 +178,7 @@ mod tests {
         let mut parts = vec![first.clone(), second];
         join_pieces(&mut parts, &lines);
         assert_eq!(parts.len(), 1);
-        let NodeKind::Text(t) = &parts[0].kind else { unreachable!() };
+        let NodeKind::Text(t) = &parts[0].kind else { panic!("the joined fragments make a text node") };
         assert_eq!(t.plain_text(), "Hello world");
         assert_eq!(t.file_fonts_in_use().iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["first-font", "second-font"]);
         let mut edited = (**t).clone();

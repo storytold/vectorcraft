@@ -792,9 +792,10 @@ fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<B
     let mut fonts: Vec<FileFont> = Vec::new();
     let mut faces = std::collections::BTreeMap::<String, Arc<dyn vectorcraft_doc::text::FileFontFace>>::new();
     for piece in pieces {
+        let in_use = piece.file_fonts_in_use();
         for run in &piece.runs {
             let style = (&run.style.font_family, &run.style.font_style);
-            let font = piece.file_fonts_in_use().iter().find(|f| (&f.family, &f.style) == style);
+            let font = in_use.iter().find(|f| (&f.family, &f.style) == style);
             if styles.insert(style, font).is_some_and(|previous| previous != font) {
                 return None;
             }
