@@ -41,9 +41,11 @@ fn enclosed(path: &BezPath, region: &Region) -> bool {
             }
         }
     }
+    let mut ts = Vec::new();
     for seg in path.segments() {
         any = true;
-        let mut ts = vec![0.0, 1.0];
+        ts.clear();
+        ts.extend([0.0, 1.0]);
         for line in region.near(seg.bounding_box()) {
             ts.extend(seg.intersect_line(*line).iter().map(|x| x.segment_t).filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0));
         }
