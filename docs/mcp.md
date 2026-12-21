@@ -23823,24 +23823,29 @@ paths, the top, right, bottom and left ports attach when the pointer comes close
 the whole shape as an `auto` port: the connector uses the side that faces its other end and changes side when
 either object moves.
 
-The Control bar, and a strip that floats over the canvas while the tool is active, set Straight, Curved, Elbow or
+The Control bar, and the Properties panel's Smart Connector Tool section while the tool is active, set Straight, Curved, Elbow or
 Rounded Elbow (`rounded`) routing, an optional arrowhead and Attach to Whole Shapes. A rounded elbow rounds each
 corner by 8 pt, or half of a shorter leg. No route avoids objects: a connector may cross the shapes it joins and
 any others. With a connector selected, the Properties panel's Smart Connector section changes its route and the
 port each end holds, detaches an end, and switches its start arrowhead, end arrowhead and dashes; weight, color
 and every other dash and arrowhead choice stay in the Stroke panel. A rounded elbow also has a Corner Radius
-field there. A connector's arrowheads have their tips on its ends.
+field there. A new connector's arrowheads are drawn at 200% with their tips on its ends, and a connector shows no
+corner widgets.
 
 A connector's route is generated, so a selected connector shows its own handles in place of a bounding box and
 anchor points, with the Selection, Direct Selection and Smart Connector tools: a ring at each end, a square at each
 waypoint and a plus sign at the middle of each piece of the route. Dragging an end attaches it somewhere else, as
 when drawing; with Alt it stays a free point, and with Shift a free end keeps to 45° steps from its neighbour.
-Dragging a plus sign, or anywhere on the line, adds a waypoint that the route then passes through; dragging a
-waypoint moves it, with Shift in 45° steps, and dropping it on the line between its neighbours removes it. A press
+Dragging a plus sign adds a waypoint that the route then passes through; a plain press elsewhere on the line is
+the tool's own, so a connector with free ends can still be moved by it. Dragging a
+waypoint moves it, with Shift in 45° steps. A dragged waypoint is drawn into line with its neighbours and with the
+corners the route has without it when it comes close, and a waypoint the route passes through without it is
+removed, so an extruded leg dragged back flat leaves the simpler route; Alt turns both off. A press
 with Cmd (Ctrl) that does not move adds a waypoint on the line or removes the waypoint pressed. Each drag is one
 undo step and Esc cancels it. The waypoint pressed last is ringed: Delete removes it and the arrow keys move it by
 the keyboard increment, with Shift ten times as far and Cmd a tenth (`connector.set {nudge: {index, dx, dy, big?,
-fine?}}`). A double click on the line gives the connector the next route. A waypoint of an elbow sets where one leg runs. Waypoints stay where they are when
+fine?}}`). A double click on a plus sign gives the connector the next route. Each end, waypoint and plus sign has its own
+named entry in the accessibility tree. A waypoint of an elbow sets where one leg runs. Waypoints stay where they are when
 one attached object moves, and go along when both move alike or the connector is moved with them.
 
 A bound end follows its shape when it moves, scales, or rotates. Moving an end with

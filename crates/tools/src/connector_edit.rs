@@ -1,8 +1,8 @@
 //! The handles a selected smart connector shows on the canvas in place of a bounding box and anchor points: its two
 //! ends, its waypoints, the middle of each piece of its route, where a new waypoint is offered, and its legs.
 //!
-//! Dragging an end attaches it somewhere else. Dragging a waypoint moves it, and dragging a middle or a leg adds a
-//! waypoint there. A press with Cmd held that does not move adds a waypoint on a leg or removes the waypoint pressed.
+//! Dragging an end attaches it somewhere else. Dragging a waypoint moves it, and dragging a middle adds a waypoint
+//! there. A press with Cmd held adds a waypoint on a leg, or removes the waypoint pressed when it does not move.
 
 use craft_geom::kurbo::ParamCurveNearest;
 use craft_geom::{BezPath, Point, Vec2};
@@ -19,6 +19,11 @@ pub const REACH: f64 = 7.0;
 pub const LEG_REACH: f64 = 5.0;
 /// How far a press moves before it drags, in screen pixels.
 const SLOP: f64 = 3.0;
+/// How close a dragged waypoint comes to a line through its neighbours or the route's corners before it is drawn
+/// onto it, in screen pixels.
+const MAGNET: f64 = 6.0;
+/// How close to the route without it a waypoint is for the route to do without it, in screen pixels.
+const SIMPLIFY: f64 = 4.0;
 
 /// Whether the selection is whole objects that are all smart connectors, which show their own handles.
 pub fn only_connectors(doc: &Document, selection: &Selection) -> bool {
@@ -143,8 +148,6 @@ pub struct ConnectorDrag {
     /// The waypoints while the drag runs, with the one being dragged at `index`.
     waypoints: Vec<Point>,
     index: usize,
-    /// The waypoint dragged was there before the press, so it can be dropped back onto the route to remove it.
-    existing: bool,
     snap: Snap,
     /// Where a dragged end would attach, once it can.
     target: Option<End>,
@@ -155,8 +158,11 @@ impl ConnectorDrag {
     pub fn hit(cx: &ToolContext, p: Point, mods: Mods) -> Option<Self> {
         let (ordinal, handles, (part, index)) =
             Handles::of(cx).into_iter().enumerate().find_map(|(ordinal, handles)| handles.part_at(cx, p).map(|found| (ordinal, handles, found)))?;
+        // The line itself takes only a press with Cmd, which adds a waypoint; a plain press on it is the tool's.
+        if part == Part::Leg && !mods.cmd {
+            return None;
+        }
         let mut waypoints = handles.waypoints.clone();
-        let existing = matches!(part, Part::Waypoint(_));
         match part {
             Part::Middle(i) => waypoints.insert(i, handles.middles.iter().find(|m| m.0 == i).map_or(p, |m| m.1)),
             Part::Leg => waypoints.insert(index, p),
@@ -173,7 +179,6 @@ impl ConnectorDrag {
             began: false,
             waypoints,
             index,
-            existing,
             snap: Snap::default(),
             target: None,
         })
@@ -228,13 +233,48 @@ impl ConnectorDrag {
         }
         let stops: Vec<Point> = std::iter::once(ends[0]).chain(self.waypoints.iter().copied()).chain(std::iter::once(ends[1])).collect();
         let (before, after) = (stops[self.index], stops[self.index + 2]);
-        let place = if mods.shift { constrained(before, p) } else { p };
+        let [from, to] = route_ends(cx, End { at: ends[0], binding: connector.start }, End { at: ends[1], binding: connector.end });
+        let route = |waypoints: &[Point]| connector.route.path_through(from, to, waypoints, Some(0.0)).to_bezpath();
         let mut waypoints = self.waypoints.clone();
+        let mut place = if mods.shift { constrained(before, p) } else { p };
+        if !mods.shift && !mods.alt {
+            // The waypoint is drawn into line with its neighbours and with the corners the route has without it.
+            let mut others = waypoints.clone();
+            others.remove(self.index);
+            let corners = route(&others).elements().iter().filter_map(|el| el.end_point()).collect::<Vec<_>>();
+            let pull = cx.tol(MAGNET);
+            let nearest = |value: f64, of: fn(&Point) -> f64| {
+                [before, after]
+                    .iter()
+                    .chain(&corners)
+                    .map(of)
+                    .filter(|c| (c - value).abs() <= pull)
+                    .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+            };
+            place.x = nearest(place.x, |c| c.x).unwrap_or(place.x);
+            place.y = nearest(place.y, |c| c.y).unwrap_or(place.y);
+        }
         waypoints[self.index] = place;
-        // Dropped back onto the line between its neighbours, a waypoint is removed.
-        let chord = craft_geom::Line::new(before, after);
-        if self.existing && before != after && chord.nearest(place, 1e-6).distance_sq <= cx.tol(4.0).powi(2) {
-            waypoints.remove(self.index);
+        if !mods.alt {
+            // A waypoint the route passes through without it is not needed: the route is the simpler one.
+            let reach = cx.tol(SIMPLIFY).powi(2);
+            // So is one the route only runs out to and straight back from.
+            let spike = |waypoints: &[Point], i: usize| {
+                let corners: Vec<Point> = route(waypoints).elements().iter().filter_map(|el| el.end_point()).collect();
+                corners.windows(3).any(|w| {
+                    let (out, back) = (w[1] - w[0], w[2] - w[1]);
+                    w[1].distance(waypoints[i]) < 1e-9
+                        && out.dot(back) < 0.0
+                        && craft_geom::Line::new(w[0], w[1]).nearest(w[2], 1e-6).distance_sq <= reach
+                })
+            };
+            while let Some(spare) = (0..waypoints.len()).find(|&i| {
+                let mut without = waypoints.clone();
+                let waypoint = without.remove(i);
+                spike(&waypoints, i) || route(&without).segments().any(|piece| piece.nearest(waypoint, 1e-3).distance_sq <= reach)
+            }) {
+                waypoints.remove(spare);
+            }
         }
         let mut out = vec![];
         if !self.began {
@@ -350,7 +390,7 @@ mod tests {
         let ctx = cx(&doc, &selection, &paint);
         let mut drag = ConnectorDrag::hit(&ctx, middle, Mods::default()).unwrap();
         assert!(drag.drag(&ctx, middle + Vec2::new(1.0, 0.0), Mods::default()).is_empty(), "a press that barely moves does nothing");
-        let to = middle + Vec2::new(40.0, 0.0);
+        let to = middle + Vec2::new(40.0, 13.0);
         let first = drag.drag(&ctx, to, Mods::default());
         assert!(matches!(&first[0], Action::Begin(_)));
         assert_eq!(waypoints(&first[1]), [[to.x, to.y]]);
@@ -362,6 +402,7 @@ mod tests {
         assert!(ConnectorDrag::hit(&ctx, middle, Mods::default()).unwrap().finish().is_empty());
         let cmd = Mods { cmd: true, ..Mods::default() };
         let leg = Point::new(170.0, 130.0);
+        assert!(ConnectorDrag::hit(&ctx, leg, Mods::default()).is_none(), "a plain press on the line is left to the tool");
         let added = ConnectorDrag::hit(&ctx, leg, cmd).unwrap().finish();
         assert_eq!(waypoints(&added[0]), [[leg.x, leg.y]]);
 
@@ -375,6 +416,27 @@ mod tests {
         let actions = back.drag(&ctx, ends[0].midpoint(ends[1]), Mods::default());
         assert!(waypoints(actions.last().unwrap()).is_empty());
         assert!(matches!(back.cancel()[..], [Action::Cancel]));
+    }
+
+    #[test]
+    fn a_dragged_waypoint_is_drawn_into_line_and_a_waypoint_the_route_does_not_need_is_dropped() {
+        let (mut doc, selection, id, _) = joined();
+        let paint = paint();
+        // The elbow runs right from (160, 130) to (400, 130). Two waypoints push a leg out above it.
+        doc.node_mut(id).unwrap().extras_mut().connector_waypoints = vec![Point::new(200.0, 60.0), Point::new(340.0, 60.0)];
+        let ctx = cx(&doc, &selection, &paint);
+        let mut drag = ConnectorDrag::hit(&ctx, Point::new(340.0, 60.0), Mods::default()).unwrap();
+        // With Alt it goes where the pointer is.
+        let free = drag.drag(&ctx, Point::new(330.0, 65.0), Mods { alt: true, ..Mods::default() });
+        assert_eq!(waypoints(free.last().unwrap()), [[200.0, 60.0], [330.0, 65.0]]);
+        // Without, it is drawn onto its neighbour's level from further than a waypoint is dropped at, and there the
+        // route passes through it anyway.
+        let near = drag.drag(&ctx, Point::new(330.0, 65.0), Mods::default());
+        assert_eq!(waypoints(near.last().unwrap()), [[200.0, 60.0]]);
+        // The other one, dragged down to the level both ends share, is not needed either: only its neighbour is left.
+        let mut down = ConnectorDrag::hit(&ctx, Point::new(200.0, 60.0), Mods::default()).unwrap();
+        let flat = down.drag(&ctx, Point::new(200.0, 133.0), Mods::default());
+        assert_eq!(waypoints(flat.last().unwrap()), [[340.0, 60.0]]);
     }
 
     #[test]

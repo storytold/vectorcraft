@@ -1029,28 +1029,13 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The Smart Connector tool's options in a strip over the canvas `area`, so they can be reached in workspaces
-/// with the Control bar hidden or too narrow for them. It does not take the focus from the canvas.
-pub fn connector_floating(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
-    use craft::ui::contract::overlay::{Dismiss, Outside};
-    use craft::ui::contract::{LeastWidth, Overlay};
-    use craft::ui::display::Text;
-    use craft::ui::layout_components::Stack;
-    use craft::ui::popover::Popover;
-    const OFFSET: Vec2 = egui::vec2(24.0, 24.0);
-    if app.session.tool_id() != vectorcraft_tools::connector::ID || app.any_dialog_open() {
+/// The Properties panel's Smart Connector Tool section, shown while the tool is active: the options the next
+/// connector is drawn with. The Control bar shows the same options where a workspace has it.
+pub fn connector_tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.session.tool_id() != vectorcraft_tools::connector::ID {
         return;
     }
-    let across = (area.width() - OFFSET.x).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
-    Popover::new(tl!("Smart Connector Tool"), Bind::given(true))
-        .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + OFFSET))
-        .max_width(LeastWidth::Points(across))
-        .dismiss(Dismiss::new().outside(Outside::Keep))
-        .escape(false)
-        .show(ui, |ui, _| {
-            Text::new(tl!("Smart Connector Tool")).show(ui);
-            Stack::new().show(ui, |ui, _| connector_options(app, ui, true));
-        });
+    crate::panels::section(tl!("Smart Connector Tool")).show(ui, |ui, _| connector_options(app, ui, true));
 }
 
 /// The routes a connector can take: the `connector.create` and `connector.set` value, and its name.
@@ -1177,17 +1162,25 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Connector routing and arrowhead options, set through `tool.setOption`.
 ///
-/// `segments` shows the routes side by side, for the strip over the canvas: a list would open a second window
-/// over the strip.
-fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, segments: bool) {
+/// `stacked` gives each option its own row, for a panel, with the route in a field of its own.
+fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui, stacked: bool) {
     let opts = app.session.tool_options();
     let choices = CONNECTOR_ROUTES.map(|(key, name)| (key, tl!(name)));
     let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
-    let picked = if segments {
-        let entries: Vec<Entry<&str>> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
-        craft::ui::choice::Segmented::new(tl!("Route"), Bind::given(route), &entries).show(ui).events.committed().copied()
+    let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
+    let picked = if stacked {
+        Field::new(tl!("Route:"))
+            .show(ui, |ui, _| {
+                Select::new(tl!("Route:"), Bind::given(Mixed::Same(route)), &entries)
+                    .id_salt("connectorToolRoute")
+                    .show(ui)
+                    .events
+                    .committed()
+                    .copied()
+            })
+            .inner
+            .flatten()
     } else {
-        let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
         Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied()
     };
     if let Some(value) = picked.filter(|value| *value != route) {

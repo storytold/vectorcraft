@@ -583,7 +583,6 @@ fn show_body(
             let area = clear_of_scroll_bars(app, ui, space.view.rect);
             if area.is_positive() {
                 crate::dialogs::dimension::floating(app, ui, area);
-                crate::toolbar::connector_floating(app, ui, area);
             }
         }
         let bar_visibility = ui.scope_id().with("task-bar-visible");

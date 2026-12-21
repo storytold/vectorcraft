@@ -102,6 +102,8 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(stroke) = appearance.stroke_mut() {
         // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
         stroke.arrow_align = vectorcraft_doc::appearance::ArrowAlign::Tip;
+        // Twice the size a 1 pt line's arrowhead has, so that the direction reads on a diagram.
+        stroke.arrow_scale = (200.0, 200.0);
         stroke.end_arrow = arrow.then_some(Arrowhead::Triangle);
     }
     let id = s.edit("Smart Connector", |doc, selection| {
@@ -609,9 +611,11 @@ mod tests {
         assert_eq!(info["handles"].as_array().unwrap().len(), 1, "a route without waypoints offers one new waypoint");
         let node = |session: &Session| session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
         assert_eq!(node(&session).appearance.stroke().unwrap().arrow_align, vectorcraft_doc::appearance::ArrowAlign::Tip);
+        assert_eq!(node(&session).appearance.stroke().unwrap().arrow_scale, (200.0, 200.0));
         let on_route = |session: &Session, p: Point| {
             let path = node(session).path_data().unwrap().to_bezpath();
-            path.segments().any(|piece| craft_geom::kurbo::ParamCurveNearest::nearest(&piece, p, 1e-6).distance_sq < 1e-6)
+            // A rounded corner at the waypoint cuts it by less than the radius, which is 3 pt here.
+            path.segments().any(|piece| craft_geom::kurbo::ParamCurveNearest::nearest(&piece, p, 1e-6).distance_sq < 9.0)
         };
         let waypoint = |session: &mut Session| {
             let w = session.execute("connector.get", &query).unwrap()["waypoints"][0].clone();

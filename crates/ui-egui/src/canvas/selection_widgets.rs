@@ -83,6 +83,10 @@ struct Item {
     hit: HitShape,
     cursor: Cursor,
     priority: u8,
+    /// The part takes a press only while Cmd or Ctrl is held.
+    with_cmd: bool,
+    /// The name of the part's own entry in the accessibility tree.
+    name: Option<String>,
 }
 
 /// A grid control as drawn: its centre, and the bar a spacing slider is.
@@ -155,7 +159,7 @@ impl Layout {
     }
 
     fn indexed_item(&mut self, widget: Widget, index: u64, hit: HitShape, cursor: Cursor, priority: u8) {
-        self.items.push(Item { widget, index, hit, cursor, priority });
+        self.items.push(Item { widget, index, hit, cursor, priority, with_cmd: false, name: None });
     }
 
     /// Whether `widget` has a part to press.
@@ -353,8 +357,12 @@ impl Layout {
         for (ordinal, handles) in all.iter().enumerate() {
             if drag.is_none() {
                 for line in flat(&handles.path) {
+                    // The line takes a press only with Cmd, which adds a waypoint there: a plain press on it is the tool's.
                     let hit = HitShape::polyline_within(line, false, connector_edit::LEG_REACH as f32);
                     self.indexed_item(Widget::Connector, connector_edit::part_key(ordinal, connector_edit::Part::Leg), hit, cross.clone(), 0);
+                    if let Some(item) = self.items.last_mut() {
+                        item.with_cmd = true;
+                    }
                 }
             }
             for (part, p) in handles.parts() {
@@ -376,6 +384,15 @@ impl Layout {
                     let priority = if matches!(part, connector_edit::Part::Middle(_)) { 1 } else { 2 };
                     let disc = HitShape::circle(c, connector_edit::REACH as f32);
                     self.indexed_item(Widget::Connector, connector_edit::part_key(ordinal, part), disc, grab.clone(), priority);
+                    let name = match part {
+                        connector_edit::Part::End(false) => tl!("Smart Connector Start").to_string(),
+                        connector_edit::Part::End(true) => tl!("Smart Connector End").to_string(),
+                        connector_edit::Part::Waypoint(i) => format!("{} {}", tl!("Smart Connector Waypoint"), i + 1),
+                        _ => format!("{} {}", tl!("Add Smart Connector Waypoint"), marks.middles.len()),
+                    };
+                    if let Some(item) = self.items.last_mut() {
+                        item.name = Some(name);
+                    }
                 }
             }
         }
@@ -474,11 +491,16 @@ impl Component for SelectionWidgets {
     fn parts(&mut self, _rect: Rect, cx: &mut PartsCx<'_, Self>) {
         let mods = craft::ui::runtime::pointer::frame(cx.ui.ctx()).mods;
         let modified = (mods.cmd || mods.ctrl || mods.alt) && !cx.gesture_running();
-        for item in self.layout.items.iter().filter(|item| item.widget.takes_modified() || !modified) {
-            cx.part(item.widget.key().at(item.index), item.hit.clone())
+        let cmd = mods.cmd || mods.ctrl || cx.gesture_running();
+        for item in self.layout.items.iter().filter(|item| (item.widget.takes_modified() || !modified) && (!item.with_cmd || cmd)) {
+            let part = cx
+                .part(item.widget.key().at(item.index), item.hit.clone())
                 .sense(Sense::DRAG | Sense::CLICK)
                 .priority(HitPriority::new(HitLevel::Edge, item.priority))
                 .cursor(item.cursor.clone());
+            if let Some(name) = &item.name {
+                part.node(Role::BUTTON, name.clone()).pointer_only("connector.set moves an end and sets the waypoints");
+            }
         }
     }
 

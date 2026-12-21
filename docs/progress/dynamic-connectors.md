@@ -4,4 +4,4 @@ Routes are Straight, Curved, Elbow and the new Rounded Elbow (`route: "rounded"`
 
 `connector.set {id?, route?, start?, end?}` changes the routing of the given or selected connectors and moves one connector's end to a free point or another port. With a connector selected, dragging one of its ends with the Smart Connector tool does the same on the canvas.
 
-The tool's options show in a strip over the canvas while it is active, as well as in the Control bar, and a selected connector has a Smart Connector section in the Properties panel: route, the port each end holds, Detach, and switches for the start arrowhead, end arrowhead and dashes, which set the stroke as the Stroke panel does.
+The tool's options show in the Properties panel's Smart Connector Tool section while it is active, as well as in the Control bar, and a selected connector has a Smart Connector section in the Properties panel: route, the port each end holds, Detach, and switches for the start arrowhead, end arrowhead and dashes, which set the stroke as the Stroke panel does.

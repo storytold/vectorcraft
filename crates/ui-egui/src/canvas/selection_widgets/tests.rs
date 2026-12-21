@@ -685,15 +685,15 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
     assert_eq!((marks.ends.len(), marks.waypoints.len(), marks.middles.len()), (2, 0, 1));
     assert!(widgets(&shown, Widget::Connector) >= 3, "the ends, the middle and the legs take a press");
 
-    // Dragging the middle adds a waypoint; the press keeps its part while the route changes under it.
+    // Dragging the middle off its leg adds a waypoint (along the leg, the route would not need one); the press keeps its part while the route changes under it.
     let (v, from) = (view(&app), marks.middles[0]);
     let mut held = None;
     advance(&mut app, &mut held, Widget::Connector, Gesture::Press(v.to_doc(from)), Mods::default());
-    advance(&mut app, &mut held, Widget::Connector, Gesture::Move(v.to_doc(from + Vec2::new(30.0, 0.0))), Mods::default());
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Move(v.to_doc(from + Vec2::new(0.0, 30.0))), Mods::default());
     let Some(Held { drag: Drag::Connector(drag), .. }) = held.as_ref() else { panic!("the middle takes the press") };
     let during = connectors(&mut app, Some(drag));
     assert_eq!(during.items.iter().map(|item| item.index).collect::<Vec<_>>(), [drag.key()], "only the held part is declared");
-    advance(&mut app, &mut held, Widget::Connector, Gesture::Release(v.to_doc(from + Vec2::new(40.0, 0.0))), Mods::default());
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Release(v.to_doc(from + Vec2::new(0.0, 40.0))), Mods::default());
     let waypoints = |app: &mut VectorcraftApp| app.run("connector.get", json!({"id": id})).unwrap()["waypoints"].as_array().unwrap().len();
     assert_eq!(waypoints(&mut app), 1);
     assert_eq!(connectors(&mut app, None).connector.unwrap().waypoints.len(), 1);

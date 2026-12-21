@@ -454,16 +454,32 @@ impl Route {
                 // straight through it.
                 let mut spans = Vec::with_capacity(stops.len() - 1);
                 let (mut at, mut heading) = (a, a_dir);
+                // A leg that would run straight back along the one before it turns aside instead.
+                let back = |heading: Vec2, at: Point, corner: Point| (corner - at).dot(heading) < 0.0;
                 for &waypoint in waypoints {
-                    let corner = if heading.y.abs() > heading.x.abs() { Point::new(at.x, waypoint.y) } else { Point::new(waypoint.x, at.y) };
+                    let across = Point::new(waypoint.x, at.y);
+                    let along = Point::new(at.x, waypoint.y);
+                    let vertical = heading.y.abs() > heading.x.abs();
+                    let mut corner = if vertical { along } else { across };
+                    if back(heading, at, corner) {
+                        corner = if vertical { across } else { along };
+                    }
                     spans.push(polyline(&[at, corner, waypoint]));
                     if waypoint != corner {
                         heading = waypoint - corner;
+                    } else if corner != at {
+                        heading = corner - at;
                     }
                     at = waypoint;
                 }
                 let mut rest = vec![at];
-                rest.extend(elbow_corners(at, b, heading, b_dir));
+                let corners = elbow_corners(at, b, heading, b_dir);
+                match corners.first() {
+                    Some(&first) if !waypoints.is_empty() && back(heading, at, first) => {
+                        rest.push(if heading.y.abs() > heading.x.abs() { Point::new(b.x, at.y) } else { Point::new(at.x, b.y) });
+                    }
+                    _ => rest.extend(corners),
+                }
                 rest.push(b);
                 spans.push(polyline(&rest));
                 spans
@@ -826,7 +842,13 @@ mod tests {
         for route in [Route::Straight, Route::Curved, Route::Elbow, Route::Rounded] {
             let path = route.path_through(from, to, &waypoints, None).to_bezpath();
             let near = |p: Point| path.segments().map(|piece| piece.nearest(p, 1e-6).distance_sq).fold(f64::INFINITY, f64::min).sqrt();
-            assert!(waypoints.iter().all(|w| near(*w) < 1e-6), "{route:?} passes through each waypoint");
+            // A waypoint the route turns at is cut by less than the corner's radius when the corner is rounded.
+            let cut = if route == Route::Rounded { CORNER_RADIUS } else { 1e-6 };
+            assert!(waypoints.iter().all(|w| near(*w) < cut), "{route:?} passes through each waypoint");
+            // No leg runs straight back along the one before it.
+            let corners: Vec<Point> =
+                Route::Elbow.path_through(from, to, &waypoints, None).to_bezpath().elements().iter().filter_map(|el| el.end_point()).collect();
+            assert!(corners.windows(3).all(|w| (w[1] - w[0]).cross(w[2] - w[1]) != 0.0 || (w[1] - w[0]).dot(w[2] - w[1]) > 0.0), "{corners:?}");
             let middles = route.span_middles(from, to, &waypoints);
             assert_eq!(middles.len(), waypoints.len() + 1, "{route:?} has one piece more than it has waypoints");
             // A rounded corner may cut the middle of a short piece by less than its radius.
