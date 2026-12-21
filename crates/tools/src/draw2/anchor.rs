@@ -365,6 +365,8 @@ impl NearestKey {
 pub struct AnchorTool {
     id: &'static str,
     state: State,
+    /// The visible direction handle under the pointer in the current document and view.
+    handle_hover: Option<(Point, (u64, u64), Option<crate::ScreenFrame>, bool)>,
     /// Smart guides of the handle being dragged, and what it snaps to.
     guides: Vec<Overlay>,
     snap: HandleSnap,
@@ -395,6 +397,7 @@ impl AnchorTool {
         Self {
             id,
             state: State::Idle,
+            handle_hover: None,
             guides: vec![],
             snap: HandleSnap::default(),
             scissors_snap: DrawSnap::default(),
@@ -885,6 +888,7 @@ impl Tool for AnchorTool {
         if began { vec![Action::Cancel] } else { vec![] }
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         let p = ev.pos;
         if self.id == "scissors" && ev.mods.alt {
             self.clear_scissors_snap();
@@ -916,6 +920,19 @@ impl Tool for AnchorTool {
                 vec![]
             }
             ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
+            ("anchorPoint", PointerKind::Move) => {
+                if matches!(self.state, State::Idle)
+                    && cx.smart_guides
+                    && cx.anchor_path_labels
+                    && hit_handle_over(cx, p, cx.point_tol(), || anchor_owners(cx)).is_some()
+                    && let State::Handle { id, si, ai, out, .. } = Self::press_target(cx, p)
+                    && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
+                {
+                    let p = if out { anchor.h_out } else { anchor.h_in };
+                    self.handle_hover = Some((p, cx.revision, cx.screen, cx.handles_multiple));
+                }
+                vec![]
+            }
             ("anchorPoint", PointerKind::Down) => {
                 self.space_resume = None;
                 self.state = Self::press_target(cx, p);
@@ -1122,12 +1139,14 @@ impl Tool for AnchorTool {
         }
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.handle_hover = None;
         self.clear_scissors_snap();
     }
     fn wants_rehover(&self) -> bool {
         self.id == "scissors" && self.scissors_hover.is_some()
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.clear_scissors_snap();
         self.measure = None;
         let st = std::mem::replace(&mut self.state, State::Idle);
@@ -1150,6 +1169,16 @@ impl Tool for AnchorTool {
         }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
+        }
+        if matches!(self.state, State::Idle)
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some((p, revision, screen, multiple)) = self.handle_hover
+            && revision == cx.revision
+            && screen == cx.screen
+            && multiple == cx.handles_multiple
+        {
+            out.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
         }
         if self.id == "scissors"
             && let Some(h) = self.current_scissors_hover(cx)

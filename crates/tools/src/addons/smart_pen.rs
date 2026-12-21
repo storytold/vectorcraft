@@ -53,6 +53,8 @@ pub struct SmartPenTool {
     /// The press under way.
     press: Option<Press>,
     hover: Option<Point>,
+    /// A visible direction handle under the raw pointer, with the document and view it was hit in.
+    handle_hover: Option<(Point, (u64, u64), Option<crate::ScreenFrame>, bool)>,
     /// The pointer at the last press or drag (Space moves an anchor being placed by its moves).
     last: Point,
     snap: DrawSnap,
@@ -217,8 +219,8 @@ impl SmartPenTool {
         (self.drawing, self.path) = (false, None);
     }
 
-    /// What a press at `p` is on.
-    fn hit(&self, cx: &ToolContext, p: Point) -> Hit {
+    /// Closing the current path takes precedence over a visible handle.
+    fn close_or_handle(&self, cx: &ToolContext, p: Point) -> Option<Hit> {
         let tol = cx.tol(5.0).max(cx.point_tol());
         let point = cx.point_tol();
         let active = self.active(cx);
@@ -228,10 +230,21 @@ impl SmartPenTool {
             && first.p.distance(p) <= tol
             && first.p.distance(p) <= last.p.distance(p)
         {
-            return Hit::Close(*id, *si, first.p);
+            return Some(Hit::Close(*id, *si, first.p));
         }
         if let Some((id, si, ai, out)) = hit_handle_over(cx, p, point, || shown_paths(cx)) {
-            return Hit::Handle(id, si, ai, out);
+            return Some(Hit::Handle(id, si, ai, out));
+        }
+        None
+    }
+
+    /// What a press at `p` is on.
+    fn hit(&self, cx: &ToolContext, p: Point) -> Hit {
+        let tol = cx.tol(5.0).max(cx.point_tol());
+        let point = cx.point_tol();
+        let active = self.active(cx);
+        if let Some(hit) = self.close_or_handle(cx, p) {
+            return hit;
         }
         let shown = shown_paths(cx);
         if let Some((id, si, ai)) = anchor_in(cx, shown.iter().copied(), p, point) {
@@ -491,6 +504,7 @@ impl Tool for SmartPenTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         self.sync(cx);
         let active = self.active(cx);
         if self.drawing && active.is_none() && ev.kind == PointerKind::Down {
@@ -508,6 +522,15 @@ impl Tool for SmartPenTool {
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(self.snap.hover(cx, ev.pos, path.as_slice(), from.as_ref()));
+                if !self.busy()
+                    && cx.smart_guides
+                    && cx.anchor_path_labels
+                    && let Some(Hit::Handle(id, si, ai, out)) = self.close_or_handle(cx, ev.pos)
+                    && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
+                {
+                    let p = if out { anchor.h_out } else { anchor.h_in };
+                    self.handle_hover = Some((p, cx.revision, cx.screen, cx.handles_multiple));
+                }
                 vec![]
             }
             PointerKind::Down => {
@@ -539,6 +562,7 @@ impl Tool for SmartPenTool {
     /// A dropped press does not end the path being drawn, as Escape would: the press and its
     /// marquee are forgotten, so the release does nothing.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.press = None;
         self.marquee = None;
         self.snap.clear();
@@ -555,6 +579,7 @@ impl Tool for SmartPenTool {
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.stop();
         self.marquee = None;
         self.snap.clear();
@@ -566,6 +591,7 @@ impl Tool for SmartPenTool {
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
+        self.handle_hover = None;
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
@@ -586,7 +612,19 @@ impl Tool for SmartPenTool {
                 o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, h) });
             }
         }
-        o.extend_from_slice(self.snap.guides());
+        if !self.busy()
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some((p, revision, screen, multiple)) = self.handle_hover
+            && revision == cx.revision
+            && screen == cx.screen
+            && multiple == cx.handles_multiple
+        {
+            o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
+            o.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+        } else {
+            o.extend_from_slice(self.snap.guides());
+        }
         if let Some((a, b, _)) = self.marquee {
             o.push(Overlay::Marquee(Rect::from_points(a, b)));
         }

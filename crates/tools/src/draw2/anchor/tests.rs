@@ -823,6 +823,31 @@ fn anchor_point_picks_within_the_tolerance_and_drags_shown_handles() {
     assert_eq!(dragged(press(&single, 240.0, 301.0)), "path.reshapeSegment");
 }
 
+#[test]
+fn anchor_point_labels_the_visible_direction_handle() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::new(300.0, 300.0)], false);
+    sp.anchors[1] = craft_geom::Anchor::smooth(Point::new(200.0, 300.0), Point::new(240.0, 300.0));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &s, &p) };
+    let mut t = AnchorTool::new("anchorPoint");
+    let label = |t: &AnchorTool, c: &ToolContext| {
+        t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(240.0, 300.0) && text == "handle"))
+    };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 240.0, 301.0));
+    assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { smart_guides: false, ..cx(&d, &s, &p) }));
+    assert!(!label(&t, &ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) }));
+    assert!(!label(&t, &ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }));
+    t.hover_ended(&c);
+    assert!(!label(&t, &c));
+}
+
 /// #2267: clicking a handle end retracts that handle only; the anchor becomes a corner and
 /// keeps the other handle, as Illustrator's Anchor Point tool does.
 #[test]
