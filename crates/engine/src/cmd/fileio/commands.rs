@@ -32,6 +32,15 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::font_import::list_faces
         ),
         cmd!(
+            query "document.fontFileCoverage",
+            "Font File Character Coverage",
+            [],
+            None,
+            "{path, faceIndex?} or {name, dataBase64, faceIndex?} reads the nominal Unicode characters of a selected standalone TTF, OTF, WOFF, or WOFF2 font or a physical TTC or OTC face, up to 32 MiB. Collection files require faceIndex from document.fontCollectionFaces; standalone files use zero. Returns {faceIndex, characters, coveragePartial}. The characters are in code-point order, limited to 131,072 mappings; some fonts have incomplete or symbol coverage. This does not create a drawing or install the font. Import checks actual visible outlines separately.",
+            always,
+            crate::font_import::coverage_query
+        ),
+        cmd!(
             query "document.groupKerning",
             "Group Kerning",
             [],
