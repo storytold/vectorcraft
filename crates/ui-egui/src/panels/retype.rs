@@ -102,7 +102,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
     Divider::horizontal().show(ui);
-    let view = app.ui.retype.clone();
+    let view = &app.ui.retype;
     if view.searched && view.truncated {
         Text::new(tl!("Shapes past the first 2,048, or more than 16 groups deep, were not compared.")).shade(Shade::Muted).show(ui);
     }
@@ -158,14 +158,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             });
         }
-        if let Some(f) = chosen
+        let has_more = !view.rest.is_empty();
+        if let Some(f) = chosen.cloned()
             && live_text_selected(app)
         {
             // PLAN: ty.S4 gives `EditEvent::Set(family)`; the framework's `Set` is a struct variant, built with `EditEvent::set`.
             let event = EditEvent::set(Mixed::Mixed, f.family.clone(), f.family.as_str().into(), None);
             crate::font_menu::apply_family(app, event, Some(f.style.clone()));
         }
-        if !view.rest.is_empty() && Link::new(tl!("Find more font matches")).show(ui).clicked() {
+        if has_more && Link::new(tl!("Find more font matches")).show(ui).clicked() {
             run = Some(("retype.find", json!({ "more": true })));
         }
     }
