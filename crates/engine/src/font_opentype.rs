@@ -636,7 +636,56 @@ fn mapped_composition(
         sort_marks(&mut classified, shaper);
         chars = compose_marks(classified, |a, b| shaper.compose(a, b, hebrew_mark_positioning).filter(mapped));
     }
+    if shaper == ShaperNormalization::Khmer {
+        reorder_khmer_prebase(&mut chars, reading);
+    }
     (chars != original).then(|| chars.into_iter().collect())
+}
+
+/// Reorder the pre-base vowel sign and the coeng-ro subscript of a Khmer syllable.
+/// A shaped input can start before a syllable or include the pre-base vowel of the
+/// syllable after it, so preserve those existing prefix forms.
+fn reorder_khmer_prebase(chars: &mut [char], reading: Reading) {
+    const PREBASE: char = '\u{17c1}';
+    const COENG: char = '\u{17d2}';
+    const RO: char = '\u{179a}';
+    let base = |ch| matches!(ch, '\u{1780}'..='\u{17a2}' | '\u{17a5}'..='\u{17b3}' | DOTTED_CIRCLE);
+    let mut start = 0;
+    while start < chars.len() {
+        if !base(chars[start]) || start > 0 && chars[start - 1] == COENG {
+            start += 1;
+            continue;
+        }
+        let after_robatic = |i: usize| {
+            let joiner = matches!(chars.get(i), Some('\u{200c}' | '\u{200d}'));
+            let sign = i + usize::from(joiner);
+            if matches!(chars.get(sign), Some('\u{17c9}' | '\u{17ca}')) { sign + 1 } else { i }
+        };
+        let mut end = after_robatic(start + 1);
+        let mut coeng_ro = None;
+        for _ in 0..2 {
+            if chars.get(end) != Some(&COENG) || !chars.get(end + 1).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if reading == Reading::Shaped && chars[end + 1] == RO && chars.get(end + 2).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if chars[end + 1] == RO && coeng_ro.is_none() {
+                coeng_ro = Some(end);
+            }
+            end = after_robatic(end + 2);
+        }
+        let next_base = chars.get(end + 1).is_some_and(|&ch| base(ch))
+            || chars.get(end + 1..end + 3).is_some_and(|prefix| prefix == [COENG, RO]) && chars.get(end + 3).is_some_and(|&ch| base(ch));
+        let prebase = chars.get(end) == Some(&PREBASE) && !(reading == Reading::Shaped && next_base);
+        if let Some(ro) = coeng_ro {
+            chars[start..ro + 2].rotate_right(2);
+        }
+        if prebase {
+            chars[start..=end].rotate_right(1);
+        }
+        start = end + usize::from(prebase);
+    }
 }
 
 /// The Thai and Lao shaper's preprocessing: each sara am becomes nikhahit and sara aa, mapped or not,
@@ -3399,6 +3448,36 @@ mod tests {
         features.ligatures = "\u{17c1}\u{1780}\u{17be}=A".into();
         features.apply(&mut glyphs)?;
         assert_eq!(glyphs.plan.ligatures.get(['\u{17c1}', '\u{1780}', '\u{17be}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_follow_khmer_prebase_reordering() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{1780}', '\u{1781}', '\u{179a}', '\u{17d2}', '\u{17c1}'].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        for (typed, shaped) in [
+            ("\u{1780}\u{17c1}", "\u{17c1}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{1781}\u{17c1}", "\u{17c1}\u{1780}\u{17d2}\u{1781}"),
+            ("\u{1780}\u{17d2}\u{179a}", "\u{17d2}\u{179a}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{179a}\u{17c1}", "\u{17c1}\u{17d2}\u{179a}\u{1780}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        // A pre-base vowel between two bases can belong to the latter syllable.
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "\u{1780}\u{17c1}\u{1781}")?, None);
+        assert!(forms_ligature(&glyphs, "\u{1780}\u{1781}\u{17c1}", 'A')?);
+        for (typed, shaped) in [
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}", "\u{1780}\u{17d2}\u{179a}\u{1781}"),
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}\u{17c1}", "\u{1780}\u{17c1}\u{17d2}\u{179a}\u{1781}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
         Ok(())
     }
 
