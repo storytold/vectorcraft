@@ -17798,3 +17798,26 @@ fn generated_symbol_color_is_written_as_resolved_art() {
         assert_ne!(doc.symbols[0].art.appearance.fill_paint(), color);
     }
 }
+
+#[test]
+fn symbol_art_keeps_live_point_and_area_type() {
+    use vectorcraft_doc::{TextKind, TextObject};
+
+    for area in [false, true] {
+        let mut doc = Document::new(200.0, 150.0);
+        let mut text = TextObject::point(craft_geom::Point::new(15.0, 25.0), "Symbol label", style(12.0, Color::BLACK));
+        if area {
+            text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(15.0, 25.0, 115.0, 65.0)) };
+        }
+        let art = text_node(&mut doc, text);
+        doc.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::translate((30.0, 40.0)) });
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, instance).unwrap();
+        let back = read_back(&doc);
+        let art = &back.symbols.iter().find(|s| s.name == "Label").expect("symbol definition").art;
+        let NodeKind::Text(text) = &art.kind else { panic!("expected live symbol type, got {:?}", art.kind) };
+        assert!(text.plain_text().contains("Symbol label"));
+        assert_eq!(matches!(text.kind, TextKind::Area { .. }), area);
+    }
+}
