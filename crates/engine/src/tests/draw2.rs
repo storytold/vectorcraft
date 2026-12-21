@@ -1243,6 +1243,19 @@ fn blob_brush_pressure_transitions_contain_full_swept_disks() {
         craft_geom::hit::fill_contains(&path(&s, combined_id).to_bezpath(), FillRule::NonZero, Point::new(150.0, 105.09)),
         "middle station with combined center+radius error 0.098 > 0.05 must be kept"
     );
+    // A light-pressure valley between two heavy ends must not be simplified away.
+    let valley_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 200.0, 1.0], [200.0, 200.0, 0.0], [300.0, 200.0, 1.0]], "size": size, "sizeMode": "pressure", "sizeVariation": variation, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let valley_bp = path(&s, valley_id).to_bezpath();
+    assert!(!craft_geom::hit::fill_contains(&valley_bp, FillRule::NonZero, Point::new(165.0, 209.0)), "light-pressure valley must stay narrow");
+    assert!(craft_geom::hit::fill_contains(&valley_bp, FillRule::NonZero, Point::new(100.0, 218.0)), "heavy-pressure end must stay wide");
     // Coordinates outside the input bound are rejected before pressure_region flattens the spine.
     let before = paths(&s).len();
     assert!(s.execute("path.blob", &json!({"points": [[1e10, 0.0], [1e10 + 10.0, 0.0]]})).is_err());

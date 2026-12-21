@@ -870,6 +870,27 @@ fn the_footer_counts_the_layers() {
     assert!(panel.shows("2 Layers") && !panel.shows("1 Layer"));
 }
 
+#[test]
+fn footer_disables_unavailable_actions_and_enables_valid_targets() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(!panel.enabled("Locate Object"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
+    assert!(!panel.enabled("Delete Selection"));
+
+    panel.app().session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Locate Object"));
+    assert!(panel.enabled("Make/Release Clipping Mask"));
+
+    panel.app().session.execute("layer.new", &json!({})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Delete Selection"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
+}
+
 /// Names object `id` `name`, so its target circle is "Target {name}".
 fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
@@ -1951,6 +1972,20 @@ fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
             assert_ne!(x, y, "all four actual cell looks differ");
         }
     }
+}
+
+/// A blend shows the appearance mark once it has a stroke of its own, as a group does.
+#[test]
+fn a_blend_with_its_own_stroke_shows_the_appearance_mark() {
+    let (mut app, _, [a, b]) = two_rects();
+    let made = app.session.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(made["id"].as_u64().unwrap());
+    // A new blend has Knockout Group on, which shows the mark by itself.
+    app.session.execute("transparency.set", &json!({"ids": [blend.0], "knockout": "neutral"})).unwrap();
+    let styled = |app: &VectorcraftApp| super::rows::has_styled_target(app.session.active().unwrap().doc.node(blend).unwrap());
+    assert!(!styled(&app), "the blend has no appearance of its own");
+    app.session.execute("appearance.addStroke", &json!({"ids": [blend.0]})).unwrap();
+    assert!(styled(&app));
 }
 
 /// Hover and accessibility explain the mark without replacing the contextual row name; the same

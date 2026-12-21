@@ -131,9 +131,12 @@ pub(crate) fn shape_of(n: &Node) -> Option<Node> {
 /// without paint stays, with its options, as on a path; a type path left with no rows or stack
 /// effects stores none. Replies how many type paths changed; when none did, no undo step is recorded.
 pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnMut(&mut Appearance, NodeId, Rect) -> Result<()>) -> Result<usize> {
-    let before = s.appearance_item().and_then(|index| {
-        let id = *s.active()?.selection.objects.first()?;
-        let n = s.active()?.doc.node(id)?;
+    // A recorded frame edit can run with the outer text object selected. Inserting a
+    // frame fill displaces only rows in the frame's own Appearance stack.
+    let before = s.active().filter(|st| st.selection.is_type_paths()).and_then(|st| {
+        let index = s.appearance_item()?;
+        let id = *st.selection.objects.first()?;
+        let n = st.doc.node(id)?;
         Some((id, index, stored_items(n).iter().filter(|it| it.is_fill()).count()))
     });
     let changed = super::overprint::edit_counted(s, label, |d| {

@@ -531,10 +531,7 @@ fn target_range(s: &mut Session, p: &Value, mut ids: Vec<NodeId>) -> Result<Valu
     Ok(json!({ "range": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "selected": st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 
-/// The Layers panel's clipping mask button: the top object of a layer (or group) clips the rest,
-/// or the clipping mask is released.
-fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
-    let st = s.doc()?;
+fn default_clip_target(st: &crate::DocState) -> Option<NodeId> {
     let container = |id: &NodeId| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
     let row = match st.highlighted_rows().as_slice() {
         [id] if container(id) => Some(*id),
@@ -544,12 +541,31 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         [id] if matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Group { .. })) => Some(*id),
         _ => None,
     };
+    row.or(group).or(st.current_layer())
+}
+
+fn top_clip_object(n: &Node) -> Option<&Node> {
+    n.children()?.iter().rev().find(|c| !c.is_ruler_guide()).map(Arc::as_ref)
+}
+
+/// Whether the Layers panel can make or release a clipping mask on its current target.
+pub fn can_toggle_layer_clip(st: &crate::DocState) -> bool {
+    default_clip_target(st).and_then(|id| st.doc.node(id)).is_some_and(|n| {
+        matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+            && (n.clips() || (n.extras().shaper.is_none() && top_clip_object(n).is_some_and(super::object::is_clipping_path_kind)))
+    })
+}
+
+/// The Layers panel's clipping mask button: the top object of a layer (or group) clips the rest,
+/// or the clipping mask is released.
+fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.doc()?;
     // An `id` given is used as given: one that isn't an object id fails (#785).
     let given = match crate::cmd::given(p, "id") {
         Some(v) => Some(checked_id(s, v, "layer.clippingMask.toggle")?),
         None => None,
     };
-    let id = given.or(row).or(group).or(st.current_layer()).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
+    let id = given.or_else(|| default_clip_target(st)).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
     // A Shaper group keeps its source art first; a clipping path there would replace it. The
     // check comes before the edit so that a refused call leaves any typing as it is.
     if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
@@ -565,11 +581,7 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(false);
         }
         // The topmost object: a layer's ruler guides above its art do not clip.
-        let top = n
-            .children()
-            .and_then(|c| c.iter().rev().find(|c| !c.is_ruler_guide()))
-            .map(|c| c.id)
-            .ok_or_else(|| EngineError::Other("the layer has no objects to clip by".into()))?;
+        let top = top_clip_object(n).map(|c| c.id).ok_or_else(|| EngineError::Other("the layer has no objects to clip by".into()))?;
         super::object::make_clipping_path(d, top)?;
         d.move_node(top, Some(id), 0)?;
         if let Some(n) = d.node_mut(id) {

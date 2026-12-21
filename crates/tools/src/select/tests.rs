@@ -4024,6 +4024,26 @@ fn a_turned_objects_centre_point_stays_put() {
     assert!(after.distance(before) < 1e-9, "{before:?} → {after:?}");
 }
 
+/// The center point of an object inside a turned blend key takes a press where the key is drawn.
+#[test]
+fn the_center_point_of_an_object_in_a_turned_blend_key_is_where_it_is_drawn() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let mut rect = |r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art());
+    let (wide, mut small) = (rect(Rect::new(70.0, 90.0, 130.0, 110.0)), rect(Rect::new(110.0, 95.0, 120.0, 105.0)));
+    small.edit_attrs(|a| a.show_center = Some(true));
+    let id = small.id;
+    let group = Node::group(d.alloc_id(), vec![wide.into(), small.into()]);
+    let m = add_turned_blend_key(&mut d, group);
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let (stored, drawn) = (Point::new(115.0, 100.0), m * Point::new(115.0, 100.0));
+    assert!(stored.distance(drawn) > 10.0, "{drawn:?}");
+    assert_eq!(hit_center(&c, drawn, c.point_tol()).map(|(got, _)| got), Some(id));
+    assert_eq!(hit_center(&c, stored, c.point_tol()), None);
+}
+
 /// #11385: the Selection tool's rotate zone turns a single live triangle about the point it was
 /// drawn about, where its centre point is.
 #[test]

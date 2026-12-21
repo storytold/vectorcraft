@@ -11,6 +11,42 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
@@ -2564,6 +2600,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     panel.app().run("guide.select", json!({"indexes": [v], "toggle": true})).unwrap();
     panel.frame();
     assert!(!panel.shows("Guides") && panel.shows("Width"));
+}
+
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
 }
 
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),

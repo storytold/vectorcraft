@@ -702,7 +702,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(room());
     };
     let right = row(x0).iter().map(|r| r.x1).fold(f64::NEG_INFINITY, f64::max);
-    if right > crate::MAX_COORD {
+    if right > crate::coord_limit() {
         return Err(room());
     }
     let ids = s.edit("Concept to Vector", |d, sel| {
@@ -714,7 +714,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             let mut members = Vec::with_capacity(v.paths.len());
             for vp in &v.paths {
                 let path = vp.path.transformed(xf);
-                if path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().any(|c| c.abs() > crate::MAX_COORD)) {
+                if path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().any(|c| c.abs() > d.coord_limit())) {
                     return Err(room());
                 }
                 let mut node = shape_node(d, path, None);

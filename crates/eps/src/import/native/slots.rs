@@ -330,7 +330,7 @@ pub(super) enum Content {
 }
 
 /// Does `n` have transparency of its own: an opacity below 100%, a blend mode or isolation?
-fn see_through(n: &Node) -> bool {
+pub(super) fn see_through(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate
 }
 

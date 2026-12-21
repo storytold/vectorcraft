@@ -1659,14 +1659,10 @@ impl Specs {
         if panel == CANVAS {
             return tl!("Canvas").to_string();
         }
-        let mut owner = rail_owner_among(self.toolbars.iter().map(|(id, _)| *id), panel);
-        // A strip is named for the toolbar it was torn off.
-        while let Some(Owner::Strip(parent, _)) = owner {
-            owner = Some(*parent);
-        }
-        match owner {
-            Some(Owner::Toolbar(id)) => self.toolbars.iter().find(|(bar, _)| *bar == id).map_or_else(|| panel.to_owned(), |(_, name)| name.clone()),
-            Some(_) => tl!("Tools").to_string(),
+        match rail_owner_among(self.toolbars.iter().map(|(id, _)| *id), panel) {
+            Some(owner) => {
+                owner.name(&|id| self.toolbars.iter().find(|(bar, _)| *bar == id).map(|(_, name)| name.clone())).unwrap_or_else(|| panel.to_owned())
+            }
             None => self
                 .libraries
                 .iter()
@@ -1765,9 +1761,13 @@ impl Panels<'_> {
             None => None,
         };
         // While a flyout is open or the user is at the dock, the expanded columns run in every pass and stay keyed, so
-        // what they hold keeps its place and size.
-        if (rail.is_some() || crate::dock::is_memoized(panel)) && (flyout_open || dock_engaged(app, &self.ctx)) {
-            return Some(crate::dock::every_pass(&self.ctx));
+        // what they hold keeps its place and size. A tool rail replays while a popup opened away from it is open.
+        if rail.is_some() || crate::dock::is_memoized(panel) {
+            let engaged = dock_engaged(app, &self.ctx);
+            let popup_elsewhere = rail.is_some() && engaged.any() && popup_away_from_rail(app, &self.ctx, panel, engaged);
+            if flyout_open || (engaged.any() && !popup_elsewhere) {
+                return Some(crate::dock::every_pass(&self.ctx));
+            }
         }
         if rail.is_some() {
             return rail;
@@ -1777,42 +1777,32 @@ impl Panels<'_> {
     }
 }
 
-/// Whether the user is at the dock in this pass or was in the last one: a press that began outside the canvas is held
-/// or ends in this pass, a widget outside the canvas has the keyboard focus, or a popup or a modal layer is open. The
-/// columns then run in every pass, as a version holds through what their own replay does not follow (a scrub that ends
-/// a pass after its release, a list a column opened, the focus coming back to a control). A pointer over the dock with
-/// no press does not count: a move there reaches the column, which runs. The focus of the Type tool's editor does not
-/// count either, also while the caret is outside the canvas view. Without a canvas laid out, the dock counts as engaged.
-fn dock_engaged(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+/// Whether the user is at the dock in this pass or was in the last one ([`Engaged::any`]): a press that began outside the
+/// canvas is held or ends in this pass, a widget outside the canvas has the keyboard focus, or a popup or a modal layer
+/// is open. The columns then run in every pass, as a version holds through what their own replay does not follow (a scrub
+/// that ends a pass after its release, a list a column opened, the focus coming back to a control); a tool rail replays
+/// while that is a popup opened away from it ([`popup_away_from_rail`]). A pointer over the dock with no press does not
+/// count: a move there reaches the column, which runs. The focus of the Type tool's editor does not count either, also
+/// while the caret is outside the canvas view. Without a canvas laid out, the dock counts as engaged.
+fn dock_engaged(app: &VectorcraftApp, ctx: &egui::Context) -> Engaged {
     use craft::ui::runtime::overlay::{self, OpenFilter, Rank};
-    /// What one pass found, kept for the passes after it.
-    #[derive(Clone, Copy, Default)]
-    struct Engaged {
-        pass: u64,
-        /// The dock is engaged in this pass.
-        now: bool,
-        /// The dock was engaged in the pass before.
-        before: bool,
-        /// The last press began outside the canvas.
-        press_outside: bool,
-    }
     let pass = ctx.cumulative_pass_nr();
     let id = egui::Id::unique(("vectorcraft-dock-engaged", ctx.viewport_id()));
     let kept = ctx.data(|data| data.get_temp::<Engaged>(id));
     if let Some(kept) = kept
         && kept.pass == pass
     {
-        return kept.now || kept.before;
+        return kept;
     }
     let canvas = app.canvas_view().map(|view| view.rect);
     let outside = |pos: egui::Pos2| canvas.is_none_or(|canvas| !canvas.contains(pos));
-    let (press_outside, pressing) = ctx.input(|input| {
+    let (press, press_outside, pressing) = ctx.input(|input| {
         let pointer = &input.pointer;
-        let press_outside = match pointer.press_origin().filter(|_| pointer.any_pressed()) {
-            Some(origin) => outside(origin),
-            None => kept.is_some_and(|kept| kept.press_outside),
+        let (press, press_outside) = match pointer.press_origin().filter(|_| pointer.any_pressed()) {
+            Some(origin) => (Some(origin), outside(origin)),
+            None => kept.map_or((None, false), |kept| (kept.press, kept.press_outside)),
         };
-        (press_outside, pointer.any_down() || pointer.any_pressed() || pointer.any_released())
+        (press, press_outside, pointer.any_down() || pointer.any_pressed() || pointer.any_released())
     });
     // The Type tool's editor is at the caret, which can be outside the canvas view. A focused widget the last pass did
     // not show has no rect to place it by, and counts.
@@ -1822,9 +1812,50 @@ fn dock_engaged(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let popup = overlay::top(ctx).and_then(|layer| overlay::entry(ctx, layer)).is_some_and(|entry| entry.rank == Rank::Popup)
         || overlay::any_open(ctx, OpenFilter::AnyModal);
     let now = canvas.is_none() || (pressing && press_outside) || focused || popup;
-    let before = kept.is_some_and(|kept| kept.pass + 1 == pass && kept.now);
-    ctx.data_mut(|data| data.insert_temp(id, Engaged { pass, now, before, press_outside }));
-    now || before
+    let last = kept.filter(|kept| kept.pass + 1 == pass);
+    let before = last.is_some_and(|last| last.now);
+    let press = press.filter(|_| pressing || last.is_some_and(|last| last.pressing));
+    let engaged = Engaged { pass, now, before, pressing, press, press_outside };
+    ctx.data_mut(|data| data.insert_temp(id, engaged));
+    engaged
+}
+
+/// What [`dock_engaged`] found in one pass, kept for the passes after it.
+#[derive(Clone, Copy, Default)]
+struct Engaged {
+    pass: u64,
+    /// The dock is engaged in this pass.
+    now: bool,
+    /// The dock was engaged in the pass before.
+    before: bool,
+    /// A press is held or ends in this pass.
+    pressing: bool,
+    /// Where the press held in this pass or the one before began.
+    press: Option<egui::Pos2>,
+    /// The last press began outside the canvas.
+    press_outside: bool,
+}
+
+impl Engaged {
+    /// Whether the user is at the dock in this pass or was in the last one.
+    fn any(self) -> bool {
+        self.now || self.before
+    }
+}
+
+/// Whether the user is at a popup that the docked tool rail `rail` did not open, as the font menu of the Properties
+/// panel: a popup is open, no modal layer is, every open popup hangs from a place outside the rail's column, and neither
+/// a press held in this pass or the one before nor the keyboard focus is in that column. A focused widget the last pass
+/// did not show has no rect to place it by, and counts as in the column.
+fn popup_away_from_rail(app: &VectorcraftApp, ctx: &egui::Context, rail: &str, engaged: Engaged) -> bool {
+    use craft::ui::runtime::overlay::{self, OpenFilter};
+    let Some(column) = column_rect(app, rail) else { return false };
+    let popups = overlay::open_popups(ctx);
+    !popups.is_empty()
+        && !overlay::any_open(ctx, OpenFilter::AnyModal)
+        && popups.iter().all(|(_, opener, _)| !opener.intersects(column))
+        && engaged.press.is_none_or(|press| !column.contains(press))
+        && ctx.memory(|memory| memory.focused()).is_none_or(|focused| ctx.read_response(focused).is_some_and(|r| !r.rect.intersects(column)))
 }
 
 /// The display-size button in the header of `panel`'s group: whether it is enabled and its tooltip's text.

@@ -2,6 +2,7 @@ use craft::behavior::{CanvasView, ZoomScheme};
 use craft::ui::canvas::{NavigationOptions, ViewCommands, ViewRequest, WheelScheme};
 use serde_json::Value;
 use vectorcraft_engine::Prefs;
+use vectorcraft_engine::doc::CanvasKind;
 
 use super::{VectorcraftApp, View, ViewInfo, panels};
 use crate::state::ViewMove;
@@ -13,7 +14,7 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.zoom_at_pointer_off_document = true;
     options.ctrl_wheel_sideways = p.ctrl_wheel_scrolls_sideways && !p.zoom_with_mouse_wheel;
     options.animated_zoom = crate::canvas::animated_zoom(p);
-    options.eased_wheel_zoom = p.zoom_with_mouse_wheel && options.animated_zoom;
+    options.eased_wheel_zoom = options.animated_zoom;
     options.scrubby_zoom = options.animated_zoom;
     options.trackpad_rotate = p.trackpad_rotate_view;
     options.touch_gestures = p.touch_gestures;
@@ -22,11 +23,12 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options
 }
 
-/// The zoom rungs and range of the app, with 100 % at the device zoom that shows a document inch in
-/// `print` screen points ([`crate::state::print_ppi`]; one document point per screen point when
-/// `None`) on a display of `native_ppp` pixels per point.
-pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32) -> ZoomScheme {
-    ZoomScheme::ILLUSTRATOR.with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
+/// The zoom rungs and range of a document on `canvas` ([`crate::state::canvas_zoom_scheme`]), with
+/// 100 % at the device zoom that shows a document inch in `print` screen points
+/// ([`crate::state::print_ppi`]; one document point per screen point when `None`) on a display of
+/// `native_ppp` pixels per point.
+pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32, canvas: CanvasKind) -> ZoomScheme {
+    crate::state::canvas_zoom_scheme(canvas).with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
 }
 
 /// Whether view command `command` fits the view to the window (`Some(true)`), sets a zoom
@@ -82,6 +84,7 @@ impl VectorcraftApp {
                 panels::layers::forget(ctx, *closed);
             }
             panels::layers::retain_open(ctx, &uids);
+            panels::history::retain_bookmark_thumbnails(ctx, docs);
         }
         self.view_uids = uids;
         crate::doc_windows::retain_views(self);
@@ -167,6 +170,13 @@ impl VectorcraftApp {
         self.print_ppi_of(crate::doc_windows::current(self))
     }
 
+    /// The canvas of window `w`'s document, or of the active document without `w`; standard when
+    /// there is none.
+    pub(crate) fn canvas_of(&self, w: Option<crate::doc_windows::Win>) -> CanvasKind {
+        let index = w.map(|w| w.0).or_else(|| crate::doc_windows::current(self).map(|w| w.0));
+        index.and_then(|i| self.session.documents().get(i)).map_or(CanvasKind::Standard, |st| st.doc.canvas)
+    }
+
     /// [`Self::print_ppi`] for window `w`: the density its view's zoom counts from, which is the
     /// density of the display that shows it once [`Self::settle_screen_ppi`] has run.
     pub(crate) fn print_ppi_of(&self, w: Option<crate::doc_windows::Win>) -> Option<f64> {
@@ -235,6 +245,7 @@ impl VectorcraftApp {
         let on = self.session.prefs.display_print_size;
         let now = self.window_ppi(w);
         let reading = crate::doc_windows::screen_ppi(self, w).unwrap_or(self.services.screen_ppi);
+        let canvas = self.canvas_of(Some(w));
         let Some(v) = crate::doc_windows::view_mut(self, w) else { return };
         // Off, a view counts from no reading, so the first one after the preference is turned on
         // keeps the zoom chosen meanwhile.
@@ -278,7 +289,7 @@ impl VectorcraftApp {
             && before != after
             && let (Some(b), Some(a)) = (crate::state::print_ppi(on, before), crate::state::print_ppi(on, after))
         {
-            v.zoom = (v.zoom * a / b).clamp(0.0313, 640.0);
+            v.zoom = canvas.clamp_zoom(v.zoom * a / b);
         }
         v.shown_ppi = Some(now);
     }
@@ -367,7 +378,7 @@ impl VectorcraftApp {
         };
         let (scaling, ppp) = (self.ui_scaling(), ctx.pixels_per_point());
         self.before_view_command(win, command);
-        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor());
+        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), self.canvas_of(Some(win)));
         let target = crate::canvas::view_target(self, win, &scheme);
         let Some(v) = self.view_mut() else { return };
         let before = *v;
@@ -558,4 +569,17 @@ impl VectorcraftApp {
 thread_local! {
     /// How many times this thread measured a document's content bounds ([`VectorcraftApp::content_bounds_of`]).
     pub(crate) static CONTENT_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animated_wheel_zoom_is_enabled_when_the_wheel_usually_scrolls() {
+        let mut prefs = Prefs { gpu_performance: true, animated_zoom: true, zoom_with_mouse_wheel: false, ..Default::default() };
+        assert!(navigation(&prefs).eased_wheel_zoom);
+        prefs.animated_zoom = false;
+        assert!(!navigation(&prefs).eased_wheel_zoom);
+    }
 }

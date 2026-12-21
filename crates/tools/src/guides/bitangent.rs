@@ -10,7 +10,7 @@
 //! The tangents of each pair are worked out once, and the last [`MAX_KEPT`] pairs' are kept for
 //! the rest of the drag.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use craft_pathops::addons::pathtools::{Outline, Tangent, common_tangents};
 
@@ -45,6 +45,8 @@ pub(crate) struct TangentLine {
     /// The closed subpaths with a curve, listed at the press (none when it found no subpath to
     /// start from).
     listed: Vec<Listed>,
+    /// The listed subpaths a blend draws away from where they are stored, as drawn at the press.
+    placed: HashMap<(NodeId, usize), SubPath>,
     /// The common tangents of the press's subpath and each subpath the pointer came near.
     kept: Vec<((NodeId, usize), Vec<Tangent>)>,
     /// The line of the last snap.
@@ -62,8 +64,8 @@ fn offered(cx: &ToolContext, n: &Node) -> bool {
     cx.guides_visible || !n.is_guide()
 }
 
-/// The subpath `key` of the document in `cx`, unless its path is a guide object hidden with the
-/// guides.
+/// The subpath `key` of the document in `cx` as it is stored, unless its path is a guide object
+/// hidden with the guides.
 fn subpath<'a>(cx: &'a ToolContext, key: (NodeId, usize)) -> Option<&'a SubPath> {
     let n = cx.doc.node(key.0).filter(|n| offered(cx, n))?;
     match &n.kind {
@@ -72,11 +74,17 @@ fn subpath<'a>(cx: &'a ToolContext, key: (NodeId, usize)) -> Option<&'a SubPath>
     }
 }
 
-/// The subpaths of path `id` a line may start or end on, with their indexes: closed, with at most
+/// [`subpath`] where the canvas draws it: the one in `placed`, else as it is stored.
+fn drawn<'a>(cx: &'a ToolContext, placed: &'a HashMap<(NodeId, usize), SubPath>, key: (NodeId, usize)) -> Option<&'a SubPath> {
+    let stored = subpath(cx, key)?;
+    Some(placed.get(&key).unwrap_or(stored))
+}
+
+/// The subpaths of path `n` a line may start or end on, with their indexes: closed, with at most
 /// [`MAX_SEGMENTS`] segments.
-fn closed_subpaths<'a>(cx: &'a ToolContext, id: NodeId) -> impl Iterator<Item = (usize, &'a SubPath)> {
-    let subpaths = match cx.doc.node(id).map(|n| &n.kind) {
-        Some(NodeKind::Path { path, .. }) => path.subpaths.as_slice(),
+fn closed_subpaths(n: &Node) -> impl Iterator<Item = (usize, &SubPath)> {
+    let subpaths = match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.as_slice(),
         _ => &[],
     };
     subpaths.iter().enumerate().filter(|(_, sp)| sp.closed && sp.segment_count() <= MAX_SEGMENTS)
@@ -125,45 +133,45 @@ impl TangentLine {
             _ => None,
         };
         // The subpaths under the press: at most as many segments as Smart Guides gather.
-        let mut on: Option<(f64, (NodeId, usize))> = None;
+        let mut on: Option<(f64, (NodeId, usize), SubPath)> = None;
         let mut budget = BUDGET;
         walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
             if budget == 0 || !offered(cx, n) || !closed(n).is_some_and(|b| b.inflate(tol, tol).contains(start)) {
                 return;
             }
-            for (si, sp) in closed_subpaths(cx, n.id) {
+            for (si, sp) in closed_subpaths(n) {
                 let Some(left) = budget.checked_sub(sp.segment_count()) else { return };
                 budget = left;
                 if let Some(d) = distance(sp, start, tol)
                     && d <= tol
                     && curved(sp)
-                    && on.is_none_or(|(e, _)| d < e)
+                    && on.as_ref().is_none_or(|(e, ..)| d < *e)
                 {
-                    on = Some((d, (n.id, si)));
+                    on = Some((d, (n.id, si), sp.clone()));
                 }
             }
         });
         // A path that bends inward somewhere has no tangent of this kind: the line keeps its start.
-        let Some(from) = on.and_then(|(_, key)| Some((key, Outline::convex(subpath(cx, key)?).ok()?))) else { return };
+        let Some((_, from_key, pressed)) = on else { return };
+        let Ok(outline) = Outline::convex(&pressed) else { return };
         // A press held by an anchor, center or crossing off that path starts the line there.
         if let Some(q) = held
-            && !subpath(cx, from.0).and_then(|sp| distance(sp, q, tol)).is_some_and(|d| d <= 1e-6 * tol.max(1.0))
+            && !distance(&pressed, q, tol).is_some_and(|d| d <= 1e-6 * tol.max(1.0))
         {
             return;
         }
-        let from_key = from.0;
-        self.from = Some(from);
+        self.from = Some((from_key, outline));
         // The subpaths the line may end on: closed ones with a curve, of the paths in the window,
         // with separate budgets for art and guide objects.
         let window = visible(cx);
-        let listed = &mut self.listed;
+        let (listed, placed) = (&mut self.listed, &mut self.placed);
         let (mut art_budget, mut guide_budget) = (BUDGET, BUDGET);
         walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
             let budget = if n.is_guide() { &mut guide_budget } else { &mut art_budget };
             if *budget == 0 || !closed(n).is_some_and(|b| window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center()))) {
                 return;
             }
-            for (si, sp) in closed_subpaths(cx, n.id) {
+            for (si, sp) in closed_subpaths(n) {
                 let Some(left) = budget.checked_sub(sp.segment_count()) else { return };
                 *budget = left;
                 let mut bounds: Option<Rect> = None;
@@ -175,7 +183,12 @@ impl TangentLine {
                 if let Some(bounds) =
                     bounds.filter(|b| curved(sp) && (n.id, si) != from_key && [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
                 {
-                    listed.push(Listed { key: (n.id, si), bounds });
+                    let key = (n.id, si);
+                    listed.push(Listed { key, bounds });
+                    let stored = cx.doc.node(n.id).and_then(|n| n.path_data()?.subpaths.get(si));
+                    if stored.is_some_and(|stored| stored != sp) {
+                        placed.insert(key, sp.clone());
+                    }
                 }
             }
         });
@@ -202,7 +215,7 @@ impl TangentLine {
         let mut near: Vec<(f64, (NodeId, usize))> = vec![];
         for l in self.listed.iter().filter(|l| l.bounds.inflate(tol, tol).contains(p)) {
             // The nearest `MAX_NEAR`, in order, kept while scanning.
-            if let Some(d) = subpath(cx, l.key).and_then(|sp| distance(sp, p, tol)).filter(|d| *d <= tol) {
+            if let Some(d) = drawn(cx, &self.placed, l.key).and_then(|sp| distance(sp, p, tol)).filter(|d| *d <= tol) {
                 let at = near.partition_point(|(e, _)| *e <= d);
                 if at < MAX_NEAR {
                     near.insert(at, (d, l.key));
@@ -214,9 +227,10 @@ impl TangentLine {
             if rival.is_some_and(|r| r < d - 1e-6 * tol) {
                 return None;
             }
-            let Some(sp) = subpath(cx, key) else { continue };
+            let tangents = self.tangents(cx, key);
+            let Some(sp) = drawn(cx, &self.placed, key) else { continue };
             let mut best: Option<(f64, Point, Point)> = None;
-            for t in self.tangents(cx, key) {
+            for t in tangents {
                 // Where the paths touch each other, the tangent's ends are not both on the paths.
                 let on_b = distance(sp, t.to, tol).is_some_and(|e| e <= 1e-6 * tol.max(1.0));
                 if !on_b || t.from.distance(t.to) <= tol {
@@ -242,7 +256,8 @@ impl TangentLine {
             return t.clone();
         }
         let Some((_, from)) = &self.from else { return vec![] };
-        let all = subpath(cx, key).and_then(|sp| Outline::convex(sp).ok()).and_then(|o| common_tangents(from, &o).ok()).unwrap_or_default();
+        let all =
+            drawn(cx, &self.placed, key).and_then(|sp| Outline::convex(sp).ok()).and_then(|o| common_tangents(from, &o).ok()).unwrap_or_default();
         if self.kept.len() >= MAX_KEPT {
             self.kept.remove(0);
         }

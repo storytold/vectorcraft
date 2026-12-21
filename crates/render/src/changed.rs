@@ -125,6 +125,7 @@ impl crate::Renderer {
     /// renderer to draw them: another one draws the frame.
     pub fn let_go_of_measured(&mut self) {
         self.measured.clear();
+        self.measured_fx_geom.clear();
         self.measured_bytes = 0;
         self.pass_bounds.clear();
         self.pass_pieces.clear();

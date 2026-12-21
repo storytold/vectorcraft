@@ -736,16 +736,23 @@ impl crate::Document {
             st.warichu_gap = num("warichuGap").unwrap_or(st.warichu_gap);
             st.warichu_scale = num("warichuScale").unwrap_or(st.warichu_scale);
             st.keep_dimensions_in_range();
-            // Lines is a whole number: a stored number outside the range, or with a fraction,
-            // becomes the nearest whole number within it.
-            if let Some(old) = def.attrs.get_mut("warichuLines")
-                && old.is_number()
-                && old.as_u64().is_none_or(|v| !super::WARICHU_LINES.contains(&u8::try_from(v).unwrap_or(u8::MAX)))
-            {
-                let (lo, hi) = (*super::WARICHU_LINES.start(), *super::WARICHU_LINES.end());
-                let v = old.as_f64().filter(|v| v.is_finite()).map_or(2.0, |v| v.round().clamp(f64::from(lo), f64::from(hi)));
-                // Within 1..6 after the clamp, so the cast keeps the value.
-                *old = (v as u8).into();
+            // Lines and the Line Breaking Options are whole numbers: a stored number outside the
+            // range, or with a fraction, becomes the nearest whole number within it.
+            let whole = [
+                ("warichuLines", super::WARICHU_LINES, 2.0),
+                ("warichuCharsBefore", super::WARICHU_BREAK_CHARS, 1.0),
+                ("warichuCharsAfter", super::WARICHU_BREAK_CHARS, 1.0),
+            ];
+            for (key, range, default) in whole {
+                if let Some(old) = def.attrs.get_mut(key)
+                    && old.is_number()
+                    && old.as_u64().is_none_or(|v| !range.contains(&u8::try_from(v).unwrap_or(u8::MAX)))
+                {
+                    let (lo, hi) = (*range.start(), *range.end());
+                    let v = old.as_f64().filter(|v| v.is_finite()).map_or(default, |v| v.round().clamp(f64::from(lo), f64::from(hi)));
+                    // Within the range's u8 bounds after the clamp, so the cast keeps the value.
+                    *old = (v as u8).into();
+                }
             }
             let kept = [
                 ("warichuGap", Some(st.warichu_gap)),

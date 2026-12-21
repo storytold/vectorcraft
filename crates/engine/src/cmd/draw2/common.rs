@@ -3,7 +3,9 @@ use super::{
     PressureProfile, Rect, Result, Selection, Session, SubPath, Value, Vec2, bad, index, json, number_or, po,
 };
 use crate::DocState;
+use crate::cmd::pathops::is_blend_key;
 use vectorcraft_doc::StrokeLayer;
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 // ---------- helpers ----------
 
@@ -401,8 +403,8 @@ fn simplify_disks(disks: &[DiskStep], tol: f64) -> Vec<DiskStep> {
         for (i, d) in disks.iter().enumerate().take(hi).skip(lo + 1) {
             let u = if d2 > 1e-12 { ((d.pt - p0).dot(v) / d2).clamp(0.0, 1.0) } else { 0.0 };
             let center_err = d.pt.distance(p0.lerp(p1, u));
-            let radius_excess = (d.r_max - (r0 + (r1 - r0) * u)).max(0.0);
-            let err = center_err + radius_excess;
+            let radius_err = (d.r_max - (r0 + (r1 - r0) * u)).abs();
+            let err = center_err + radius_err;
             if err > best_err {
                 best_err = err;
                 best_i = i;
@@ -532,6 +534,7 @@ pub(in super::super) fn usize_opt(p: &Value, key: &str, cmd: &str) -> Result<Opt
 
 pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    CustomShape::anchors_edited(n);
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None;
@@ -552,7 +555,7 @@ pub(in super::super) fn with_anchor_path<R>(d: &mut Document, id: NodeId, f: imp
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     let mut path = n.anchor_path().map(std::borrow::Cow::into_owned).ok_or_else(|| EngineError::Other(format!("object {id} is not a path")))?;
     let r = f(&mut path)?;
-    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD));
+    let within = path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::coord_limit()));
     if path.subpaths.is_empty() || path.subpaths.iter().any(|sp| sp.anchors.len() < 2) || !within {
         return Err(EngineError::Other(format!("type on a path keeps at least two anchors on its path, within the canvas (object {id})")));
     }
@@ -747,10 +750,21 @@ pub(in super::super) fn center_strokes(d: &mut Document, id: NodeId) {
     }
 }
 
+/// The geometry of the objects that take the place of path or compound path `id` when it is cut
+/// into `pieces`: one for each piece, or a single one with every contour when `id` is a key of a
+/// blend ([`is_blend_key`]). The contours keep their order.
+pub(in super::super) fn pieces_in_place(d: &Document, id: NodeId, pieces: Vec<PathData>) -> Vec<PathData> {
+    if pieces.len() < 2 || !is_blend_key(d, id) {
+        return pieces;
+    }
+    vec![PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect())]
+}
+
 /// Replace path or compound path `id` with `pieces` (first keeps the id, the rest go right above
-/// it; none removes it). `cut` removes the path or puts the other pieces above it. Returns ids.
+/// it; none removes it). A key of a blend keeps them all ([`pieces_in_place`]). `cut` removes the
+/// path or puts the other pieces above it. Returns ids.
 pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
-    let mut it = pieces.into_iter();
+    let mut it = pieces_in_place(d, id, pieces).into_iter();
     let Some(first) = it.next() else {
         cut.put(d, id, vec![])?;
         return Ok(vec![]);

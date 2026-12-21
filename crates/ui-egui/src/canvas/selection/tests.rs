@@ -59,6 +59,26 @@ fn all_selected(selection: &PathSelection) -> usize {
     selection.anchors.len() + selection.others.iter().map(|(_, knots)| knots.len()).sum::<usize>()
 }
 
+/// A selected top object envelope shows the anchors of its outline, and none while its contents are edited.
+#[test]
+fn a_top_object_envelope_shows_its_outlines_anchors() {
+    let mut app = blank();
+    let art = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap());
+    let top = id_of(&app.run("path.create", json!({"d": "M100 100 L150 80 L200 100 L200 150 L100 150 Z"})).unwrap());
+    app.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
+    let e = id_of(&app.run("object.envelope.makeWithTopObject", json!({})).unwrap());
+    app.select_tool("directSelection");
+    let shown = |app: &VectorcraftApp| -> Vec<Point> {
+        let marks = marks(app);
+        let paths = shown_paths(&marks);
+        paths.iter().flat_map(|p| p.subpaths.iter().flat_map(|sp| sp.knots.iter().map(|k| k.anchor))).collect()
+    };
+    assert_eq!(shown(&app), [(100.0, 100.0), (150.0, 80.0), (200.0, 100.0), (200.0, 150.0), (100.0, 150.0)].map(Point::from));
+    app.run("object.envelope.editContents", json!({"editing": true})).unwrap();
+    app.run("select.set", json!({"ids": [e.0]})).unwrap();
+    assert_eq!(shown(&app), vec![]);
+}
+
 /// Every change of the document, the selection, the tool or the preferences gives the outlines and anchors of the
 /// new state, and the outline's revision follows the paths, the key and the colour it is given.
 fn no_stale_marks_after_a_change(tool: &str) {
@@ -2159,6 +2179,121 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(frames(&mut app, 3), 1, "an undo");
     assert!(kept_marks_are_current(&app), "after an undo");
+}
+
+/// A blend whose spine turns a quarter turn on the way to its last key, aligned to the path: the
+/// blend and that key, a bar (220, 240)–(280, 260) drawn turned as (240, 220)–(260, 280).
+fn turned_bar(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
+    let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 20})).unwrap());
+    (turning_blend(app, bar), bar)
+}
+
+/// The blend of [`turned_bar`] with the last key `key`, centered on (250, 250).
+fn turning_blend(app: &mut VectorcraftApp, key: NodeId) -> NodeId {
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap());
+    app.run("object.arrange.sendToBack", json!({"ids": [first.0]})).unwrap();
+    let blend = id_of(&app.run("object.blend.make", json!({"ids": [first.0, key.0], "steps": 1, "orientation": "path"})).unwrap());
+    app.run("object.blend.spine.addAnchor", json!({"id": blend.0, "x": 150, "y": 150})).unwrap();
+    app.run("object.blend.spine.moveAnchor", json!({"id": blend.0, "anchor": 1, "x": 250, "y": 50})).unwrap();
+    blend
+}
+
+/// Whether the box `at` is `want`, within the rounding of a turn and of screen points.
+fn is_box(at: craft_geom::Rect, want: craft_geom::Rect) -> bool {
+    [at.x0 - want.x0, at.y0 - want.y0, at.x1 - want.x1, at.y1 - want.y1].iter().all(|off| off.abs() < 1e-3)
+}
+
+/// The box of the anchors that show.
+fn anchors_box(anchors: &Anchors) -> craft_geom::Rect {
+    let points = shown_paths(anchors).into_iter().flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots).map(|k| k.anchor);
+    points.map(|p| craft_geom::Rect::from_points(p, p)).reduce(|a, b| a.union(b)).expect("anchors show")
+}
+
+/// The outline, the anchors, the key outline, the key anchor and the hover outline of a key that
+/// its blend turns stand where the canvas draws the key, and the whole blend's outline goes round
+/// the keys as drawn.
+#[test]
+fn the_marks_of_a_turned_blend_key_stand_where_it_is_drawn() {
+    let (mut app, _) = canvas_app();
+    let (blend, bar) = turned_bar(&mut app);
+    let drawn = craft_geom::Rect::new(240.0, 220.0, 260.0, 280.0);
+    app.run("select.set", json!({"ids": [bar.0]})).unwrap();
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        let shown = seen(&app);
+        assert!(shown.iter().flat_map(|o| &o.1).any(|r| is_box(*r, drawn)), "{tool}: {shown:?}");
+        // The spine shows with the key, so its anchors are left out by the key's id.
+        let mut of_bar = marks(&app);
+        of_bar.paths.retain(|p| p.key == bar.0);
+        assert!(is_box(anchors_box(&of_bar), drawn), "{tool}: {:?}", anchors_box(&of_bar));
+    }
+    let st = app.session.active_mut().unwrap();
+    st.selection.key = Some(bar);
+    st.selection.key_anchor = Some((bar, (0, 1)));
+    assert!(seen(&app).iter().any(|o| o.2.is_some_and(|r| is_box(r, drawn))), "the key object's outline");
+    let key_anchor = dots(&app, app.session.active().unwrap()).key_anchor.unwrap().0;
+    assert!(key_anchor.distance(Point::new(260.0, 280.0)) < 1e-6, "{key_anchor:?}");
+    let hovered = outline_of(&app.canvas.hover_outline, app.session.active().unwrap(), bar, ViewHides::of(&app)).unwrap();
+    assert!(is_box(hovered.path.bounding_box(), drawn), "{:?}", hovered.path.bounding_box());
+
+    app.run("select.set", json!({"ids": [blend.0]})).unwrap();
+    let whole = craft_geom::Rect::new(40.0, 40.0, 260.0, 280.0);
+    assert!(seen(&app).iter().flat_map(|o| &o.1).any(|r| is_box(*r, whole)), "{:?}", seen(&app));
+}
+
+/// Moving an object inside a key that its blend turns moves it another way on the canvas and can
+/// turn the key, so the marks are built again instead of moved by the same distance.
+#[test]
+fn the_marks_of_an_object_moved_inside_a_turned_blend_key_follow_the_turn() {
+    let (mut app, _) = canvas_app();
+    let bar = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 240, "width": 60, "height": 8})).unwrap());
+    let other = id_of(&app.run("shape.rectangle", json!({"x": 220, "y": 252, "width": 60, "height": 8})).unwrap());
+    let key = id_of(&app.run("object.group", json!({"ids": [bar.0, other.0]})).unwrap());
+    turning_blend(&mut app, key);
+    app.run("select.set", json!({"ids": [bar.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert!(kept_marks_are_current(&app), "before the move");
+    app.run("object.move", json!({"dx": -60, "dy": 0})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert!(kept_marks_are_current(&app), "after the move");
+}
+
+/// In a zoomed and rotated view, the pointer takes the drawn edge of a key its blend turns and
+/// drags it along: the edge lands under the pointer, the marks go with it, and one undo takes the
+/// drag back.
+#[test]
+fn a_turned_blend_keys_edge_follows_the_pointer_in_a_rotated_view() {
+    use egui::{Event, Modifiers};
+    let (mut app, _) = canvas_app();
+    let (_, bar) = turned_bar(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("directSelection");
+    (app.ui.view.smart_guides, app.ui.view.snap_to_point) = (false, false);
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    let view = app.view_mut().unwrap();
+    (view.center, view.zoom) = (Point::new(250.0, 250.0), 1.75);
+    canvas_frame(&mut app, &ctx, vec![]);
+    let space = app.canvas_view().unwrap();
+    let (from, to) = (space.to_screen(Point::new(250.0, 280.0)), space.to_screen(Point::new(250.0, 310.0)));
+    assert!((to - from).x.abs() > 10.0, "the view is turned");
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let before = app.session.active().unwrap().doc.node(bar).unwrap().clone();
+    let steps = app.session.active().unwrap().history.undo.len();
+    canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(from)]);
+    canvas_frame(&mut app, &ctx, vec![button(from, true)]);
+    canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(from + (to - from) * 0.5)]);
+    canvas_frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+    canvas_frame(&mut app, &ctx, vec![button(to, false)]);
+    canvas_frame(&mut app, &ctx, vec![]);
+    let drawn = drawn_object(&app.session.active().unwrap().doc, bar).unwrap().geometric_bounds().unwrap();
+    assert!(is_box(drawn, craft_geom::Rect::new(240.0, 220.0, 260.0, 310.0)), "{drawn:?}");
+    assert!(kept_marks_are_current(&app), "the marks go with the edge");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(*app.session.active().unwrap().doc.node(bar).unwrap(), before, "one undo step");
 }
 
 /// The mesh of the anchor marks the canvas keeps.

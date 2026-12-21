@@ -70,6 +70,36 @@ fn layer_children(s: &Session) -> usize {
 
 // ---------- Shape Builder ----------
 
+/// A merge warns when the remaining path loses edges between its winding levels.
+#[test]
+fn shape_builder_merge_warns_when_nested_loops_lose_edges() {
+    for n in [4, 260] {
+        let mut s = session();
+        let path = PathData::new(
+            (0..n).flat_map(|k| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-f64::from(k))).subpaths).collect(),
+        );
+        let id = s
+            .edit("t", |d, sel| {
+                let id = d.alloc_id();
+                d.insert(d.default_layer(), 0, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))?;
+                sel.set([id]);
+                Ok(id)
+            })
+            .unwrap();
+        let params = json!({"ids": [id.0], "points": [[300, 300]]});
+        let r = s.execute("shapeBuilder.merge", &params).unwrap();
+        assert_eq!(r["regions"], 1);
+        if n > 256 {
+            assert_eq!(r["warning"], "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.");
+            s.execute("edit.undo", &json!({})).unwrap();
+            let ui = s.apply_actions(vec![vectorcraft_tools::Action::Exec("shapeBuilder.merge".into(), params)]).unwrap();
+            assert!(ui.iter().any(|request| matches!(request, UiRequest::Status(w) if Some(w.as_str()) == r["warning"].as_str())));
+        } else {
+            assert!(r.get("warning").is_none());
+        }
+    }
+}
+
 #[test]
 fn shape_builder_drag_merges_touched_regions() {
     let mut s = session();
@@ -4879,6 +4909,39 @@ fn live_paint_group_default_clears_the_faces_and_gives_the_edges_a_thin_black_st
     assert_eq!(node(&s, r).appearance.fill_paint(), Paint::solid(Color::from_hex("#00ff00").unwrap()));
 }
 
+/// Edit Colors › Blend Front to Back grades the faces of a Live Paint group, selected itself, as a
+/// key of a selected blend or in a compound shape (itself selected or a blend's key), and leaves its
+/// hidden source paths as they are.
+#[test]
+fn edit_colors_blend_leaves_live_paint_sources_alone() {
+    for containers in [&[][..], &["object.blend.make"], &["object.compoundShape.make"], &["object.compoundShape.make", "object.blend.make"]] {
+        let mut s = session();
+        let g = live(&mut s);
+        let faces: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|f| f.id).collect();
+        for (f, color) in faces.iter().zip(["#000000", "#ff0000", "#ffffff"]) {
+            s.execute("paint.setFill", &json!({"ids": [f.0], "color": color})).unwrap();
+        }
+        let sources = sources_looks(&s, g);
+        s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
+        let mut inner = g.0;
+        for make in containers {
+            // With no fill, the other object takes no part in the blend of colors.
+            let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
+            s.execute("paint.setFill", &json!({"ids": [r.0], "none": true})).unwrap();
+            s.execute("select.set", &json!({"ids": [r.0, inner]})).unwrap();
+            inner = s.execute(make, &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [inner]})).unwrap();
+        }
+        s.execute("edit.colors.blendFrontToBack", &json!({})).unwrap();
+        assert_eq!(sources_looks(&s, g), sources, "in {containers:?}");
+        let fills: Vec<Paint> = part_looks(&s, g).0.iter().map(|f| f.fill_paint()).collect();
+        assert_eq!((&fills[0], &fills[2]), (&Paint::solid(Color::BLACK), &Paint::solid(Color::WHITE)), "the end faces stay");
+        let Paint::Solid { color, .. } = &fills[1] else { panic!("{fills:?}") };
+        let percent = color.to_rgb().map(|c| (c * 100.0).round());
+        assert_eq!(percent, [50.0; 3], "the middle face is halfway between the ends in {containers:?}");
+    }
+}
+
 /// Invert on a whole selected Live Paint group recolors its faces' fills and leaves its edges and
 /// hidden source paths as they are.
 #[test]
@@ -4948,9 +5011,9 @@ fn live_paint_group_gradient_vector_and_freeform_edits_change_its_faces() {
     assert_eq!(sources_looks(&s, g), sources0);
 }
 
-/// The Live Paint rules stop where a paint command stops: a Live Paint group in a compound shape or
-/// a blend keeps its parts' paint when the compound shape or blend takes the default, Invert
-/// remembers the faces' color the proxy shows, and a Live Paint group without faces lets the Fill
+/// The Live Paint rules stop where a paint command stops: a Live Paint group in a compound shape
+/// keeps its parts' paint when the compound shape takes the default, one in a blend takes it on its
+/// parts as in a group, Invert remembers the faces' color the proxy shows, and a Live Paint group without faces lets the Fill
 /// proxy show the next selected object's fill, while an empty plain group does not.
 #[test]
 fn live_paint_group_rules_stop_where_paint_commands_stop() {
@@ -4983,17 +5046,27 @@ fn live_paint_group_rules_stop_where_paint_commands_stop() {
     s.execute("paint.setFill", &json!({"ids": [g.0, edge.0], "color": "#0000ff"})).unwrap();
     assert!(node(&s, edge).appearance.fill_paint().is_none(), "an edge given with its group takes no fill");
 
-    // The same for a blend's key.
-    let mut s = session();
-    let g = live(&mut s);
-    let looks = part_looks(&s, g);
-    let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
-    s.execute("select.set", &json!({"ids": [g.0, r.0]})).unwrap();
-    let b = NodeId(s.execute("object.blend.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
-    s.execute("paint.default", &json!({})).unwrap();
-    s.execute("paint.swap", &json!({})).unwrap();
-    assert_eq!(part_looks(&s, g), looks, "a blend's key keeps its paint");
+    // A Live Paint group that is a blend's key takes the paint on its parts, as one in a group does.
+    let painted_in = |container: &str| {
+        let mut s = session();
+        let g = live(&mut s);
+        let sources = sources_looks(&s, g);
+        let r = rect(&mut s, 300.0, 0.0, 50.0, 50.0);
+        s.execute("select.set", &json!({"ids": [g.0, r.0]})).unwrap();
+        let c = NodeId(s.execute(container, &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
+        let mut looks = vec![part_looks(&s, g)];
+        for command in ["paint.default", "paint.swap"] {
+            s.execute(command, &json!({})).unwrap();
+            looks.push(part_looks(&s, g));
+        }
+        assert_eq!(sources_looks(&s, g), sources, "the hidden source paths keep their paint in {container}");
+        looks
+    };
+    let in_blend = painted_in("object.blend.make");
+    assert_ne!(in_blend[1], in_blend[0], "a blend's key takes the default");
+    assert_ne!(in_blend[2], in_blend[1], "a blend's key swaps its paints");
+    assert_eq!(in_blend, painted_in("object.group"), "the parts take them as in a group");
 
     // A Live Paint group inside a selected group: Invert recolors its faces' fills only.
     let mut s = session();
