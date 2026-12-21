@@ -945,7 +945,7 @@ fn insert_kashidas_shows_mixed_when_the_selected_paragraphs_differ() {
     let mut panel = Panel::new(app, show);
     panel.room(egui::vec2(400.0, 1000.0));
     let shown = panel.value_role("Insert Kashidas", Role::COMBO_BOX);
-    assert!(!matches!(shown.as_deref(), Some("Short" | "Long")), "mixed selection displayed one paragraph: {shown:?}");
+    assert_eq!(shown.as_deref(), Some("Mixed"), "mixed selection must not display any one preset");
     panel.click_role("Insert Kashidas", Role::COMBO_BOX);
     panel.click("Medium");
     assert_eq!(shared_para(&panel.app(), |p| p.kashida), Some(Kashida::Medium));
