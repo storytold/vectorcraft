@@ -3065,6 +3065,31 @@ fn the_handles_shown_are_the_handles_dragged() {
     assert!(handle(&ToolContext { selection_tolerance: 8.0, ..cx(&d, &whole, &p) }, 106.0, 254.0));
 }
 
+#[test]
+fn smart_guides_label_the_visible_direction_handle_tip() {
+    let (d, arch) = arch_doc();
+    let paint = paint();
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &whole, &paint) };
+    let mut t = DirectSelectionTool::new(false);
+    let label = |t: &DirectSelectionTool, c: &ToolContext| {
+        t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 250.0) && text == "handle"))
+    };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 101.0, 251.0));
+    assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { zoom: 2.0, ..c }));
+    assert!(!label(&t, &ToolContext { smart_guides: false, anchor_path_labels: true, ..cx(&d, &whole, &paint) }));
+    assert!(!label(&t, &ToolContext { smart_guides: true, anchor_path_labels: false, ..cx(&d, &whole, &paint) }));
+    t.hover_ended(&c);
+    assert!(!label(&t, &c));
+
+    let second = anchors_of(arch, &[(0, 1)]);
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &second, &paint) };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 101.0, 251.0));
+    assert!(!label(&t, &c), "the first anchor's handle is hidden");
+}
+
 /// #494: a handle 2 pt long, inside the tolerance round its anchor, doesn't hide the anchor.
 #[test]
 fn a_short_handle_leaves_its_anchor_to_be_picked() {
