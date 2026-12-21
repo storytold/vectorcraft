@@ -85,7 +85,9 @@ use crate::guides::{HandleSnap, Leave, PointSnap, Targets};
 use crate::meshedit::{EditPoints, MeshEdit};
 use crate::pathtype::{self, BracketDrag, near_bracket};
 use crate::rulerguide::GuideEdit;
-use crate::select::{MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds};
+use crate::select::{
+    MoveSnap, held_on_path, hit_center, hold_point, is_area_type, is_path_type, matrix_json, release_guide_at, selection_bounds, unselected_center_at,
+};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, ScreenFrame, Tool, ToolContext, ToolKey, drawn};
 
 /// An ordinary path's handle drag keeps its owner across previews, which each start at Begin.
@@ -1559,6 +1561,17 @@ impl Tool for DirectSelectionTool {
                 }
                 if let Some(out) = self.press_hidden(cx, ev, p) {
                     return out;
+                }
+                // An unselected object's center point (Show Center) where no art is painted (an
+                // unfilled shape): the press selects the whole object and moves it by the point.
+                // Shift and Alt keep their marquees.
+                if !ev.mods.shift
+                    && !ev.mods.alt
+                    && let Some((id, center)) = unselected_center_at(cx, p, point, true)
+                {
+                    self.state = State::MoveObject { start: p, grab: None, hold: center, edge: false, began: false, deselect: None };
+                    self.frame.clear();
+                    return vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))];
                 }
                 // The spine points picked before stay picked while the marquee is drawn: its
                 // release replaces them (with Shift, toggles them), and Escape keeps them.
