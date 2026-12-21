@@ -7847,7 +7847,8 @@ status bar shows "Finish the active edit first." instead.
 With a single ruler guide selected, the same panels also show its Angle in degrees counter-clockwise from horizontal
 (0° horizontal and 90° vertical). Setting Angle turns that guide to the requested orientation in one undo step,
 using the shorter turn modulo 180° because the guide is an undirected line. Selecting multiple guides leaves the
-Angle field disabled and the existing relative Rotate field available.
+Angle field disabled and the existing relative Rotate field available. Transform Pattern Only disables both fields,
+regardless of the number of selected guides.
 
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
