@@ -477,6 +477,18 @@ impl ImageBlob {
         Some((rgb_grid(&img, rows, cols)?, profile.as_deref().cloned(), model))
     }
 
+    /// RGBA8 grid samples in working RGB when the source profile matches, otherwise in the
+    /// colors the image displays. Convert each bounded run before averaging its pixels.
+    pub fn grid_samples_rgb8_for_working(&self, rows: u32, cols: u32) -> Option<(Vec<[u8; 4]>, bool)> {
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        let (img, profile, model) = self.decoded_with_profile(false)?;
+        let source = crate::source_icc::SampleProfile::resolve(profile.as_deref().map(Vec::as_slice), model == ProfileKind::Rgb);
+        let grid = if source.needs_conversion() { rgb_grid_profiled(&img, rows, cols, &source)? } else { rgb_grid(&img, rows, cols)? };
+        Some((grid, source.uses_working_rgb()))
+    }
+
     /// As [`Self::grid_samples`], with the embedded ICC profile from the same decode, when present.
     pub fn grid_samples_with_profile(&self, rows: u32, cols: u32) -> Option<ProfiledGrid> {
         use vectorcraft_color::cms::ProfileKind;
@@ -591,6 +603,33 @@ fn rgb_grid(img: &image::RgbaImage, rows: u32, cols: u32) -> Option<Vec<[u8; 4]>
     )
 }
 
+fn rgb_grid_profiled(img: &image::RgbaImage, rows: u32, cols: u32, source: &crate::source_icc::SampleProfile) -> Option<Vec<[u8; 4]>> {
+    // The image is shared with the decoded-image cache. Convert runs within each cell as they
+    // are sampled, instead of copying the whole image to recolor it.
+    const RUN: u32 = 4096;
+    let mut pixels = Vec::with_capacity(RUN as usize);
+    let mut scratch = crate::source_icc::Scratch::default();
+    let (mut start, mut row) = (0, u32::MAX);
+    grid_average_with_bounds(
+        img.width(),
+        img.height(),
+        rows,
+        cols,
+        |x, y, end| {
+            if row != y || x < start || x - start >= pixels.len() as u32 {
+                start = x;
+                row = y;
+                pixels.clear();
+                pixels.extend((x..end.min(x.saturating_add(RUN))).map(|column| img.get_pixel(column, y).0));
+                source.convert_rgba(&mut pixels, &mut scratch);
+            }
+            let [r, g, b, a] = pixels[(x - start) as usize];
+            ([r, g, b].map(u16::from), u16::from(a))
+        },
+        |[r, g, b], a| [r, g, b, a].map(|v| v.round() as u8),
+    )
+}
+
 /// The averages behind [`ImageBlob::grid_samples`] over a `w` × `h` image whose pixel (x, y) is
 /// `pixel(x, y)`: its `K` channels and its alpha. One `(channels, alpha)` per crossing of a
 /// `rows` × `cols` grid, row-major from the top. The channels are the alpha-weighted average of
@@ -603,6 +642,19 @@ pub(crate) fn grid_average<const K: usize, T>(
     rows: u32,
     cols: u32,
     pixel: impl Fn(u32, u32) -> ([u16; K], u16),
+    convert: impl Fn([f64; K], f64) -> T,
+) -> Option<Vec<T>> {
+    grid_average_with_bounds(w, h, rows, cols, |x, y, _| pixel(x, y), convert)
+}
+
+/// As [`grid_average`], also giving the sample reader the exclusive end of the current cell's
+/// row for bounded bulk pixel conversion.
+fn grid_average_with_bounds<const K: usize, T>(
+    w: u32,
+    h: u32,
+    rows: u32,
+    cols: u32,
+    mut pixel: impl FnMut(u32, u32, u32) -> ([u16; K], u16),
     convert: impl Fn([f64; K], f64) -> T,
 ) -> Option<Vec<T>> {
     let (w, h) = (w as usize, h as usize);
@@ -626,7 +678,7 @@ pub(crate) fn grid_average<const K: usize, T>(
             let (mut sum, mut plain, mut alpha, mut n) = ([0u64; K], [0u64; K], 0u64, 0u64);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let (channels, pa) = pixel(x as u32, y as u32);
+                    let (channels, pa) = pixel(x as u32, y as u32, x1 as u32);
                     let a = pa as u64;
                     for (k, v) in channels.into_iter().enumerate() {
                         sum[k] += v as u64 * a;

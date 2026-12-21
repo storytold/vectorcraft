@@ -76,6 +76,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -1027,7 +1028,7 @@ pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
-pub use layer::locked_within;
+pub use layer::{can_toggle_layer_clip, locked_within};
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
@@ -1132,6 +1133,7 @@ pub use pathops::shape_count;
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
+pub use menucmds::transform_each_move_limit;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

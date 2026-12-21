@@ -3,6 +3,7 @@
 //! in files across sessions.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::{CanvasKind, MAX_COORD_INFINITE};
 
 use crate::*;
 
@@ -91,6 +92,52 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     // A graphic is removed by id.
     run(&mut s, "library.removeItem", json!({"library": lib, "kind": "graphic", "item": item}));
     assert!(s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item})).is_err());
+}
+
+#[test]
+fn far_art_and_its_artboard_survive_a_library_round_trip() {
+    let mut s = session();
+    run(&mut s, "document.setup", json!({"canvas": "infinite"}));
+    let far = 3.0 * MAX_COORD;
+    let id = run(&mut s, "shape.ellipse", json!({"x": 10, "y": 10, "width": 40, "height": 30}))["id"].clone();
+    run(&mut s, "object.move", json!({"ids": [id], "dx": far, "dy": 0}));
+    let added = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}));
+    let lib = added["library"].as_str().unwrap();
+    let item = added["id"].as_str().unwrap();
+    let graphic = &s.libraries.get(lib).unwrap().graphics[0];
+    let bytes = vectorcraft_format::base64_decode(&graphic.data).unwrap();
+    let stored = vectorcraft_format::load(&bytes).unwrap();
+    let children = stored.layers[0].children().unwrap();
+    assert_eq!(children.len(), 1);
+    let bounds = children[0].geometric_bounds().unwrap();
+    assert!(bounds.x0 > MAX_COORD);
+    assert_eq!(stored.artboards.len(), 1);
+    let board = stored.artboards[0].rect;
+    assert!(board.x0 < bounds.x0 && board.x1 > bounds.x1 && board.y0 < bounds.y0 && board.y1 > bounds.y1);
+    run(&mut s, "file.new", json!({"canvas": "infinite"}));
+    let placed = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [far, 100]}));
+    assert_eq!(objects(&s), 1);
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert!(bounds.x0 > MAX_COORD && bounds.width() > 0.0 && bounds.height() > 0.0);
+}
+
+/// Art that ends right at a canvas's edge is added: the 1 pt margin of its artboard stops at the
+/// canvas, and the stored document has the canvas the art needs.
+#[test]
+fn art_at_the_edge_of_the_canvas_goes_into_a_library() {
+    for (kind, limit) in [(CanvasKind::Standard, MAX_COORD), (CanvasKind::Infinite, MAX_COORD_INFINITE)] {
+        let mut s = session();
+        run(&mut s, "document.setup", json!({"canvas": kind.key()}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": limit - 40.0, "y": 10, "width": 40, "height": 30}))["id"].clone();
+        let added = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}));
+        let graphic = &s.libraries.get(added["library"].as_str().unwrap()).unwrap().graphics[0];
+        let stored = vectorcraft_format::load(&vectorcraft_format::base64_decode(&graphic.data).unwrap()).unwrap();
+        assert_eq!(stored.canvas, kind);
+        assert_eq!(stored.layers[0].children().unwrap().len(), 1, "{kind:?}");
+        let board = stored.artboards[0].rect;
+        assert!(board.x1 == limit && board.x0 < limit - 40.0, "{kind:?}: {board:?}");
+    }
 }
 
 /// A color without a swatch is named by its values in its own model (hex only for RGB), and a

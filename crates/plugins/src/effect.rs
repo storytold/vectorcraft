@@ -423,6 +423,13 @@ pub fn apply(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: Fill
     Some(out.geometry())
 }
 
+/// Does live-effect plug-in `id` return, from the run [`apply`] makes of these inputs, pieces that
+/// name a swatch or pattern, so that [`apply`] refuses them without a document? `false` when the run
+/// fails.
+pub fn needs_document(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillRule, paints: Paints) -> bool {
+    matches!(evaluate(id, params, path, bounds, rule, paints), Some((_, Out::Pieces(pieces))) if painted::check_references(&pieces, None).is_err())
+}
+
 /// Runs live-effect plug-in `id`, which declares `paintOutput`, as [`apply`] does: its painted
 /// pieces, each to draw by itself in order with the paints it gives ([`painted::appearance`],
 /// [`painted::items`]). Every swatch and pattern the pieces name must be in `doc`; without a
