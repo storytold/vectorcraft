@@ -44,6 +44,10 @@ fn points_snap_to_smart_guides() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let mut t = CurvatureTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 202.0, 99.0));
+    assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "leaving the canvas clears the hover target label");
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 202.0, 99.0));
     assert!(matches!(&a[0], Action::Exec(_, v) if v["points"][0]["x"] == 200.0 && v["points"][0]["y"] == 100.0), "{a:?}");
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
@@ -765,6 +769,10 @@ fn clicks_go_on_from_a_current_end_and_the_other_end_closes() {
     let from = pt(550.0, 120.0);
     let to = pt(650.0, 60.0);
     assert!(ovs.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == &cx.segment_measure_label(from, to))));
+    t.hover_ended(&cx);
+    assert!(t.overlays(&cx).is_empty(), "leaving the canvas hides the rubber band and measurement");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, to.x, to.y));
+    assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { .. })), "the current path's rubber band returns");
     let a = press(&mut t, &cx, 650.0, 60.0, true);
     assert!(matches!(edit_op(&a[0]), Some(("extend", v)) if v["from"] == "smooth"), "{a:?}");
     curvature_extend(&mut sp, false, pt(650.0, 60.0), EndCurve::Smooth, false);
