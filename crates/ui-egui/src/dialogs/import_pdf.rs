@@ -243,7 +243,7 @@ impl State {
         // Unlocked, a PDF that carries an editor's copy of its art or a VectorCraft document is told
         // apart: the Import PDF Text As preference does not apply to it, so a choice the preference started
         // goes back to Editable.
-        if (self.pdf || self.ai_default) && fileio::carries_copy(&opened) {
+        if (self.pdf || self.ai_default && self.place.is_none()) && fileio::carries_copy(&opened) {
             self.pdf = false;
             self.ai_default = false;
             if !self.text_as_given && !self.text_as_picked {
@@ -634,7 +634,7 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
     // ([`State::unlock`]).
     let pdf = format == "pdf" && !opened.as_ref().is_ok_and(fileio::carries_copy);
     let ai_preference = format == "ai" && place.and_then(|p| p.get("textAsDefaultForAi")).and_then(Value::as_bool).unwrap_or(app.session.prefs.pdf_text_as_for_ai);
-    let ai_default = ai_preference && !opened.as_ref().is_ok_and(fileio::carries_copy);
+    let ai_default = ai_preference && (place.is_some() || !opened.as_ref().is_ok_and(fileio::carries_copy));
     let (pages, locked) = match opened.map(|o| o.page_count()) {
         Ok(count) if count > 1 => (count, false),
         Err(PdfError::NeedsPassword) => (0, true),
@@ -870,7 +870,16 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 
 /// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
-    let opts = fileio::LoadOptions { crop: s.crop, password: s.password(), text_as: s.preview_text_as(), ..Default::default() };
+    let use_default = s.ai_preference && s.place.is_some() && !s.text_as_given && !s.text_as_picked;
+    let text_as = s.preview_text_as();
+    let opts = fileio::LoadOptions {
+        crop: s.crop,
+        password: s.password(),
+        text_as: if use_default { TextAs::Text } else { text_as },
+        text_as_default: use_default.then_some(text_as),
+        text_as_default_for_ai: use_default,
+        ..Default::default()
+    };
     let page = s.page().saturating_sub(1);
     let doc = if s.place.is_some() {
         vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
