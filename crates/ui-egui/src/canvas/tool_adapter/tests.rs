@@ -264,7 +264,8 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
             time: Some(time),
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        out.textures_delta.clear();
     };
     let ring = |app: &mut VectorcraftApp| {
         let view = app.view_info();
