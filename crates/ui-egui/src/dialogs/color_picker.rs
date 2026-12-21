@@ -367,7 +367,8 @@ pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, 
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document.
 /// Inks and grays keep their display colors. For screen or web colors, `cmyk` is false and all
-/// swatches draw raw. `inks` supplies the profiles of a script's document. A pick takes the swatch's own color.
+/// swatches draw raw. `inks` supplies the owning document's profiles when it is in the background.
+/// A pick takes the swatch's own color.
 fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     if !cmyk {
         return dialog;
@@ -771,8 +772,9 @@ fn screen_dialog(kind: Option<&str>) -> bool {
     )
 }
 
-fn dialog_owners(app: &VectorcraftApp) -> Vec<(DialogId, u64)> {
+fn dialog_owners(app: &VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs) -> Vec<(DialogId, u64)> {
     [
+        dialogs.with(|h| h.get::<super::artboard_options::ArtboardOptionsDialog>().map(super::artboard_options::ArtboardOptionsDialog::owner)),
         app.effect_dialogs.effect.as_ref().and_then(super::effect::Open::owner),
         app.effect_dialogs.halftone.as_ref().map(super::halftone::Open::owner),
         app.effect_dialogs.gallery.as_ref().map(super::effect_gallery::Open::owner),
@@ -791,7 +793,7 @@ fn dialog_owners(app: &VectorcraftApp) -> Vec<(DialogId, u64)> {
 /// The rows keep their values, and their mappings are refreshed when the openings, ownership, owner activity,
 /// deciding color modes, or working color settings change.
 fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs, ctx: &egui::Context) {
-    let owners = dialog_owners(app);
+    let owners = dialog_owners(app, dialogs);
     let color_key = color_key();
     let active = app.session.active();
     let find_owner = |uid| app.session.documents().iter().find(|st| st.uid == uid);
@@ -843,9 +845,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     draw_rows_in_print(app, &dialogs, ctx);
     while let Some((parent, mut request)) = dialogs.with(|h| h.take_color_request()) {
         let key = request.key.clone();
+        let active = app.session.active();
+        let owners = dialog_owners(app, &dialogs);
+        let owner = owners
+            .iter()
+            .find(|(id, _)| *id == parent)
+            .filter(|(_, uid)| active.is_none_or(|st| st.uid != *uid))
+            .and_then(|(_, uid)| app.session.documents().iter().find(|st| st.uid == *uid));
+        let cmyk = owner.or(active).is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
+        let inks = owner.map(|st| super::color_context::ColorContext::new(&st.doc).profiles);
         // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
         // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
-        let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
         let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
             let converter = fields_cmyk(&color, cmyk, None);
             request.color = Some(opening_srgba(&color, converter.as_ref(), None));
@@ -858,10 +868,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
-            .gamut(gamut(app))
+            .gamut(inks.as_ref().map_or_else(|| gamut(app), |inks| gamut_of(inks.clone())))
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
-        child = drawn_in_print(child, &listed, printed, None);
+        child = drawn_in_print(child, &listed, printed, inks.as_ref());
         let view = if over_recolor { listed } else { Vec::new() };
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)

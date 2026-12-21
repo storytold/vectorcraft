@@ -2434,6 +2434,45 @@ fn dialog_swatch_views_follow_the_use_of_the_color() {
     }
 }
 
+#[test]
+fn artboard_color_picker_follows_the_opening_drawing() {
+    use crate::dialogs::artboard_options::{ArtboardOptionsDialog, BACKGROUND};
+    use crate::tests::panel_harness::previews_of;
+    use craft::ui::runtime::requests::ColorRequest;
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::artboard_color_picker_follows_the_opening_drawing") {
+        return;
+    }
+    for (opening_mode, front_mode) in [("cmyk", "rgb"), ("rgb", "cmyk")] {
+        let mut printable = VIVID;
+        let mut panel = swatch_view_panel(opening_mode, |app| {
+            app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+            let profiles = doc_cms(&app.session.doc().unwrap().doc);
+            let shown = gamut_of(profiles).nearest(srgba(&VIVID)).expect("outside the owner's gamut");
+            printable = Color::from_hex(&shown.to_hex()).unwrap();
+            assert_ne!(printable.to_hex(), VIVID.to_hex());
+
+            app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": front_mode})).unwrap();
+            app.run("document.activate", json!({"index": 1})).unwrap();
+            let front_printable = printable_display(true, srgba(&VIVID));
+            assert_ne!(shown.to_hex(), front_printable.to_hex(), "the two profiles print the color differently");
+            app.run("swatch.new", json!({"name": "Vivid", "color": VIVID.to_hex(), "keepModel": true})).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            app.dialogs().unwrap().with(|h| {
+                let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
+                parent.requests.request_color(ColorRequest::new(BACKGROUND, srgba(&Color::WHITE)));
+            });
+            frame(app, &ctx);
+        });
+
+        let previews = [printable, VIVID].map(|color| previews_of(&mut panel, color));
+        let expected = if opening_mode == "cmyk" { [1, 0] } else { [0, 1] };
+        assert_eq!(previews, expected, "{opening_mode} owner with {front_mode} in front");
+    }
+}
+
 /// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
 /// is in front.
 #[test]

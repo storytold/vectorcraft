@@ -179,6 +179,10 @@ impl ArtboardOptionsDialog {
     fn new(target: Target, value: ArtboardOptionsValue, setup: Setup) -> Self {
         ArtboardOptionsDialog { id: dialog_id(KIND), target, value, setup, held: HeldAnswer::new(), requests: HostRequests::new() }
     }
+
+    pub(super) fn owner(&self) -> (DialogId, u64) {
+        (self.id, self.target.document)
+    }
 }
 
 impl StackDialog for ArtboardOptionsDialog {
