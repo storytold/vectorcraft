@@ -170,7 +170,7 @@ pub(super) struct ActualGlyph<'a> {
     pub(super) scale: f64,
     /// Whether it overprints, as for [`Builder::keep_glyph`].
     pub(super) overprint: bool,
-    /// Set vertically, as the caller decided: placed upright.
+    /// Whether the file places the glyph upright in a vertical column.
     pub(super) upright: bool,
 }
 
