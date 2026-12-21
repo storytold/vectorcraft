@@ -790,6 +790,46 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node) -> Result<Node
     Ok(g)
 }
 
+/// Check that the visible geometry effects of every shown type on a perspective plane in the
+/// clipping path of live object `live` apply in full, before the region of that live object
+/// replaces it and its type.
+fn validate_live_clip_plane_outlines(d: &Document, live: NodeId) -> Result<()> {
+    use vectorcraft_render::effects;
+
+    let mut texts = vec![];
+    if let Some(n) = d.node(live) {
+        region_texts(n, &mut texts);
+    }
+    for id in texts {
+        let Some(n) = d.node(id).filter(|n| effects::has_geometry(&n.appearance.effects)) else { continue };
+        let mut n = n.clone();
+        if outline_on_plane(&mut n) {
+            effects::outline_text(&n)
+                .and_then(|outlines| effects::reshape_type_checked(Some(d), &n, &outlines))
+                .ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The type in `n` that gives shapes to the region `n` clips to, as [`Node::clip_outline`] walks
+/// it: shown members only, and of a clip group its clipping path alone.
+fn region_texts(n: &Node, out: &mut Vec<NodeId>) {
+    match &n.kind {
+        NodeKind::Text(_) => out.push(n.id),
+        NodeKind::Group { children, clip: true } => {
+            if let Some(c) = children.first() {
+                region_texts(c, out);
+            }
+        }
+        _ => {
+            for c in n.children().into_iter().flatten().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
+                region_texts(c, out);
+            }
+        }
+    }
+}
+
 /// The attachment to the perspective plane of type `n` for art already drawn on that plane.
 fn plane_attachment(n: &Node) -> Option<Box<PerspectiveAttachment>> {
     let plane = n.extras().perspective.as_deref().filter(|a| !a.plane.is_empty());
@@ -946,16 +986,17 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let clips = super::flatten::clips_by(d, tid);
             // Outlines would lay out the copies of a live object in a clipping path anew: the
             // region it clips to takes its place.
-            if let Clips::Part { live: Some(_) } = clips
-                && let Some(region) = super::flatten::outline_text_in_place(d, tid, &|_| {})
-            {
-                let kept = new_sel.len();
-                new_sel.retain(|id| d.node(*id).is_some());
-                if selected.contains(&tid) || new_sel.len() < kept {
-                    new_sel.push(region.id);
+            if let Clips::Part { live: Some(live) } = clips {
+                validate_live_clip_plane_outlines(d, live)?;
+                if let Some(region) = super::flatten::outline_text_in_place(d, tid, &|_| {}) {
+                    let kept = new_sel.len();
+                    new_sel.retain(|id| d.node(*id).is_some());
+                    if selected.contains(&tid) || new_sel.len() < kept {
+                        new_sel.push(region.id);
+                    }
+                    out.push(region.id);
+                    continue;
                 }
-                out.push(region.id);
-                continue;
             }
             let clipping = !matches!(clips, Clips::Nothing);
             let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);

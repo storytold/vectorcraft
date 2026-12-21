@@ -402,6 +402,37 @@ fn creating_outlines_of_projected_clipping_type_with_random_transform_refuses_a_
     assert_eq!(state(&s), before);
 }
 
+/// A missing effect on projected type in a clipping repeat prevents Create Outlines from
+/// replacing the repeat with its fallback region.
+#[test]
+fn creating_outlines_of_projected_type_in_a_clipping_repeat_refuses_a_missing_effect() {
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(bars, false, Some("repeat.grid"), true);
+    let text = the_type(&s.doc().unwrap().doc);
+    s.edit("Add unavailable effect", |d, _| {
+        let n = d.node_mut(text).unwrap();
+        assert!(n.projection().is_some());
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "plugin.missing-clipping-type-test-effect".into(),
+            params: json!({}),
+            visible: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    let state = |s: &Session| {
+        let d = s.doc().unwrap();
+        (d.doc.clone(), d.selection.clone(), d.history.undo.len(), d.history.redo.len())
+    };
+    let before = state(&s);
+
+    let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable");
+    assert_eq!(state(&s), before);
+}
+
 /// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask and the
 /// separate stroke contours of an unevenly scaled hidden mask. A visible painted mask clips by
 /// its letters alone.
