@@ -383,6 +383,11 @@ own.
   to both can receive both events. Manual events receive the current input as usual. Automatic answers with
   commands are refused before their state or commands are applied. No additional document input is granted.
   Older hosts refuse installation of a manifest naming an unknown event, including this new name.
+- **Theme.** A panel with `"panelEvents": ["theme"]` receives `{"type": "theme", "dark": true}`
+  (or `false` for a light theme) when the effective interface theme changes while the panel is visible.
+  Theme events share the automatic refresh interval and wait for interactions or typing to end.
+  A theme event grants no additional permissions, and its answer may update the panel but may not run commands.
+  Headless callers can exercise the same contract explicitly with `plugin.panelEvent`.
 
 The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, scrolling when they are taller than
 the panel, with the app's own controls:
@@ -1127,7 +1132,7 @@ or the document's contents.
   `"document.saved"`, `"layer.changed"`, `"document.changed"`, `"document.activated"` and `"document.closed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
   and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts that lack `document.changed`, `document.activated` or `document.closed` refuse those names as unknown; the API level is unchanged.
-- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document"]`
+- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document", "theme"]`
   ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
@@ -1416,6 +1421,8 @@ can tell that a call changed the document. Only the sections the manifest lists 
   `"cmyk"`; `units` are the ruler units as `document.setup` names them; `width` and `height` are the active artboard's
   size in points (`null` without artboards); `bleed` is `[top, bottom, left, right]` in points; `rasterEffectsPpi` is
   the Document Raster Effects Settings resolution; `activeArtboard` is the active artboard's id.
+  When the document has an assigned color profile name, `colorProfiles` gives its `rgb` and `cmyk` names.
+  An unassigned or unavailable name is `null`. Check for the optional object before reading it.
 - `artboards`: every artboard in the Artboards panel's order, with its `id`, which stays the same when artboards are
   reordered, its `index` (its place now), `name`, `rect` (`[x0, y0, x1, y1]` in the document points `bounds` uses) and
   `active`.
@@ -1764,6 +1771,24 @@ crates/plugins/example/build.sh      # cargo build --release --target wasm32-unk
 ```
 
 The script also refreshes `crates/plugins/tests/fixtures/desaturate.wasm`, the test fixture built from that source.
+
+### Check a filter in a disposable profile
+
+From the checkout root, run the bundled Desaturate fixture with a built or downloaded CLI:
+
+```sh
+python3 examples/plugin-fixture/check.py /path/to/vectorcraft-cli
+```
+
+The example runs two independent headless sessions in temporary profiles. The first
+inspects and installs the bundled filter, draws a synthetic document, and checks that
+the fill becomes gray, the geometry stays the same, and one Undo restores the object.
+The second checks that an explicit permission grant is refused by default.
+
+Use the same pattern for your filter's fixtures. Give each case fresh synthetic input,
+inspect the module with `plugin.inspect`, and use `document.node` before and after
+the run to assert the properties your filter promises. Keep refusal checks in a fresh
+session. Run examples only with modules you intend to execute.
 The crate is not a workspace member. It puts its manifest in the [manifest section](#manifest-section) with a byte
 array static marked `#[unsafe(link_section = "vc_manifest")]` (the Rust Reference's
 [`link_section`](https://doc.rust-lang.org/reference/abi.html#the-link_section-attribute)), and keeps the

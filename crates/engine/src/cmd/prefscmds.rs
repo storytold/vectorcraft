@@ -153,6 +153,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
+    p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
@@ -164,6 +165,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("antiAliasedArtwork", "General", "Options", "Anti-Aliased Artwork", bool),
     p!("showContourGradient", "General", "Gradients", "Show Contour Gradient Type", bool),
     p!("radialRepeatCenterHandle", "General", "Repeat", "Show a Center Handle on Radial Repeats", bool),
+    p!("repeaterReleaseSelectsShapes", "General", "Repeat", "Select Only the Shapes When Releasing a Repeater", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
@@ -428,6 +430,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("showArtboardShadows", "User Interface", "", "Show Artboard Shadows", bool),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
+    p!("swatchGroupFolders", "User Interface", "", "Open Swatch Color Groups as Folders", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
@@ -484,6 +487,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("automatically", "Automatically"), ("manually", "Manually"), ("askWhenModified", "Ask When Modified")])
     ),
     p!("pdfTextAs", "File Handling", "Files", "Import PDF Text As", choice(&[("text", "Editable"), ("outlines", "Outlines")])),
+    p!("pdfTextAsForAi", "File Handling", "Files", "Apply PDF Text Preference to AI Files", bool),
     // Clipboard Handling
     p!("copyAsSvg", "Clipboard Handling", "On Copy", "Include SVG Code", bool),
     p!("copyAsPdf", "Clipboard Handling", "On Copy", "Include PDF", bool),

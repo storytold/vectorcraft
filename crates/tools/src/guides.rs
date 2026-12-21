@@ -20,6 +20,33 @@ use vectorcraft_text::{FontDb, layout as layout_text};
 use crate::bbox::Handle;
 use crate::{GlyphSnap, Overlay, ScreenFrame, ToolContext};
 
+/// A hit-tested direction handle whose smart guide label can be reused until the view,
+/// document, selection or handle display changes.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleHover {
+    point: Point,
+    revision: (u64, u64),
+    screen: Option<ScreenFrame>,
+    multiple: bool,
+    zoom: f64,
+}
+
+impl HandleHover {
+    pub(crate) fn new(cx: &ToolContext, point: Point) -> Self {
+        Self { point, revision: cx.revision, screen: cx.screen, multiple: cx.handles_multiple, zoom: cx.zoom }
+    }
+
+    pub(crate) fn label(self, cx: &ToolContext) -> Option<Overlay> {
+        (cx.smart_guides
+            && cx.anchor_path_labels
+            && self.revision == cx.revision
+            && self.screen == cx.screen
+            && self.multiple == cx.handles_multiple
+            && self.zoom == cx.zoom)
+            .then(|| Overlay::Label { p: self.point, text: "handle".into(), color: cx.smart_guide_color })
+    }
+}
+
 mod bitangent;
 mod snap;
 mod targets;

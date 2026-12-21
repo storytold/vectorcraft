@@ -3897,6 +3897,28 @@ fn images_and_their_masks_are_stored_with_fast_compression() {
 }
 
 #[test]
+fn small_grayscale_bitmaps_keep_their_channel_and_optional_alpha() {
+    use craft_image_codecs::ChannelLayout;
+    for alpha in [false, true] {
+        let mut samples = vec![31, 192];
+        if alpha {
+            samples.extend([73, 211]);
+        }
+        let bytes = image("[ 1 0 0 1 0 100 ]", (2, 1), ("DeviceGray", 1, u32::from(alpha)), &samples, 6);
+        let doc = read(&bytes).unwrap().doc;
+        let a = art(&doc);
+        let NodeKind::Image(im) = &a[0].kind else { panic!("expected an image") };
+        let decoded = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap();
+        assert_eq!(decoded.layout(), if alpha { ChannelLayout::GrayA } else { ChannelLayout::Gray });
+        let actual = pixels(&doc).0;
+        for x in 0..2 {
+            let gray = samples[x];
+            assert_eq!(actual.get_pixel(x as u32, 0).0, [gray, gray, gray, if alpha { samples[2 + x] } else { 255 }]);
+        }
+    }
+}
+
+#[test]
 fn images_with_alpha_channels() {
     // RGB samples, then the alpha channel (not counted in the data's size).
     let data = [255, 0, 0, 0, 255, 0, 255, 128];
