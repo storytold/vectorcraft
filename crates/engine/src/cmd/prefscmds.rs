@@ -153,6 +153,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("deleteKeepsPathsJoined", "General", "Options", "Delete Removes Anchor Points and Keeps Paths Joined", bool),
     p!("doubleClickAddsAnchorPoints", "General", "Options", "Double-Click Adds Anchor Points", bool),
     p!("easeArcEnds", "General", "Options", "Ease Arc Ends Toward the Chord", bool),
+    p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
@@ -486,6 +487,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("automatically", "Automatically"), ("manually", "Manually"), ("askWhenModified", "Ask When Modified")])
     ),
     p!("pdfTextAs", "File Handling", "Files", "Import PDF Text As", choice(&[("text", "Editable"), ("outlines", "Outlines")])),
+    p!("pdfTextAsForAi", "File Handling", "Files", "Apply PDF Text Preference to AI Files", bool),
     // Clipboard Handling
     p!("copyAsSvg", "Clipboard Handling", "On Copy", "Include SVG Code", bool),
     p!("copyAsPdf", "Clipboard Handling", "On Copy", "Include PDF", bool),

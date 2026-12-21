@@ -21,15 +21,23 @@ pub(crate) enum ToolHover {
     /// hover once the view is still.
     Pending,
     /// The tool got a hover with these view settings.
-    Picked { screen: Option<vectorcraft_tools::ScreenFrame>, hide_templates: bool, anchor_labels: bool },
+    Picked {
+        screen: Option<vectorcraft_tools::ScreenFrame>,
+        hide_templates: bool,
+        anchor_labels: bool,
+        corner_widgets: bool,
+        mods: vectorcraft_tools::Mods,
+    },
 }
 
 impl ToolHover {
-    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool) -> Self {
+    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool, mods: vectorcraft_tools::Mods) -> Self {
         Self::Picked {
             screen: view.screen,
             hide_templates: view.hide_templates,
             anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
+            corner_widgets: view.corner_widgets,
+            mods: vectorcraft_tools::Mods { ctrl: false, ..mods },
         }
     }
 }

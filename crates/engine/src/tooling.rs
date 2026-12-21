@@ -4,11 +4,13 @@ use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_render::effects::stroke::trim_key;
-use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
+use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
 use vectorcraft_tools::draw2::FEEDBACK;
+use vectorcraft_tools::meshedit::MeshPointSelection;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, settings};
 
+use crate::interaction::MeshPickSnapshot;
 use crate::{EngineError, Prefs, Result, Session};
 
 pub(crate) struct FreeformPointPick {
@@ -40,11 +42,21 @@ pub(crate) struct HoverKey {
     behind_armed: bool,
 }
 
+/// The handle a borrowed Direct Selection tool would take from the Pen at the last hover.
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowedHandleHover {
+    key: HoverKey,
+    view: ViewInfo,
+    widget: WidgetOptions,
+    pointer: Point,
+    point: Point,
+}
+
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 
 /// View state the tools need from the frontend.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
@@ -248,13 +260,19 @@ impl Session {
         // picked stay picked when another of these tools or the Eyedropper, which samples into
         // them (#8090), is chosen: a fill color then recolors just them. None stay picked when
         // none were.
-        let mesh_points = (Self::picks_mesh_points(id) && Self::picks_mesh_points(self.tool.id()))
-            .then(|| self.tool.options().get("meshPoints").cloned())
-            .flatten();
+        let mut mesh_points =
+            (Self::picks_mesh_points(id) && Self::picks_mesh_points(self.tool.id())).then(|| self.tool.held_mesh_points().cloned()).flatten();
         // Transfer the pending restoration with the range. Without a handoff, deactivation
         // can restore the prior selection.
         let before_text = text_selection.as_ref().and_then(|_| self.tool.replace_text_reselection(None));
         self.deactivate_tool(view)?;
+        if let Some(points) = &mut mesh_points
+            && points.is_empty()
+            && let Some(restored) = self.tool.held_mesh_points()
+            && !restored.is_empty()
+        {
+            *points = restored.clone();
+        }
         self.keep_tool_settings();
         self.tool = self.make_tool(id);
         self.clear_lent_selection_override();
@@ -266,7 +284,7 @@ impl Session {
             self.tool.replace_text_reselection(before_text);
         }
         if let Some(points) = mesh_points {
-            self.tool.set_option("meshPoints", &points);
+            self.tool.keep_mesh_points(points);
         }
         if vectorcraft_tools::catalog::is_selection_tool(id) {
             self.last_selection_tool = Some(self.tool.id());
@@ -369,6 +387,7 @@ impl Session {
         if hold_is_current && !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
             self.lent_selection_override = Some(if current == "selection" { "directSelection" } else { "selection" });
             self.hover_lent = None;
+            self.borrowed_handle_hover = None;
         }
         Some(drawing)
     }
@@ -382,6 +401,7 @@ impl Session {
     pub fn clear_lent_selection_override(&mut self) {
         if self.lent_selection_override.take().is_some() {
             self.hover_lent = None;
+            self.borrowed_handle_hover = None;
         }
     }
 
@@ -548,9 +568,11 @@ impl Session {
         let mut lent = self.make_tool(id);
         // The gradient mesh points the lending tool picked (the Mesh tool's, the Lasso's, the
         // Eyedropper's) are the lent tool's picks, which a Shift click adds to (#8090).
-        if Self::picks_mesh_points(self.tool.id()) && Self::picks_mesh_points(id) {
-            let points = self.tool.options().get("meshPoints").cloned().unwrap_or_else(|| Value::Array(vec![]));
-            lent.set_option("meshPoints", &points);
+        if Self::picks_mesh_points(self.tool.id())
+            && Self::picks_mesh_points(id)
+            && let Some(points) = self.tool.held_mesh_points()
+        {
+            lent.keep_mesh_points(points.clone());
         }
         // The Cmd/Ctrl held for the loan is not the Cmd/Ctrl that mirrors a dragged handle (#7842),
         // nor one pressed during the drag that suspends snapping.
@@ -567,27 +589,35 @@ impl Session {
     pub(crate) fn give_back_tool(&mut self, view: ViewInfo) -> Result<()> {
         let lent_by_painter = self.lent_by_painter();
         let Some(lender) = self.lender.take() else { return Ok(()) };
-        // The points the lent tool left picked go back to the tool it was lent to when that tool
-        // picks mesh points, none when it unpicked them all (#8090). Group Selection and the
-        // Selection tool pick no mesh points, so the tool keeps its own. Unchanged picks are not
-        // set again, so the Mesh tool keeps the point whose handles it shows.
-        let mesh_points = (Self::picks_mesh_points(lender.id()) && Self::picks_mesh_points(self.tool.id()))
-            .then(|| self.tool.options().get("meshPoints").cloned())
-            .flatten()
-            .filter(|p| lender.options().get("meshPoints") != Some(p));
+        let transfers_mesh_points = Self::picks_mesh_points(lender.id()) && Self::picks_mesh_points(self.tool.id());
         // The lent tool's last actions (a drag it cancels or keeps) still count as those of the tool
         // that lent it when that tool paints with the chosen colors ([`Session::tool_paints`]).
         let outer_painter = self.back_to_painter;
         self.back_to_painter = self.back_to_painter.or(lent_by_painter);
+        self.returning_lender = Some(lender);
         let r = self.deactivate_tool(view);
         self.back_to_painter = outer_painter;
+        let Some(lender) = self.returning_lender.take() else { return r };
+        // Deactivation can cancel a preview and restore the lent tool's picks.
+        let mesh_points = transfers_mesh_points
+            .then(|| self.tool.held_mesh_points())
+            .flatten()
+            .filter(|picks| lender.held_mesh_points().is_none_or(|held| !std::sync::Arc::ptr_eq(held, picks)))
+            .cloned();
+        let changed_mesh_points = mesh_points
+            .as_ref()
+            .filter(|picks| lender.held_mesh_points() != Some(*picks))
+            .and_then(|_| self.tool.options().get("meshPoints").cloned());
         self.keep_tool_settings();
         self.tool = lender;
         // Back with the Selection or Group Selection tool, a symbol part the lent Direct
         // Selection picked gives way to its instance, as choosing the tool does.
         self.select_whole_instance(self.tool.id());
-        if let Some(points) = mesh_points {
+        if let Some(points) = changed_mesh_points {
             self.tool.set_option("meshPoints", &points);
+        }
+        if let Some(points) = mesh_points {
+            self.tool.keep_mesh_points(points);
         }
         // A gesture that left the selection as it found it (a Shift marquee over nothing) picked
         // nothing: the selection keeps what it was, the Pen's last anchor or an earlier pick.
@@ -1065,7 +1095,39 @@ impl Session {
     }
 
     fn pointer_now(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
-        self.pointer_event(ev, view, true)
+        self.borrowed_handle_hover = None;
+        let result = self.pointer_event(ev, view, true);
+        if result.is_ok() {
+            self.note_borrowed_handle_hover(ev, view);
+        }
+        result
+    }
+
+    fn note_borrowed_handle_hover(&mut self, ev: &PointerEvent, view: ViewInfo) {
+        if self.tool.id() != "pen"
+            || ev.kind != PointerKind::Move
+            || !ev.mods.cmd
+            || ev.mods.space
+            || self.pointer_held
+            || self.tool_editing()
+            || self.lender.is_some()
+            || !self.prefs.anchor_path_labels
+            || !view.smart_guides
+            || view.pixel_preview
+            || self.lent_tool_at(ev.pos, &ev.mods, view) != Some("directSelection")
+        {
+            return;
+        }
+        let point = self.with_tool_cx(view, |_, cx| {
+            vectorcraft_tools::direct::DirectSelectionTool::new(false).hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods })
+        });
+        self.borrowed_handle_hover = point.map(|point| BorrowedHandleHover {
+            key: self.hover_key(&ev.mods),
+            view,
+            widget: self.prefs.perspective_widget,
+            pointer: ev.pos,
+            point,
+        });
     }
 
     /// The active document (its uid) and [`Session::history_steps`] while a press is held, until
@@ -1686,12 +1748,14 @@ impl Session {
 
     /// The pointer stopped hovering for the active tool ([`vectorcraft_tools::Tool::hover_ended`]).
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
+        self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
     }
 
     /// A press on the canvas went to the view tools and not to the active tool
     /// ([`vectorcraft_tools::Tool::press_elsewhere`]).
     pub fn tool_press_elsewhere(&mut self) {
+        self.borrowed_handle_hover = None;
         self.tool.press_elsewhere();
     }
 
@@ -1845,6 +1909,19 @@ impl Session {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
         let mut v = self.with_tool_cx(view, |t, cx| t.overlays(cx));
+        if let Some(hover) = self.borrowed_handle_hover
+            && hover.key == self.hover_key(&hover.key.mods)
+            && hover.view == view
+            && hover.widget == self.prefs.perspective_widget
+            && self.prefs.anchor_path_labels
+            && !self.pointer_held
+            && !self.tool_editing()
+            && self.lender.is_none()
+        {
+            v.retain(|o| !matches!(o, Overlay::Label { .. }));
+            let color = self.with_tool_cx(view, |_, cx| cx.smart_guide_color);
+            v.push(Overlay::Label { p: hover.point, text: "handle".into(), color });
+        }
         // The Type tools draw the ports of selected type themselves.
         if !matches!(self.tool.id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath") {
             let mut marks = std::mem::take(&mut self.port_marks);
@@ -1879,6 +1956,11 @@ impl Session {
     /// The pointer the active tool shows at `p`. With Cmd held, the pointer of the selection tool a
     /// press would borrow ([`Self::lend_selection_tool`]).
     pub fn cursor(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Cursor {
+        if self.borrowed_handle_hover.is_some_and(|hover| {
+            hover.key != self.hover_key(&mods) || hover.pointer != p || hover.view != view || hover.widget != self.prefs.perspective_widget
+        }) {
+            self.borrowed_handle_hover = None;
+        }
         self.note_cmd_held(&mods);
         // While an edit is computed, a Cmd press is held for the active tool, which shows it is busy.
         // Cmd pressed once a drag is under way lends nothing, so the tool keeps its pointer.
@@ -1931,6 +2013,50 @@ impl Session {
     /// The active tool's mesh point selection, when any points are picked.
     pub fn tool_mesh_points(&self) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
         self.tool.mesh_point_selection().filter(|points| !points.is_empty())
+    }
+
+    pub(crate) fn tool_held_mesh_points(&self) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+        self.tool.held_mesh_points().filter(|points| !points.is_empty())
+    }
+
+    /// Unpick every mesh point the active tool and the one lending it hold, for a command that
+    /// selects objects whole. Preserve the picks when the selection command itself is previewed.
+    pub(crate) fn unpick_mesh_points(&mut self) {
+        if self.previewing {
+            let picks = [Some(&self.tool), self.lender.as_ref()].map(|tool| {
+                let picks = tool?.held_mesh_points()?;
+                Some((picks.clone(), MeshPointSelection::default()))
+            });
+            if let Some(st) = self.active_mut()
+                && let Some(it) = &mut st.interaction
+            {
+                for (saved, picks) in it.mesh_picks_before_drop.iter_mut().zip(&picks) {
+                    if let Some((picks, cleared)) = picks {
+                        if let Some(saved) = saved {
+                            saved.cleared = Some(cleared.clone());
+                        } else if !picks.is_empty() {
+                            *saved = Some(MeshPickSnapshot { doc: st.doc.clone(), picks: picks.clone(), cleared: Some(cleared.clone()) });
+                        }
+                    }
+                }
+            }
+            for (tool, picks) in std::iter::once(&mut self.tool).chain(self.lender.as_mut()).zip(picks) {
+                if let Some((_, cleared)) = picks {
+                    tool.keep_mesh_points(cleared);
+                }
+            }
+        } else {
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                it.mesh_picks_before_drop = [None, None];
+            }
+            let uid = self.active().map(|st| st.uid);
+            if let Some(held) = self.held_interaction.as_mut().filter(|held| Some(held.uid) == uid) {
+                held.interaction.mesh_picks_before_drop = [None, None];
+            }
+            for tool in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+                tool.keep_mesh_points(Default::default());
+            }
+        }
     }
 
     pub fn set_tool_option(&mut self, key: &str, v: &Value) {
@@ -2365,11 +2491,12 @@ impl Session {
     /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
     /// interaction (a marquee). A commit or a cancel also ends the gesture's drag.
     fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
-        let closes = matches!(a, Action::Commit | Action::Cancel);
+        let closes = matches!(a, Action::Commit | Action::CommitMeshClick { .. } | Action::Cancel);
         let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
         let skips = match a {
             Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
             Action::Preview(..) | Action::Commit => ended,
+            Action::CommitMeshClick { .. } => self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
             Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
             _ => false,
         };
@@ -2481,7 +2608,11 @@ impl Session {
                     self.sampled_preview = None;
                     failed |= !self.run_preview(&cmd, &p, &mut ui);
                 }
-                Action::Commit => {
+                Action::Commit | Action::CommitMeshClick { .. } => {
+                    let select = match a {
+                        Action::CommitMeshClick { id, points } => Some((id, points)),
+                        _ => None,
+                    };
                     let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
@@ -2502,6 +2633,12 @@ impl Session {
                         }
                     }
                     self.commit_interaction()?;
+                    if let Some((id, points)) = select
+                        && self.with_tool_cx(self.last_view, |_, cx| (cx.editable_in_isolation())(id))
+                    {
+                        self.execute("select.set", &serde_json::json!({"ids": [id.0]}))?;
+                        self.tool.keep_mesh_points(std::sync::Arc::new(points.into_iter().map(|i| (id, i)).collect()));
+                    }
                     if let Some(id) = drawn {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
                     }
