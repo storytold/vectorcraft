@@ -911,3 +911,30 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     out.layers = vec![Arc::new(layer)];
     Ok((out, resolutions))
 }
+
+#[cfg(test)]
+#[test]
+fn bitmap_resolution_note_only_counts_art_on_selected_tiles() {
+    use serde_json::json;
+
+    let mut session = crate::Session::new();
+    session.execute("file.new", &json!({"width": 9000, "height": 2})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 8990, "y": 0, "width": 10, "height": 2})).unwrap();
+    let settings = json!({
+        "scaling": "tileFull", "autoRotate": false,
+        "advanced": {"printAsBitmap": true, "bitmapResolution": 600}
+    });
+    let all = session.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let last_tile = all["tiles"][0]["tiles"].as_array().unwrap().len();
+    assert!(last_tile > 1);
+    for (tile, expected) in [(1, false), (last_tile, true)] {
+        let mut settings = settings.clone();
+        settings["tileRange"] = json!(tile.to_string());
+        for command in ["print.preview", "file.print"] {
+            let result = session.execute(command, &json!({"settings": settings})).unwrap();
+            let capped =
+                result["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().starts_with("Print as Bitmap prints at"));
+            assert_eq!(capped, expected, "{command}, tile {tile}");
+        }
+    }
+}
