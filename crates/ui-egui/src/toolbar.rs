@@ -69,6 +69,21 @@ impl Owner {
             Owner::Strip(parent, first) => strip_id(parent, first),
         }
     }
+
+    /// The name of the owner's rail and of its panel in the dock: a toolbar made with New Toolbar has its own, which
+    /// `toolbar` gives for its id, and a strip has its group's, such as Pen Tool Group after the group's first tool. The
+    /// bar that drags a strip is a button with this name, so it differs from the names of the strip's tool buttons.
+    /// `None` for a toolbar that is gone. A strip whose key names no tool has the name of the toolbar it was torn off.
+    pub(crate) fn name(&self, toolbar: &impl Fn(u32) -> Option<String>) -> Option<String> {
+        match self {
+            Owner::Tools => Some(tl!("Tools").to_string()),
+            Owner::Toolbar(id) => toolbar(*id),
+            Owner::Strip(parent, first) => match tool_info(first) {
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                None => parent.name(toolbar),
+            },
+        }
+    }
 }
 
 /// The panel key of the group of `owner` whose first tool is `first`, torn off.
@@ -503,8 +518,9 @@ pub(crate) fn rail_version(app: &VectorcraftApp, ctx: &egui::Context, owner: &Ow
             (app.ui.palette_open, crate::menus::enabled(app, "window.editToolbar")).key(&mut key);
         }
         Owner::Toolbar(id) => {
-            let bar = bar_of(&app.ui, *id).filter(|bar| bar.commands.is_empty())?;
-            bar.name.key(&mut key);
+            if !bar_of(&app.ui, *id)?.commands.is_empty() {
+                return None;
+            }
         }
         Owner::Strip(..) => {}
     }
@@ -520,6 +536,8 @@ thread_local! {
 /// What a rail shows besides the controls under its tools. [`show_rail`] draws from it and [`rail_version`] holds it.
 #[derive(MemoProps)]
 struct RailInputs {
+    /// The rail's name ([`Owner::name`]).
+    name: String,
     #[memo_props(hash = "tool ids, captions and the language")]
     source: SlotSource,
     /// The tool each slot showed last.
@@ -561,6 +579,7 @@ impl RailInputs {
         };
         let located = locate::wanted(&app.ui, &Home::Rail(owner));
         Some(RailInputs {
+            name: owner.name(&|id| bar_of(&app.ui, id).map(|bar| bar.name.clone()))?,
             source,
             last_used,
             current: app.session.tool_id(),
@@ -639,7 +658,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     // What the rail reads of the app goes through `RailInputs`, so that its version holds it.
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
     let Some(inputs) = RailInputs::of(app, &owner) else { return 0.0 };
-    let RailInputs { source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
+    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
     model.refresh(source, last_used);
     let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
@@ -654,7 +673,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let reveal = (matches!(at, GroupAt::Show(_)) && !measuring).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
     // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
     // scroll bar with the pointer away too, so the hidden tools can be found.
-    let mut rail = ToolRail::new(tl!("Tools"), &model.slots, &current, &model.last_used)
+    let mut rail = ToolRail::new(name, &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
         .active_look(ActiveLook::Pressed)

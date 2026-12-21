@@ -1,7 +1,7 @@
 //! Character panel menu › Warichu Settings… (or `ui.warichuSettings`): the Lines, Line Gap,
-//! Scale and Alignment of the characters the Character panel acts on, which set how a block of
-//! warichu characters is stacked inside its line. The dialog opens on the values the selected
-//! characters share (a blank field where they differ). OK runs `text.setFormat`
+//! Scale, Alignment and Line Breaking Options of the characters the Character panel acts on, which
+//! set how a block of warichu characters is stacked inside its line. The dialog opens on the
+//! values the selected characters share (a blank field where they differ). OK runs `text.setFormat`
 //! (`text.setRangeStyle` while the Type tool edits text) with the values that changed, as one undo
 //! step; characters that differ keep a value left blank. It does not turn Warichu on or off.
 //! With Preview on, the text shows the changed values as they are edited; Cancel, or turning Preview
@@ -9,10 +9,12 @@
 //! Values Change (`warichuPreview`, off by default) sets it, and the dialog writes its Preview box
 //! back to that setting when it closes.
 //!
-//! Fields: `warichuLines` (1..6), `warichuGap` (pt, 0..100), `warichuScale` (%, 10..100) and
-//! `warichuAlign`, as `text.setFormat` takes them, and `preview`. Alignment is a row of icon buttons, one per
-//! alignment of the lines within the Warichu block; the alignments the Paragraph panel also has
-//! use its icons.
+//! Fields: `warichuLines` (1..6), `warichuGap` (pt, 0..100), `warichuScale` (%, 10..100),
+//! `warichuAlign`, `warichuCharsBefore` and `warichuCharsAfter` (1..10), as `text.setFormat` takes
+//! them, and `preview`. Alignment is a row of icon buttons, one per alignment of the lines within
+//! the Warichu block; the alignments the Paragraph panel also has use its icons. Line Breaking
+//! Options holds the fewest characters a line of the block keeps before a break to its next line
+//! (Characters Before Break) and after one (Characters After Break).
 //!
 //! Behavior reference (public documentation):
 //! <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>.
@@ -28,7 +30,7 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 // PLAN: assumed path of `UnitKind`
 use craft::ui::runtime::env::UnitKind;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::text::{MAX_WARICHU_GAP, WARICHU_LINES, WARICHU_SCALE};
+use vectorcraft_doc::text::{MAX_WARICHU_GAP, WARICHU_BREAK_CHARS, WARICHU_LINES, WARICHU_SCALE};
 use vectorcraft_doc::{Document, NodeId, NodeKind, WarichuAlign};
 
 use super::host::{PreviewsOn as _, preview_canvas};
@@ -46,7 +48,7 @@ pub const KIND: &str = "warichuSettings";
 const PREVIEW_PREF: &str = "warichuPreview";
 
 /// The fields, as `text.setFormat` names them.
-const KEYS: [&str; 4] = ["warichuLines", "warichuGap", "warichuScale", "warichuAlign"];
+const KEYS: [&str; 6] = ["warichuLines", "warichuGap", "warichuScale", "warichuAlign", "warichuCharsBefore", "warichuCharsAfter"];
 
 /// The Alignment choices, by the value `text.setFormat` takes and their label, in the order the
 /// buttons show them.
@@ -130,7 +132,15 @@ fn rows(lengths: LengthUnits) -> Vec<Param> {
         Param::number(KEYS[1], tl!("Line Gap:"), 0.0, 1.0, 2).length(lengths).bounds(Some(0.0), Some(MAX_WARICHU_GAP)),
         Param::number(KEYS[2], tl!("Scale:"), 50.0, 1.0, 1).bounds(Some(*WARICHU_SCALE.start()), Some(*WARICHU_SCALE.end())).unit(UnitKind::Percent),
         Param::custom(KEYS[3], tl!("Alignment:"), align_row).on_set(set_align),
+        Param::section(tl!("Line Breaking Options")),
+        Param::new(KEYS[4], tl!("Characters Before Break:"), break_chars()),
+        Param::new(KEYS[5], tl!("Characters After Break:"), break_chars()),
     ]
+}
+
+/// A Line Breaking Options field: a whole number of characters within [`WARICHU_BREAK_CHARS`].
+fn break_chars() -> ParamKind {
+    ParamKind::int(Some(i64::from(*WARICHU_BREAK_CHARS.start())), Some(i64::from(*WARICHU_BREAK_CHARS.end())), 1)
 }
 
 /// The open Warichu Settings dialog: what it acts on and the preview it runs, kept on the app between
@@ -287,6 +297,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     set_shared(&mut fields, KEYS[1], shared.gap);
     set_shared(&mut fields, KEYS[2], shared.scale);
     set_shared(&mut fields, KEYS[3], shared.align.map(|a| a.id()));
+    set_shared(&mut fields, KEYS[4], shared.chars_before.map(i64::from));
+    set_shared(&mut fields, KEYS[5], shared.chars_after.map(i64::from));
     let initial = fields.clone();
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let lengths = crate::canvas::rulers::type_lengths(app);
@@ -394,18 +406,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 }
 
 /// `text.setFormat` parameters: the fields that differ from the values the dialog opened with.
-/// Lines is rounded to a whole number and kept within 1..6, Line Gap is in points and kept within
-/// 0..100, and Scale is kept within 10..100. A mixed field is left alone. A number is compared
+/// Lines is rounded to a whole number and kept within 1..6, the Line Breaking Options are rounded
+/// and kept within 1..10, Line Gap is in points and kept within 0..100, and Scale is kept within
+/// 10..100. A mixed field is left alone. A number is compared
 /// with the value the dialog opened with before it is rounded or kept within its range, so OK
 /// leaves a value outside the range (Line Gap on a scaled object) as it is when it was not edited.
 fn params(fields: &DialogFields, initial: &DialogFields) -> Map<String, Value> {
     let opened_with = |key: &str, v: f64| initial.number(key) == Some(v);
     let mut p = Map::new();
-    if let Some(n) = fields.number(KEYS[0]).filter(|&n| !opened_with(KEYS[0], n)) {
-        let n = n.round().clamp(f64::from(*WARICHU_LINES.start()), f64::from(*WARICHU_LINES.end()));
-        if !opened_with(KEYS[0], n) {
-            // Within 1..6 after the clamp, so the cast keeps the value.
-            p.insert(KEYS[0].into(), json!(n as u8));
+    for (key, range) in [(KEYS[0], WARICHU_LINES), (KEYS[4], WARICHU_BREAK_CHARS), (KEYS[5], WARICHU_BREAK_CHARS)] {
+        if let Some(n) = fields.number(key).filter(|&n| !opened_with(key, n)) {
+            let n = n.round().clamp(f64::from(*range.start()), f64::from(*range.end()));
+            if !opened_with(key, n) {
+                // Within the range's u8 bounds after the clamp, so the cast keeps the value.
+                p.insert(key.into(), json!(n as u8));
+            }
         }
     }
     if let Some(v) = fields.number(KEYS[1]).filter(|&v| !opened_with(KEYS[1], v)).map(|v| v.clamp(0.0, MAX_WARICHU_GAP))
@@ -642,6 +657,59 @@ mod tests {
         app.run("select.set", json!({"ids": []})).unwrap();
         assert!(app.run("ui.warichuSettings", json!({})).is_err());
         assert!(!driver::is_open(&app));
+    }
+
+    /// (Characters Before Break, Characters After Break) of each run.
+    fn breaks(app: &VectorcraftApp, id: u64) -> Vec<(u8, u8)> {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect(),
+            _ => panic!("not text"),
+        }
+    }
+
+    /// Line Breaking Options: the dialog opens on the characters' values, OK sets the changed one in
+    /// one undo step and leaves the other, characters that differ open with a blank field that OK
+    /// leaves alone, and a value outside 1..10 is refused as it is set.
+    #[test]
+    fn warichu_settings_dialog_sets_the_line_breaking_options() {
+        let (mut app, id) = app();
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        let f = driver::fields(&app);
+        assert_eq!((f.number("warichuCharsBefore"), f.number("warichuCharsAfter")), (Some(1.0), Some(1.0)));
+        assert!(driver::try_set(&mut app, "warichuCharsAfter", json!(11)).unwrap_err().contains("warichuCharsAfter"));
+        assert!(driver::try_set(&mut app, "warichuCharsBefore", json!(0)).unwrap_err().contains("warichuCharsBefore"));
+        driver::set(&mut app, "warichuCharsBefore", json!(3));
+        let undo = app.session.active().unwrap().history.undo.len();
+        driver::ok(&mut app);
+        assert_eq!(breaks(&app, id), [(3, 1)]);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+
+        // Characters that differ: a blank field, which OK leaves alone while the other is set.
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        driver::set(&mut app, "warichuCharsBefore", json!(5));
+        driver::ok(&mut app);
+        app.session.select_tool("selection", Default::default()).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(breaks(&app, id), [(5, 1), (3, 1)]);
+        app.run("ui.warichuSettings", json!({})).unwrap();
+        let f = driver::fields(&app);
+        assert_eq!((f.number("warichuCharsBefore"), f.number("warichuCharsAfter")), (None, Some(1.0)));
+        driver::set(&mut app, "warichuCharsAfter", json!(2));
+        driver::ok(&mut app);
+        assert_eq!(breaks(&app, id), [(5, 2), (3, 2)]);
+    }
+
+    /// The Line Breaking Options fields step like Lines: a click and the Up Arrow key on the field,
+    /// then OK, set the next whole number.
+    #[test]
+    fn warichu_line_breaking_options_step_on_ok() {
+        let (app, id) = app();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.app().run("ui.warichuSettings", json!({})).unwrap();
+        driver::step_number_and_ok(&mut panel, "Characters After Break");
+        assert_eq!(breaks(&panel.app(), id), [(1, 2)]);
     }
 
     /// A value it opened with outside its range (Line Gap of 200 pt on an object scaled by 2) is

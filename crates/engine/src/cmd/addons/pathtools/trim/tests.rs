@@ -73,6 +73,24 @@ fn set_flags(s: &mut Session, id: NodeId, locked: bool, visible: bool) {
     .unwrap();
 }
 
+/// A rectangle from one side of the canvas to the other is wider than the farthest coordinate: its
+/// corner and its size have their own limits.
+#[test]
+fn a_rectangle_takes_a_size_that_spans_the_canvas() {
+    for (canvas, reach) in [("standard", vectorcraft_doc::MAX_COORD), ("infinite", 0.8 * vectorcraft_doc::MAX_COORD_INFINITE)] {
+        let mut s = session();
+        s.execute("document.setup", &json!({"canvas": canvas})).unwrap();
+        across_and_uprights(&mut s);
+        let r = s.execute(TRIM, &json!({"rect": [-reach, 99.0, 2.0 * reach, 2.0]})).unwrap();
+        assert!(r["removed"].as_u64().unwrap() >= 3, "{canvas}: {r}");
+        // A corner or a size past what the canvas holds is still an error.
+        let far = 1.1 * vectorcraft_doc::MAX_COORD_INFINITE;
+        for rect in [json!([far, 99, 10, 2]), json!([0, 99, 2.0 * far, 2]), json!([0, 99, 10, -2.0 * far])] {
+            assert!(s.execute(TRIM, &json!({"rect": rect})).is_err(), "{canvas}: {rect}");
+        }
+    }
+}
+
 #[test]
 fn a_point_between_two_crossings_removes_that_stretch_and_splits_the_path() {
     let mut s = session();

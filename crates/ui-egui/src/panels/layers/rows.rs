@@ -261,12 +261,12 @@ pub(super) fn target_marks(targeted: bool, styled: bool) -> (Option<f32>, Option
     (targeted.then_some(TARGET_RING), styled.then_some(mark))
 }
 
-/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group or layer:
-/// it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
+/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group, layer or
+/// blend: it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
 /// isolation, knockout or an opacity mask) is not the default.
 pub(super) fn has_styled_target(n: &Node) -> bool {
     !n.appearance.is_basic()
-        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.appearance.items.is_empty())
+        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.appearance.items.is_empty())
         || !n.has_default_transparency()
 }
 

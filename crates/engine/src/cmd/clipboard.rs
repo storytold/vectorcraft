@@ -496,6 +496,11 @@ impl Clipboard {
         for (name, options) in &self.symbol_options {
             options.give(&mut d, name);
         }
+        // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
+        // standard one, which older versions read.
+        if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
+            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        }
         d
     }
 

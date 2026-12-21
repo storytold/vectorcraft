@@ -188,6 +188,8 @@ fn fits(d: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, xf: Affine) 
             n.geometric_bounds_with(symbols).is_none_or(crate::sanity::rect_in_range)
         }
     }
+    // Measured against `d`'s own coordinate limit, whichever document the script started from.
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(d.coord_limit());
     d.node(id).is_some_and(|n| {
         let mut n = n.clone();
         n.transform(xf, false);
@@ -252,7 +254,8 @@ fn apply(h: &Host, item: Item, m: Matrix, about: Option<&Data>, opts: &Options, 
         // past the canvas, or the object holds a clipping group (whose bounds leave out the art
         // it clips), a Shaper group or an Image Trace object (whose bounds leave out their
         // original shapes or source image), the transformed object itself is measured.
-        let inside = |p: Point| p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD;
+        let limit = with_doc(h, item.doc, |_, st| st.doc.coord_limit());
+        let inside = |p: Point| p.x.abs() <= limit && p.y.abs() <= limit;
         let outside = bounds.is_some_and(|r| {
             let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)];
             !corners.iter().all(|p| inside(xf * *p))

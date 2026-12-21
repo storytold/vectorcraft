@@ -594,6 +594,9 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, Default::default()) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 vectorcraft_doc::live::with_generation_budget(generation_limit(), || {
                     let g = expanded.unwrap_or_else(|| {
                         vectorcraft_doc::symbol_overrides::with_source_inks(|| {
@@ -666,7 +669,8 @@ impl Exporter<'_> {
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
+        let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));

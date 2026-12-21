@@ -5,7 +5,7 @@ use super::compare::{
 use super::plan::{FlowedPathMatches, StoryReads, made_only, make_slots, plan, readable_all};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
-    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
+    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
     InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_text_objects, symbol_type_made, symbols_hold_type,
@@ -634,7 +634,8 @@ pub(super) fn build_weighing(
     let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
-    let (content, reflow, flowed_paths) = slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
+    let (mut content, reflow, flowed_paths) =
+        slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
     // Where the symbols' instances draw the page's type and no layer slot shows, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows).
     let reflow = reflow || !symbol_shown.is_empty();
@@ -647,14 +648,17 @@ pub(super) fn build_weighing(
             && n.visual_bounds().is_some_and(|b| missing.iter().any(|r| !b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r).is_zero_area()))
     };
     let short = content.iter().filter(|c| matches!(c, Content::Page(p) if p.iter().any(next_to_missing))).count();
+    let framed = place_frame_paint(&mut doc, &infos, &mut content, &type_clips, &mut notes);
     let mut empty = 0;
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
     let mut filled = std::collections::HashMap::new();
     fill_slots(&mut doc, &mut layers, &mut content.into_iter(), &slot_names, &mut empty, &mut made, &mut vec![], &mut filled)?;
+    frames_join_slots(framed, &mut filled);
     clip_by_type(&mut layers, &type_clips, &filled);
     doc.layers = layers;
     assets_follow_slots(&mut doc, &filled);
+    on_path_follows_slots(&mut doc, &filled);
     page_fonts.keep_in(&mut doc);
     made.sort();
     let threads = threads_of(&made);
@@ -827,6 +831,33 @@ fn assets_follow_slots(doc: &mut Document, filled: &std::collections::HashMap<No
         let mut seen = std::collections::HashSet::new();
         let nodes = a.nodes.iter().flat_map(|id| filled.get(id).map_or_else(|| vec![*id], |f| f.objects.clone()));
         a.nodes = nodes.filter(|id| seen.insert(*id)).collect();
+    }
+}
+
+/// The Objects on Path groups of `doc` holding text slots hold what took each slot's place
+/// (`filled`) instead. One whose slot was left empty, or became several objects, is a plain group.
+fn on_path_follows_slots(doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>) {
+    let mut groups = vec![];
+    doc.walk(|n| {
+        let members = n.extras().objects_on_path.as_deref().map(|o| o.members.as_slice());
+        if members.is_some_and(|m| m.iter().any(|m| filled.contains_key(&m.id))) {
+            groups.push(n.id);
+        }
+    });
+    for id in groups {
+        let Some(mut extras) = doc.node_mut(id).map(Node::extras_mut) else { continue };
+        let Some(on_path) = extras.objects_on_path.as_mut() else { continue };
+        let one = on_path.members.iter_mut().all(|m| match filled.get(&m.id).map(|f| f.objects.as_slice()) {
+            Some([one]) => {
+                m.id = *one;
+                true
+            }
+            Some(_) => false,
+            None => true,
+        });
+        if !one {
+            extras.objects_on_path = None;
+        }
     }
 }
 
@@ -2525,6 +2556,137 @@ fn clip_by_type(
     for l in layers {
         ai::clip_by_type(Arc::make_mut(l), type_clips, &one, &mut seen);
     }
+}
+
+/// The note for type that clips its group and whose frame's paint has no place.
+const CLIPPING_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame whose type clips its group are left out";
+
+/// The note for type of the page that a group round it and its frame would take past the depth limit.
+const DEEP_FRAME_UNPAINTED: &str = "the fill and the stroke of a text frame nested too deep to go behind its type are left out";
+
+/// Where [`place_frame_paint`] put a frame it made a path of: in a group that takes the slot's place,
+/// or beside what takes it, where the depth limit merges that group away.
+enum PlacedFrame {
+    Group(NodeId),
+    Beside(NodeId),
+}
+
+/// What each slot became (`filled`) holds its frame too.
+fn frames_join_slots(framed: Vec<(NodeId, PlacedFrame)>, filled: &mut std::collections::HashMap<NodeId, Filled>) {
+    for (slot, placed) in framed {
+        let objects = &mut filled.entry(slot).or_default().objects;
+        match placed {
+            PlacedFrame::Group(group) => *objects = vec![group],
+            PlacedFrame::Beside(frame) => objects.insert(0, frame),
+        }
+    }
+}
+
+/// How many levels of objects `n` is, itself and the art of opacity masks included.
+fn levels(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map(|m| &m.art);
+    1 + n.children().into_iter().flatten().chain(mask).map(|c| levels(c)).max().unwrap_or(0)
+}
+
+/// Does [`fill_slots`] put several `parts` of the page in a group to give them what `slot` has: its
+/// transparency, its wrap, or its mask where none of them has one?
+fn parts_grouped(slot: &Node, parts: &[Arc<Node>]) -> bool {
+    let masked = slot.extras().mask.is_some() && parts.iter().all(|p| p.extras().mask.is_none());
+    see_through(slot) || slot.knockout_shape || slot.extras().wrap.is_some() || masked
+}
+
+/// Gives the paint of each text object's frame, which its slot holds, to the type that takes the
+/// slot's place (`content`), as its type path's. Only type made from the text document has a type
+/// path, and made type can be in a taller frame than the file's, to show its lines. Elsewhere the
+/// frame is a path behind the slot, the two in a group that takes the slot's transparency, mask,
+/// wrap, visibility and lock, so it is one object still; the page's own drawing of that frame goes.
+/// Type that clips its group (`type_clips`) is its one clipping path, so it takes the paint in its
+/// taller frame too, and where it is the page's the paint is left out. Where the page's parts come with
+/// masks of their own, the frame is one of them, masked as they are. Where a group round them would take
+/// them past the depth limit, it is one of them with no group, or its paint is left out where they
+/// would be grouped for the slot's sake. The frames, by their slot.
+fn place_frame_paint(
+    doc: &mut Document,
+    infos: &[SlotInfo],
+    content: &mut [Content],
+    type_clips: &std::collections::HashMap<NodeId, NodeId>,
+    notes: &mut Vec<String>,
+) -> Vec<(NodeId, PlacedFrame)> {
+    let mut placed = vec![];
+    let clipping: BTreeSet<NodeId> = type_clips.values().copied().collect();
+    let at = doc.index_paths(infos.iter().map(|i| i.id));
+    for (info, content) in infos.iter().zip(content) {
+        let Some(at) = at.get(&info.id) else { continue };
+        let Some(mut frame) = doc.node_at(at).and_then(Node::type_path_shape) else { continue };
+        let bounds = frame.geometric_bounds();
+        let framed = |other: Option<Rect>, within: f64| {
+            let near = |(a, b): (Rect, Rect)| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= within);
+            bounds.zip(other).is_some_and(near)
+        };
+        let clips = clipping.contains(&info.id);
+        let ids = [doc.alloc_id(), doc.alloc_id()];
+        let Some(slot) = doc.node_mut_at(at) else { continue };
+        let NodeKind::Text(held) = &mut slot.kind else { continue };
+        let paint = held.type_path_paint.take();
+        if let Content::Made(node, ..) = content
+            && let NodeKind::Text(t) = &mut node.kind
+            && t.type_path_outline().is_some_and(|own| clips || framed(own.bounds(), 0.01))
+        {
+            t.type_path_paint = paint;
+            continue;
+        }
+        if clips {
+            if !notes.iter().any(|n| n == CLIPPING_FRAME_UNPAINTED) {
+                notes.push(CLIPPING_FRAME_UNPAINTED.into());
+            }
+            continue;
+        }
+        if let Content::Page(parts) = content {
+            parts.retain(|p| !(matches!(p.kind, NodeKind::Path { .. }) && framed(p.geometric_bounds(), 0.5)));
+        }
+        frame.id = ids[1];
+        if let Content::Page(parts) = content
+            && at.len() < vectorcraft_doc::MAX_DEPTH
+            && parts.iter().any(|p| at.len() + levels(p) > vectorcraft_doc::MAX_DEPTH)
+        {
+            if !parts_grouped(slot, parts) {
+                parts.insert(0, Arc::new(frame));
+            } else if !notes.iter().any(|n| n == DEEP_FRAME_UNPAINTED) {
+                notes.push(DEEP_FRAME_UNPAINTED.into());
+            }
+            continue;
+        }
+        let mut group = Node::group(ids[0], vec![]);
+        if at.len() < vectorcraft_doc::MAX_DEPTH {
+            (group.visible, group.locked) = (slot.visible, slot.locked);
+            (group.opacity, group.blend, group.isolate) = (slot.opacity, slot.blend, slot.isolate);
+            (group.knockout, group.knockout_shape) = (slot.knockout, slot.knockout_shape);
+            (slot.visible, slot.locked) = (true, false);
+            (slot.opacity, slot.blend, slot.isolate) = (1.0, vectorcraft_color::BlendMode::Normal, false);
+            (slot.knockout, slot.knockout_shape) = (vectorcraft_doc::Knockout::Neutral, false);
+            group.extras_mut().wrap = slot.extras_mut().wrap.take();
+            placed.push((info.id, PlacedFrame::Group(group.id)));
+            if let Content::Page(parts) = content
+                && slot.extras().mask.is_some()
+                && parts.iter().any(|p| p.extras().mask.is_some())
+            {
+                parts.insert(0, Arc::new(frame));
+                group.kind = NodeKind::Group { children: vec![Arc::new(slot.clone())], clip: false };
+                *slot = group;
+                continue;
+            }
+            group.extras_mut().mask = slot.extras_mut().mask.take();
+        } else {
+            // The depth limit merges this group into the one around it, so each member keeps the
+            // slot's state for itself.
+            (frame.visible, frame.locked) = (slot.visible, slot.locked);
+            (frame.opacity, frame.blend, frame.knockout_shape) = (slot.opacity, slot.blend, slot.knockout_shape);
+            placed.push((info.id, PlacedFrame::Beside(frame.id)));
+        }
+        group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(slot.clone())], clip: false };
+        *slot = group;
+    }
+    placed
 }
 
 /// Take object `id` out of `nodes` (`hide`: leave it, hidden); whether it was there.

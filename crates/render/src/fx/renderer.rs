@@ -445,6 +445,73 @@ impl Renderer {
         }
     }
 
+    /// Measure the same path and per-fill operations that the drawing stage will use. These two
+    /// built-in geometry effects on solid fills don't read external art, and there are no
+    /// object-level effects to change the drawing stage's appearance context. Keep the already
+    /// evaluated item geometry only within the normal temporary measurement budget.
+    pub(crate) fn measured_fill_effect_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Option<Rect>> {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::AppearanceItem;
+        if !matches!(a.kind, NodeKind::Path { guide: false, .. })
+            || !super::predicates::has_fx(a)
+            || super::predicates::has_object_fx(a)
+            || !a.appearance.effects.is_empty()
+            || !a.appearance.items.iter().all(|item| {
+                // Effect-free rows that don't paint (including the default no-paint stroke)
+                // contribute no additional geometry or external inputs.
+                (item.effects().is_empty() && (!item.visible() || item.paint().is_none()))
+                    || (matches!(item, AppearanceItem::Fill(_))
+                        && matches!(item.paint(), Paint::Solid { .. } | Paint::None)
+                        && item.effects().iter().all(|fx| matches!(fx.id.as_str(), "path.offsetPath" | "distort.transform")))
+            })
+        {
+            return None;
+        }
+        let bp = node_bezpath(a)?;
+        let key = Arc::as_ptr(a) as usize;
+        // A kept entry already has the drawing geometry. There is no need to retain a second
+        // copy from the bounds call, or to capture geometry with no temporary budget left.
+        if self.fx_geom.contains_key(&key) {
+            return None;
+        }
+        if let Some((_, old_bytes)) = self.measured_fx_geom.remove(&key) {
+            self.measured_bytes = self.measured_bytes.saturating_sub(old_bytes);
+        }
+        let available = self.measured_budget.saturating_sub(self.measured_bytes);
+        let mut remaining = available.checked_sub(
+            std::mem::size_of::<FxGeom>()
+                + std::mem::size_of::<BezPath>()
+                + crate::lru::path_bytes(&bp)
+                + a.appearance.items.len() * std::mem::size_of::<Option<super::entries::ItemGeom>>(),
+        )?;
+        let mut items = vec![None; a.appearance.items.len()];
+        let bounds = super::bounds::visual_path_bounds(symbols, a, &bp, Some((&mut items, &mut remaining)));
+        if items.iter().any(Option::is_some) {
+            let bytes = available - remaining;
+            self.measured_bytes += bytes;
+            self.measured_fx_geom.insert(
+                key,
+                (
+                    FxGeom { node: a.clone(), g: Arc::new(bp), lobe_fallback: false, carried: None, items, painted_bounds: None, stamp: self.stamp },
+                    bytes,
+                ),
+            );
+        }
+        Some(bounds.map(|b| {
+            let pad = crate::brush_fx::pad(symbols, a);
+            b.inflate(pad, pad)
+        }))
+    }
+
+    /// Take the exact node's measured effect geometry. The path comparison also ensures the
+    /// drawing stage has the same source path; a different path uses the usual evaluator.
+    fn take_measured_fx_geom(&mut self, node: &Arc<Node>, bp: &BezPath) -> Option<FxGeom> {
+        let key = Arc::as_ptr(node) as usize;
+        let (entry, bytes) = self.measured_fx_geom.remove(&key)?;
+        self.measured_bytes = self.measured_bytes.saturating_sub(bytes);
+        (Arc::ptr_eq(&entry.node, node) && entry.g.as_ref() == bp).then_some(entry)
+    }
+
     /// `draw_shape` for nodes with live effects.
     pub(crate) fn draw_shape_fx(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         if !f.opts.outline
@@ -467,6 +534,9 @@ impl Renderer {
                     e
                 }
                 _ => {
+                    if let Some(e) = self.take_measured_fx_geom(&o, bp) {
+                        return (key, FxGeom { stamp, ..e });
+                    }
                     let ((g, carry), lobe_fallback) = with_lobe_fallback(|| effected_path_carrying(f.symbols.document(), n, bp));
                     FxGeom {
                         g: Arc::new(g),

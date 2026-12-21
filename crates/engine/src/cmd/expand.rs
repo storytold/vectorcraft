@@ -24,7 +24,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, Tex
 
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
-use super::effectcmd::{PATTERN_NESTING_LIMIT, PATTERNS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT};
+use super::effectcmd::{PATTERN_NESTING_LIMIT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKE_TOO_COMPLEX, STROKES_LEFT};
 use super::menucmds::{run_raw, squash};
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, replace_leaves, styled_copy, try_outline_strokes, with_transparency, with_trim_param};
@@ -83,7 +83,7 @@ pub fn has_appearance(s: &Session) -> bool {
     let (Ok(st), Ok(roots)) = (s.doc(), selected_roots(s)) else { return false };
     // A dimension selected with the art it measures is left as it is.
     let kept = super::dimension::with_their_art(&st.doc, &roots);
-    roots.iter().filter_map(|r| st.doc.node(*r)).any(|n| super::effectcmd::expandable_except(n, &kept))
+    roots.iter().any(|r| super::effectcmd::expandable_at(&st.doc, *r, &kept))
 }
 
 /// The error when `object.expand` changes nothing and no stroke was too complex to outline.
@@ -175,6 +175,7 @@ impl Expandable {
         let mut e = Self::default();
         for n in roots.iter().filter_map(|r| d.node(*r)) {
             e.add(d, n);
+            e.effects |= super::effectcmd::clipping_expandable_at(d, n.id);
         }
         let own = [e.fill, e.stroke, e.gradient];
         // The Fill and Stroke options also reach the art of the symbol instances that Object
@@ -206,7 +207,7 @@ impl Expandable {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));
             e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. }) || c.extras().flare.is_some() || c.extras().generated.is_some();
-            e.effects |= !c.appearance.effects.is_empty();
+            e.effects |= !c.appearance.effects.is_empty() || super::effectcmd::clipping_child_expandable(c);
             e.envelope |= matches!(c.kind, NodeKind::Envelope { .. });
             e.blends |= matches!(c.kind, NodeKind::Blend { .. });
             e.placed |= matches!(c.kind, NodeKind::PlacedDocument(_));
@@ -403,7 +404,7 @@ fn expand(s: &mut Session, p: &Value) -> Result<Value> {
                 if result.is_err() {
                     h.redo = redo;
                 } else {
-                    h.trim();
+                    st.trim_history();
                 }
             }
             s.end_undo_scope(scope, result.is_err());
@@ -644,13 +645,16 @@ impl AppearanceExpansion {
     /// Run the step. Effects that Expand Appearance can't expand are left as they are. `linked`
     /// lists the sampled symbol copies that stay linked, and gets the new ids of their copies.
     fn run(s: &mut Session, linked: &mut Vec<NodeId>) -> Result<Self> {
-        match super::effectcmd::expand_appearance_except(s, &json!({}), linked) {
+        match super::effectcmd::expand_appearance_except(s, &json!({}), linked, true) {
             Ok(result) => Ok(result.get("warning").cloned().map_or(Self::NoWarning, Self::Warning)),
             Err(error) if matches!(&error, EngineError::Other(message) if message == STROKE_TOO_COMPLEX) => {
                 Ok(Self::Skipped { error, warning: STROKES_LEFT })
             }
             Err(error) if matches!(&error, EngineError::Other(message) if message == PATTERN_NESTING_LIMIT) => {
                 Ok(Self::Skipped { error, warning: PATTERNS_LEFT })
+            }
+            Err(error) if matches!(&error, EngineError::Other(message) if message == RASTER_EFFECTS_LEFT) => {
+                Ok(Self::Skipped { error, warning: RASTER_EFFECTS_LEFT })
             }
             // Expand still refuses to leave a process color on a grayscale image with transparency.
             Err(e) if super::paint::is_colorize_refusal(&e) => Err(e),

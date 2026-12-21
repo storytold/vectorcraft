@@ -2043,6 +2043,35 @@ fn change_case_from_the_menu_changes_the_selected_characters_after_the_fonts_cha
     }
 }
 
+#[test]
+fn explicit_font_refresh_preserves_the_type_range_during_font_hover() {
+    if !crate::testing::in_own_process("menus::tests::explicit_font_refresh_preserves_the_type_range_during_font_hover") {
+        return;
+    }
+    let family = "Casefonts Explicit Refresh Hover Sans";
+    let (mut app, frames, story) = story_before_its_font(family);
+    let b = frames[1];
+    let (at, word) = words_of(&app, b)[0].clone();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": at, "caret": at + word.len()}));
+    let history = app.session.active().unwrap().history.undo.len();
+    let owner = egui::Id::unique("font hover refresh");
+    crate::font_menu::apply_preview(&mut app, owner, craft::behavior::Preview::Shows("Source Serif 4".into()), None);
+    assert!(app.session.in_interaction(), "the preview is open");
+
+    add_font_elsewhere(family);
+    let reply = app.run("text.rescanFonts", json!({})).unwrap();
+    let (frame, start, end) = crate::panels::character::text_editing(&app).expect("the editable range is retained");
+    let shown = case_text(&app, frame.0).plain_text();
+    assert_eq!(shown.get(start..end), Some(word.as_str()), "the selected word survives the actual font refresh");
+    assert!(reply["warning"].is_null());
+    assert!(!app.session.in_interaction(), "the font hover has ended before refreshing the fonts");
+    assert!(app.font_preview_owner.is_none());
+    assert_eq!(app.session.active().unwrap().history.undo.len(), history, "font refresh and hover do not add history");
+    assert_eq!(joined(&app, &frames), story);
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()));
+}
+
 /// Type > Change Case while type waits to be laid out in fonts that changed: when the new layout
 /// flows the selected characters into the next frame, the Type tool edits that frame, and they
 /// change there, not the whole frame they left. The anchor stays at the end it was at.
