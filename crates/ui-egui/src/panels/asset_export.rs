@@ -583,7 +583,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let alt = craft::ui::runtime::pointer::frame(&ctx).mods.alt;
     // The footer is measured before the grid: it reads the selection the grid starts the pass with.
     let shown_sel = model.selection.items.clone();
-    let all: Vec<u64> = st.doc.assets.iter().map(|a| a.id).collect();
+    let asset_count = st.doc.assets.len();
     let has_art = !st.selection.is_empty();
     let (selection, saving, reveal_save) = (&mut model.selection, &mut model.saving, &mut model.reveal_save);
     let (mut export_clicked, mut footer, mut screens) = (false, None, false);
@@ -603,14 +603,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         );
         seen.save = save_row(ui, saving, reveal_save);
         Row::new().fill_width().align(RowAlign::End).show(ui, |ui, _| {
-            let label = if shown_sel.is_empty() || shown_sel.len() == all.len() {
+            let label = if shown_sel.is_empty() || shown_sel.len() == asset_count {
                 tl!("Export").to_string()
             } else {
                 crate::i18n::fmt(tl!("Export {count} Selected"), &[("count", &shown_sel.len().to_string())])
             };
             let button = Button::new(label)
                 .variant(Variant::PRIMARY)
-                .enabled(!all.is_empty())
+                .enabled(asset_count != 0)
                 .tooltip(TooltipSpec::new(tl!("Export the selected assets (else all of them)")))
                 .show(ui);
             export_clicked = clicked(&button);
@@ -690,12 +690,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => {}
         }
     }
-    let sel = model.selection.items.clone();
+    let sel = &model.selection.items;
     if let (Some(id), Some(opener)) = (model.menu, &opener)
         && let Some(a) = st.doc.asset(id)
     {
-        seen.tile = tile_menu(ui, opener, a, &sel, has_art);
+        seen.tile = tile_menu(ui, opener, a, sel, has_art);
     }
+    // Capture action targets before any commands can change the document or selection.
+    // An idle pass needs only the asset count and the borrowed selection above.
+    let footer_pick = footer.as_ref().and_then(|f| f.picked.map(|i| (i, f.mods.alt)));
+    let export_targets = if matches!(&seen.change, Some(Settings::Format(_))) || screens || export_clicked {
+        if sel.is_empty() { st.doc.assets.iter().map(|a| a.id).collect() } else { sel.to_vec() }
+    } else {
+        Vec::new()
+    };
+    let remove_targets = if matches!(footer_pick, Some((0, _))) { sel.to_vec() } else { Vec::new() };
     // Act on what the panel saw (the document is no longer borrowed).
     for (id, name) in seen.renames {
         run_command(app, "assets.rename", json!({ "asset": id, "name": name }));
@@ -707,7 +716,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(Settings::Set(p)) => {
             run_command(app, "assets.settings.set", p);
         }
-        Some(Settings::Format(f)) => format_settings(app, &sel_or_all(&sel, &all), &f),
+        Some(Settings::Format(f)) => format_settings(app, &export_targets, &f),
         None => {}
     }
     if let Some(pick) = seen.save {
@@ -716,16 +725,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some((assets, format)) = seen.format_3d {
         run_command(app, "assets.set3DFormat", json!({ "assets": assets, "format": format }));
     }
-    match footer.as_ref().and_then(|f| f.picked.map(|i| (i, f.mods.alt))) {
-        Some((0, _)) => remove_selected(app, &sel),
+    match footer_pick {
+        Some((0, _)) => remove_selected(app, &remove_targets),
         Some((_, alt)) => collect(app, None, alt),
         None => {}
     }
     if screens {
-        open_export_for_screens_assets(app, Some(&sel_or_all(&sel, &all)));
+        open_export_for_screens_assets(app, Some(&export_targets));
     }
     if export_clicked {
-        export(app, sel_or_all(&sel, &all));
+        export(app, export_targets);
     }
     match seen.tile {
         Some(TileAct::Export(targets)) => export(app, targets),
