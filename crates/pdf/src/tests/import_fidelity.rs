@@ -676,8 +676,11 @@ fn hyphenated_font_names_resolve_to_the_longest_available_family() {
 /// LibHaru can repeat the face style after a comma in the subset's BaseFont name.
 #[test]
 fn repeated_pdf_style_keeps_the_same_family_and_face() {
-    for families in [crate::import_text::Families::of(&[]), crate::import_text::Families::of(&["Vctest Sans"])] {
-        assert_eq!(families.resolve("HPDFAB+VctestSans-Bold,Bold", None, false), families.resolve("VctestSans-Bold", None, false));
+    let missing = crate::import_text::Families::of(&[]);
+    let available = crate::import_text::Families::of(&["Vctest Sans"]);
+    for name in ["HPDFAB+VctestSans-Bold,Bold", "VctestSans-Bold"] {
+        assert_eq!(missing.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), false), "{name}");
+        assert_eq!(available.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), true), "{name}");
     }
 }
 
