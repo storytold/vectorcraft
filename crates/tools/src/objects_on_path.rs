@@ -1252,7 +1252,7 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         assert_eq!(t.overlays(&cx).len(), 1, "the path is highlighted");
         t.hover_ended(&cx);
-        assert!(t.overlays(&cx).is_empty(), "leaving the canvas removes target and widget hover feedback");
+        assert!(t.overlays(&cx).is_empty(), "leaving the canvas removes the target hover outline");
         t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         assert_eq!(t.overlays(&cx).len(), 1, "the highlight returns on reentry");
         t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
@@ -1632,6 +1632,22 @@ mod tests {
         n.extras_mut().objects_on_path = Some(Box::new(vectorcraft_doc::objects_on_path::ObjectsOnPath { spacing, start, ..rec }));
         vectorcraft_doc::objects_on_path::place(n, &symbols);
         (d, g, sel)
+    }
+
+    #[test]
+    fn member_hover_disappears_when_the_pointer_leaves_the_canvas() {
+        let (doc, _, selection) = group_doc(0.0);
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = ObjectsOnPathTool::default();
+        let hover = ev(PointerKind::Move, 0.0, 300.0);
+        tool.pointer(&context, &hover);
+        let ring = member_hover(&context, hover.pos).expect("the pointer is over a selected group's member widget");
+        assert!(tool.overlays(&context).contains(&ring));
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(tool.overlays(&context).contains(&ring));
     }
 
     /// The Space and start a drag's last action previews, to 1/1,000,000 pt.
