@@ -35,6 +35,7 @@ craft-font-store = { workspace = true }
 craft-font-features = { workspace = true }
 craft-font-cmap = { workspace = true }
 craft-font-color = { workspace = true }
+craft-font-metrics = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
 craft-texture = { workspace = true }

@@ -974,6 +974,7 @@ pub(crate) mod testutil {
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,
+            highlight_nearest_scissors_cut: false,
             snap_tolerance: 2.0,
             handles_multiple: true,
             corner_widget_max_angle: 177.0,

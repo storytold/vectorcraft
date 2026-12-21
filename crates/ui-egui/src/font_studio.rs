@@ -22,7 +22,7 @@ use vectorcraft_engine::font_collection::{STYLES, collection_documents, export_c
 use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
-    MAX_FONT_FEATURE_FILE_BYTES, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Style, builtin_character_set, character_set_coverage,
+    MAX_FONT_FEATURE_FILE_BYTES, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set, character_set_coverage,
     collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
     spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
 };
@@ -197,6 +197,16 @@ pub(crate) struct Studio {
     import_characters: String,
     #[serde(skip)]
     metric_character: String,
+    #[serde(skip)]
+    metric_link_target: Option<Metric>,
+    #[serde(skip)]
+    metric_link_source: String,
+    #[serde(skip)]
+    metric_link_source_kind: Option<Metric>,
+    #[serde(skip)]
+    metric_link_scale: Option<f64>,
+    #[serde(skip)]
+    metric_link_offset: i16,
     #[serde(skip)]
     coverage: String,
     #[serde(skip)]
@@ -494,6 +504,82 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
     });
     changed
 }
+fn metric_label(metric: Metric) -> &'static str {
+    match metric {
+        Metric::Advance => "Advance",
+        Metric::Left => "Left bearing",
+        Metric::Right => "Right bearing",
+    }
+}
+
+fn linked_metrics_ui(ui: &mut egui::Ui, studio: &mut Studio, action: &mut Option<&'static str>, lang: crate::i18n::Lang) -> bool {
+    let tr = |text: &'static str| crate::i18n::tr(lang, text);
+    let mut changed = false;
+    ui.collapsing(tr("Linked glyph metrics"), |ui| {
+        ui.label(tr("Linked values update when you set a link or select Update linked metrics."));
+        let target_label = tr("Target character");
+        ui.label(target_label);
+        let target_field = TextField::new(target_label, Bind::bound(&mut studio.metric_character)).limit(None).escape_keeps().show(ui).response.id;
+        let target = studio.metric_link_target.unwrap_or(Metric::Advance);
+        let source = studio.metric_link_source_kind.unwrap_or(Metric::Advance);
+        let entries = [Metric::Advance, Metric::Left, Metric::Right].map(|metric| Entry::new(metric, tr(metric_label(metric))));
+        studio.metric_link_target =
+            Some(Select::new(tr("Target metric"), Bind::given(target), &entries).show(ui).events.committed().copied().unwrap_or(target));
+        let label = tr("Source character");
+        ui.label(label);
+        TextField::new(label, Bind::bound(&mut studio.metric_link_source)).limit(None).escape_keeps().show(ui);
+        studio.metric_link_source_kind =
+            Some(Select::new(tr("Source metric"), Bind::given(source), &entries).show(ui).events.committed().copied().unwrap_or(source));
+        ui.horizontal_wrapped(|ui| {
+            let scale = ui.label(tr("Scale"));
+            ui.add(egui::DragValue::new(studio.metric_link_scale.get_or_insert(1.0)).speed(0.05).range(-100.0..=100.0)).labelled_by(scale.id);
+            let offset = ui.label(tr("Offset"));
+            ui.add(egui::DragValue::new(&mut studio.metric_link_offset).range(-16000..=16000)).labelled_by(offset.id);
+        });
+        if ui.button(tr("Set metric link")).clicked() {
+            *action = Some("metric-link-set");
+        }
+        if ui.add_enabled(!studio.features.glyph_metric_links.is_empty(), egui::Button::new(tr("Update linked metrics"))).clicked() {
+            *action = Some("metric-link-update");
+        }
+        let mut remove = None;
+        for (&ch, links) in &studio.features.glyph_metric_links {
+            for (metric, link) in [(Metric::Advance, &links.advance), (Metric::Left, &links.left), (Metric::Right, &links.right)] {
+                if let Some(link) = link {
+                    ui.push_id((ch, metric as u8), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let link_name = format!("{ch} {} = {} {}", tr(metric_label(metric)), link.glyph, tr(metric_label(link.metric)));
+                            ui.label(format!("{link_name} × {} + {}", link.scale, link.offset));
+                            let button = ui.button(tr("Remove link"));
+                            ui.ctx().accesskit_node_builder(button.id, |node| node.set_label(format!("{} {link_name}", tr("Remove link"))));
+                            if button.clicked() {
+                                remove = Some((ch, metric, button.has_focus()));
+                            }
+                        });
+                    });
+                }
+            }
+        }
+        if let Some((ch, metric, had_focus)) = remove
+            && let Some(links) = studio.features.glyph_metric_links.get_mut(&ch)
+        {
+            match metric {
+                Metric::Advance => links.advance = None,
+                Metric::Left => links.left = None,
+                Metric::Right => links.right = None,
+            }
+            if links.advance.is_none() && links.left.is_none() && links.right.is_none() {
+                studio.features.glyph_metric_links.remove(&ch);
+            }
+            if had_focus {
+                focus::request(ui.ctx(), FocusTarget::Id(target_field));
+            }
+            changed = true;
+        }
+    });
+    changed
+}
+
 impl Studio {
     fn refresh_palette_colors(&mut self, doc: &vectorcraft_doc::Document) {
         use vectorcraft_color::cms;
@@ -653,10 +739,59 @@ impl Studio {
             app.ui.font_import_error = self.build(app, action).err();
             return;
         }
-        let result = if action == "settings" { self.store(&mut app.session) } else { self.build(app, action) };
+        let result = match action {
+            "settings" => self.store(&mut app.session),
+            "metric-link-set" => self.set_metric_link(&mut app.session),
+            "metric-link-update" => self.update_metric_links(&mut app.session, self.features.clone()),
+            _ => self.build(app, action),
+        };
         if let Err(error) = result {
             self.error = error;
         }
+    }
+
+    fn metric_link_params(&self, features: &Features) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space,
+            "margin": self.margin, "features": features
+        })
+    }
+
+    fn update_metric_links(&mut self, session: &mut vectorcraft_engine::Session, features: Features) -> Result<(), String> {
+        let params = self.metric_link_params(&features);
+        let result = session.execute("document.updateLinkedFontMetrics", &params).map_err(|error| match error {
+            vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
+            other => other.to_string(),
+        })?;
+        self.features = serde_json::from_value(result["features"].clone()).map_err(|error| error.to_string())?;
+        self.suggestion = None;
+        self.preview = None;
+        self.spacing = None;
+        self.mapped.clear();
+        self.checked_format = None;
+        self.audit = None;
+        self.clear_specimen_notice();
+        Ok(())
+    }
+
+    fn set_metric_link(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
+        let mut target = self.metric_character.chars();
+        let ch = target.next().filter(|_| target.next().is_none()).ok_or("Enter one mapped target character.")?;
+        let mut features = self.features.clone();
+        let links = features.glyph_metric_links.entry(ch).or_default();
+        let source = self.metric_link_source_kind.unwrap_or(Metric::Advance);
+        let link = MetricLink {
+            glyph: self.metric_link_source.clone(),
+            metric: source,
+            scale: self.metric_link_scale.unwrap_or(1.0),
+            offset: f64::from(self.metric_link_offset),
+        };
+        match self.metric_link_target.unwrap_or(Metric::Advance) {
+            Metric::Advance => links.advance = Some(link),
+            Metric::Left => links.left = Some(link),
+            Metric::Right => links.right = Some(link),
+        }
+        self.update_metric_links(session, features)
     }
 
     fn set_custom_metrics(&mut self, doc: &vectorcraft_doc::Document) -> Result<(), String> {
@@ -2281,6 +2416,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     }
                 });
                 if let Some((ch, had_focus)) = remove {
+                    s.features.glyph_metric_links.remove(&ch);
                     s.features.glyph_metrics.remove(&ch);
                     if had_focus {
                         focus::request(ui.ctx(), FocusTarget::Id(character));
@@ -2288,6 +2424,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     changed = true;
                 }
             });
+            changed |= linked_metrics_ui(ui, &mut s, &mut action, lang);
             changed |= kerning_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("Apply kerning to groups"), |ui| {
                 let left = ui.label(tr("Left characters"));
@@ -4129,6 +4266,162 @@ mod tests {
         let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
         doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
         Ok(doc)
+    }
+
+    fn linked_metrics_document() -> Result<Document, String> {
+        let mut doc = metrics_document(600.)?;
+        let mut other = doc.artboards[0].clone();
+        other.id += 1;
+        other.name = "B".into();
+        other.rect = Rect::new(650., 0., 1250., 1000.);
+        doc.artboards.push(other);
+        let layer = doc.layers[0].id;
+        let outline = shapes::rectangle(Rect::new(680., 50., 880., 420.));
+        let node = Node::path(doc.alloc_id(), outline, Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|error| error.to_string())?;
+        Ok(doc)
+    }
+
+    #[test]
+    fn linked_metrics_update_explicitly_and_survive_saved_settings() -> Result<(), String> {
+        let doc = linked_metrics_document()?;
+        let mut studio = Studio {
+            family: "Linked Proof".into(),
+            metric_character: "B".into(),
+            metric_link_source: "A".into(),
+            metric_link_offset: 20,
+            ..Default::default()
+        };
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc.clone(), None);
+        let revision = session.active().ok_or("Missing drawing")?.revision;
+        studio.set_metric_link(&mut session)?;
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 620, left_bearing: 30 });
+        studio.metric_character = "A".into();
+        studio.set_custom_metrics(&doc)?;
+        studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 700;
+        assert_eq!(studio.features.glyph_metrics[&'B'].advance, 620);
+        let result =
+            session.execute("document.updateLinkedFontMetrics", &studio.metric_link_params(&studio.features)).map_err(|error| error.to_string())?;
+        let updated: Features = serde_json::from_value(result["features"].clone()).map_err(|error| error.to_string())?;
+        assert_eq!(updated.glyph_metrics[&'B'].advance, 720);
+        assert_eq!(session.active().ok_or("Missing drawing")?.revision, revision);
+        assert!(session.active().ok_or("Missing drawing")?.doc.unknown.get(KEY).is_none());
+        studio.update_metric_links(&mut session, studio.features.clone())?;
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 720, left_bearing: 30 });
+        let before = studio.features.clone();
+        studio.metric_link_source = "B".into();
+        assert!(studio.set_metric_link(&mut session).is_err());
+        assert_eq!(studio.features, before, "cyclic link cannot change saved rules or metrics");
+        studio.store(&mut session)?;
+        let saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).ok_or("Missing settings")?;
+        let reopened: Studio = serde_json::from_value(saved.clone()).map_err(|error| error.to_string())?;
+        assert_eq!(reopened.features.glyph_metric_links, before.glyph_metric_links);
+        assert_eq!(reopened.features.glyph_metrics, before.glyph_metrics);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_metric_controls_apply_updates_in_the_font_studio_panel() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(linked_metrics_document()?, None);
+        let uid = session.active().map(|state| state.uid);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Linked Proof".into(), ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Linked glyph metrics");
+        panel.frame();
+        panel.set_text("Target character", "B");
+        panel.set_text("Source character", "A");
+        panel.click("Set metric link");
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
+        assert_eq!(studio.features.glyph_metric_links.len(), 1);
+        panel.click("Update linked metrics");
+        panel.frame();
+        panel.click("Save Settings");
+        panel.frame();
+        let saved = panel.app().session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned().ok_or("Missing saved settings")?;
+        let reopened: Studio = serde_json::from_value(saved).map_err(|error| error.to_string())?;
+        assert_eq!(reopened.features.glyph_metrics[&'B'].advance, 600);
+        assert_eq!(reopened.features.glyph_metric_links, studio.features.glyph_metric_links);
+        Ok(())
+    }
+    #[test]
+    fn removing_a_link_with_the_keyboard_restores_focus_to_the_target_character() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(linked_metrics_document()?, None);
+        let uid = session.active().map(|state| state.uid);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.ui.font_studio = Some(Studio { open: true, uid, family: "Linked Proof".into(), ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Linked glyph metrics");
+        panel.frame();
+        panel.set_text("Target character", "B");
+        panel.set_text("Source character", "A");
+        panel.click("Set metric link");
+        panel.frame();
+        let remove = "Remove link B Advance = A Advance";
+        panel.focus(remove);
+        assert!(panel.focused(remove), "the link button has keyboard focus");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        assert!(studio.features.glyph_metric_links.is_empty(), "the link is removed");
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 }, "the numeric metrics are retained");
+        assert!(panel.focused("Target character"), "keyboard focus returns to the existing editor");
+        Ok(())
+    }
+
+    #[test]
+    fn linked_metric_remove_buttons_have_distinct_accessible_names() -> Result<(), String> {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(linked_metrics_document()?, None);
+        let uid = session.active().map(|state| state.uid);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        let mut studio = Studio { open: true, uid, family: "Linked Proof".into(), ..Default::default() };
+        studio.features.glyph_metrics.insert('B', GlyphMetrics { advance: 600, left_bearing: 30 });
+        let links = studio.features.glyph_metric_links.entry('B').or_default();
+        links.advance = Some(MetricLink::new("A", Metric::Advance));
+        links.left = Some(MetricLink::new("A", Metric::Left));
+        app.ui.font_studio = Some(studio);
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        panel.click("Linked glyph metrics");
+        panel.frame();
+        let advance = "Remove link B Advance = A Advance";
+        let left = "Remove link B Left bearing = A Left bearing";
+        let names = panel.read_out();
+        assert!(names.iter().any(|name| name.ends_with(advance)), "the advance removal is named by its link");
+        assert!(names.iter().any(|name| name.ends_with(left)), "the left bearing removal is named by its link");
+        panel.focus(advance);
+        for _ in 0..30 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        assert!(panel.focused(advance), "the named removal can receive keyboard focus");
+        assert!(focused_shows_whole(&panel), "the named removal is fully visible before clicking");
+        panel.click(advance);
+        panel.frame();
+        let studio = panel.app().ui.font_studio.as_ref().ok_or("Missing Font Studio")?.clone();
+        let links = &studio.features.glyph_metric_links[&'B'];
+        assert!(links.advance.is_none(), "the identified link is removed");
+        assert_eq!(links.left, Some(MetricLink::new("A", Metric::Left)), "the other link remains");
+        assert_eq!(studio.features.glyph_metrics[&'B'], GlyphMetrics { advance: 600, left_bearing: 30 });
+        Ok(())
     }
 
     #[test]
@@ -5992,6 +6285,8 @@ mod tests {
         panel.frame();
         let last = "Reset metrics T";
         panel.focus("Edit kerning pairs");
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert!(panel.focused("Linked glyph metrics"), "Shift+Tab visits the linked metrics section");
         panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
         // Both scrolls run their animations to the end.
         for _ in 0..30 {

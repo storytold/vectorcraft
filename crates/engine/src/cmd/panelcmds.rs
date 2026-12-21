@@ -1577,6 +1577,46 @@ pub(crate) fn select_story_range(s: &mut Session, id: NodeId, anchor: usize, car
     select_story_range_impl(s, id, anchor, caret, false).map(|_| ())
 }
 
+/// After a command changed the `bytes` bytes from byte `at` of the story that frame `id` belongs to, the
+/// Type tool selects them in the frame that holds the first of them, up to that frame's end, with the
+/// anchor at the end when `backward`. When it cannot edit that frame (hidden, locked or outside the
+/// isolated group), it keeps a caret in `id`, at the side the characters flowed out of. While the Type
+/// tool does not edit `id` (a replay of the journal), only that frame, or `id` when that frame cannot
+/// be edited, becomes the selection when it is not selected, as when the command first ran.
+pub(crate) fn keep_changed_selection(s: &mut Session, id: NodeId, at: usize, bytes: usize, backward: bool) -> Result<()> {
+    let (mut start, mut own) = (0, (0, 0));
+    let (mut end, mut holder) = (at, id);
+    for (frame, len) in story_frames(s, id) {
+        if frame == id {
+            own = (start, len);
+        }
+        if (start..start + len).contains(&at) {
+            end = (at + bytes).min(start + len);
+            holder = frame;
+        }
+        start += len;
+    }
+    if !s.tool_has_text_selection() || s.tool_options().get("editing").and_then(Value::as_u64) != Some(id.0) {
+        let unselected = s.active().and_then(|st| {
+            let lineage = |frame: NodeId| st.doc.ancestry(frame).unwrap_or_default();
+            let enterable =
+                st.doc.is_editable_with(&st.doc.locked_artboards(), holder) && st.isolation.is_none_or(|group| lineage(holder).contains(&group));
+            let frame = if enterable { holder } else { id };
+            (!lineage(frame).iter().chain([&frame]).any(|n| st.selection.contains(*n))).then_some(frame)
+        });
+        if let Some(frame) = unselected {
+            s.select(|_, sel| sel.set([frame]))?;
+        }
+        return Ok(());
+    }
+    let (anchor, caret) = if backward { (end, at) } else { (at, end) };
+    if !select_story_range_impl(s, id, anchor, caret, true)? {
+        let side = if at < own.0 { 0 } else { own.1 };
+        s.set_tool_option("select", &json!({"start": side, "end": side}));
+    }
+    Ok(())
+}
+
 fn select_story_range_impl(s: &mut Session, id: NodeId, anchor: usize, caret: usize, complete: bool) -> Result<bool> {
     let edit_context = if complete {
         let Some(st) = s.active() else { return Ok(false) };
