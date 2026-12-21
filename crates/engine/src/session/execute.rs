@@ -742,17 +742,33 @@ impl Session {
     /// Nothing is recorded while saved steps play, or for the Live Action commands, which
     /// are not journaled anyway.
     pub(crate) fn record_live_action(&mut self, id: &str, params: &Value) {
+        // Whatever this call records (or does not) replaces the take-back target: only
+        // the entry recorded here may go when this command's journal entry is taken back.
         if self.replaying || id.starts_with("liveAction.") {
+            self.clear_live_record();
             return;
         }
         // A PDF password is never recorded: a padlocked entry is saved with the
         // document, and an action does not keep PDF passwords either.
         if Self::has_pdf_password(params) {
+            self.clear_live_record();
             return;
         }
-        let Some(label) = crate::cmd::find_command(id).map(|spec| spec.label) else { return };
+        let Some(label) = crate::cmd::find_command(id).map(|spec| spec.label) else {
+            self.clear_live_record();
+            return;
+        };
         if let Some(st) = self.active_mut() {
             st.live_action.record(label.to_string(), id.to_string(), params.clone());
+        } else {
+            self.clear_live_record();
+        }
+    }
+
+    /// Forget every document's take-back target: the next take-back removes nothing.
+    fn clear_live_record(&mut self) {
+        for st in &mut self.docs {
+            st.live_action.clear_last_recorded();
         }
     }
 
@@ -878,11 +894,12 @@ impl Session {
         self.journal.get(last).filter(|(entry, _)| entry == id)?;
         let (_, params) = self.journal.pop_provisional()?;
         // The Live Action entry that mirrored this provisional entry goes with it; the
-        // final accepted command is recorded again by `journal_written`.
-        let taken = self.active_mut().is_some_and(|st| st.live_action.take_back(id, &params));
-        if !taken {
+        // final accepted command is recorded again by `journal_written`. Only the entry
+        // the recording call made goes: the match is by that call's identity, never by
+        // searching for the command and params.
+        if !self.active_mut().is_some_and(|st| st.live_action.take_back_provisional(id, &params)) {
             for st in &mut self.docs {
-                if st.live_action.take_back(id, &params) {
+                if st.live_action.take_back_provisional(id, &params) {
                     break;
                 }
             }

@@ -538,22 +538,22 @@ fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
     }
 }
 
-/// Save an entry or a group as a regular action in the Actions panel's current set.
+/// Save an entry or a group as a regular action in the Actions panel's current set: one
+/// `command.batch` step holding the entry's flattened steps, so the action plays them with
+/// the same per-step execution options Live Action playback uses.
 fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     let out = match app.run("liveAction.steps", json!({ "id": id })) {
         Ok(out) => out,
         Err(e) => return app.status(e),
     };
     let name = out["name"].as_str().unwrap_or("Live Action").to_string();
-    let steps: Vec<(String, Value)> = out["steps"]
-        .as_array()
-        .map(|steps| steps.iter().filter_map(|s| Some((s["command"].as_str()?.to_string(), s["params"].clone()))).collect())
-        .unwrap_or_default();
+    let steps: Vec<Value> = out["steps"].as_array().cloned().unwrap_or_default();
     if steps.is_empty() {
         return app.status(tl!("Nothing to save: the entry has no steps.").to_string());
     }
     let name = app.ui.actions.unique_name(&name);
-    let mut action = craft::automation::actions::Action::new(name.clone(), crate::panels::actions::model::steps_from(steps));
+    let batch = craft::automation::actions::ActionStep::new("command.batch", json!({ "label": name, "commands": steps }));
+    let mut action = craft::automation::actions::Action::new(name.clone(), vec![batch]);
     // Into the current set while it lasts, as New Action saves, else the first set.
     let sets = app.ui.actions.sets();
     action.set = app
@@ -687,6 +687,30 @@ mod tests {
         let mut app = panel.app();
         run(&mut app, "select.all", json!({}));
         assert_eq!(app.session.active().unwrap().selection.len(), 2, "playing the entry drew the rectangle again");
+    }
+
+    #[test]
+    fn saving_an_entry_as_an_action_keeps_it_as_one_batch_step() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let live = run(&mut app, "liveAction.list", json!({}));
+        let entry = live["liveAction"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["command"] == "shape.rectangle")
+            .and_then(|n| n["id"].as_u64())
+            .unwrap();
+        save_as_action(&mut app, entry);
+        let saved = app.ui.actions.actions().iter().find(|a| a.name.starts_with("Rectangle")).expect("the saved action");
+        assert_eq!(saved.steps.len(), 1, "the entry is one batch step, not one step per command");
+        let step = &saved.steps[0];
+        assert_eq!(step.command, "command.batch");
+        let inner = step.params["commands"].as_array().expect("the batch step holds the entry's steps");
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0]["command"], "shape.rectangle");
     }
 
     #[test]

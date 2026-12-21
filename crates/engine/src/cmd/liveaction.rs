@@ -275,49 +275,115 @@ fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id, "collapsed": collapsed }))
 }
 
-/// The batch options that apply to a whole recorded `command.batch` and so carry to
-/// each step it flattens into.
-const BATCH_OPTIONS: [&str; 3] = ["fileAccess", "requireSavePath", "artboard"];
+/// Step-level flags the batch runner reads beside `command`/`params`, kept when a
+/// recorded step flattens so playback treats it as the recorded run did.
+const STEP_FLAGS: [&str; 3] = ["standalonePaints", crate::cmd::fileio::RESTORED_SELECTION, crate::cmd::fileio::KEEP_NEW_ART_PAINTS];
+
+/// What a recorded `command.batch` carries into the steps it flattens into. Restrictions
+/// combine with each nested batch's own as the runner combines them: file access ANDs (an
+/// outer `false` confines every step), save-path requirements OR. The artboard is the
+/// outermost batch's: an inner batch never ran, its steps ran under the outer one.
+#[derive(Clone, Copy)]
+struct Carry {
+    file_access: bool,
+    require_save_path: bool,
+    artboard: Option<u64>,
+}
 
 /// Expand `steps` into flat batch steps: a recorded `command.batch` entry cannot nest
-/// inside the playback batch, so its own steps take its place, carrying the batch's
-/// whole-batch options (`fileAccess`, `requireSavePath`, `artboard`) to each step that
-/// does not name its own. The recorded params are the journal's; replay takes the
-/// replay-only values out, as an action's steps do.
-fn flattened_steps(steps: Vec<(String, Value)>) -> Vec<Value> {
-    fn expand(step: Value, inherited: &[(String, Value)], out: &mut Vec<Value>) {
+/// inside the playback batch, so its own steps take its place. The recorded params are
+/// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
+/// resolves the recorded batch's artboard into each step's own parameter, as the batch
+/// runner would resolve its outer artboard at playback.
+fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
+    fn expand(s: &Session, step: Value, carry: &Carry, out: &mut Vec<Value>) {
         let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
         if command != "command.batch" {
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
             crate::command_sets::strip_replay_only(&command, &mut params);
             let mut flat = json!({ "command": command, "params": params });
-            for key in BATCH_OPTIONS {
-                if let Some(v) = step.get(key).filter(|v| !v.is_null()).or_else(|| inherited.iter().find(|(k, _)| k == key).map(|(_, v)| v)) {
+            for key in STEP_FLAGS {
+                if let Some(v) = step.get(key).filter(|v| !v.is_null()) {
                     flat[key] = v.clone();
                 }
+            }
+            if !(step_bool(&step, "fileAccess", true) && carry.file_access) {
+                flat["fileAccess"] = Value::Bool(false);
+            }
+            if step_bool(&step, "requireSavePath", false) || carry.require_save_path {
+                flat["requireSavePath"] = Value::Bool(true);
+            }
+            if let Some(artboard) = carry.artboard
+                && let Some(params) = flat.get_mut("params")
+            {
+                resolve_artboard(s, &command, params, artboard);
             }
             out.push(flat);
             return;
         }
         let params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
-        let mut carried: Vec<(String, Value)> = inherited.to_vec();
-        for key in BATCH_OPTIONS {
-            if let Some(v) = step.get(key).filter(|v| !v.is_null()).or_else(|| params.get(key).filter(|v| !v.is_null())) {
-                carried.retain(|(k, _)| k != key);
-                carried.push((key.to_string(), v.clone()));
-            }
-        }
+        let next = Carry {
+            file_access: carry.file_access && batch_bool(&params, "fileAccess", true),
+            require_save_path: carry.require_save_path || batch_bool(&params, "requireSavePath", false),
+            artboard: carry.artboard.or_else(|| params.get("artboard").and_then(Value::as_u64)),
+        };
         if let Some(inner) = params.get("commands").and_then(Value::as_array) {
             for step in inner {
-                expand(step.clone(), &carried, out);
+                expand(s, step.clone(), &next, out);
             }
         }
     }
     let mut out = Vec::new();
+    let carry = Carry { file_access: true, require_save_path: false, artboard: None };
     for (command, params) in steps {
-        expand(json!({ "command": command, "params": params }), &[], &mut out);
+        expand(s, json!({ "command": command, "params": params }), &carry, &mut out);
     }
     out
+}
+
+/// A step's own `key` switch (`default` when absent or null, as the runner reads it).
+fn step_bool(step: &Value, key: &str, default: bool) -> bool {
+    step.get(key).filter(|v| !v.is_null()).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// A recorded batch's own `key` switch from its params (`default` when absent or null).
+fn batch_bool(params: &Value, key: &str, default: bool) -> bool {
+    params.get(key).filter(|v| !v.is_null()).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// Resolve a recorded batch's artboard into a step's own parameter, as the batch runner
+/// resolves its outer artboard: the commands that act on the active artboard name it,
+/// Fit to Artwork Bounds and Fit to Selected Art name it as `index`, clamped to the
+/// document; explicit targets, artboard lists and Artboard-tool picks stay the runner's.
+fn resolve_artboard(s: &Session, command: &str, params: &mut Value, artboard: u64) {
+    use crate::command_sets::{FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD};
+    let key = if ON_ACTIVE_ARTBOARD.contains(&command) {
+        "artboard"
+    } else if FIT_ACTIVE_ARTBOARD.contains(&command) {
+        "index"
+    } else {
+        return;
+    };
+    let Some(obj) = params.as_object_mut() else { return };
+    if obj.contains_key(key) {
+        return;
+    }
+    if command == "artboard.fitToArt" && obj.contains_key("indices") {
+        return;
+    }
+    if command.starts_with("edit.pasteIn") {
+        if obj.contains_key("artboards") {
+            return;
+        }
+        if obj.get("artboard").is_none() && !super::edit::artboard_tool_picks(s).is_empty() {
+            return;
+        }
+    }
+    if command == "artboard.fitToArt" && !super::edit::artboard_tool_picks(s).is_empty() {
+        return;
+    }
+    let Some(last) = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1)) else { return };
+    obj.insert(key.into(), json!(usize::try_from(artboard).map_or(last, |a| a.min(last))));
 }
 
 fn play(s: &mut Session, p: &Value) -> Result<Value> {
@@ -331,7 +397,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Live Action item {id}")));
     };
-    let commands = flattened_steps(steps);
+    let commands = flattened_steps(s, steps);
     if commands.is_empty() {
         return Err(bad(C, "nothing to play"));
     }
@@ -349,7 +415,7 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Live Action item {id}")));
     };
-    let steps = flattened_steps(live.steps(id));
+    let steps = flattened_steps(s, live.steps(id));
     Ok(json!({ "name": name, "steps": steps }))
 }
 

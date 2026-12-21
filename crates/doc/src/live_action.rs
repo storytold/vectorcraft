@@ -93,6 +93,19 @@ impl LiveNode {
     }
 }
 
+/// The last call to [`LiveAction::record`]: what it recorded (or nothing, when the call
+/// recorded nothing), so taking back a provisional journal entry removes exactly that
+/// entry instead of searching by command and params.
+#[derive(Clone, Debug, PartialEq)]
+struct LastRecorded {
+    command: String,
+    params: serde_json::Value,
+    /// The entry's id, when the call recorded one.
+    entry: Option<u64>,
+    /// The list before the call, when it may have evicted an accepted entry.
+    pre_image: Option<Vec<LiveNode>>,
+}
+
 /// A document's Live Action list and its settings. (Playback Options are the Actions
 /// panel's, shared: the Live Action panel's settings menu opens that same dialog.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,6 +113,10 @@ impl LiveNode {
 pub struct LiveAction {
     #[serde(default)]
     pub nodes: Vec<LiveNode>,
+    /// What the last [`LiveAction::record`] call recorded, if anything: session flow
+    /// state, never saved with the document.
+    #[serde(skip)]
+    last_recorded: Option<LastRecorded>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
     /// History limit: at most this many entries are kept (0 keeps none). The oldest
@@ -125,7 +142,14 @@ fn default_limit() -> usize {
 
 impl Default for LiveAction {
     fn default() -> Self {
-        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: false, persist_locked: false }
+        Self {
+            nodes: Vec::new(),
+            last_recorded: None,
+            next_id: default_next_id(),
+            limit: default_limit(),
+            recording_paused: false,
+            persist_locked: false,
+        }
     }
 }
 
@@ -161,26 +185,64 @@ impl LiveAction {
     /// Reaching the limit removes the oldest removable entries first.
     pub fn record(&mut self, name: String, command: String, params: serde_json::Value) -> Option<u64> {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
+            self.last_recorded = None;
             return None;
         }
+        // A provisional record taken back later must not have evicted an accepted entry:
+        // keep the list from before, when this record may evict one.
+        let pre_image = (self.entry_count() >= self.limit).then(|| self.nodes.clone());
         let id = self.next_id;
         self.next_id += 1;
-        self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
+        self.nodes.push(LiveNode::Entry(LiveEntry {
+            id,
+            name,
+            command: command.clone(),
+            params: params.clone(),
+            lock: Lock::None,
+            pause_type: false,
+            hotkey: None,
+        }));
         self.enforce_limit();
         // The new entry itself can go again when everything older is padlocked.
-        self.find_entry(id).is_some().then_some(id)
+        let entry = self.find_entry(id).is_some().then_some(id);
+        self.last_recorded = Some(LastRecorded { command, params, entry, pre_image });
+        entry
     }
 
-    /// Take back the newest entry recorded for `command` with `params`: the provisional
-    /// counterpart of [`Self::record`], when the journal entry it mirrored is taken back
-    /// before its file is known. Only top-level entries are recorded, so only they go.
-    pub fn take_back(&mut self, command: &str, params: &serde_json::Value) -> bool {
-        let Some(index) = self.nodes.iter().rposition(|node| matches!(node, LiveNode::Entry(e) if e.command == command && &e.params == params))
-        else {
+    /// Forget a provisional record: the last [`LiveAction::record`] call's entry goes, and a
+    /// list it evicted an accepted entry from comes back. Only the call's own command with
+    /// its own params qualifies, so a paused recording or a take-back for another entry
+    /// changes nothing.
+    pub fn take_back_provisional(&mut self, command: &str, params: &serde_json::Value) -> bool {
+        let Some(last) = self.last_recorded.take() else { return false };
+        if last.command != command || last.params != *params {
+            self.last_recorded = Some(last);
             return false;
-        };
-        self.nodes.remove(index);
-        true
+        }
+        if let Some(pre_image) = last.pre_image {
+            // Nothing else ran between the record and its take-back, and enforcement only
+            // removes older entries (or the provisional one, handled below): with the
+            // provisional entry still the last node, the list is the one from before plus
+            // it, minus what its own enforcement evicted. Restoring the list from before
+            // brings those evicted entries back.
+            let provisional_at_end = last.entry.is_some_and(|eid| self.nodes.last().is_some_and(|n| n.id() == eid));
+            if provisional_at_end {
+                self.nodes = pre_image;
+                return true;
+            }
+            if last.entry.is_none() && self.nodes == pre_image {
+                // The provisional entry evicted itself; nothing to remove.
+                return true;
+            }
+        }
+        // Best effort: the provisional entry itself, if it is still a top-level node.
+        if let Some(eid) = last.entry
+            && let Some(index) = self.nodes.iter().position(|n| n.id() == eid)
+        {
+            self.nodes.remove(index);
+            return true;
+        }
+        last.entry.is_none()
     }
 
     /// Remove the oldest removable entries until the list fits the limit. Entries and
@@ -314,6 +376,13 @@ impl LiveAction {
             }
             None => false,
         }
+    }
+
+    /// Forget the last [`LiveAction::record`] call: a later take-back removes nothing.
+    /// A journaled command that records nothing (a replay, a password-bearing export, an
+    /// unknown command) calls this, so an older entry with the same command and params stays.
+    pub fn clear_last_recorded(&mut self) {
+        self.last_recorded = None;
     }
 
     /// Untick every entry's pause-this-type field.
@@ -739,14 +808,44 @@ mod tests {
     }
 
     #[test]
-    fn take_back_removes_only_the_newest_matching_recorded_entry() {
+    fn take_back_provisional_removes_only_the_last_record_with_its_params() {
         let mut live = recorded(&["a", "b"]);
         live.record("a".into(), "a".into(), serde_json::json!({ "x": 1 }));
-        assert!(live.take_back("a", &serde_json::json!({})));
-        assert_eq!(commands(&live), ["b", "a"], "the entry with different params stays");
-        assert!(!live.take_back("a", &serde_json::json!({ "x": 2 })));
-        assert!(live.take_back("a", &serde_json::json!({ "x": 1 })));
-        assert_eq!(commands(&live), ["b"]);
+        assert!(!live.take_back_provisional("a", &serde_json::json!({})), "params must match the last record");
+        assert_eq!(commands(&live), ["a", "b", "a"]);
+        assert!(live.take_back_provisional("a", &serde_json::json!({ "x": 1 })), "the last record goes");
+        assert_eq!(commands(&live), ["a", "b"]);
+        assert!(!live.take_back_provisional("a", &serde_json::json!({ "x": 1 })), "a consumed record cannot go twice");
+    }
+
+    #[test]
+    fn take_back_provisional_changes_nothing_when_the_last_record_recorded_nothing() {
+        let mut live = recorded(&["a", "b"]);
+        live.recording_paused = true;
+        assert_eq!(live.record("c".into(), "c".into(), serde_json::json!({})), None);
+        assert!(!live.take_back_provisional("c", &serde_json::json!({})), "a paused recording leaves no entry to take back");
+        assert_eq!(commands(&live), ["a", "b"]);
+    }
+
+    #[test]
+    fn take_back_provisional_restores_an_entry_evicted_at_the_limit() {
+        let mut live = LiveAction { limit: 2, ..LiveAction::default() };
+        live.record("a".into(), "a".into(), serde_json::json!({}));
+        live.record("b".into(), "b".into(), serde_json::json!({}));
+        live.record("c".into(), "c".into(), serde_json::json!({}));
+        assert_eq!(commands(&live), ["b", "c"], "the provisional entry evicts a");
+        assert!(live.take_back_provisional("c", &serde_json::json!({})));
+        assert_eq!(commands(&live), ["a", "b"], "canceling the provisional entry brings the evicted one back");
+    }
+
+    #[test]
+    fn take_back_provisional_keeps_a_list_whose_provisional_evicted_itself() {
+        let mut live = LiveAction { limit: 1, ..LiveAction::default() };
+        live.record("a".into(), "a".into(), serde_json::json!({}));
+        live.set_lock(1, Lock::Full);
+        assert_eq!(live.record("b".into(), "b".into(), serde_json::json!({})), None, "the provisional entry evicts itself");
+        assert!(live.take_back_provisional("b", &serde_json::json!({})));
+        assert_eq!(commands(&live), ["a"]);
     }
 
     #[test]

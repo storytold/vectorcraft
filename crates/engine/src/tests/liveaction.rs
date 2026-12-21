@@ -141,25 +141,56 @@ fn a_recorded_batch_entry_plays_its_steps_without_nesting() {
     // A preview commit records a `command.batch` entry holding the steps it ran, with the
     // batch's whole-batch options beside them.
     let recorded = json!({
-        "label": "Draw and fill",
+        "label": "Draw, fill and select",
         "fileAccess": false,
+        "requireSavePath": true,
+        "artboard": 5,
         "commands": [
-            { "command": "shape.rectangle", "params": { "x": 20, "y": 20, "width": 60, "height": 60 } },
-            { "command": "paint.setFill", "params": { "color": "#ff0000" } }
+            {
+                "command": "shape.rectangle",
+                "params": { "x": 20, "y": 20, "width": 60, "height": 60 },
+                "fileAccess": true,
+                "standalonePaints": true,
+                "restoredSelection": true,
+                "keepNewArtPaints": true
+            },
+            { "command": "paint.setFill", "params": { "color": "#ff0000" } },
+            {
+                "command": "command.batch",
+                "params": {
+                    "fileAccess": true,
+                    "commands": [{ "command": "shape.rectangle", "params": { "x": 90, "y": 20, "width": 60, "height": 60 } }]
+                }
+            },
+            { "command": "select.allOnArtboard", "params": {} }
         ]
     });
     let batch = s.active_mut().unwrap().live_action.record("Batch".into(), "command.batch".into(), recorded).unwrap();
-    // The exported steps are the batch's own, carrying its whole-batch options.
+    // The exported steps are the batch's own steps.
     let steps = s.execute("liveAction.steps", &json!({ "id": batch })).unwrap();
-    let names: Vec<&str> = steps["steps"].as_array().unwrap().iter().map(|step| step["command"].as_str().unwrap()).collect();
-    assert_eq!(names, ["shape.rectangle", "paint.setFill"], "{steps}");
-    assert!(steps["steps"].as_array().unwrap().iter().all(|step| step["fileAccess"] == false), "{steps}");
+    let flat = steps["steps"].as_array().unwrap();
+    let names: Vec<&str> = flat.iter().map(|step| step["command"].as_str().unwrap()).collect();
+    assert_eq!(names, ["shape.rectangle", "paint.setFill", "shape.rectangle", "select.allOnArtboard"], "{steps}");
+    // Restrictions combine as the runner combines them: an outer `fileAccess: false`
+    // confines every step, and an outer `requireSavePath: true` requires every step.
+    assert!(flat.iter().all(|step| step["fileAccess"] == false), "{steps}");
+    assert!(flat.iter().all(|step| step["requireSavePath"] == true), "{steps}");
+    // Step execution flags ride along; the recorded artboard resolves into the step's
+    // own parameter, clamped to the document.
+    assert_eq!(flat[0]["standalonePaints"], true);
+    assert_eq!(flat[0]["restoredSelection"], true);
+    assert_eq!(flat[0]["keepNewArtPaints"], true);
+    let last = s.active().and_then(|d| d.doc.artboards.len().checked_sub(1));
+    match last {
+        Some(last) => assert_eq!(flat[3]["params"]["artboard"], json!(last.min(5))),
+        None => assert!(flat[3]["params"].get("artboard").is_none()),
+    }
+    assert!(flat[3].get("artboard").is_none(), "the runner reads the batch option, not a step sibling");
     // Playing the entry repeats its steps as one batch, not a batch inside a batch.
     let undo_before = s.active().unwrap().history.undo.len();
     s.execute("liveAction.play", &json!({ "id": batch })).unwrap();
     assert_eq!(s.active().unwrap().history.undo.len(), undo_before + 1, "playback is one undo step");
-    s.execute("select.all", &json!({})).unwrap();
-    assert_eq!(s.active().unwrap().selection.len(), 1, "playing the batch entry drew the rectangle again");
+    assert_eq!(s.active().unwrap().selection.len(), 2, "playing the batch entry drew both rectangles");
 }
 
 #[test]
@@ -193,6 +224,34 @@ fn taking_back_a_provisional_entry_and_journaling_the_final_one() {
     let last = live["nodes"].as_array().unwrap().last().unwrap();
     assert_eq!(last["command"], "shape.rectangle");
     assert_eq!(last["params"]["path"], "final", "playback repeats the final command");
+}
+
+#[test]
+fn taking_back_a_paused_provisional_keeps_the_older_identical_entry() {
+    let mut s = session_with_doc();
+    let params = json!({ "x": 20, "y": 20, "width": 60, "height": 60 });
+    s.execute("shape.rectangle", &params).unwrap();
+    let before = commands(&mut s).len();
+    s.execute("liveAction.setRecording", &json!({ "paused": true })).unwrap();
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &params).unwrap();
+    assert_eq!(commands(&mut s).len(), before, "a paused recording adds nothing");
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    assert_eq!(commands(&mut s).len(), before, "the take-back leaves the older identical entry");
+}
+
+#[test]
+fn taking_back_a_provisional_entry_restores_the_limit_eviction() {
+    let mut s = session_with_doc();
+    s.execute("liveAction.setLimit", &json!({ "limit": 1 })).unwrap();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    assert_eq!(commands(&mut s).len(), 1);
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &json!({ "x": 90, "y": 20, "width": 60, "height": 60 })).unwrap();
+    assert_eq!(commands(&mut s).len(), 1, "the provisional entry evicts the accepted one at the limit");
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    let live = list(&mut s);
+    assert_eq!(live["nodes"][0]["params"]["x"], 20, "canceling brings the evicted entry back");
 }
 
 #[test]
