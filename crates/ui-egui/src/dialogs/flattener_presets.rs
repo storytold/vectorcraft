@@ -39,13 +39,17 @@ pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
 
 /// The presets, the built-in ones first.
 fn rows(app: &VectorcraftApp) -> Vec<ManagerRow> {
-    let built_ins = FlattenOptions::PRESETS.len();
-    app.session.flattener_presets().iter().enumerate().map(|(i, preset)| ManagerRow::new(preset.name.clone(), i < built_ins)).collect()
+    FlattenOptions::builtin_presets()
+        .into_iter()
+        .map(|preset| ManagerRow::new(preset.name, true))
+        .chain(app.session.prefs.flattener_presets.iter().map(|preset| ManagerRow::new(preset.name.as_str(), false)))
+        .collect()
 }
 
 /// The stored preset `name`.
 fn stored(app: &VectorcraftApp, name: &str) -> Value {
-    let found = app.session.flattener_presets().into_iter().find(|preset| preset.name == name);
+    let built_ins = FlattenOptions::builtin_presets();
+    let found = built_ins.iter().chain(&app.session.prefs.flattener_presets).find(|preset| preset.name == name);
     found.and_then(|preset| serde_json::to_value(preset).ok()).unwrap_or_default()
 }
 
