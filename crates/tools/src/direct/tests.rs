@@ -216,6 +216,8 @@ fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
             tool.spine = Some((blend, 1));
             tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
             assert_eq!(tool.hover_mark(&c), Some((path_id, p + Vec2::new(4.25, 0.0))));
+            let reselected = ToolContext { selection: &selection, ..c };
+            assert_eq!(tool.hover_mark(&reselected), None, "the now-visible focused handle hides the cached anchor ring");
             assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
             assert_eq!(
                 tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),

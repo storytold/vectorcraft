@@ -1966,6 +1966,10 @@ impl DirectSelectionTool {
         if cx.selection.contains(hover.owner) != hover.owner_selected {
             return None;
         }
+        if self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, hover.pointer, cx.point_tol())).is_some()
+        {
+            return None;
+        }
         if cx.plane_widget.is_some() {
             let grid = PerspectiveGrid::current(cx.doc);
             if grid.visible && grid.widget_hit_cx(cx, hover.pointer).is_some() {
