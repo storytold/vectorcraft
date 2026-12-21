@@ -45,13 +45,16 @@ pub struct LiveActionUi {
 }
 
 /// A stepped playback in progress: the document it plays in, the entries still to play
-/// and when the next one runs (seconds on the egui clock).
+/// and when the next one runs (seconds on the egui clock). `pause_pending` marks that a
+/// step just ran: the pause before the next step starts in the following frame, as
+/// ordinary Actions start theirs, so a slow step does not shorten it.
 #[derive(Clone, Debug)]
 pub struct LivePlaying {
     pub document: u64,
     pub entries: Vec<u64>,
     pub next: usize,
     pub due: f64,
+    pub pause_pending: bool,
 }
 
 /// One shown row of the list: an entry, or a group with its children under it.
@@ -65,7 +68,6 @@ struct Row {
     detail: String,
     lock: Lock,
     pause: bool,
-    hotkey: Option<String>,
 }
 
 impl Row {
@@ -124,7 +126,6 @@ fn flatten(live: &LiveAction) -> Vec<Row> {
                 detail: detail(&e.command, &e.hotkey),
                 lock: e.lock,
                 pause: e.pause_type,
-                hotkey: e.hotkey.clone(),
             }),
             LiveNode::Group(g) => {
                 rows.push(Row {
@@ -136,7 +137,6 @@ fn flatten(live: &LiveAction) -> Vec<Row> {
                     detail: child_count(&g.children.len()),
                     lock: g.lock,
                     pause: false,
-                    hotkey: g.hotkey.clone(),
                 });
                 if !g.collapsed {
                     for e in &g.children {
@@ -149,7 +149,6 @@ fn flatten(live: &LiveAction) -> Vec<Row> {
                             detail: detail(&e.command, &e.hotkey),
                             lock: e.lock,
                             pause: e.pause_type,
-                            hotkey: e.hotkey.clone(),
                         });
                     }
                 }
@@ -225,9 +224,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .show(ui, |ui, _| {
             let columns =
                 vec![ColumnSpec::toggle(PAUSE, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
-            // Padlocked rows can be played but not renamed or dragged.
-            let locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock != Lock::None).map(|r| r.key).collect();
-            let drag_locked = locked.clone();
+            // Fully padlocked rows can be played and renamed but not dragged; a history
+            // padlock stops only the history limit, so its rows still drag.
+            let drag_locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock == Lock::Full).map(|r| r.key).collect();
             let list = List::<u64>::new(tl!("Live Action"))
                 .id(ui.scope_id().with(("live-action-rows", document)))
                 .tree(true)
@@ -236,7 +235,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .deletable(true)
                 .row_menu()
                 .rename(true)
-                .can_rename(move |key: &u64| !locked.contains(key))
                 .can_drag(move |key: &u64| !drag_locked.contains(key))
                 .reorder(ReorderRule::new().into_groups())
                 .selection(Bind::bound(&mut selection))
@@ -292,12 +290,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             if let Some(key) = menu_row {
                 let row = rows.iter().find(|r| r.key == key);
-                let locked = row.is_some_and(|r| r.lock != Lock::None);
+                let fully_locked = row.is_some_and(|r| r.lock == Lock::Full);
                 let shown = Menu::context(tl!("Live Action"), &out.response).show(ui, |ui, _| {
                     if MenuItem::new(tl!("Play")).show(ui).ran {
                         acts.push(Act::Play(key));
                     }
-                    if MenuItem::new(tl!("Rename")).enabled(!locked).show(ui).ran {
+                    if MenuItem::new(tl!("Rename")).show(ui).ran {
                         rename_row = Some(key);
                     }
                     if MenuItem::new(tl!("Save as Action…")).show(ui).ran {
@@ -322,7 +320,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                             }
                         }
                     });
-                    if MenuItem::new(tl!("Delete")).enabled(!locked).show(ui).ran {
+                    if MenuItem::new(tl!("Delete")).enabled(!fully_locked).show(ui).ran {
                         acts.push(Act::Delete(key));
                     }
                 });
@@ -491,7 +489,7 @@ fn play(app: &mut VectorcraftApp, live: &LiveAction, id: u64) {
             if entries.is_empty() {
                 return;
             }
-            app.ui.live_action_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0 });
+            app.ui.live_action_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0, pause_pending: false });
         }
     }
 }
@@ -507,6 +505,21 @@ fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
     if playing.next >= playing.entries.len() {
         return;
     }
+    let pause = match app.ui.action_playback.speed {
+        PlaybackSpeed::Pause => f64::from(app.ui.action_playback.seconds),
+        _ => 0.0,
+    };
+    // The pause after a step starts in this frame, the frame after that step ran, so a
+    // step that took longer than the pause does not shorten it.
+    if playing.pause_pending {
+        playing.pause_pending = false;
+        playing.due = now + pause;
+        if pause > 0.0 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(pause));
+        }
+        app.ui.live_action_ui.playing = Some(playing);
+        return;
+    }
     if now < playing.due {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(playing.due - now));
         app.ui.live_action_ui.playing = Some(playing);
@@ -514,21 +527,13 @@ fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
     }
     let id = playing.entries[playing.next];
     playing.next += 1;
-    let pause = match app.ui.action_playback.speed {
-        PlaybackSpeed::Pause => f64::from(app.ui.action_playback.seconds),
-        _ => 0.0,
-    };
-    playing.due = now + pause;
     if let Err(e) = app.run("liveAction.play", json!({ "id": id })) {
         app.status(e);
         return;
     }
     if playing.next < playing.entries.len() {
-        if pause > 0.0 {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(pause));
-        } else {
-            ui.ctx().request_repaint();
-        }
+        playing.pause_pending = pause > 0.0;
+        ui.ctx().request_repaint();
         app.ui.live_action_ui.playing = Some(playing);
     }
 }

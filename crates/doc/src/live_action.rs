@@ -13,8 +13,8 @@ pub enum Lock {
     /// No padlock: the item can be deleted, rearranged and removed by the history limit.
     #[default]
     None,
-    /// History padlock: the item cannot be deleted or rearranged, and the history limit
-    /// cannot remove it.
+    /// History padlock: the history limit cannot remove the item. It can still be
+    /// deleted manually, rearranged and grouped.
     History,
     /// Full padlock: also protected when the list is cleared, and its entries are saved
     /// with the document when the persist setting allows.
@@ -22,12 +22,13 @@ pub enum Lock {
 }
 
 impl Lock {
-    /// Whether an item with this lock survives the history limit (and deletion and
-    /// rearrangement): either padlock protects it.
+    /// Whether an item with this lock survives the history limit: either padlock
+    /// protects it from automatic eviction (and keeps it in the saved form).
     pub fn survives_limit(self) -> bool {
         self != Lock::None
     }
-    /// Whether an item with this lock survives clearing the list: only the full padlock.
+    /// Whether an item with this lock survives manual changes (deletion,
+    /// rearrangement, grouping) and clearing the list: only the full padlock.
     pub fn survives_clear(self) -> bool {
         self == Lock::Full
     }
@@ -168,6 +169,18 @@ impl LiveAction {
         self.enforce_limit();
         // The new entry itself can go again when everything older is padlocked.
         self.find_entry(id).is_some().then_some(id)
+    }
+
+    /// Take back the newest entry recorded for `command` with `params`: the provisional
+    /// counterpart of [`Self::record`], when the journal entry it mirrored is taken back
+    /// before its file is known. Only top-level entries are recorded, so only they go.
+    pub fn take_back(&mut self, command: &str, params: &serde_json::Value) -> bool {
+        let Some(index) = self.nodes.iter().rposition(|node| matches!(node, LiveNode::Entry(e) if e.command == command && &e.params == params))
+        else {
+            return false;
+        };
+        self.nodes.remove(index);
+        true
     }
 
     /// Remove the oldest removable entries until the list fits the limit. Entries and
@@ -331,13 +344,14 @@ impl LiveAction {
         }
     }
 
-    /// Delete an entry or a group. A padlocked item stays, and so does a group that holds
-    /// a padlocked entry.
+    /// Delete an entry or a group. A fully padlocked item stays, and so does a group
+    /// that holds a fully padlocked entry. A history padlock does not stop manual
+    /// deletion: it only protects against the history limit.
     pub fn delete(&mut self, id: u64) -> bool {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             match &self.nodes[index] {
-                LiveNode::Entry(e) if e.lock.survives_limit() => return false,
-                LiveNode::Group(g) if g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()) => return false,
+                LiveNode::Entry(e) if e.lock.survives_clear() => return false,
+                LiveNode::Group(g) if g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()) => return false,
                 _ => {}
             }
             self.nodes.remove(index);
@@ -346,8 +360,8 @@ impl LiveAction {
         let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
             return false;
         };
-        // A padlocked entry stays, and so does an entry in a padlocked group.
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
+        // A fully padlocked entry stays, and so does an entry in a fully padlocked group.
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
             return false;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -378,13 +392,14 @@ impl LiveAction {
         // A kept group can drop under two children here; that is fine, it stays a group.
     }
 
-    /// Take a node or an entry out of the list, returning it. Padlocked items stay put, and
-    /// so does a group holding a padlocked entry or an entry in a padlocked group.
+    /// Take a node or an entry out of the list, returning it. Fully padlocked items stay
+    /// put, and so does a group holding a fully padlocked entry or an entry in a fully
+    /// padlocked group.
     fn take(&mut self, id: u64) -> Option<LiveNode> {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             let protected = match &self.nodes[index] {
-                LiveNode::Entry(e) => e.lock.survives_limit(),
-                LiveNode::Group(g) => g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()),
+                LiveNode::Entry(e) => e.lock.survives_clear(),
+                LiveNode::Group(g) => g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()),
             };
             if protected {
                 return None;
@@ -392,7 +407,7 @@ impl LiveAction {
             return Some(self.nodes.remove(index));
         }
         let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
             return None;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -410,8 +425,8 @@ impl LiveAction {
 
     /// Move an entry or a group to a new place: into the named group (or the top level with
     /// no group), at the given index among that level's children. A group with fewer than
-    /// two children left disbands. Padlocked items do not move, and a refused move leaves
-    /// the list unchanged.
+    /// two children left disbands. Fully padlocked items do not move, and nothing moves
+    /// into a fully padlocked group; a refused move leaves the list unchanged.
     pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
         if parent == Some(id) {
             return false;
@@ -421,7 +436,7 @@ impl LiveAction {
             && let Some(group) = self.find_group(group_id)
             && let Some(child) = group.children.iter().position(|e| e.id == id)
         {
-            if group.lock.survives_limit() || self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+            if group.lock.survives_clear() || self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
                 return false;
             }
             let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else { return false };
@@ -438,10 +453,10 @@ impl LiveAction {
             self.nodes.insert(at, LiveNode::Group(group));
             return true;
         }
-        // Refuse before taking anything out: the destination group must exist, and a group
-        // cannot go inside a group.
+        // Refuse before taking anything out: the destination group must exist and not be
+        // fully padlocked, and a group cannot go inside a group.
         if let Some(group_id) = parent
-            && (self.find_group(group_id).is_none() || self.find_group(id).is_some())
+            && (self.find_group(group_id).is_none_or(|g| g.lock.survives_clear()) || self.find_group(id).is_some())
         {
             return false;
         }
@@ -477,9 +492,13 @@ impl LiveAction {
     }
 
     /// Drop an entry onto another entry, grouping the pair (or joining the target's group).
-    /// Returns the group's id. Padlocked entries do not move.
+    /// Returns the group's id. Fully padlocked entries neither move nor are grouped onto.
     pub fn group_onto(&mut self, moving_id: u64, target_id: u64) -> Option<u64> {
         if moving_id == target_id || self.find_entry(moving_id).is_none() || self.find_entry(target_id).is_none() {
+            return None;
+        }
+        // A fully padlocked target cannot be wrapped in a new group.
+        if self.find_entry(target_id).is_some_and(|e| e.lock.survives_clear()) {
             return None;
         }
         let in_group = self.nodes.iter().any(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == target_id)));
@@ -678,13 +697,56 @@ mod tests {
     }
 
     #[test]
-    fn a_group_holding_a_locked_entry_cannot_be_moved() {
+    fn a_group_holding_a_fully_locked_entry_cannot_be_moved() {
         let mut live = recorded(&["a", "b", "c"]);
         let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
         let group = live.group_onto(b, a).expect("grouped");
-        live.set_lock(b, Lock::History);
+        live.set_lock(b, Lock::Full);
         assert!(!live.move_to(group, None, 2));
         assert_eq!(commands(&live), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn history_locked_items_can_be_deleted_moved_and_grouped_manually() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b, c) = (live.nodes[0].id(), live.nodes[1].id(), live.nodes[2].id());
+        live.set_lock(a, Lock::History);
+        // Rearranged and grouped manually; only the history limit is refused it.
+        assert!(live.move_to(a, None, 2));
+        assert_eq!(commands(&live), ["b", "c", "a"]);
+        let group = live.group_onto(c, b).expect("a history-locked target groups");
+        assert_eq!(live.steps(group).len(), 2);
+        // Deleted manually, alone and as a group holding a history-locked entry.
+        assert!(live.delete(a));
+        assert!(live.delete(group));
+        assert_eq!(commands(&live), Vec::<String>::new());
+    }
+
+    #[test]
+    fn fully_locked_destinations_refuse_grouping_and_moves_without_changing_the_list() {
+        let mut live = recorded(&["a", "b", "c", "d"]);
+        let (a, b, c, d) = (live.nodes[0].id(), live.nodes[1].id(), live.nodes[2].id(), live.nodes[3].id());
+        live.set_lock(a, Lock::Full);
+        let before = live.clone();
+        assert_eq!(live.group_onto(b, a), None, "a fully locked entry cannot be grouped onto");
+        assert_eq!(live, before);
+        let group = live.group_onto(d, c).expect("grouped");
+        live.set_lock(group, Lock::Full);
+        let before = live.clone();
+        assert!(!live.move_to(b, Some(group), 0), "nothing moves into a fully locked group");
+        assert_eq!(live.group_onto(b, c), None, "nothing joins a fully locked group");
+        assert_eq!(live, before);
+    }
+
+    #[test]
+    fn take_back_removes_only_the_newest_matching_recorded_entry() {
+        let mut live = recorded(&["a", "b"]);
+        live.record("a".into(), "a".into(), serde_json::json!({ "x": 1 }));
+        assert!(live.take_back("a", &serde_json::json!({})));
+        assert_eq!(commands(&live), ["b", "a"], "the entry with different params stays");
+        assert!(!live.take_back("a", &serde_json::json!({ "x": 2 })));
+        assert!(live.take_back("a", &serde_json::json!({ "x": 1 })));
+        assert_eq!(commands(&live), ["b"]);
     }
 
     #[test]

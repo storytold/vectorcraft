@@ -136,6 +136,66 @@ fn playing_an_entry_repeats_it_as_one_undo_step() {
 }
 
 #[test]
+fn a_recorded_batch_entry_plays_its_steps_without_nesting() {
+    let mut s = session_with_doc();
+    // A preview commit records a `command.batch` entry holding the steps it ran, with the
+    // batch's whole-batch options beside them.
+    let recorded = json!({
+        "label": "Draw and fill",
+        "fileAccess": false,
+        "commands": [
+            { "command": "shape.rectangle", "params": { "x": 20, "y": 20, "width": 60, "height": 60 } },
+            { "command": "paint.setFill", "params": { "color": "#ff0000" } }
+        ]
+    });
+    let batch = s.active_mut().unwrap().live_action.record("Batch".into(), "command.batch".into(), recorded).unwrap();
+    // The exported steps are the batch's own, carrying its whole-batch options.
+    let steps = s.execute("liveAction.steps", &json!({ "id": batch })).unwrap();
+    let names: Vec<&str> = steps["steps"].as_array().unwrap().iter().map(|step| step["command"].as_str().unwrap()).collect();
+    assert_eq!(names, ["shape.rectangle", "paint.setFill"], "{steps}");
+    assert!(steps["steps"].as_array().unwrap().iter().all(|step| step["fileAccess"] == false), "{steps}");
+    // Playing the entry repeats its steps as one batch, not a batch inside a batch.
+    let undo_before = s.active().unwrap().history.undo.len();
+    s.execute("liveAction.play", &json!({ "id": batch })).unwrap();
+    assert_eq!(s.active().unwrap().history.undo.len(), undo_before + 1, "playback is one undo step");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.active().unwrap().selection.len(), 1, "playing the batch entry drew the rectangle again");
+}
+
+#[test]
+fn a_pdf_password_is_never_recorded() {
+    let mut s = session_with_doc();
+    let before = commands(&mut s).len();
+    s.record_live_action("document.exportPdf", &json!({ "security": { "openPassword": "secret", "permissionsPassword": "owner" } }));
+    assert_eq!(commands(&mut s).len(), before, "a password-bearing export is not recorded");
+    s.record_live_action("document.exportPdf", &json!({ "security": { "printing": "high" } }));
+    assert_eq!(commands(&mut s).len(), before + 1, "an export without passwords is recorded");
+    // And so nothing with a password can reach the saved form.
+    let rect = entry_id(&mut s, "document.exportPdf");
+    s.execute("liveAction.setLock", &json!({ "id": rect, "lock": "full" })).unwrap();
+    s.execute("liveAction.setPersistLocked", &json!({ "persist": true })).unwrap();
+    let saved = serde_json::to_string(&s.active().unwrap().live_action.saved_form()).unwrap();
+    assert!(!saved.contains("secret") && !saved.contains("owner"), "{saved}");
+}
+
+#[test]
+fn taking_back_a_provisional_entry_and_journaling_the_final_one() {
+    let mut s = session_with_doc();
+    let at = s.journal.len();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
+    let before = commands(&mut s).len();
+    // The provisional journal entry and its Live Action entry go together.
+    assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
+    assert_eq!(commands(&mut s).len(), before - 1, "the provisional Live Action entry went too");
+    // The final accepted command, with its destination, is recorded instead.
+    assert!(s.journal_written("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60, "path": "final" })));
+    let live = list(&mut s);
+    let last = live["nodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["command"], "shape.rectangle");
+    assert_eq!(last["params"]["path"], "final", "playback repeats the final command");
+}
+
+#[test]
 fn padlocked_entries_survive_a_document_round_trip_when_persisting() {
     let mut s = session_with_doc();
     s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();

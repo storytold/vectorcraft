@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Live Action Padlock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} set the item's padlock: none leaves it removable; history keeps it from being deleted, rearranged or removed by the history limit; full adds protection when the list is cleared, and its entries are saved with the document while the persist setting is on. An unknown id or lock is an error → {id, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} set the item's padlock: none leaves it removable; history keeps it only from being removed by the history limit (it can still be deleted manually, rearranged and grouped); full also keeps it from being deleted, rearranged, grouped or cleared, and its entries are saved with the document while the persist setting is on. An unknown id or lock is an error → {id, lock}",
             has_doc,
             set_lock
         ),
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Live Action Entry",
             [],
             None,
-            "{id: an entry's or a group's id} delete the item from the Live Action list. A padlocked item stays, and so does a group holding a padlocked entry; a group left with fewer than two entries is disbanded. An unknown id is an error → {deleted: whether the item went}",
+            "{id: an entry's or a group's id} delete the item from the Live Action list. A fully padlocked item stays, and so does a group holding a fully padlocked entry; a group left with fewer than two entries is disbanded. An unknown id is an error → {deleted: whether the item went}",
             has_doc,
             delete
         ),
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Live Action Entry",
             [],
             None,
-            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Live Action list. Padlocked items do not move; a group left with fewer than two entries is disbanded; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
+            "{id: an entry's or a group's id, parent?: a group's id (omitted: the top level), index: the place among that level's entries} move the item in the Live Action list. Fully padlocked items do not move, and nothing moves into a fully padlocked group; a group left with fewer than two entries is disbanded; a group cannot go inside a group. An unknown id is an error → {moved: whether the item moved}",
             has_doc,
             move_item
         ),
@@ -89,7 +89,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Group Live Action Entries",
             [],
             None,
-            "{id: an entry's id, target: an entry's id} drop the entry on the target entry: the pair becomes a group (or the entry joins the target's group). Padlocked entries do not move. An unknown id is an error → {group: the group's id, or null when they could not be grouped}",
+            "{id: an entry's id, target: an entry's id} drop the entry on the target entry: the pair becomes a group (or the entry joins the target's group). Fully padlocked entries neither move nor are grouped onto. An unknown id is an error → {group: the group's id, or null when they could not be grouped}",
             has_doc,
             group
         ),
@@ -275,6 +275,51 @@ fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "id": id, "collapsed": collapsed }))
 }
 
+/// The batch options that apply to a whole recorded `command.batch` and so carry to
+/// each step it flattens into.
+const BATCH_OPTIONS: [&str; 3] = ["fileAccess", "requireSavePath", "artboard"];
+
+/// Expand `steps` into flat batch steps: a recorded `command.batch` entry cannot nest
+/// inside the playback batch, so its own steps take its place, carrying the batch's
+/// whole-batch options (`fileAccess`, `requireSavePath`, `artboard`) to each step that
+/// does not name its own. The recorded params are the journal's; replay takes the
+/// replay-only values out, as an action's steps do.
+fn flattened_steps(steps: Vec<(String, Value)>) -> Vec<Value> {
+    fn expand(step: Value, inherited: &[(String, Value)], out: &mut Vec<Value>) {
+        let Some(command) = step.get("command").and_then(Value::as_str).map(str::to_string) else { return };
+        if command != "command.batch" {
+            let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+            crate::command_sets::strip_replay_only(&command, &mut params);
+            let mut flat = json!({ "command": command, "params": params });
+            for key in BATCH_OPTIONS {
+                if let Some(v) = step.get(key).filter(|v| !v.is_null()).or_else(|| inherited.iter().find(|(k, _)| k == key).map(|(_, v)| v)) {
+                    flat[key] = v.clone();
+                }
+            }
+            out.push(flat);
+            return;
+        }
+        let params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+        let mut carried: Vec<(String, Value)> = inherited.to_vec();
+        for key in BATCH_OPTIONS {
+            if let Some(v) = step.get(key).filter(|v| !v.is_null()).or_else(|| params.get(key).filter(|v| !v.is_null())) {
+                carried.retain(|(k, _)| k != key);
+                carried.push((key.to_string(), v.clone()));
+            }
+        }
+        if let Some(inner) = params.get("commands").and_then(Value::as_array) {
+            for step in inner {
+                expand(step.clone(), &carried, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (command, params) in steps {
+        expand(json!({ "command": command, "params": params }), &[], &mut out);
+    }
+    out
+}
+
 fn play(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "liveAction.play";
     let id = u64_req(p, "id", C)?;
@@ -286,19 +331,10 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Live Action item {id}")));
     };
-    if steps.is_empty() {
+    let commands = flattened_steps(steps);
+    if commands.is_empty() {
         return Err(bad(C, "nothing to play"));
     }
-    // The recorded params are the journal's; replay takes the replay-only values out, as
-    // an action's steps do (a recorded SVG Source edit keeps only its `recorded` value).
-    let commands: Vec<Value> = steps
-        .iter()
-        .map(|(command, params)| {
-            let mut params = params.clone();
-            crate::command_sets::strip_replay_only(command, &mut params);
-            json!({ "command": command, "params": params })
-        })
-        .collect();
     s.execute("command.batch", &json!({ "label": name, "commands": commands }))
 }
 
@@ -313,15 +349,7 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Live Action item {id}")));
     };
-    let steps: Vec<Value> = live
-        .steps(id)
-        .iter()
-        .map(|(command, params)| {
-            let mut params = params.clone();
-            crate::command_sets::strip_replay_only(command, &mut params);
-            json!({ "command": command, "params": params })
-        })
-        .collect();
+    let steps = flattened_steps(live.steps(id));
     Ok(json!({ "name": name, "steps": steps }))
 }
 

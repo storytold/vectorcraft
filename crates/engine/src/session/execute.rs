@@ -745,9 +745,26 @@ impl Session {
         if self.replaying || id.starts_with("liveAction.") {
             return;
         }
+        // A PDF password is never recorded: a padlocked entry is saved with the
+        // document, and an action does not keep PDF passwords either.
+        if Self::has_pdf_password(params) {
+            return;
+        }
         let Some(label) = crate::cmd::find_command(id).map(|spec| spec.label) else { return };
         if let Some(st) = self.active_mut() {
             st.live_action.record(label.to_string(), id.to_string(), params.clone());
+        }
+    }
+
+    /// Whether `params` hold a non-empty PDF password anywhere in them.
+    fn has_pdf_password(params: &Value) -> bool {
+        match params {
+            Value::Object(m) => {
+                m.iter().any(|(k, v)| matches!(k.as_str(), "openPassword" | "permissionsPassword") && v.as_str().is_some_and(|p| !p.is_empty()))
+                    || m.values().any(Self::has_pdf_password)
+            }
+            Value::Array(items) => items.iter().any(Self::has_pdf_password),
+            _ => false,
         }
     }
 
@@ -846,6 +863,8 @@ impl Session {
         let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         self.journal.push((id.to_string(), params.clone()));
         self.journal_in_undo_groups(doc, &grouped, from);
+        // The final accepted command (with its file) is what Live Action records.
+        self.record_live_action(id, params);
         true
     }
 
@@ -858,6 +877,16 @@ impl Session {
         let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
         self.journal.get(last).filter(|(entry, _)| entry == id)?;
         let (_, params) = self.journal.pop_provisional()?;
+        // The Live Action entry that mirrored this provisional entry goes with it; the
+        // final accepted command is recorded again by `journal_written`.
+        let taken = self.active_mut().is_some_and(|st| st.live_action.take_back(id, &params));
+        if !taken {
+            for st in &mut self.docs {
+                if st.live_action.take_back(id, &params) {
+                    break;
+                }
+            }
+        }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);
