@@ -662,14 +662,8 @@ impl Session {
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p.clone()));
                 // The Live Action list records what the journal records, into the document
-                // the command leaves in front (never while saved steps play, and never the
-                // Live Action commands themselves, which are not journaled anyway).
-                if !self.replaying
-                    && !id.starts_with("liveAction.")
-                    && let Some(st) = self.active_mut()
-                {
-                    st.live_action.record(spec.label.to_string(), id.to_string(), p);
-                }
+                // the command leaves in front.
+                self.record_live_action(id, &p);
             }
         }
         if self.depth == 0 {
@@ -741,6 +735,20 @@ impl Session {
         let r = self.execute(id, params);
         self.set_replaying(outer);
         r
+    }
+
+    /// Record a journaled command in the active document's Live Action list, named by its
+    /// command's label: what the journal block above and the preview commit both do.
+    /// Nothing is recorded while saved steps play, or for the Live Action commands, which
+    /// are not journaled anyway.
+    pub(crate) fn record_live_action(&mut self, id: &str, params: &Value) {
+        if self.replaying || id.starts_with("liveAction.") {
+            return;
+        }
+        let Some(label) = crate::cmd::find_command(id).map(|spec| spec.label) else { return };
+        if let Some(st) = self.active_mut() {
+            st.live_action.record(label.to_string(), id.to_string(), params.clone());
+        }
     }
 
     /// Whether [`Session::execute`] plays saved steps as [`Session::replay`] does. A frontend that

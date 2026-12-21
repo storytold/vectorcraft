@@ -258,7 +258,11 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "liveAction.group";
     let id = u64_req(p, "id", C)?;
     let target = u64_req(p, "target", C)?;
-    Ok(json!({ "group": live(s, C)?.group_onto(id, target) }))
+    let live = live(s, C)?;
+    if live.find_entry(id).is_none() || live.find_entry(target).is_none() {
+        return Err(bad(C, format!("no Live Action entry {id} or {target}")));
+    }
+    Ok(json!({ "group": live.group_onto(id, target) }))
 }
 
 fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
@@ -285,7 +289,16 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     if steps.is_empty() {
         return Err(bad(C, "nothing to play"));
     }
-    let commands: Vec<Value> = steps.iter().map(|(command, params)| json!({ "command": command, "params": params })).collect();
+    // The recorded params are the journal's; replay takes the replay-only values out, as
+    // an action's steps do (a recorded SVG Source edit keeps only its `recorded` value).
+    let commands: Vec<Value> = steps
+        .iter()
+        .map(|(command, params)| {
+            let mut params = params.clone();
+            crate::command_sets::strip_replay_only(command, &mut params);
+            json!({ "command": command, "params": params })
+        })
+        .collect();
     s.execute("command.batch", &json!({ "label": name, "commands": commands }))
 }
 
@@ -300,7 +313,15 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(C, format!("no Live Action item {id}")));
     };
-    let steps: Vec<Value> = live.steps(id).iter().map(|(command, params)| json!({ "command": command, "params": params })).collect();
+    let steps: Vec<Value> = live
+        .steps(id)
+        .iter()
+        .map(|(command, params)| {
+            let mut params = params.clone();
+            crate::command_sets::strip_replay_only(command, &mut params);
+            json!({ "command": command, "params": params })
+        })
+        .collect();
     Ok(json!({ "name": name, "steps": steps }))
 }
 

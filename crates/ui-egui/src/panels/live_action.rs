@@ -35,16 +35,20 @@ const NAME: ColumnKey = ColumnKey::new("name");
 /// The Live Action panel's session state, which is not saved.
 #[derive(Clone, Debug, Default)]
 pub struct LiveActionUi {
+    /// The document the selection and playback belong to: entry ids restart at 1 in each
+    /// document, so both are dropped when another document comes to the front.
+    pub doc: Option<u64>,
     /// The selected entry or group.
     pub selection: Selection<u64>,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
 }
 
-/// A stepped playback in progress: the entries still to play and when the next one runs
-/// (seconds on the egui clock).
+/// A stepped playback in progress: the document it plays in, the entries still to play
+/// and when the next one runs (seconds on the egui clock).
 #[derive(Clone, Debug)]
 pub struct LivePlaying {
+    pub document: u64,
     pub entries: Vec<u64>,
     pub next: usize,
     pub due: f64,
@@ -181,9 +185,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::empty_state(ui, ID, tl!("No document"), tl!("Open a document to see its Live Action list."));
         return;
     };
+    // Entry ids restart at 1 per document: a selection or playback from another document
+    // would act on this one's entries, so both go when the document changes.
+    if app.ui.live_action_ui.doc != Some(document) {
+        app.ui.live_action_ui.doc = Some(document);
+        app.ui.live_action_ui.selection = Selection::default();
+        app.ui.live_action_ui.playing = None;
+    }
     let rows = flatten(&live);
     let now = ui.ctx().input(|i| i.time);
-    advance_playback(app, now);
+    advance_playback(app, ui, now);
     let mut selection = std::mem::take(&mut app.ui.live_action_ui.selection);
     let mut acts: Vec<Act> = Vec::new();
     let mut pending: Vec<(&'static str, Value)> = Vec::new();
@@ -197,7 +208,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let footer = FooterBar::actions([
                 FooterAction::new(IconId::new("trash"), tl!("Clear Live Action List")),
                 FooterAction::new(IconId::new("x"), tl!("Delete Selected Entry")).enabled(picked.is_some()),
-                FooterAction::new(IconId::new("list-checks"), tl!("Resume Recording All Command Types")),
+                FooterAction::new(IconId::new("list_checks"), tl!("Resume Recording All Command Types")),
                 FooterAction::new(IconId::new("save"), tl!("Save Selected as Action")).enabled(picked.is_some()),
                 if live.recording_paused {
                     FooterAction::new(IconId::new("play"), tl!("Resume Recording"))
@@ -325,14 +336,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     for (command, params) in pending {
         let _ = app.run(command, params);
     }
-    // Hotkeys play their entry or group while the panel is open and no text field takes the keys.
+    // Hotkeys play their entry or group while the panel is open and no text field takes
+    // the keys. They are read from the model, not the shown rows: a collapsed group's
+    // children keep theirs.
     if !ui.ctx().egui_wants_keyboard_input() {
-        for row in &rows {
-            if let Some(hotkey) = &row.hotkey
-                && let Some(key) = fkey(hotkey)
-                && ui.ctx().input(|i| i.key_pressed(key))
-            {
-                acts.push(Act::Play(row.key));
+        for node in &live.nodes {
+            let keyed: Vec<(u64, &Option<String>)> = match node {
+                LiveNode::Entry(e) => vec![(e.id, &e.hotkey)],
+                LiveNode::Group(g) => std::iter::once((g.id, &g.hotkey)).chain(g.children.iter().map(|e| (e.id, &e.hotkey))).collect(),
+            };
+            for (id, hotkey) in keyed {
+                if let Some(hotkey) = hotkey
+                    && let Some(key) = fkey(hotkey)
+                    && ui.ctx().input(|i| i.key_pressed(key))
+                {
+                    acts.push(Act::Play(id));
+                }
             }
         }
     }
@@ -468,21 +487,28 @@ fn play(app: &mut VectorcraftApp, live: &LiveAction, id: u64) {
             } else {
                 return;
             };
+            let Some(document) = app.session.active().map(|st| st.uid) else { return };
             if entries.is_empty() {
                 return;
             }
-            app.ui.live_action_ui.playing = Some(LivePlaying { entries, next: 0, due: 0.0 });
+            app.ui.live_action_ui.playing = Some(LivePlaying { document, entries, next: 0, due: 0.0 });
         }
     }
 }
 
-/// Run the next stepped entry when its time comes (the panel's pass runs every frame).
-fn advance_playback(app: &mut VectorcraftApp, now: f64) {
+/// Run the next stepped entry when its time comes, and ask for the frame it is due in:
+/// nothing else wakes the panel while a stepped group plays.
+fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
     let Some(mut playing) = app.ui.live_action_ui.playing.take() else { return };
+    // The steps name entries of one document; switch documents and the playback stops.
+    if app.session.active().map(|st| st.uid) != Some(playing.document) {
+        return;
+    }
     if playing.next >= playing.entries.len() {
         return;
     }
     if now < playing.due {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(playing.due - now));
         app.ui.live_action_ui.playing = Some(playing);
         return;
     }
@@ -498,6 +524,11 @@ fn advance_playback(app: &mut VectorcraftApp, now: f64) {
         return;
     }
     if playing.next < playing.entries.len() {
+        if pause > 0.0 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(pause));
+        } else {
+            ui.ctx().request_repaint();
+        }
         app.ui.live_action_ui.playing = Some(playing);
     }
 }
@@ -518,7 +549,15 @@ fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     }
     let name = app.ui.actions.unique_name(&name);
     let mut action = craft::automation::actions::Action::new(name.clone(), crate::panels::actions::model::steps_from(steps));
-    action.set = app.ui.actions.sets().first().map(|s| s.to_string());
+    // Into the current set while it lasts, as New Action saves, else the first set.
+    let sets = app.ui.actions.sets();
+    action.set = app
+        .ui
+        .action_set
+        .as_deref()
+        .filter(|current| sets.iter().any(|s| s == current))
+        .map(str::to_owned)
+        .or_else(|| sets.first().map(|s| s.to_string()));
     if let Err(e) = app.ui.actions.push(action) {
         app.status(e.to_string());
     }
@@ -603,6 +642,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         }
         "ui.liveAction.playSelected" => {
             let live = app.session.active()?.live_action.clone();
+            // The selection belongs to its document (see `show`); another document's
+            // selection plays nothing here.
+            if app.ui.live_action_ui.doc != app.session.active().map(|st| st.uid) {
+                return Some(Ok(Value::Null));
+            }
             let id = app.ui.live_action_ui.selection.lead?;
             play(app, &live, id);
             Some(Ok(Value::Null))

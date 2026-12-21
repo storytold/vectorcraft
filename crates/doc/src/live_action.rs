@@ -129,9 +129,11 @@ impl Default for LiveAction {
 }
 
 impl LiveAction {
-    /// Whether nothing would be saved for this list.
+    /// Whether nothing would be saved for this list: no entries, and no setting that
+    /// differs from the defaults (a changed limit or persist choice is saved even when
+    /// every entry went, so a reopened document keeps it).
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.nodes.is_empty() && self.limit == default_limit() && !self.persist_locked && !self.recording_paused
     }
 
     /// Whether recording a command of this type is paused by any entry's ticked field.
@@ -164,7 +166,8 @@ impl LiveAction {
         self.next_id += 1;
         self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
         self.enforce_limit();
-        (self.entry_count() <= self.limit || self.find_entry(id).is_some()).then_some(id)
+        // The new entry itself can go again when everything older is padlocked.
+        self.find_entry(id).is_some().then_some(id)
     }
 
     /// Remove the oldest removable entries until the list fits the limit. Entries and
@@ -184,7 +187,7 @@ impl LiveAction {
                     self.nodes.remove(index);
                     return true;
                 }
-                LiveNode::Group(g) => {
+                LiveNode::Group(g) if !g.lock.survives_limit() => {
                     if let Some(child) = g.children.iter().position(|e| !e.lock.survives_limit()) {
                         let LiveNode::Group(mut group) = self.nodes.remove(index) else { return false };
                         group.children.remove(child);
@@ -343,7 +346,8 @@ impl LiveAction {
         let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
             return false;
         };
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+        // A padlocked entry stays, and so does an entry in a padlocked group.
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
             return false;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -374,16 +378,21 @@ impl LiveAction {
         // A kept group can drop under two children here; that is fine, it stays a group.
     }
 
-    /// Take a node or an entry out of the list, returning it. Padlocked items stay put.
+    /// Take a node or an entry out of the list, returning it. Padlocked items stay put, and
+    /// so does a group holding a padlocked entry or an entry in a padlocked group.
     fn take(&mut self, id: u64) -> Option<LiveNode> {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
-            if self.nodes[index].lock().survives_limit() {
+            let protected = match &self.nodes[index] {
+                LiveNode::Entry(e) => e.lock.survives_limit(),
+                LiveNode::Group(g) => g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()),
+            };
+            if protected {
                 return None;
             }
             return Some(self.nodes.remove(index));
         }
         let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
             return None;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -401,10 +410,40 @@ impl LiveAction {
 
     /// Move an entry or a group to a new place: into the named group (or the top level with
     /// no group), at the given index among that level's children. A group with fewer than
-    /// two children left disbands. Padlocked items do not move.
+    /// two children left disbands. Padlocked items do not move, and a refused move leaves
+    /// the list unchanged.
     pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
         if parent == Some(id) {
             return false;
+        }
+        // A reorder inside the group the entry already sits in keeps the group as it is.
+        if let Some(group_id) = parent
+            && let Some(group) = self.find_group(group_id)
+            && let Some(child) = group.children.iter().position(|e| e.id == id)
+        {
+            if group.lock.survives_limit() || self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+                return false;
+            }
+            let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else { return false };
+            let mut group = match self.nodes.remove(at) {
+                LiveNode::Group(g) => g,
+                other => {
+                    self.nodes.insert(at, other);
+                    return false;
+                }
+            };
+            let entry = group.children.remove(child);
+            let to = index.min(group.children.len());
+            group.children.insert(to, entry);
+            self.nodes.insert(at, LiveNode::Group(group));
+            return true;
+        }
+        // Refuse before taking anything out: the destination group must exist, and a group
+        // cannot go inside a group.
+        if let Some(group_id) = parent {
+            if self.find_group(group_id).is_none() || self.find_group(id).is_some() {
+                return false;
+            }
         }
         let Some(node) = self.take(id) else { return false };
         match parent {
@@ -414,7 +453,6 @@ impl LiveAction {
             }
             Some(group_id) => {
                 let LiveNode::Entry(entry) = node else {
-                    // A group cannot go inside a group; put it back at the end.
                     self.nodes.push(node);
                     return false;
                 };
@@ -441,7 +479,7 @@ impl LiveAction {
     /// Drop an entry onto another entry, grouping the pair (or joining the target's group).
     /// Returns the group's id. Padlocked entries do not move.
     pub fn group_onto(&mut self, moving_id: u64, target_id: u64) -> Option<u64> {
-        if moving_id == target_id {
+        if moving_id == target_id || self.find_entry(moving_id).is_none() || self.find_entry(target_id).is_none() {
             return None;
         }
         let in_group = self.nodes.iter().any(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == target_id)));
@@ -622,6 +660,61 @@ mod tests {
         assert!(live.move_to(b, None, 2));
         assert_eq!(live.nodes.len(), 3);
         assert_eq!(commands(&live), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn a_locked_group_keeps_its_children_under_the_limit_and_from_deletion() {
+        let mut live = LiveAction { limit: 3, ..LiveAction::default() };
+        for command in ["a", "b", "c"] {
+            live.record(command.into(), command.into(), serde_json::json!({}));
+        }
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        live.set_lock(group, Lock::Full);
+        live.record("d".into(), "d".into(), serde_json::json!({}));
+        assert_eq!(commands(&live), ["a", "b", "d"], "the limit takes c, not the locked group's children");
+        assert!(!live.delete(a), "a child of a locked group cannot be deleted");
+        assert!(!live.move_to(a, None, 2), "a child of a locked group cannot be moved out");
+    }
+
+    #[test]
+    fn a_group_holding_a_locked_entry_cannot_be_moved() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        live.set_lock(b, Lock::History);
+        assert!(!live.move_to(group, None, 2));
+        assert_eq!(commands(&live), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn reordering_inside_a_two_entry_group_keeps_the_group() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        assert!(live.move_to(a, Some(group), 1));
+        assert_eq!(live.find_group(group).map(|g| g.children.len()), Some(2));
+        assert_eq!(live.steps(group).iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+    }
+
+    #[test]
+    fn a_refused_move_leaves_the_list_unchanged() {
+        let mut live = recorded(&["a", "b", "c"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        let group = live.group_onto(b, a).expect("grouped");
+        let before = live.clone();
+        assert!(!live.move_to(group, Some(group), 0), "a group cannot go inside a group");
+        assert!(!live.move_to(a, Some(999), 0), "an unknown destination refuses");
+        assert_eq!(live, before);
+    }
+
+    #[test]
+    fn recording_reports_no_id_when_the_new_entry_is_evicted_at_once() {
+        let mut live = LiveAction { limit: 1, ..LiveAction::default() };
+        let kept = live.record("a".into(), "a".into(), serde_json::json!({})).expect("recorded");
+        live.set_lock(kept, Lock::Full);
+        assert_eq!(live.record("b".into(), "b".into(), serde_json::json!({})), None);
+        assert_eq!(commands(&live), ["a"]);
     }
 
     #[test]

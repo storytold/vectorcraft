@@ -2148,7 +2148,10 @@ impl Session {
             || (entry.0 == "command.batch"
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));
         self.note_shape_drawn(&entry.0, &entry.1);
-        self.journal.push(entry);
+        self.journal.push(entry.clone());
+        // The Live Action list records the committed edit too: the journal block in
+        // `execute` was skipped while the preview's interaction was open.
+        self.record_live_action(&entry.0, &entry.1);
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();
