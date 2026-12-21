@@ -946,8 +946,8 @@ impl Texts {
         TEXTS_READS.set(TEXTS_READS.get() + 1);
         let start = find(data, b"%AI11_BeginTextDocument", 0)?;
         let from = find(data, b"/ASCII85Decode", start)? + b"/ASCII85Decode".len();
-        let end = find(data, b"~>", from)? + 2;
-        // Each line after the first starts with a `%`.
+        // Each line after the first starts with a `%`, and the end may be split across two of them.
+        let end = super::lex::ascii85_end(data.get(from..)?)?.end + from;
         // ASCII85 makes at most four bytes of a character (`z`): more than this would be over `MAX_BYTES`.
         if end - from > MAX_BYTES / 4 {
             return None;

@@ -160,6 +160,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // Apply Last Filter and Last Filter… are named after the filter that ran last.
     app.last_filters.last_id().hash(&mut h);
     app.file_dialog_open().hash(&mut h);
+    crate::place::selection_can_edit_original(app).hash(&mut h);
     // What a click on the canvas or a key no field takes changes without a command: the tool (a tool's key, a held
     // Space), the panels shown (Tab), the open panel flyout and what the menus read from the dock (panels shown,
     // hidden or moved), the current window, the view's rotation (Rotate View's checks) and active artboard (a
