@@ -8,7 +8,7 @@ use krilla::page::PageSettings;
 use krilla::text::{Font, GlyphId, KrillaGlyph, TextDirection};
 use kurbo::{Point, Rect, Shape};
 use vectorcraft_doc::{Document, FILE_FONT_MIME, TextObject};
-use vectorcraft_text::{FontDb, FontMatch};
+use vectorcraft_text::{FontDb, FontMatch, MAX_LIGATURE_CHARS};
 
 use crate::tests::live_text::{SOURCE_SERIF, outlines, renamed, texts, uninstalled_serif};
 use crate::*;
@@ -283,6 +283,203 @@ fn a_line_kept_as_outlines_for_another_glyph_names_the_glyph_conflict() {
     let warnings = import(&two_glyphs_pdf()).warnings;
     assert!(warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE && is_outlines_note(w)), "{warnings:?}");
     assert!(warnings.iter().all(|w| !is_outlines_note(w) || w == CONFLICTING_GLYPHS_NOTE), "{warnings:?}");
+}
+
+/// The glyph of Source Serif 4 the file draws for `text`: a letter's own, or the ligature of `ff`,
+/// `fi` or `ffi` (its presentation form's glyph), which the ToUnicode map names with its letters.
+fn serif_glyph(face: &vectorcraft_text::FontFace, text: &str) -> u32 {
+    let ch = match text {
+        "ff" => '\u{FB00}',
+        "fi" => '\u{FB01}',
+        "ffi" => '\u{FB03}',
+        _ => text.chars().next().unwrap(),
+    };
+    let g = face.glyph_for(ch);
+    assert_ne!(g, 0, "Source Serif 4 has a glyph for {text}");
+    g
+}
+
+/// A page with each of `lines` (y from the top, the text of each glyph) in `font` (Source Serif 4
+/// or a renamed copy) at 30 pt from x = 20, each glyph on its own advance ([`serif_glyph`]) plus
+/// `spacing` in ems.
+fn ligature_pdf(font: Vec<u8>, lines: &[(f32, &[&str])], spacing: f64) -> Vec<u8> {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+    let mut s = page.surface();
+    let font = Font::new(font.into(), 0).unwrap();
+    for &(y, parts) in lines {
+        let text: String = parts.concat();
+        let mut at = 0;
+        let glyphs: Vec<KrillaGlyph> = parts
+            .iter()
+            .map(|part| {
+                let g = serif_glyph(&face, part);
+                let advance = face.advance(g) / face.units_per_em() + spacing;
+                let glyph = KrillaGlyph::new(GlyphId::new(g), advance as f32, 0.0, 0.0, 0.0, at..at + part.len(), None);
+                at += part.len();
+                glyph
+            })
+            .collect();
+        s.draw_glyphs(KPoint::from_xy(20.0, y), &glyphs, font.clone(), &text, 30.0, false);
+    }
+    s.finish();
+    page.finish();
+    pdf.finish().unwrap()
+}
+
+/// The text of each glyph of `text`, each `fi` one glyph.
+fn fi_parts(text: &str) -> Vec<&str> {
+    let mut parts = vec![];
+    let mut i = 0;
+    while i < text.len() {
+        let len = if text[i..].starts_with("fi") { 2 } else { text[i..].chars().next().map_or(1, char::len_utf8) };
+        parts.push(&text[i..i + len]);
+        i += len;
+    }
+    parts
+}
+
+/// Each glyph's text and where it starts along the line (points from the first glyph) as `db` lays
+/// out `t`.
+fn glyphs_along(db: &FontDb, t: &TextObject) -> Vec<(String, f64)> {
+    let plain = t.plain_text();
+    let glyphs: Vec<(String, f64)> =
+        vectorcraft_text::layout(db, t).glyphs.iter().map(|g| (plain[g.byte..g.byte + g.len].to_string(), (t.xf * g.origin).x)).collect();
+    let first = glyphs.first().map_or(0.0, |g| g.1);
+    glyphs.into_iter().map(|(text, x)| (text, x - first)).collect()
+}
+
+/// Each glyph's text and where the file put it along the line, for glyphs of `parts` at 30 pt
+/// with `spacing` ems added to each advance.
+fn file_glyphs_along(parts: &[&str], spacing: f64) -> Vec<(String, f64)> {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let mut x = 0.0;
+    parts
+        .iter()
+        .map(|part| {
+            let at = x;
+            x += (face.advance(serif_glyph(&face, part)) / face.units_per_em() + spacing) * 30.0;
+            (part.to_string(), at)
+        })
+        .collect()
+}
+
+/// `got` draws the glyphs of `want` that aren't spaces, each within 0.05 pt of where `want` puts it.
+fn same_glyphs(got: &[(String, f64)], want: &[(String, f64)]) {
+    let inked = |v: &[(String, f64)]| v.iter().filter(|(t, _)| !t.trim().is_empty()).cloned().collect::<Vec<_>>();
+    let (got, want) = (inked(got), inked(want));
+    let texts = |v: &[(String, f64)]| v.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>();
+    assert_eq!(texts(&got), texts(&want), "the glyphs");
+    for ((text, at), (_, want)) in got.iter().zip(&want) {
+        assert!((at - want).abs() < 0.05, "{text} at {at}, the file put it at {want}");
+    }
+}
+
+/// Where the file drew characters apart that a ligature of the font kept with the document (from
+/// another line) would join, they stay apart, each where the file put it: separate `f` and `i`
+/// glyphs, an `ff` glyph before a separate `i`, and an `f` glyph before an `fi` glyph.
+#[test]
+fn characters_the_file_drew_apart_stay_apart_in_a_font_with_their_ligature() {
+    let db = FontDb::global();
+    let lines: [(f32, &[&str]); 5] = [
+        (30.0, &["fi", "t"]),
+        (65.0, &["o", "ffi", "c", "e"]),
+        (100.0, &["f", "i", "s", "t"]),
+        (135.0, &["o", "ff", "i", "s"]),
+        (170.0, &["o", "f", "fi", "x"]),
+    ];
+    let report = import(&ligature_pdf(uninstalled_serif(), &lines, 0.0));
+    let t = texts(&report.document);
+    for (_, parts) in lines {
+        let text = text_of(&t, &parts.concat());
+        assert!(vectorcraft_text::layout(db, text).glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{}: the kept font", parts.concat());
+        same_glyphs(&glyphs_along(db, text), &file_glyphs_along(parts, 0.0));
+    }
+}
+
+/// Wide character spacing keeps the file's `fi` glyph, even when the kept font has no ink for an
+/// `f` of its own.
+#[test]
+fn wide_tracking_keeps_the_files_ligature() {
+    let db = FontDb::global();
+    let parts = ["o", "x", "fi"];
+    let spacing = 0.1;
+    let report = import(&ligature_pdf(uninstalled_serif(), &[(60.0, &parts)], spacing));
+    let t = texts(&report.document);
+    let text = text_of(&t, &parts.concat());
+    same_glyphs(&glyphs_along(db, text), &file_glyphs_along(&parts, spacing));
+    let laid = vectorcraft_text::layout(db, text);
+    assert!(
+        laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()),
+        "every glyph has ink from the font kept with the document"
+    );
+}
+
+/// The fi ligature of a font the file carries stays in the type, which stays live: drawn as the
+/// same file whose font is installed draws it (one glyph for `fi`, where the file put it), also
+/// where the file drew `f` only in the ligature.
+#[test]
+fn a_ligature_in_a_font_the_file_carries_draws_as_the_files_glyph() {
+    let db = FontDb::global();
+    let text = "fill it fit";
+    let parts = fi_parts(text);
+    let installed = import(&ligature_pdf(SOURCE_SERIF.to_vec(), &[(60.0, parts.as_slice())], 0.0));
+    let carried = import(&ligature_pdf(uninstalled_serif(), &[(60.0, parts.as_slice())], 0.0));
+    let t = texts(&carried.document);
+    assert_eq!(t.iter().map(TextObject::plain_text).collect::<Vec<_>>(), [text], "the line stays type");
+    let lay = vectorcraft_text::layout(db, &t[0]);
+    assert!(lay.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "every glyph from the font kept with the document");
+    let ligatures = |t: &TextObject| vectorcraft_text::layout(db, t).glyphs.iter().filter(|g| g.len == 2).count();
+    assert_eq!(ligatures(&texts(&installed.document)[0]), 2, "the installed font draws each fi as one glyph");
+    same_glyphs(&glyphs_along(db, &t[0]), &file_glyphs_along(&parts, 0.0));
+    let far = farthest(&drawn(db, &carried.document), &drawn(db, &installed.document));
+    assert!(far < 0.05, "glyphs {far} pt off the installed font's");
+    assert!(!carried.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", carried.warnings);
+}
+
+/// Two different glyphs that the ToUnicode map both names `fi` (the fi and the fl ligature here)
+/// can't both go into the kept font: the line with the second is kept as outlines, as for two
+/// glyphs of one character.
+#[test]
+fn two_glyphs_for_one_ligature_keep_the_second_line_as_outlines() {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+    let mut s = page.surface();
+    let font = Font::new(uninstalled_serif().into(), 0).unwrap();
+    for (y, from) in [(40.0, '\u{FB01}'), (100.0, '\u{FB02}')] {
+        let g = face.glyph_for(from);
+        assert_ne!(g, 0, "{from}");
+        let glyphs = [KrillaGlyph::new(GlyphId::new(g), 0.55, 0.0, 0.0, 0.0, 0..2, None)];
+        s.draw_glyphs(KPoint::from_xy(20.0, y), &glyphs, font.clone(), "fi", 30.0, false);
+    }
+    s.finish();
+    page.finish();
+    let report = import(&pdf.finish().unwrap());
+    let text: Vec<String> = texts(&report.document).iter().map(TextObject::plain_text).collect();
+    assert_eq!(text, ["fi"], "the first stays type, the second is outlines");
+    assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
+/// A glyph the ToUnicode map names with more characters than a ligature of the kept font holds
+/// can't go into it: its line is kept as outlines, with the warning.
+#[test]
+fn a_ligature_too_long_for_the_kept_font_keeps_its_line_as_outlines() {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+    let mut s = page.surface();
+    let font = Font::new(uninstalled_serif().into(), 0).unwrap();
+    let text = "f".repeat(MAX_LIGATURE_CHARS + 1);
+    let g = face.glyph_for('f');
+    let glyphs = [KrillaGlyph::new(GlyphId::new(g), 0.55, 0.0, 0.0, 0.0, 0..text.len(), None)];
+    s.draw_glyphs(KPoint::from_xy(20.0, 40.0), &glyphs, font, &text, 30.0, false);
+    s.finish();
+    page.finish();
+    let report = import(&pdf.finish().unwrap());
+    assert!(texts(&report.document).is_empty(), "the line is outlines");
+    assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
 }
 
 /// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:

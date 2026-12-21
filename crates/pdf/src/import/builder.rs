@@ -14,7 +14,7 @@ use super::{
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use vectorcraft_text::{FileFontInfo, FileGlyph};
+use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature};
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
 /// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
@@ -1642,6 +1642,8 @@ impl<'p> Builder<'p> {
         let top = vx.map(|vx| m * kurbo::Point::new(vx, 880.0));
         // A horizontal line is gathered in visual order and put back in logical order as a whole:
         // a ligature's characters (lam-alef, lam-lam-heh) go in visual order too (#6072).
+        // A font kept with the document shapes them in logical order.
+        let logical = text.clone();
         let text = if top.is_none() { visual_glyph_text(text) } else { text };
         let place = |line: &mut TextLine| match top {
             Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
@@ -1689,20 +1691,29 @@ impl<'p> Builder<'p> {
             if let Some(line) = &mut self.text {
                 line.file_font = true;
             }
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                // A glyph set vertically has no horizontal width: its column's, twice its centre.
-                let advance = match vx {
-                    Some(vx) => 2.0 * vx,
-                    None => width.map_or(500.0, f64::from),
-                };
+            // A glyph set vertically has no horizontal width: its column's, twice its center.
+            let advance = match vx {
+                Some(vx) => 2.0 * vx,
+                None => width.map_or(500.0, f64::from),
+            };
+            let mut chars = logical.chars();
+            let conflict = if let (Some(ch), None) = (chars.next(), chars.next()) {
                 if self.file_glyphs.wants(font, ch) {
                     self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                } else if self.file_glyphs.conflicts(font, ch, &outline, advance)
-                    && let Some(line) = &mut self.text
-                {
-                    line.file_conflict = true;
+                    false
+                } else {
+                    self.file_glyphs.conflicts(font, ch, &outline, advance)
                 }
+            } else if self.file_glyphs.wants_ligature(font, &logical) {
+                // A glyph for several characters (a ligature such as fi): the kept font draws it
+                // for them, so the line stays type drawn with the file's glyph.
+                self.file_glyphs.add_ligature(font, FileLigature { text: logical, outline: outline.clone(), advance });
+                false
+            } else {
+                !self.file_glyphs.has_ligature(font, &logical) || self.file_glyphs.ligature_conflicts(font, &logical, &outline, advance)
+            };
+            if conflict && let Some(line) = &mut self.text {
+                line.file_conflict = true;
             }
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.

@@ -1122,6 +1122,14 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     let on_path = !matches!(t.kind, TextKind::Point);
     // Measured as point type: type on a path stops at the path's end, which tracking moves.
     let point = |t: &TextObject| TextObject { kind: TextKind::Point, ..t.clone() };
+    // A font kept with the document draws the file's ligatures, set as the file drew them. Only in
+    // type whose characters are in the file's order, which its slots follow.
+    if t.file_fonts.is_some()
+        && s.along.is_some()
+        && let Some(runs) = drawn_ligatures(&point(t), &s.slots)
+    {
+        t.runs = runs;
+    }
     let placed = s.along.as_ref().and_then(|along| place_each(&point(t), &s.slots, along, s.slant, s.size));
     if let Some((runs, laid)) = placed {
         t.runs = runs;
@@ -1383,6 +1391,81 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
         None => true,
     });
     ok.then_some((probe.runs, check))
+}
+
+/// The runs of `t` (characters in the file's order, one of `slots` each) with the ligatures set as
+/// the file drew them. The characters of each glyph the file drew for several characters list
+/// standard ligatures (`liga`), so letterspacing does not turn them off. A character the file drew
+/// as a glyph of its own (it has a [`Slot`]) that the layout sets inside a ligature turns them off
+/// (`-liga`): a ligature forms only where each of its characters takes it, so an `ff` glyph before
+/// a separate `i` stays one glyph. When that character starts a ligature of the file's own after a
+/// glyph of one character, that glyph turns them off instead, so a separate `f` before an `fi`
+/// glyph stays separate. When the character starts a file ligature after another file ligature,
+/// ligatures stay enabled so the longer ligature forms and keeps the line's ink.
+/// `None` when nothing changes, or `t` has inline graphics.
+fn drawn_ligatures(t: &TextObject, slots: &[Option<Slot>]) -> Option<Vec<TextRun>> {
+    if t.runs.iter().any(|r| r.inline.is_some()) {
+        return None;
+    }
+    let chars: Vec<usize> = t
+        .runs
+        .iter()
+        .scan(0, |off, r| {
+            let base = *off;
+            *off += r.text.len();
+            Some(r.text.char_indices().map(move |(i, _)| base + i).collect::<Vec<_>>())
+        })
+        .flatten()
+        .collect();
+    if chars.len() != slots.len() {
+        return None;
+    }
+    let chars_text: Vec<char> = t.runs.iter().flat_map(|r| r.text.chars()).collect();
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let pens = pens(&laid, &chars);
+    let mut features = vec![None; chars.len()];
+    let mut ligature = false;
+    let mut previous_single = None;
+    for (i, (slot, pen)) in slots.iter().zip(&pens).enumerate() {
+        if let Some(slot) = slot {
+            ligature = slot.advance.is_none() && slots.get(i + 1).is_some_and(Option::is_none);
+            if pen.is_none() {
+                if let Some(j) = previous_single.filter(|_| ligature) {
+                    features[j] = Some("-liga");
+                } else if !ligature {
+                    features[i] = Some("-liga");
+                }
+            }
+            previous_single = slot.advance.map(|_| i);
+        }
+        // A space read from a gap after a ligature (no slot) is not part of it.
+        if ligature && !chars_text.get(i).is_some_and(|c| c.is_whitespace()) {
+            features[i].get_or_insert("liga");
+        }
+    }
+    if features.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut runs: Vec<TextRun> = vec![];
+    let mut k = 0;
+    for r in &t.runs {
+        for c in r.text.chars() {
+            let mut style = r.style.clone();
+            if let Some(feature) = features[k] {
+                let opposite = if feature == "liga" { "-liga" } else { "liga" };
+                style.features.retain(|tag| tag != opposite);
+                if !style.features.iter().any(|tag| tag == feature) {
+                    style.features.push(feature.into());
+                }
+            }
+            k += 1;
+            match runs.last_mut() {
+                Some(last) if last.style == style => last.text.push(c),
+                _ => runs.push(TextRun { text: c.to_string(), style, inline: None }),
+            }
+        }
+    }
+    Some(runs)
 }
 
 /// `own` (each character's spacing, points, measured from the file's widths) kept on course: laid
