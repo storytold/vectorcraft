@@ -166,6 +166,16 @@ fn anchor_point_keeps_blend_spine_handles_visible_and_editable_after_switch() {
     );
 }
 
+#[test]
+fn anchor_point_labels_a_visible_blend_spine_handle() {
+    let (d, _, sel) = blend_spine_doc(true);
+    let p = paint();
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &sel, &p) };
+    let mut tool = AnchorTool::new("anchorPoint");
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 190.0, 330.0));
+    assert!(tool.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(190.0, 330.0) && text == "handle")));
+}
+
 /// P1-1: a handle 2pt from its anchor must not intercept a click at the anchor centre;
 /// dragging the anchor converts it, while a click on an eligible handle still retracts it.
 #[test]

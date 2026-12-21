@@ -220,11 +220,10 @@ impl SmartPenTool {
     }
 
     /// Closing the current path takes precedence over a visible handle.
-    fn close_or_handle(&self, cx: &ToolContext, p: Point) -> Option<Hit> {
+    fn close_or_handle(cx: &ToolContext, p: Point, active: Option<&(NodeId, usize, Cow<'_, SubPath>)>) -> Option<Hit> {
         let tol = cx.tol(5.0).max(cx.point_tol());
         let point = cx.point_tol();
-        let active = self.active(cx);
-        if let Some((id, si, sp)) = &active
+        if let Some((id, si, sp)) = active
             && sp.anchors.len() > 1
             && let (Some(first), Some(last)) = (sp.anchors.first(), sp.anchors.last())
             && first.p.distance(p) <= tol
@@ -243,7 +242,7 @@ impl SmartPenTool {
         let tol = cx.tol(5.0).max(cx.point_tol());
         let point = cx.point_tol();
         let active = self.active(cx);
-        if let Some(hit) = self.close_or_handle(cx, p) {
+        if let Some(hit) = Self::close_or_handle(cx, p, active.as_ref()) {
             return hit;
         }
         let shown = shown_paths(cx);
@@ -525,7 +524,7 @@ impl Tool for SmartPenTool {
                 if !self.busy()
                     && cx.smart_guides
                     && cx.anchor_path_labels
-                    && let Some(Hit::Handle(id, si, ai, out)) = self.close_or_handle(cx, ev.pos)
+                    && let Some(Hit::Handle(id, si, ai, out)) = Self::close_or_handle(cx, ev.pos, active.as_ref())
                     && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
                 {
                     let p = if out { anchor.h_out } else { anchor.h_in };

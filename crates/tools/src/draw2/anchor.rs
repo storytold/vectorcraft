@@ -754,6 +754,26 @@ impl AnchorTool {
         target
     }
 
+    /// Only the handle that Anchor Point would actually edit gets the hover label. Avoid a full
+    /// path hit-test when the pointer is not near any shown handle.
+    fn hovered_handle(cx: &ToolContext, p: Point) -> Option<Point> {
+        let point = cx.point_tol();
+        let spines = crate::direct::selected_spines(cx);
+        if hit_handle_over(cx, p, point, || anchor_owners(cx)).is_none()
+            && !spines.iter().any(|(_, path)| Self::spine_handle(cx, path, p, point).is_some())
+        {
+            return None;
+        }
+        let (a, out) = match Self::press_target(cx, p) {
+            State::Handle { id, si, ai, out, .. } => (drawn::anchor(cx.doc, id, si, ai)?, out),
+            State::SpineHandle { id, ai, out, .. } => {
+                (spines.iter().find(|(blend, _)| *blend == id)?.1.subpaths.first()?.anchors.get(ai).copied()?, out)
+            }
+            _ => return None,
+        };
+        Some(if out { a.h_out } else { a.h_in })
+    }
+
     /// Unlike Direct Selection, Anchor Point has no remembered focus after a
     /// tool switch. Show the handles on selected blends so they stay editable.
     fn spine_overlays(cx: &ToolContext) -> Vec<Overlay> {
@@ -924,11 +944,8 @@ impl Tool for AnchorTool {
                 if matches!(self.state, State::Idle)
                     && cx.smart_guides
                     && cx.anchor_path_labels
-                    && hit_handle_over(cx, p, cx.point_tol(), || anchor_owners(cx)).is_some()
-                    && let State::Handle { id, si, ai, out, .. } = Self::press_target(cx, p)
-                    && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
+                    && let Some(p) = Self::hovered_handle(cx, p)
                 {
-                    let p = if out { anchor.h_out } else { anchor.h_in };
                     self.handle_hover = Some((p, cx.revision, cx.screen, cx.handles_multiple));
                 }
                 vec![]
