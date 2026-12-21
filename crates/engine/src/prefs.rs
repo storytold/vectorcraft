@@ -252,6 +252,10 @@ pub struct Prefs {
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
+    /// Selection & Anchor Display › Highlight Nearest Scissors Cut Point (off by default): while
+    /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
+    /// while the pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
@@ -854,6 +858,7 @@ impl Default for Prefs {
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
+            highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,

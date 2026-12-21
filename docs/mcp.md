@@ -12017,8 +12017,11 @@ edit, which can move its other points when a segment becomes horizontal or verti
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
-nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
-`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
+nearest pair. `path.average` and `path.averageJoin` take no `drawn` either: they average the places where the canvas
+shows the anchors. As with `object.align`, when the edit changes the direction of the spine at a key, the key turns
+with the spine and its averaged points end up off the line. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
+`path.deleteAnchors`, deleting selected anchors with `edit.clear`, `path.convertAnchors`, `path.editSegment`,
+`object.path.simplify` and `object.path.smooth` take no `drawn` either, and leave the rest of
 the path or of a top object envelope's outline where it is drawn. A path or compound path that is itself a key of a
 blend, with or without Align to Path, stays one key when a command cuts it into pieces: the pieces become subpaths of
 the key, or a group in its place when they look different (the fill and the dashes from Expand Dashes into Paths, or the
@@ -14411,7 +14414,8 @@ the view), `panWithSpaceWithoutClick` (off by default: hold Space and drag to pa
 `showToolCards` (off by default: with `showToolTips` on, resting the pointer on a tool button shows a card with what
 the tool does and the keys its hint-bar text lists, for the tools that have a description; a press, drag, key,
 modifier key, scroll or pinch puts the card away),
-`anchorSize` (1–7), `gridColor`, `gridStyle`, `gridsInBack`, `guideColor`, `guideStyle`, `showPixelGrid` (on by
+`anchorSize` (1–7), `highlightNearestScissorsCut` (off by default: while hovering with the Scissors tool, the
+nearest point a click could cut is highlighted even while the pointer is not on it), `gridColor`, `gridStyle`, `gridsInBack`, `guideColor`, `guideStyle`, `showPixelGrid` (on by
 default: in View › Pixel Preview at 600% zoom and above, a line at every document pixel over the art),
 `recentFontsCount`, `antiAliasedArtwork` (on by default; off, the canvas draws the art with hard edges — a pixel is
 painted when the art covers at least half of it — while raster effects and pattern tiles stay smooth; exports keep
