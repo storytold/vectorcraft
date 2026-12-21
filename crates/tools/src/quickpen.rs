@@ -976,12 +976,26 @@ impl QuickPenTool {
     /// The length handles: at both ends of the path being drawn, or, while none is, of each open
     /// subpath of the one editable path selected, wherever the end is a line or an arc.
     fn length_handles(&self, cx: &ToolContext) -> Vec<LengthHandle> {
+        let off = cx.tol(LENGTH_HANDLE_PX);
+        let mut out = vec![];
+        let mut emit = |id, si, sp: &SubPath, tail: Option<&SubPath>| {
+            for at_start in [false, true] {
+                let piece = match tail {
+                    Some(t) if !at_start => length::end_piece(t, false),
+                    _ => length::end_piece(sp, at_start),
+                };
+                if let Some(piece) = piece {
+                    out.push(LengthHandle { id, si, at_start, piece, at: piece.end + piece.out * off });
+                }
+            }
+        };
         // At the end of the path being drawn, the handle changes the last piece drawn alone, even
         // where the piece before it goes on around the same circle.
-        let mut tail = None;
-        let subpaths: Vec<(NodeId, usize, Cow<SubPath>)> = if let Some((id, sp)) = self.active(cx) {
-            tail = self.drawing.as_ref().and_then(|dr| dr.last_tail(&sp));
-            self.drawing.as_ref().map(|dr| (id, dr.si, sp)).into_iter().collect()
+        if let Some((id, sp)) = self.active(cx) {
+            if let Some(dr) = &self.drawing {
+                let tail = dr.last_tail(&sp);
+                emit(id, dr.si, &sp, tail.as_ref());
+            }
         } else if let [id] = cx.selection.objects.as_slice()
             && cx.doc.is_editable(*id)
             && let Some(node) = cx.doc.node(*id)
@@ -993,30 +1007,10 @@ impl QuickPenTool {
             } else {
                 vec![node]
             };
-            members
-                .into_iter()
-                .filter_map(|n| Some((n.id, drawn::path(cx.doc, n.id)?)))
-                .flat_map(|(id, pd)| {
-                    let shown: Vec<Cow<SubPath>> = match pd {
-                        Cow::Borrowed(pd) => pd.subpaths.iter().map(Cow::Borrowed).collect(),
-                        Cow::Owned(pd) => pd.subpaths.into_iter().map(Cow::Owned).collect(),
-                    };
-                    shown.into_iter().enumerate().filter(|(_, sp)| !sp.closed).map(move |(si, sp)| (id, si, sp))
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        let off = cx.tol(LENGTH_HANDLE_PX);
-        let mut out = vec![];
-        for (id, si, sp) in subpaths {
-            for at_start in [false, true] {
-                let piece = match &tail {
-                    Some(t) if !at_start => length::end_piece(t, false),
-                    _ => length::end_piece(&sp, at_start),
-                };
-                if let Some(piece) = piece {
-                    out.push(LengthHandle { id, si, at_start, piece, at: piece.end + piece.out * off });
+            for n in members {
+                let Some(pd) = drawn::path(cx.doc, n.id) else { continue };
+                for (si, sp) in pd.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+                    emit(n.id, si, sp, None);
                 }
             }
         }

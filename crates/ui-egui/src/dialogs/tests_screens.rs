@@ -1694,7 +1694,11 @@ fn export_preset_and_import_preset_go_through_files() {
     let to = exported.clone();
     screen_formats::export_preset(&mut app, "Pack", move |_, r| *to.borrow_mut() = Some(r));
     // The save panel suggests the preset's name, not the document's.
-    assert_eq!(picker.requests().last().and_then(|p| p.file_name.clone()).as_deref(), Some("Pack.vcexportpresets"));
+    assert!(picker.requests().last().and_then(|p| p.file_name.as_deref()).is_some_and(|name| crate::io::has_dated_settings_filename(
+        name,
+        "Pack",
+        "vcexportpresets"
+    )));
     picker.answer_saved(&file, None);
     crate::tests_picks::poll(&mut app, &ctx);
     assert!(std::fs::metadata(&file).is_ok(), "{:?}", exported.borrow());
@@ -1725,10 +1729,12 @@ fn export_preset_and_import_preset_go_through_files() {
 #[test]
 fn an_exported_preset_file_is_named_after_the_preset() {
     let name = screen_formats::preset_file_name;
-    assert_eq!(name("Logo Package 2"), "Logo Package 2.vcexportpresets");
-    assert_eq!(name("Print-Ready PDF"), "Print-Ready PDF.vcexportpresets");
-    assert_eq!(name("Web/App: v1.2"), "Web-App- v1-2.vcexportpresets");
-    assert_eq!(name("CON"), "CON-.vcexportpresets");
+    for (original, stem) in
+        [("Logo Package 2", "Logo Package 2"), ("Print-Ready PDF", "Print-Ready PDF"), ("Web/App: v1.2", "Web-App- v1-2"), ("CON", "CON-")]
+    {
+        let file = name(original);
+        assert!(crate::io::has_dated_settings_filename(&file, stem, "vcexportpresets"), "{file}");
+    }
 }
 
 /// `ui.dialog.set` of `exportPreset` applies the preset it names, as a pick in the ☰ menu does, so
@@ -1790,7 +1796,10 @@ fn preset_files_ask_off_the_ui_thread() {
     let doc = app.session.active().unwrap().uid;
     asset_export::preset(&mut app, doc, PresetPick::Export("Pack".into()));
     let asked = picker.requests();
-    assert!(matches!(asked.as_slice(), [p] if p.kind == PickKind::Save && p.file_name.as_deref() == Some("Pack.vcexportpresets")), "{asked:?}");
+    assert!(
+        matches!(asked.as_slice(), [p] if p.kind == PickKind::Save && p.file_name.as_deref().is_some_and(|name| crate::io::has_dated_settings_filename(name, "Pack", "vcexportpresets"))),
+        "{asked:?}"
+    );
     assert!(picker.written().is_empty() && app.ui.status.is_empty(), "{}", app.ui.status);
     picker.answer_saved("/presets/pack.vcexportpresets", None);
     crate::tests_picks::poll(&mut app, &ctx);

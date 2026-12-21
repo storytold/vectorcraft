@@ -215,6 +215,7 @@ pub struct Session {
     /// the document state, active tool and keys it was found for. None when it was last asked
     /// without Cmd.
     pub(crate) hover_lent: Option<(tooling::HoverKey, Option<&'static str>)>,
+    pub(crate) borrowed_handle_hover: Option<tooling::BorrowedHandleHover>,
     pub(crate) last_view: ViewInfo,
     /// The selection tools' measurements for the active document as it is: a pointer move or a
     /// cursor asked for again over an unchanged document and selection measures nothing again.

@@ -956,7 +956,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                     Some(command) => Button::command(command).label(look.said()),
                     None => Button::new(look.said()).enabled(false),
                 };
-                let button = button.icon(icon).painted(slot.clone()).arrangement(Arrangement::Stacked);
+                let button = button.icon(icon).painted(slot.clone()).arrangement(Arrangement::Stacked).tight();
                 let button = match shown {
                     Some(on) => button.selected(on),
                     None => button,

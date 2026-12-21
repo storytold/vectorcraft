@@ -901,11 +901,12 @@ impl Document {
             }
         }
         let on_path = n.extras().objects_on_path.is_some();
+        let clip_paint = n.extras().clip_paint_bounds.is_some();
         let mut renamed = std::collections::HashMap::new();
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
             *ch = old.iter().map(|c| Arc::new(self.reid(c))).collect();
-            if on_path {
+            if on_path || clip_paint {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
             }
             if let NodeKind::Blend { children, spec } = &mut n.kind {
@@ -913,10 +914,13 @@ impl Document {
             }
         }
         // An Objects on Path group names its path and its objects by id: the copy names the copies.
-        if let Some(e) = n.extras_if_any()
-            && let Some(on_path) = &mut e.objects_on_path
-        {
-            on_path.rename(&renamed);
+        if let Some(e) = n.extras_if_any() {
+            if let Some(bounds) = &mut e.clip_paint_bounds {
+                bounds.rename(&renamed);
+            }
+            if let Some(on_path) = &mut e.objects_on_path {
+                on_path.rename(&renamed);
+            }
         }
         // An Image Trace object names the objects its trace made by id: the copy names the copies of
         // those objects, and no other object.
