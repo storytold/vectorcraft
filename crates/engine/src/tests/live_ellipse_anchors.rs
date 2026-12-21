@@ -133,7 +133,7 @@ fn a_drawn_ellipses_pie_widgets_follow_the_preference() {
             }
         };
         s.select_tool("ellipse", v).unwrap();
-        s.execute("tool.setOption", &json!({"tool": "ellipse", "key": "anchors", "value": 6})).unwrap();
+        s.set_tool_option_cmd(&json!({"tool": "ellipse", "key": "anchors", "value": 6})).unwrap();
         gesture(&mut s, &[(Down, 50.0, 100.0), (Drag, 150.0, 150.0), (Drag, 250.0, 200.0), (Up, 250.0, 200.0)]);
         let id = s.doc().unwrap().selection.objects[0];
         let outline = path(&s, id);
