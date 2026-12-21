@@ -678,6 +678,12 @@ thread_local! {
     static BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
+/// A panel's cached library contents, for kinds that build a wrapper around stable library data.
+/// The caller verifies that the current underlying library still matches.
+pub(crate) fn cached_library<K: LibraryKind>(panel: &str) -> Option<K::Lib> {
+    BUILT_ROWS.with(|cache| cache.borrow().get(panel).and_then(|b| b.downcast_ref::<BuiltRows<K::Lib>>()).map(|b| b.lib.clone()))
+}
+
 /// How many times the panels have built browser rows on this thread.
 #[cfg(test)]
 pub(crate) fn row_builds() -> u64 {
