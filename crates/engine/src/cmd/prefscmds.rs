@@ -318,6 +318,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
+    p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),

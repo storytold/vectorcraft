@@ -4949,3 +4949,42 @@ fn select_behind_reaches_the_drawn_bounds_of_an_isolated_turned_blend_key() {
     assert_eq!(object_behind(&c, at), Some(back), "the drawn stack contains the back path");
     assert!(selects_behind_at(&c, at), "the bounds admission must reach the drawn key, outside its stored bounds");
 }
+
+#[test]
+fn preferred_snap_targets_fall_back_to_grid_after_a_fractional_miss() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext { snap_to_grid: true, smart_guides: false, prefer_snap_targets_over_grid: true, ..cx(&doc, &selection, &paint) };
+    let start = Point::new(150.0, 150.0);
+    let delta = Vec2::new(13.1, 0.0);
+    let mut snap = MoveSnap::new(&c);
+    let (moved, _) = snap.snap(&c, start, delta, false);
+    assert!(moved_by(moved, (20.0, 0.0)), "{moved:?}");
+    let (moved, _) = snap.snap_along(&c, start, delta, false);
+    assert!(moved_by(moved, (20.0, 0.0)), "{moved:?}");
+}
+
+#[test]
+fn preferred_snap_targets_keep_exact_shift_alignment_with_guides_hidden() {
+    let (mut doc, id) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let other = doc.alloc_id();
+    let other_path = craft_geom::shapes::rectangle(Rect::new(113.0, 300.0, 213.0, 400.0));
+    doc.insert(Some(doc.layers[0].id), 1, vectorcraft_doc::Node::path(other, other_path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.add(id);
+    let paint = paint();
+    let c = ToolContext {
+        snap_to_grid: true,
+        smart_guides: true,
+        alignment_guides: false,
+        prefer_snap_targets_over_grid: true,
+        ..cx(&doc, &selection, &paint)
+    };
+    let (moved, guides) = MoveSnap::new(&c).snap_along(&c, Point::new(150.0, 150.0), Vec2::new(13.0, 0.0), false);
+    assert_eq!(moved, Vec2::new(13.0, 0.0));
+    assert!(guides.is_empty(), "{guides:?}");
+}

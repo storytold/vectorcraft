@@ -728,7 +728,7 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let (q, _) = t.snap_point(Point::new(405.0, 205.0), 2.0);
     assert_eq!(q, Point::new(405.0, 205.0), "beyond the 2 px Snap to Point distance");
     // A dragged selection's grabbed point lands on it too.
-    let (moved, _, held) = Targets::rulers(&cx(&d, &s, &p)).snap_moved_to_rulers(Point::new(401.0, 201.0), None, 2.0, [false, false]);
+    let (moved, _, held, _) = Targets::rulers(&cx(&d, &s, &p)).snap_moved_to_rulers(Point::new(401.0, 201.0), None, 2.0, [false, false]);
     assert!(held && (moved - Vec2::new(-1.0, -1.0)).hypot() < 1e-9, "{moved:?}");
 
     d.add_ruler_guide(&Guide::new(true, 402.0));
@@ -736,7 +736,7 @@ fn an_angled_guide_is_picked_dragged_and_snapped_to_along_its_line() {
     let p = Point::new(401.0, 201.0);
     let (q, _) = t.snap_point(p, 2.0);
     assert_eq!(q, Point::new(402.0, 201.0));
-    let (moved, _, held) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
+    let (moved, _, held, _) = t.snap_moved_to_rulers(p, None, 2.0, [false, false]);
     assert!(held);
     assert_eq!(p + moved, q);
 }

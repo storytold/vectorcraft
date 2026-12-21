@@ -1660,7 +1660,12 @@ impl Targets {
 
     /// Snap a ruler guide at `v` (the x of a vertical one, the y of a horizontal one) into line
     /// with the nearest edge, centre or anchor within `tol`: where it goes, and a label there.
+    #[cfg(test)]
     pub fn snap_guide(&self, vertical: bool, v: f64, tol: f64) -> (f64, Vec<Overlay>) {
+        self.snap_guide_hit(vertical, v, tol).unwrap_or((v, vec![]))
+    }
+
+    pub(crate) fn snap_guide_hit(&self, vertical: bool, v: f64, tol: f64) -> Option<(f64, Vec<Overlay>)> {
         let along = |q: &Point| if vertical { q.x } else { q.y };
         let lines = if vertical { &self.xs } else { &self.ys };
         let best = lines_near(lines, v, tol)
@@ -1669,10 +1674,7 @@ impl Targets {
             .chain(self.points.iter().map(|(q, k)| (along(q), *q, *k)))
             .filter(|(t, ..)| (t - v).abs() <= tol)
             .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()));
-        match best {
-            Some((t, from, k)) => (t, self.label(from, k.label()).into_iter().collect()),
-            None => (v, vec![]),
-        }
+        best.map(|(t, from, k)| (t, self.label(from, k.label()).into_iter().collect()))
     }
 
     /// Snap a dragged point that carries others along at `offsets` (a resize handle and the
@@ -1727,7 +1729,7 @@ impl Targets {
 
     /// [`Self::snap_rects_along`] for a slide of `within` (the least and the most way along
     /// `dir`), also saying whether anything lined up or was spaced evenly.
-    fn slide_rects_along(&self, rects: &[Rect], dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
+    pub(crate) fn slide_rects_along(&self, rects: &[Rect], dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
         let len = dir.hypot();
         if !len.is_finite() || len <= 1e-9 {
             return (Vec2::ZERO, vec![], false);
@@ -2047,16 +2049,16 @@ impl Targets {
     /// and that is not `taken` (x, y) already, the edge or centre of `r` nearest a guide running
     /// past it within `tol` goes onto it (#5746). Returns the shift, the guides (none when nothing
     /// lines up) and whether a guide held the grabbed point.
-    pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool) {
+    pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool, bool) {
         let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[]);
         // The grabbed point near an angled ruler guide lands on it.
         if !held.contains(&true)
             && let Some(q) = self.on_ruler_line(p, tol)
         {
-            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true);
+            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true, true);
         }
         let mut d = q - p;
-        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true)) };
+        let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true), held.contains(&true)) };
         // The guide upright (`vertical`) or level nearest one of `vs`, running past `r` across.
         let nearest = |vertical: bool, vs: [f64; 3]| {
             let (c, half) =
@@ -2083,7 +2085,7 @@ impl Targets {
         if lined && !held.contains(&true) {
             ov.extend(self.label(p + d, "align"));
         }
-        (d, ov, held.contains(&true))
+        (d, ov, held.contains(&true), lined || held.contains(&true))
     }
 
     /// [`Self::snap_moved_to_rulers`] for a selection a move Shift keeps to its line (through the
@@ -2091,6 +2093,7 @@ impl Targets {
     /// guide runs past within `tol` goes onto it by sliding along the line, the way needing the
     /// shortest slide winning and at most twice `tol` (a line nearly parallel to a guide would
     /// carry the selection far to meet it). Returns the shift along the line and the guides.
+    #[cfg(test)]
     pub(crate) fn snap_moved_along_to_rulers(&self, p: Point, r: Rect, dir: Vec2, tol: f64) -> (Vec2, Vec<Overlay>) {
         let (s, ov, _) = self.slide_moved_along_to_rulers(p, r, dir, tol, (f64::NEG_INFINITY, f64::INFINITY));
         (s, ov)
@@ -2098,7 +2101,7 @@ impl Targets {
 
     /// [`Self::snap_moved_along_to_rulers`] for a slide of `within` (the least and the most way
     /// along `dir`), also saying whether the bounds lined up with a guide.
-    fn slide_moved_along_to_rulers(&self, p: Point, r: Rect, dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
+    pub(crate) fn slide_moved_along_to_rulers(&self, p: Point, r: Rect, dir: Vec2, tol: f64, (lo, hi): (f64, f64)) -> (Vec2, Vec<Overlay>, bool) {
         let len = dir.hypot();
         if !len.is_finite() || len <= 1e-9 {
             return (Vec2::ZERO, vec![], false);
@@ -2166,6 +2169,21 @@ impl Targets {
         from_center: bool,
         tol: f64,
     ) -> (Affine, Vec<Overlay>) {
+        let (out, guides, _) = self.snap_scale_edges_hit(bx, edges, handle, a, proportional, from_center, tol);
+        (out, guides)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn snap_scale_edges_hit(
+        &self,
+        bx: &OrientedBox,
+        edges: Option<(Rect, bool)>,
+        handle: Handle,
+        a: Affine,
+        proportional: bool,
+        from_center: bool,
+        tol: f64,
+    ) -> (Affine, Vec<Overlay>, bool) {
         type Hit = Option<(f64, Point)>;
         // Where a snap lands: in line with a target's x and/or y, or on an anchor or centre.
         type Snap = (Hit, Hit, Option<(Point, Kind)>, Handle);
@@ -2271,6 +2289,7 @@ impl Targets {
         }
         let mut out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
         let (hit_x, hit_y, on, snapped_handle) = snap;
+        let mut hit = hit_x.is_some() || hit_y.is_some() || on.is_some();
         if let Some((step, reach, color)) = self.grid_resize_mark {
             let point = to_doc * at(nx, ny, snapped_handle);
             // The one-parameter solver records one winning axis. Its other candidates can
@@ -2296,10 +2315,10 @@ impl Targets {
                 })
             };
             let marks = [aligned(hit_x, true).map(|p| (p, Vec2::new(0.0, reach))), aligned(hit_y, false).map(|p| (p, Vec2::new(reach, 0.0)))];
-            return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect());
+            return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect(), hit);
         }
         if let Some((q, k)) = on {
-            return (out, self.label(q, k.label()).into_iter().collect());
+            return (out, self.label(q, k.label()).into_iter().collect(), true);
         }
         // The lines run from the target's own point across the resized box, on the page.
         let mut nr = landed(out);
@@ -2325,6 +2344,7 @@ impl Targets {
                     let len = hi - lo;
                     let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
                     if let Some(f) = spacing_factor(bx, edges, out, is_x, len, new_len) {
+                        hit = true;
                         let (ax, ay) = handle.axes();
                         if is_x {
                             nx *= f;
@@ -2344,7 +2364,7 @@ impl Targets {
                 }
             }
         }
-        (out, ov)
+        (out, ov, hit)
     }
 }
 

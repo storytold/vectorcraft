@@ -197,7 +197,7 @@ pub struct TransformTool {
 struct PointSnapOptions {
     /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides unlocked and shown, and
     /// the templates hidden.
-    view: [bool; 7],
+    view: [bool; 8],
     /// The Smart Guides and the Snap to Point distance.
     tolerances: [f64; 2],
     /// How the lines and labels that show where it lands are drawn.
@@ -476,7 +476,16 @@ impl TransformTool {
     fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
         let options = PointSnapOptions {
-            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible, cx.hide_templates],
+            view: [
+                cx.smart_guides,
+                cx.snap_to_point,
+                cx.snap_to_grid,
+                cx.grid_overrides_snap_targets(),
+                pixels,
+                cx.guides,
+                cx.guides_visible,
+                cx.hide_templates,
+            ],
             tolerances: [cx.snapping_tolerance, cx.snap_tolerance],
             style: GuideStyle::of(cx),
         };

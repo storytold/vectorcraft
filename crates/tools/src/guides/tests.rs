@@ -996,6 +996,24 @@ fn changing_grid_force_invalidates_a_stationary_hover() {
     assert_eq!(snap.hover(&near, pointer, &[], None), pointer);
 }
 
+#[test]
+fn nearby_snap_targets_can_take_precedence_over_grid() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 30.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let grid = ToolContext { snap_to_grid: true, smart_guides: false, ..cx(&doc, &selection, &paint) };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let guides = ToolContext { smart_guides: true, ..preferred };
+    let near_anchor = Point::new(201.0, 199.0);
+    let at_anchor = Point::new(200.0, 200.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&grid, near_anchor, &[], None), Point::new(210.0, 210.0));
+    assert!(!snap.is_current(&preferred, &[]), "the preference invalidates cached targets");
+    assert_eq!(snap.hover(&preferred, near_anchor, &[], None), at_anchor);
+    assert_eq!(snap.hover(&guides, near_anchor, &[], None), at_anchor);
+    assert_eq!(snap.hover(&preferred, Point::new(222.0, 222.0), &[], None), Point::new(210.0, 210.0));
+}
+
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about
 /// where it starts, and the type.
 fn glyph_doc(text: &str, angle: f64) -> (vectorcraft_doc::Document, vectorcraft_doc::TextObject) {

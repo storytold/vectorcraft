@@ -130,7 +130,7 @@ struct GuideSnap {
 impl GuideSnap {
     fn new(cx: &ToolContext) -> Self {
         let targets = || Targets::collect(cx.doc, &[], None);
-        let targets = if cx.snaps_to_pixel(PixelOp::Moving) || cx.snap_to_grid {
+        let targets = if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
             Some((ShownTargets::new(targets().styled(cx)), cx.snapping_tolerance))
@@ -155,13 +155,11 @@ impl GuideSnap {
         if cx.snaps_to_pixel(PixelOp::Moving) {
             return v.round();
         }
-        if cx.snap_to_grid {
-            return cx.snap_grid_axis(v);
+        if let Some((at, snapped)) = self.targets.as_ref().and_then(|(targets, tol)| targets.of(cx).snap_guide_hit(vertical, v, cx.tol(*tol))) {
+            self.snapped = snapped;
+            return at;
         }
-        let Some((t, tol)) = &self.targets else { return v };
-        let (at, snapped) = t.of(cx).snap_guide(vertical, v, cx.tol(*tol));
-        self.snapped = snapped;
-        at
+        if cx.snap_to_grid { cx.snap_grid_axis(v) } else { v }
     }
 
     /// The target the guide at `at` snapped to, and its position by the `pointer`.

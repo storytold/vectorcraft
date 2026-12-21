@@ -922,6 +922,7 @@ pub(crate) mod testutil {
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
+            prefer_snap_targets_over_grid: false,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
