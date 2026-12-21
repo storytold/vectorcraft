@@ -1254,6 +1254,33 @@ fn proportional_preview_bounds_smaller_than_fixed_stroke_margins_keep_the_repeat
 }
 
 #[test]
+fn reflected_preview_bounds_keep_the_same_fit_with_repeater_extent_on_or_off() {
+    let preview = |changes_count| {
+        let mut s = session();
+        let (boundary, square) = shapes(&mut s);
+        s.execute("paint.setStroke", &json!({"ids": [square.0], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [square.0], "weight": 20})).unwrap();
+        s.execute("prefs.set", &json!({"values": {"usePreviewBounds": true, "repeaterResizeChangesCount": changes_count}})).unwrap();
+        s.execute("object.repeater.make", &json!({"clipped": false, "spaceX": 5, "spaceY": 5})).unwrap();
+
+        // A reflection transforms the whole Repeater, so both fits match. The height asked for is
+        // below the margins of the stroke, which does not scale, so the previewed height ends at
+        // the minimum scale.
+        s.begin_interaction("Transform").unwrap();
+        s.preview("object.setBounds", &json!({"width": -60, "height": 5, "basis": "page", "strokes": false})).unwrap();
+
+        let bounds = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
+        let (cell_w, cell_h, copies) = cells_and_copies(&mut s);
+        ([bounds.width(), bounds.height(), cell_w, cell_h], copies)
+    };
+
+    let (off, off_copies) = preview(false);
+    let (on, on_copies) = preview(true);
+    assert!(off.into_iter().zip(on).all(|(off, on)| (off - on).abs() < 1e-6), "off {off:?}, on {on:?}");
+    assert_eq!(off_copies, on_copies);
+}
+
+#[test]
 fn proportional_set_bounds_shrinks_an_oversized_repeater_plateau() {
     for preview in [true, false] {
         let mut s = session();

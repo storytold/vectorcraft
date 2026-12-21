@@ -413,9 +413,10 @@ fn fitted_size(
     // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
     // each scale tried instead (below).
     let options = Scaling { repeater_extent: repeater_extent(s, p), ..scaling_options(s, p) };
-    // A Grid Repeater that resizes only its boundary draws whole copies, so its drawn size changes
-    // in steps and the minimum scale can draw the same size as a larger one.
-    let whole_copies = options.repeater_extent && roots().any(holds_extent_grid);
+    // An unclipped Grid Repeater that resizes only its boundary draws whole copies, so its drawn
+    // size changes in steps and the minimum scale can draw the same size as a larger one. Only a
+    // stretch resizes the boundary alone, so each fit below also needs both signed scales positive.
+    let whole_copies = options.repeater_extent && roots().any(holds_unclipped_extent_grid);
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -608,16 +609,17 @@ fn fitted_size(
             if measure_art || uniform_spans.is_some() {
                 let target = drawn_target[axis].abs();
                 let sign = size.signum();
-                let start = if (auto_height || whole_copies) && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
+                let step_fit = whole_copies && sign > 0.0;
+                let start = if (auto_height || step_fit) && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
                 let sample = |magnitude| {
                     let [sx, sy] = scales(sign * magnitude);
                     uniform_spans.as_ref().map_or_else(|| measure(sx, sy), |spans| spans.visual(rp, sx, sy))
                 };
-                refit_uniform(sample, axis, target, start, whole_copies)
+                refit_uniform(sample, axis, target, start, step_fit)
                     .map(|(mut magnitude, mut b)| {
                         let side = |b: Rect| [b.width(), b.height()][axis];
                         let tolerance = 1e-9 * target.max(1.0);
-                        if !whole_copies
+                        if !step_fit
                             && sign > 0.0
                             && magnitude > least
                             && side(b) - target > tolerance
@@ -642,6 +644,7 @@ fn fitted_size(
             // when the drawn geometry or the stroke margins can change.
             let preview_fit = s.prefs.use_preview_bounds;
             let mirrors = std::array::from_fn::<_, 2, _>(|axis| requested[axis] < 0.0 && scalable_axis(axis));
+            let step_fit = whole_copies && !mirrors.contains(&true);
             // An axis with nothing to scale has nothing to turn over.
             let size = std::array::from_fn(|axis| if mirrors[axis] { drawn_target[axis] } else { drawn_target[axis].abs() });
             let fixed_stroke_needs_measure = || {
@@ -662,7 +665,7 @@ fn fitted_size(
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             let fitted = if measure_art {
                 let free = std::array::from_fn(scalable_axis);
-                let floor = (!whole_copies).then_some(least);
+                let floor = (!step_fit).then_some(least);
                 fit_drawn_size(measure, refi, size, v, free, floor, closed)
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
@@ -748,13 +751,19 @@ fn has_lone_anchors(node: &vectorcraft_doc::Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| has_lone_anchors(child)))
 }
 
-/// Does `n` hold a Repeater with Grid geometry and no template, which a stretch with
-/// `repeaterExtent` resizes by its boundary alone ([`vectorcraft_doc::RepeatSpec::is_extent_grid`])?
-/// The source art of a Repeat scales whole, so a Repeater in it does not count.
-fn holds_extent_grid(n: &vectorcraft_doc::Node) -> bool {
+/// Does `n` hold a Repeater with Clipped Content off that a stretch with `repeaterExtent` resizes by
+/// its boundary alone ([`vectorcraft_doc::RepeatSpec::is_extent_grid`]), so that its drawn size
+/// changes in steps? The source art of a Repeat scales whole, so a Repeater in it does not count,
+/// and a hidden Repeater, or one in a hidden group, draws nothing and does not count either.
+fn holds_unclipped_extent_grid(n: &vectorcraft_doc::Node) -> bool {
+    use vectorcraft_doc::{NodeKind, RepeatKind};
+
+    if !n.visible {
+        return false;
+    }
     match &n.kind {
-        vectorcraft_doc::NodeKind::Repeat(spec) => spec.is_extent_grid(),
-        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_extent_grid(child))),
+        NodeKind::Repeat(spec) => spec.is_extent_grid() && matches!(&spec.kind, RepeatKind::Repeater(grid) if !grid.clipped),
+        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_unclipped_extent_grid(child))),
     }
 }
 
@@ -1176,7 +1185,27 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRAWN_SIZE_SAMPLES, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, json, nearer_sample, refit_drawn, refit_uniform};
+    use super::{
+        DRAWN_SIZE_SAMPLES, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, holds_unclipped_extent_grid, json, nearer_sample,
+        refit_drawn, refit_uniform,
+    };
+
+    #[test]
+    fn hidden_repeater_does_not_trigger_step_fit_for_its_group() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let shape = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+        let boundary = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [shape, boundary]})).unwrap();
+        let repeater = s.execute("object.repeater.make", &json!({"clipped": false})).unwrap()["id"].clone();
+        let rect = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 20, "height": 20})).unwrap()["id"].clone();
+        s.execute("object.group", &json!({"ids": [repeater, rect]})).unwrap();
+        let group = s.doc().unwrap().selection.objects[0];
+        assert!(holds_unclipped_extent_grid(s.doc().unwrap().doc.node(group).unwrap()));
+
+        s.execute("object.hide", &json!({"ids": [repeater]})).unwrap();
+        assert!(!holds_unclipped_extent_grid(s.doc().unwrap().doc.node(group).unwrap()));
+    }
 
     #[test]
     fn linked_page_previews_fit_fixed_strokes_without_trial_transforms() {
