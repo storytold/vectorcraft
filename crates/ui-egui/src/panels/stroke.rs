@@ -623,7 +623,7 @@ pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target:
 /// The weight field in a row labelled `label` with the side label `side`: the field response and the output of
 /// the number field when the row's body ran.
 fn weight_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Inner<Response, NumberOutput> {
-    let key = ui.id().with(("stroke-weight-target", label));
+    let key = ui.scope_id().with(("stroke-weight-target", label));
     let mut gesture = ui.data(|data| data.get_temp::<FieldGesture>(key)).unwrap_or_default();
     let target = gesture_target(&mut gesture, edit_target(app, ui.ctx()));
     let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, &target).show(ui));
