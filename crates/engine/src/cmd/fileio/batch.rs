@@ -458,6 +458,18 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
+    let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
+        || preview.as_ref().is_some_and(|(id, params)| {
+            matches!(*id, "text.rescanFonts" | "text.addFontFiles")
+                || (*id == "command.batch"
+                    && params["commands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles"))))
+        });
+    let font_selection =
+        refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // The steps run as they ran in the live preview, not as the steps of a batch (`batch_stash` stays
     // unset): Document Color Mode, for one, leaves the new-art paints to the preview's end.
@@ -477,7 +489,22 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
-            s.notify_text_tool("batch.end");
+            if let Some((range, generation)) = font_selection
+                && generation != super::super::fonts::generation()
+            {
+                // The document was restored, but the available fonts survived the discard.
+                // Remap the restored range before the outer command's quiet font poll.
+                s.notify_text_tool("batch.rollBack");
+                if s.measure_type_in_fonts_now(true).0 {
+                    s.notify_text_tool("text.relayout");
+                    let lost = super::super::restore_font_reflow_selection(s, Some(range));
+                    if lost {
+                        s.font_reflow_selection_lost.insert(uid);
+                    }
+                }
+            } else {
+                s.notify_text_tool("batch.end");
+            }
             s.prune_concept_jobs();
             // The entry records what the preview and the steps took from the preferences or the
             // clock, as a batch's own steps do.
