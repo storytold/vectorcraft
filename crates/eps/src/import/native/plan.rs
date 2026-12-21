@@ -149,8 +149,14 @@ fn redrawn_from_elsewhere(frame: &craft_geom::PathData, own: &craft_geom::PathDa
         let finite = c.iter().flatten().all(|p| p.x.is_finite() && p.y.is_finite());
         (finite && c.len() >= 2).then_some(c)
     };
+    // The paths' own first anchors, before any short segment is left out of the comparison.
+    let start = |p: &craft_geom::PathData| p.subpaths.first().and_then(|s| s.anchors.first()).map(|a| a.p);
+    match (start(frame), start(own)) {
+        (Some(a), Some(b)) if a.distance(b) > SAME_CURVE => {}
+        _ => return false,
+    }
     let (Some(f), Some(o)) = (cubics(frame), cubics(own)) else { return false };
-    if f.len() != o.len() || f[0][0].distance(o[0][0]) <= SAME_CURVE {
+    if f.len() != o.len() {
         return false;
     }
     let near = |a: &[Point; 4], b: &[Point; 4]| a.iter().zip(b).all(|(p, q)| p.distance(*q) <= SAME_CURVE);
@@ -2681,6 +2687,29 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An own path that starts at the frame's start anchor is not one redrawn from elsewhere, even
+    /// when the frame's first segments are too short to be compared: the start is the paths' own
+    /// first anchor, not the first one left after those segments. The same path reversed from
+    /// another anchor is.
+    #[test]
+    fn an_own_path_from_the_frames_start_anchor_is_not_redrawn_after_short_first_segments() {
+        let polygon = |points: &[(f64, f64)]| {
+            let mut bp = kurbo::BezPath::new();
+            for (i, (x, y)) in points.iter().enumerate() {
+                let p = Point::new(*x, *y);
+                if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+            }
+            bp.close_path();
+            craft_geom::PathData::from_bezpath(&bp)
+        };
+        let frame = polygon(&[(0.0, 0.0), (0.04, 0.0), (0.08, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        let reversed_from_start = polygon(&[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0)]);
+        assert!(!redrawn_from_elsewhere(&frame, &frame.clone()));
+        assert!(!redrawn_from_elsewhere(&frame, &reversed_from_start));
+        let reversed_from_corner = polygon(&[(100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0), (0.0, 0.0), (0.0, 100.0)]);
+        assert!(redrawn_from_elsewhere(&frame, &reversed_from_corner));
+    }
 
     fn made_only(
         infos: &[SlotInfo],
