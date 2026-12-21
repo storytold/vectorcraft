@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use craft::behavior::{Selection, keyed};
-use craft::ui::contract::{Bind, SelectMode, ShowCollection as _, Sizing};
+use craft::ui::contract::{Bind, Props as _, SelectMode, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::list::{List, ListRow};
 use craft::ui::primitives::Revision;
