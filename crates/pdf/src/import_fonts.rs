@@ -127,6 +127,7 @@ impl FileFontGlyphs {
         let n = text.chars().count();
         (2..=MAX_LIGATURE_CHARS).contains(&n)
             && !text.chars().any(char::is_control)
+            && vectorcraft_text::has_single_shaping_script(text)
             && self.count < MAX_GLYPHS
             && self.fonts.get(font).is_some_and(|f| {
                 if f.texts.contains_key(text) || !f.room(1) {
