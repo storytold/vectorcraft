@@ -1703,6 +1703,18 @@ fn chain_transform(placed: &[(Cow<'_, Node>, Option<Rc<PlacedBlend>>)]) -> craft
     m
 }
 
+/// [`drawn_transform`] of each key of blend `id` in `doc`, with the key's id, from one placement
+/// of the blend for all of them. Empty for a missing object and for objects other than blends.
+pub fn drawn_key_transforms(doc: &Document, id: NodeId) -> Vec<(NodeId, craft_geom::Affine)> {
+    let Some(nodes) = lineage(doc, id) else { return vec![] };
+    let mut placed = placed_chain(&nodes);
+    let outer = chain_transform(&placed);
+    let Some((blend, placement)) = placed.pop() else { return vec![] };
+    let NodeKind::Blend { children, .. } = &blend.kind else { return vec![] };
+    let turn = |i: usize| placement.as_ref().and_then(|p| p.transforms.get(i).copied()).unwrap_or(craft_geom::Affine::IDENTITY);
+    children.iter().enumerate().map(|(i, key)| (key.id, turn(i) * outer)).collect()
+}
+
 /// Gives `f` the objects of `doc` that `reads` accepts as stored, depth first in paint order: each
 /// as stored, then where the blends that hold it draw it, with the transform between the two
 /// ([`drawn_transform`]). A blend comes with its own keys as stored; they follow it where it draws

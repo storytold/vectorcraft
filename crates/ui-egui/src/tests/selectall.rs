@@ -446,8 +446,8 @@ fn copy_and_cut_copy_the_text_selected_in_a_panel_label() {
         assert_eq!(a.selected(), 1, "the menu's {what} leaves the art");
         assert!(a.app.session.clipboard.is_empty(), "no art copied or cut");
     }
-    // Tab hides the panels: the selected value is not drawn, so Copy copies the art, a frame later,
-    // even when the window has lost the keyboard by then.
+    // Tab hides the panels: the selected value is not drawn, so Copy copies the art, in the frame of
+    // its key, and nothing more after it, even when the window has lost the keyboard by then.
     select(&mut a, &out);
     a.frame(vec![press(Key::Tab, Modifiers::NONE)]);
     assert!(!crate::panel_docking::panels_shown(&a.app), "Tab hid the panels");
@@ -455,8 +455,9 @@ fn copy_and_cut_copy_the_text_selected_in_a_panel_label() {
     a.focused = false;
     let after = a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     a.focused = true;
-    assert!(copied(&copy).is_empty(), "no label copied {length}");
-    assert!(copied(&after).iter().any(|t| t.starts_with("<?xml")), "Copy copied the art");
+    assert!(!copied(&copy).iter().any(|t| t == length), "no label copied {length}");
+    assert_eq!(copied(&copy).iter().filter(|t| t.starts_with("<?xml")).count(), 1, "Copy copied the art once");
+    assert!(copied(&after).is_empty(), "and nothing after it");
 }
 
 /// #8432: a click on a Document Info value copies the whole value and says so in the status bar, and
@@ -561,8 +562,8 @@ fn objects(a: &App) -> usize {
 }
 
 /// #8432: with text selected in another window's label, Copy and then Cut in the main window's next
-/// frame copy the art and then cut it: the art Copy runs in the Cut's frame, and its text is not
-/// taken for a label's copy of the Cut.
+/// frame copy the art and then cut it: the art Copy runs in the frame of its key, and its text is
+/// not taken for a label's copy of the Cut.
 #[test]
 fn copy_then_cut_with_text_selected_in_another_window_copy_and_cut_the_art() {
     let mut a = App::new();
@@ -570,9 +571,9 @@ fn copy_then_cut_with_text_selected_in_another_window_copy_and_cut_the_art() {
     let copy = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Copy]);
     let cut = a.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::Cut]);
     a.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
-    assert!(copied(&copy).is_empty(), "no label of the main window copied the text");
-    assert!(copied(&cut).iter().any(|t| t.starts_with("<?xml")), "Copy copied the art a frame later");
-    assert_eq!(objects(&a), 1, "Cut cut the selected object a frame later");
+    assert!(!copied(&copy).iter().chain(&copied(&cut)).any(|t| t == "234 pt"), "no label of the main window copied the text");
+    assert!(copied(&copy).iter().any(|t| t.starts_with("<?xml")), "Copy copied the art");
+    assert_eq!(objects(&a), 1, "Cut cut the selected object");
 }
 
 /// When Home covers the document and another window has selected label text, Copy in the main window
