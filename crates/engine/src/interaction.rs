@@ -274,6 +274,8 @@ pub struct UndoGroup {
     pub(crate) redo: Vec<crate::HistoryEntry>,
     /// The earlier cleared redo steps that remain valid if the group is canceled.
     pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    /// The symbol editing return when the group began, which a canceled group puts back.
+    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// The saved Reselect layer target cleared by an edit in this group.
     pub(crate) undone_target: Option<NodeId>,
     pub(crate) reselect_changed: bool,
@@ -381,6 +383,8 @@ pub struct UndoScope {
     /// that the group's undo step keeps, as they were when the scope began; `None` when the scope
     /// opened the group.
     pub(crate) joined: Option<(Arc<Document>, Selection, Option<Arc<Document>>)>,
+    /// The symbol editing return when the scope began, which canceling a joined scope puts back.
+    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// The isolated object when the scope began: canceling a joined scope isolates it again when
     /// the scope's edits removed it or ended isolation.
     pub(crate) isolation: Option<NodeId>,

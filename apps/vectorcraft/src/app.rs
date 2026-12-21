@@ -118,6 +118,8 @@ impl eframe::App for App {
         if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
             ui.ctx().request_repaint_after(due.saturating_duration_since(now));
         }
+        #[cfg(windows)]
+        self.explorer_icons_tick(ui.ctx());
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
@@ -252,8 +254,34 @@ impl App {
             }
         }
         self.app.tick(ctx);
+        // A hidden window runs the control channel's commands here, without a UI pass.
+        #[cfg(windows)]
+        self.explorer_icons_tick(ctx);
         if self.app.ui.status == "quit" {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Carries a change of Show App Icon Instead of Artwork in File Explorer to the thumbnail
+    /// handler. A run without preferences leaves the user's setting as it is.
+    #[cfg(windows)]
+    fn explorer_icons_tick(&mut self, ctx: &egui::Context) {
+        if !super::prefs::prefs_enabled() {
+            return;
+        }
+        let mut explorer = super::windows_explorer_icons::Registry::default();
+        let (on, now) = (self.app.session.prefs.explorer_app_icon, std::time::Instant::now());
+        let carried = self.explorer_icons.tick(on, now, &mut explorer);
+        if let Some(wait) = self.explorer_icons.retry_in(now) {
+            ctx.request_repaint_after(wait);
+        }
+        if let Err(e) = carried {
+            let message = format!("Couldn't change the icons File Explorer shows: {e}");
+            log::warn!("{message}");
+            // File › Exit's "quit" stays: the status carries it to the window.
+            if self.app.ui.status != "quit" {
+                self.app.status(message);
+            }
         }
     }
 }

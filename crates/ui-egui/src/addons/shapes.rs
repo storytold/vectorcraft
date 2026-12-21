@@ -20,6 +20,7 @@ use craft_geom::shapes::EllipseMode;
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_tools::addons::box3d::{self, CustomShape};
+use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -350,28 +351,41 @@ fn draw_rectangle_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, 
     }
     let (mut start_deg, mut end_deg, mut mode) =
         (opts["arcStart"].as_f64().unwrap_or(0.0), opts["arcEnd"].as_f64().unwrap_or(0.0), opts["arcMode"].as_str().unwrap_or("whole"));
-    if let Some(CustomShape::Rectangle { radii: nr, pie: (a0, a1), arc_mode, .. }) = selected_custom {
-        radii = nr;
+    // The fields and the command take document lengths, whatever way the rectangle stores its radii.
+    if let Some(lengths) = selected_custom.as_ref().and_then(CustomShape::corner_lengths) {
+        radii = lengths;
+    }
+    if let Some(CustomShape::Rectangle { pie: (a0, a1), arc_mode, .. }) = selected_custom {
         start_deg = a0;
         end_deg = a1;
         mode = mode_str(arc_mode);
     }
     if let Some(next_sym) = link(ui, sym, IconId::new("unlink"), Some(IconId::new("link"))) {
-        apply_shape(app, &[("cornerSymmetry", json!(next_sym))], if next_sym { json!({ "radius": radii[0] }) } else { json!({ "radii": radii }) });
+        // Linking gives every corner the first one's radius. Unlinking leaves the shapes as they are.
+        if next_sym {
+            apply_shape(app, &[("cornerSymmetry", json!(true))], json!({ "radius": radii[0] }));
+        } else {
+            app.run("tool.setOption", json!({ "key": "cornerSymmetry", "value": false })).ok();
+        }
     }
+    // A selected shape can be rounder than the radius a tool keeps, which stops at its limit.
+    let tool_radius = |r: f64| r.min(MAX_CORNER_RADIUS);
     if sym {
         let radius = |_: &Ui| length("Radius:", radii[0], lengths);
         number(app, ui, "rect-r", "Radius:", radius, |app, v, phase| {
             let r = v.max(0.0);
-            shape_edit(app, &[("cornerRadius", json!(r)), ("cornerRadii", json!([r, r, r, r]))], json!({ "radius": r }), phase);
+            let kept = tool_radius(r);
+            shape_edit(app, &[("cornerRadius", json!(kept)), ("cornerRadii", json!([kept, kept, kept, kept]))], json!({ "radius": r }), phase);
         });
     } else {
         for (i, (key, caption)) in [("rect-tl", "TL"), ("rect-tr", "TR"), ("rect-br", "BR"), ("rect-bl", "BL")].into_iter().enumerate() {
             let radius = |_: &Ui| length(caption, radii[i], lengths);
             number(app, ui, key, caption, radius, |app, v, phase| {
-                let mut next = radii;
-                next[i] = v.max(0.0);
-                shape_edit(app, &[("cornerRadii", json!(next))], json!({ "radii": next }), phase);
+                let r = v.max(0.0);
+                let mut kept = radii.map(tool_radius);
+                kept[i] = tool_radius(r);
+                // Each selected rectangle keeps its own other corners.
+                shape_edit(app, &[("cornerRadii", json!(kept))], json!({ "radius": r, "corners": [i] }), phase);
             });
         }
     }
@@ -643,6 +657,104 @@ mod cancel_tests {
                     assert_eq!(radius(&panel, created), radii, "the next shape uses the accepted or restored defaults");
                 }
             }
+        }
+    }
+
+    /// A rectangle that keeps relative radii shows and passes on its radius as a document length:
+    /// unlinking the corners leaves it as it was drawn.
+    #[test]
+    fn a_relative_radius_shows_as_a_length_and_unlinking_keeps_it() {
+        let mut app = application();
+        let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 80, "radius": 10})).unwrap()["id"].as_u64().unwrap();
+        app.run("object.setLiveShape", json!({"ids": [node], "relativeRadii": true})).unwrap();
+        app.run("tool.select", json!({"tool": "box3d"})).unwrap();
+        app.run("tool.setOption", json!({"values": {"shape": "rectangle", "cornerSymmetry": true}})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        let drawn = app.session.active().unwrap().doc.clone();
+        let mut panel = Panel::new(app, window);
+        panel.room(vec2(2200.0, 1000.0));
+        panel.frame();
+        panel.frame();
+        let shown = |panel: &Panel, name: &str| panel.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+        assert!((shown(&panel, "Radius") - 10.0).abs() < 1e-6, "{}", shown(&panel, "Radius"));
+        panel.click("Link");
+        panel.frame();
+        assert_eq!(panel.app().session.tool_options()["cornerSymmetry"], json!(false));
+        assert!((shown(&panel, "TL") - 10.0).abs() < 1e-6, "{}", shown(&panel, "TL"));
+        assert_eq!(panel.app().session.active().unwrap().doc, drawn, "unlinking changes no corner");
+    }
+
+    /// Types `text` into the number field `name` and accepts it.
+    fn enter(panel: &mut Panel, name: &str, text: &str) {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(&crate::tests::regional_text(text));
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+    }
+
+    fn corner_lengths(panel: &Panel, node: u64) -> [f64; 4] {
+        let app = panel.app();
+        CustomShape::read(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap()).unwrap().corner_lengths().unwrap()
+    }
+
+    fn assert_lengths(got: [f64; 4], want: [f64; 4], what: &str) {
+        assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{what}: {got:?}, not {want:?}");
+    }
+
+    /// With several rectangles selected, unlinking changes none of them and a corner field sets
+    /// that corner of each, whose other corners stay.
+    #[test]
+    fn unlinking_and_a_corner_field_keep_the_other_corners_of_every_selected_rectangle() {
+        for relative in [false, true] {
+            let mut app = application();
+            let [a, b] = [([10, 100], [3.0, 5.0, 7.0, 9.0]), ([200, 160], [12.0, 14.0, 16.0, 18.0])].map(|([x, size], radii)| {
+                let p = json!({"x": x, "y": 10, "width": size, "height": size, "radii": radii});
+                let id = app.run("addon.shapes.rectangle", p).unwrap()["id"].as_u64().unwrap();
+                app.run("object.setLiveShape", json!({"ids": [id], "relativeRadii": relative})).unwrap();
+                id
+            });
+            app.run("tool.select", json!({"tool": "box3d"})).unwrap();
+            app.run("tool.setOption", json!({"values": {"shape": "rectangle", "cornerSymmetry": true}})).unwrap();
+            app.run("select.set", json!({"ids": [a, b]})).unwrap();
+            let drawn = app.session.active().unwrap().doc.clone();
+            let undo = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, window);
+            panel.room(vec2(2200.0, 1000.0));
+            panel.frame();
+            panel.frame();
+            panel.click("Link");
+            panel.frame();
+            assert_eq!(panel.app().session.tool_options()["cornerSymmetry"], json!(false));
+            assert_eq!(panel.app().session.active().unwrap().doc, drawn, "relative {relative}: unlinking changes no corner");
+            enter(&mut panel, "TR", "20");
+            assert_lengths(corner_lengths(&panel, a), [3.0, 20.0, 7.0, 9.0], "the first");
+            assert_lengths(corner_lengths(&panel, b), [12.0, 20.0, 16.0, 18.0], "the second");
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+        }
+    }
+
+    /// A shape can be rounder than the largest radius a tool keeps. Its fields still set the tool's
+    /// radii, each at most that.
+    #[test]
+    fn a_radius_above_the_tool_limit_sets_the_tool_to_its_limit() {
+        let limit = MAX_CORNER_RADIUS;
+        for (linked, field, shape, tool) in
+            [(false, "TL", [40.0, 1500.0, 1500.0, 1500.0], [40.0, limit, limit, limit]), (true, "Radius", [1400.0; 4], [limit; 4])]
+        {
+            let mut app = application();
+            let p = json!({"x": 0, "y": 0, "width": 4000, "height": 4000, "radius": 1500});
+            let id = app.run("addon.shapes.rectangle", p).unwrap()["id"].as_u64().unwrap();
+            app.run("tool.select", json!({"tool": "box3d"})).unwrap();
+            app.run("tool.setOption", json!({"values": {"shape": "rectangle", "cornerSymmetry": linked}})).unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            let mut panel = Panel::new(app, window);
+            panel.room(vec2(2200.0, 1000.0));
+            panel.frame();
+            panel.frame();
+            enter(&mut panel, field, if linked { "1400" } else { "40" });
+            assert_lengths(corner_lengths(&panel, id), shape, field);
+            assert_eq!(panel.app().session.tool_options()["cornerRadii"], json!(tool), "{field}");
         }
     }
 

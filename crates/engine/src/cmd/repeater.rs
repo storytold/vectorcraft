@@ -23,8 +23,9 @@ use vectorcraft_doc::repeater::{
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::{is_geometry, reshaped_clip_outline};
+use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, reshaped_clip_outline};
 
 use super::textwrap::WrapRefreshBudget;
 
@@ -242,23 +243,34 @@ fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd
     Ok(())
 }
 
+/// What art draws with that is kept outside the document. A change of it can change how unedited
+/// art paints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderInputs {
+    /// The fonts type is set in.
+    Fonts,
+    /// The installed plug-ins, whose live effects reshape and paint art.
+    Plugins,
+}
+
 struct BackdropSampler<'a> {
     source: &'a Document,
     // Build the rendering document only when a boundary actually needs a sample.
     isolated: Option<Document>,
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
-    before_fonts: Option<&'a Document>,
+    /// The inputs that changed, and the document before the refresh that follows them.
+    inputs: Option<(RenderInputs, &'a Document)>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, before_fonts: None }
+        Self { source, isolated: None, brushes: None, inputs: None }
     }
 
-    fn font_refresh_affects(&mut self, boundary: &Node) -> bool {
-        let Some(before) = self.before_fonts else { return false };
+    fn inputs_affect(&mut self, boundary: &Node) -> bool {
+        let Some((inputs, before)) = self.inputs else { return false };
         let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(self.source));
-        font_refresh_affects_backdrop(before, self.source, brushes, boundary)
+        inputs_affect_backdrop(inputs, before, self.source, brushes, boundary)
     }
 
     fn sample(&mut self, boundary: &Node) -> Option<BackdropSample> {
@@ -303,23 +315,31 @@ fn backdrop_uses_resources(node: &Node) -> bool {
         || node.children().is_some_and(|children| children.iter().any(|child| backdrop_uses_resources(child)))
 }
 
-/// Follow artwork references that can bring text or changed stored artwork into a boundary.
-fn font_refresh_affects_backdrop(before: &Document, doc: &Document, brushes: &[vectorcraft_brush::Brush], root: &Node) -> bool {
+/// Follow artwork references that can bring art painted with `inputs` (text, plug-in effects) or
+/// changed stored artwork into a boundary.
+fn inputs_affect_backdrop(inputs: RenderInputs, before: &Document, doc: &Document, brushes: &[vectorcraft_brush::Brush], root: &Node) -> bool {
     let mut pending = vec![root];
     let mut symbols = HashSet::new();
     let mut patterns = HashSet::new();
     let mut brush_names = HashSet::new();
     while let Some(node) = pending.pop() {
-        // Placed documents paint through a separate loader and may contain live type,
-        // even when their art has not been read or the renderer only has a preview.
-        if matches!(node.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)) || effect_can_paint_text(node) {
+        let painted_with_inputs = match inputs {
+            // Placed documents paint through a separate loader and may contain live type,
+            // even when their art has not been read or the renderer only has a preview.
+            RenderInputs::Fonts => matches!(node.kind, NodeKind::Text(_) | NodeKind::PlacedDocument(_)) || effect_can_paint_text(node),
+            RenderInputs::Plugins => draws_plugin_effect(doc, node),
+        };
+        if painted_with_inputs {
             return true;
         }
-        let instance = match &node.kind {
-            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.clone()),
-            _ => None,
+        let (instance, runs, type_path) = match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => (Some(symbol.clone()), &[][..], None),
+            NodeKind::Text(text) => (None, text.runs.as_slice(), text.type_path_appearance()),
+            _ => (None, &[][..], None),
         };
-        for name in instance.into_iter().chain(vectorcraft_render::effects::graphic_symbols(node)) {
+        let inline = runs.iter().filter_map(|run| run.inline.as_ref()).map(|art| art.symbol.clone());
+        let on_type_path = type_path.into_iter().flat_map(appearance_graphic_symbols);
+        for name in instance.into_iter().chain(inline).chain(graphic_symbols(node)).chain(on_type_path) {
             if symbols.insert(name.clone()) {
                 let old = before.symbols.iter().find(|def| def.name == name);
                 let current = doc.symbols.iter().find(|def| def.name == name);
@@ -331,9 +351,7 @@ fn font_refresh_affects_backdrop(before: &Document, doc: &Document, brushes: &[v
             }
         }
         let extras = node.extras();
-        let overrides = extras.symbol_overrides.iter().flat_map(|part| [part.fill.as_ref(), part.stroke.as_ref()]).flatten();
-        let paints = node.appearance.items.iter().map(AppearanceItem::paint).chain(overrides).chain(extras.repeater_color.as_deref());
-        for paint in paints {
+        for paint in node_paints(node).chain(override_paints(node)) {
             if let Paint::Pattern { pattern, .. } = paint
                 && patterns.insert(pattern.as_str())
             {
@@ -346,7 +364,7 @@ fn font_refresh_affects_backdrop(before: &Document, doc: &Document, brushes: &[v
                 }
             }
         }
-        for item in &node.appearance.items {
+        for item in node.appearance.items.iter().chain(type_path.iter().flat_map(|path| &path.items)) {
             if let AppearanceItem::Stroke(stroke) = item
                 && let Some(name) = stroke.brush.as_deref()
                 && brush_names.insert(name)
@@ -374,6 +392,42 @@ fn effect_can_paint_text(node: &Node) -> bool {
         .any(|effect| effect.visible && vectorcraft_plugins::effect::plugin_id(&effect.id).is_some_and(vectorcraft_plugins::effect::paints_output))
 }
 
+/// Does `node` itself draw what an installed plug-in gives: a visible plug-in effect of its own, of
+/// its fills and strokes or of its type path, or a placed document whose file in `doc` is at hand,
+/// since its art can have plug-in effects? Without its file a placed document draws its preview.
+fn draws_plugin_effect(doc: &Document, node: &Node) -> bool {
+    use vectorcraft_doc::placed_document::{full_bytes_cached, read_cached};
+    has_plugin_effect(node)
+        || match &node.kind {
+            NodeKind::PlacedDocument(placed) => {
+                read_cached(placed).is_some() || doc.images.get(&placed.key).is_some_and(|blob| full_bytes_cached(placed, blob).is_some())
+            }
+            NodeKind::Text(text) => text.type_path_appearance().is_some_and(|path| {
+                let effects = path.effects.iter().chain(path.items.iter().flat_map(AppearanceItem::effects));
+                effects.into_iter().any(|effect| effect.visible && vectorcraft_plugins::effect::plugin_id(&effect.id).is_some())
+            }),
+            _ => false,
+        }
+}
+
+/// Does boundary `node`, or a path in it, have a visible plug-in effect? The stored outline is then
+/// what the installed plug-in gave.
+fn outlined_by_plugin(node: &Node) -> bool {
+    has_plugin_effect(node) || node.children().is_some_and(|children| children.iter().any(|child| outlined_by_plugin(child)))
+}
+
+/// Does `doc` hold a Repeater, in its layers, its stored art or its brushes (opacity masks
+/// included)?
+pub(crate) fn holds_repeater(doc: &Document) -> bool {
+    fn holds(node: &Node) -> bool {
+        matches!(&node.kind, NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(_), .. }))
+            || node.extras().mask.as_ref().is_some_and(|mask| holds(&mask.art))
+            || node.children().is_some_and(|children| children.iter().any(|child| holds(child)))
+    }
+    doc.layers.iter().chain(definition_roots(doc)).chain(stored_patterns(doc).flat_map(|tile| &tile.art)).any(|art| holds(art))
+        || vectorcraft_brush::library(doc).iter().any(|brush| brush.art().into_iter().any(holds))
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`refreshed_backdrop`] ran on this thread.
@@ -398,12 +452,12 @@ pub(crate) fn matching_id_maps() -> usize {
 struct BackdropChanges {
     resources: bool,
     rendering: bool,
-    fonts: bool,
+    inputs: Option<RenderInputs>,
 }
 
 impl BackdropChanges {
     fn any(self) -> bool {
-        self.resources || self.rendering || self.fonts
+        self.resources || self.rendering || self.inputs.is_some()
     }
 
     /// Whether [`refreshed_backdrop`] would return `child` unchanged without reading it. Art the
@@ -444,23 +498,25 @@ fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
         || old.unknown.get(vectorcraft_brush::DOC_KEY) != doc.unknown.get(vectorcraft_brush::DOC_KEY)
 }
 
-/// Refresh after an edit to a live Repeater boundary or a resource change. A font scan can
-/// change the painting of existing resource art without changing its measurements.
+/// Refresh after an edit to a live Repeater boundary or a resource change, or after `inputs`
+/// changed outside the document. A font scan can change the painting of existing resource art
+/// without changing its measurements, and a plug-in installed or removed can change what a
+/// boundary's effects draw and the outline they give it.
 /// Return the laid-out document before the first sample changes.
 pub(crate) fn refresh_backdrops(
     before: &Document,
     doc: &mut Arc<Document>,
     placed: &HashSet<NodeId>,
     wrap: &mut WrapRefreshBudget,
-    fonts_changed: bool,
+    inputs: Option<RenderInputs>,
 ) -> Result<Option<Arc<Document>>> {
     let mut laid_out = None;
     let mut changes = BackdropChanges {
-        resources: !fonts_changed && backdrop_resources_changed(before, doc),
+        resources: inputs.is_none() && backdrop_resources_changed(before, doc),
         rendering: before.color_mode != doc.color_mode
             || before.color_profiles != doc.color_profiles
             || before.raster_effects_ppi != doc.raster_effects_ppi,
-        fonts: fonts_changed,
+        inputs,
     };
     // Stored art must settle before layers sample it. A pass can change a definition used by
     // another definition (or a nested boundary), so propagate until samples stop changing.
@@ -476,8 +532,9 @@ pub(crate) fn refresh_backdrops(
                 break;
             }
             // During edits, changed stored art can invalidate other boundaries.
-            // Font scans follow text and changed definitions against the same baseline on every pass.
-            changes.resources |= stored && !changes.fonts;
+            // Changed inputs follow text or plug-in effects, and changed definitions, against the
+            // same baseline on every pass.
+            changes.resources |= stored && changes.inputs.is_none();
         }
     }
     Ok(laid_out)
@@ -492,7 +549,7 @@ fn refresh_layer_backdrops(
     laid_out: &mut Option<Arc<Document>>,
 ) -> Result<bool> {
     let mut sampler = BackdropSampler::new(doc);
-    sampler.before_fonts = changes.fonts.then_some(before);
+    sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
     let mut old_layers_by_id = None;
     let mut updates = Vec::new();
     for (i, root) in doc.layers.iter().enumerate() {
@@ -624,7 +681,7 @@ fn refresh_stored_backdrops(
 ) -> Result<bool> {
     // All samples in this pass read the same document. Apply the staged results together.
     let mut sampler = BackdropSampler::new(doc);
-    sampler.before_fonts = changes.fonts.then_some(before);
+    sampler.inputs = changes.inputs.map(|inputs| (inputs, before));
     let mut roots = Vec::new();
     let previous = definition_roots(before).map(Some).chain(std::iter::repeat(None));
     for (i, (root, old)) in definition_roots(doc).zip(previous).enumerate() {
@@ -822,7 +879,7 @@ fn refreshed_backdrop(
                 || (changes.resources && backdrop_uses_resources(boundary))
                 || boundary_changed
                 || grid.backdrop.sample.is_none()
-                || sampler.font_refresh_affects(boundary))
+                || sampler.inputs_affect(boundary))
         {
             let sample = sampler.sample(boundary).map(Arc::new);
             if sample != grid.backdrop.sample {
@@ -833,7 +890,12 @@ fn refreshed_backdrop(
                 result = Some(new);
             }
         }
-        if boundary_changed || grid.boundary_distortion.is_none() {
+        // A plug-in change leaves the outlines that no plug-in effect gave as they are.
+        let outline_stale = match changes.inputs {
+            Some(RenderInputs::Plugins) => outlined_by_plugin(boundary),
+            Some(RenderInputs::Fonts) | None => grid.boundary_distortion.is_none(),
+        };
+        if boundary_changed || outline_stale {
             let distortion = boundary_distortion(boundary);
             if distortion != grid.boundary_distortion
                 && let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) =

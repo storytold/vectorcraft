@@ -1,7 +1,7 @@
-//! Smart Guides: snapping to anchors, path segments (for dragged anchors and drawn points), object
-//! bounds (edges/centres), artboards, with the magenta construction lines and labels Illustrator
-//! users expect. Preferences › Smart Guides sets their colour, which of them show ([`GuideStyle`]),
-//! how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
+//! Smart Guides: snapping to anchors, path segments (for dragged anchors, drawn points and a
+//! transform tool's reference point), object bounds (edges/centres), artboards, with the magenta
+//! construction lines and labels Illustrator users expect. Preferences › Smart Guides sets their
+//! colour, which of them show ([`GuideStyle`]), how near a target pulls (`ToolContext::snapping_tolerance`) and the angles of the construction
 //! guides drawn points land on (`ToolContext::construction_angles`).
 //!
 //! The drawing tools (Pen, Curvature, Pencil, the shape tools, Type, Artboard) all snap the points
@@ -29,7 +29,7 @@ pub(crate) use bitangent::TangentLine;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path};
+pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
 use targets::Kind;
 pub use targets::Targets;
 pub(crate) use targets::{ArtWithoutGuides, ShownTargets};

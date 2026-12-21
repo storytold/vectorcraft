@@ -1,11 +1,11 @@
 use super::artboard::{Artboard, LockedArtboards};
 use super::graphic_style::default_graphic_styles;
 use super::guides::{GridPrefs, RulerMode};
-use super::limits::{DocError, FORMAT_VERSION, MAX_COORD, MAX_NEXT_ID};
+use super::limits::{DocError, FORMAT_VERSION, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
-    Arc, BTreeMap, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places, Point,
-    RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
+    Arc, BTreeMap, CanvasKind, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places,
+    Point, RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
 };
 
 pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
@@ -44,11 +44,13 @@ impl Document {
             rulers,
             artboard_ruler_origins,
             color_mode,
+            canvas,
             artboards,
             layers: _,
             swatches,
             swatch_groups,
             graphic_styles,
+            materials,
             char_styles,
             para_styles,
             composite_fonts,
@@ -97,6 +99,7 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
@@ -119,10 +122,12 @@ impl Document {
             && *rulers == other.rulers
             && *artboard_ruler_origins == other.artboard_ruler_origins
             && *color_mode == other.color_mode
+            && *canvas == other.canvas
             && *artboards == other.artboards
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
             && *graphic_styles == other.graphic_styles
+            && *materials == other.materials
             && *char_styles == other.char_styles
             && *para_styles == other.para_styles
             && *composite_fonts == other.composite_fonts
@@ -214,11 +219,23 @@ impl Document {
         Some(self.raster_effects_ppi).filter(|v| v.is_finite()).unwrap_or(72.0).clamp(1.0, 2400.0)
     }
 
+    /// How far from the origin this document's coordinates may lie (points): [`crate::MAX_COORD`] on a
+    /// standard canvas, [`crate::MAX_COORD_INFINITE`] on an infinite one.
+    pub fn coord_limit(&self) -> f64 {
+        self.canvas.coord_limit()
+    }
+
+    /// Is `p` finite and within [`Self::coord_limit`] of the origin on both axes?
+    pub fn within_limit(&self, p: Point) -> bool {
+        let limit = self.coord_limit();
+        p.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit
+    }
+
     /// The ruler zero point, or zero on both axes when either stored coordinate is invalid.
     /// Rulers, coordinate fields and guide snapping use the same supported range.
     pub fn ruler_origin_or_zero(&self) -> Point {
         let origin = self.ruler_origin;
-        if origin.is_finite() && origin.x.abs() <= MAX_COORD && origin.y.abs() <= MAX_COORD { origin } else { Point::ZERO }
+        if self.within_limit(origin) { origin } else { Point::ZERO }
     }
 
     /// Where the rulers measure from with artboard `index` active: [`Self::ruler_origin_or_zero`]
@@ -233,9 +250,9 @@ impl Document {
         let corner = Point::new(ab.rect.x0, ab.rect.y0);
         let offset = self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO);
         let origin = corner + offset;
-        if origin.is_finite() && origin.x.abs() <= MAX_COORD && origin.y.abs() <= MAX_COORD {
+        if self.within_limit(origin) {
             origin
-        } else if corner.is_finite() && corner.x.abs() <= MAX_COORD && corner.y.abs() <= MAX_COORD {
+        } else if self.within_limit(corner) {
             corner
         } else {
             Point::ZERO
@@ -259,6 +276,7 @@ impl Document {
             rulers: RulerMode::Artboard,
             artboard_ruler_origins: BTreeMap::new(),
             color_mode: mode,
+            canvas: CanvasKind::Standard,
             artboards: vec![Artboard {
                 id: 1,
                 name: "Artboard 1".into(),
@@ -275,6 +293,7 @@ impl Document {
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
             graphic_styles: default_graphic_styles().into(),
+            materials: Vec::new().into(),
             char_styles: Default::default(),
             para_styles: Default::default(),
             composite_fonts: Default::default(),
@@ -323,6 +342,7 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),

@@ -101,6 +101,32 @@ impl Color {
         let [r, g, b] = if cms::rgb_is_srgb() { rgb } else { cms::active().srgb_to_rgb(rgb) };
         Color::Rgb { r, g, b }
     }
+    /// The display (sRGB) color `rgb` expressed in `model`, each model worked out from the display
+    /// numbers themselves: RGB in the working space ([`Color::from_display_rgb`]), CMYK by the
+    /// profile-free formula of [`Color::to_cmyk`], Gray as ink from luminance, and Lab.
+    pub fn from_display_rgb_in(rgb: [f32; 3], model: cms::Model) -> Self {
+        match model {
+            cms::Model::Rgb => Color::from_display_rgb(rgb),
+            cms::Model::Cmyk => {
+                let [c, m, y, k] = cms::naive_rgb_to_cmyk(rgb);
+                Color::Cmyk { c, m, y, k }
+            }
+            cms::Model::Gray => {
+                let [r, g, b] = rgb;
+                Color::gray((1.0 - (0.299 * r + 0.587 * g + 0.114 * b)).clamp(0.0, 1.0))
+            }
+            cms::Model::Lab => {
+                let lab = cms::lab::srgb_to_lab(rgb);
+                Color::lab(lab.l, lab.a, lab.b)
+            }
+        }
+    }
+    /// This color changed to the display (sRGB) color `rgb` as its own model holds it
+    /// ([`Color::from_display_rgb_in`]: Gray keeps its luminance, and the working RGB space clips
+    /// what it can't show); the color as it is when it shows as `rgb` already.
+    pub fn showing(self, rgb: [f32; 3]) -> Self {
+        if self.to_rgb() == rgb { self } else { Color::from_display_rgb_in(rgb, self.model()) }
+    }
     /// Profile-free display RGB (`(1−c)(1−k)` …), the pre-colour-management formula (Lab, being
     /// device independent, is its sRGB colour).
     pub fn to_rgb_uncalibrated(&self) -> [f32; 3] {
@@ -206,19 +232,10 @@ impl Color {
     /// The RGB inverse expressed in the colour's own model (CMYK through the profile-free
     /// [`Color::to_cmyk`]; a grey's ink is inverted).
     pub fn invert_keep_model(&self) -> Self {
-        // CMYK and Lab come from the display numbers: the working RGB space may not hold them.
-        let inverse = || self.to_rgb().map(|v| 1.0 - v);
         match *self {
-            Color::Rgb { .. } => self.invert(),
-            Color::Cmyk { .. } => {
-                let [c, m, y, k] = cms::naive_rgb_to_cmyk(inverse());
-                Color::Cmyk { c, m, y, k }
-            }
             Color::Gray { k } => Color::Gray { k: 1.0 - k },
-            Color::Lab { .. } => {
-                let lab = cms::lab::srgb_to_lab(inverse());
-                Color::lab(lab.l, lab.a, lab.b)
-            }
+            // CMYK and Lab come from the display numbers: the working RGB space may not hold them.
+            _ => Color::from_display_rgb_in(self.to_rgb().map(|v| 1.0 - v), self.model()),
         }
     }
     /// Complement in the colour's own model: each component becomes (highest + lowest) − itself,
@@ -289,19 +306,12 @@ impl Color {
             return self;
         }
         match model {
-            cms::Model::Rgb => Color::from_display_rgb(self.to_rgb()),
-            cms::Model::Cmyk => {
-                let [c, m, y, k] = self.to_cmyk();
-                Color::cmyk(c, m, y, k)
-            }
-            cms::Model::Gray => {
-                let [r, g, b] = self.to_rgb();
-                Color::gray((1.0 - (0.299 * r + 0.587 * g + 0.114 * b)).clamp(0.0, 1.0))
-            }
+            // Not from the display color, which may not hold the ink.
             cms::Model::Lab => {
                 let cms::Lab { l, a, b } = self.to_lab();
                 Color::Lab { l, a, b }
             }
+            _ => Color::from_display_rgb_in(self.to_rgb(), model),
         }
     }
     /// Tint `t` (0..1) of this colour, the colour a tint of a global or spot swatch shows: CMYK and
@@ -680,7 +690,27 @@ mod tests {
                 assert_eq!(rgb.model(), cms::Model::Rgb);
                 shows(rgb, color.to_rgb(), color.model_name());
             }
+            // A display color expressed in each model, and a color changed to show as another.
+            for model in [cms::Model::Rgb, cms::Model::Lab] {
+                let made = Color::from_display_rgb_in(want, model);
+                assert_eq!(made.model(), model);
+                shows(made, want, "in a model");
+            }
+            let inks = Color::from_display_rgb_in(want, cms::Model::Cmyk);
+            assert!(matches!(inks, Color::Cmyk { .. }));
+            assert!(inks.to_rgb_uncalibrated().iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "the profile-free inks: {inks:?}");
+            let Color::Gray { k } = Color::from_display_rgb_in(want, cms::Model::Gray) else { panic!("not Gray") };
+            assert!((k - 0.533).abs() < 0.001, "ink from luminance: {k}");
+            shows(c.showing(want), want, "changed");
+            let green = Color::rgb(0.0, 1.0, 0.0);
+            assert_eq!(green.showing(green.to_rgb()), green, "a color outside the display's gamut that shows as asked stays");
         });
+    }
+
+    /// `f` with ProPhoto RGB as the working RGB space.
+    pub(super) fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), f)
     }
 
     /// The sRGB profile with its primaries moved toward gray: a working space that can't hold

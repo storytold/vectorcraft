@@ -154,8 +154,8 @@ impl ToolbarFrames {
         geometry
     }
 
-    /// The width of the Tools rail, the one toolbar named "Tools" while no other toolbar or torn-off strip is open. The bar
-    /// that drags the rail has the same name, and the order of the nodes differs between builds.
+    /// The width of the Tools rail, the one toolbar these tests name "Tools". The bar that drags the rail has the same name,
+    /// and the order of the nodes differs between builds.
     fn rail_width(&self) -> f32 {
         let named: Vec<_> = self.nodes.iter().filter(|n| n.label() == Some("Tools")).map(|n| (n.role(), access_rect(n))).collect();
         let rails: Vec<Option<Rect>> = named.iter().filter(|(role, _)| *role == egui::accesskit::Role::Toolbar).map(|(_, rect)| *rect).collect();
