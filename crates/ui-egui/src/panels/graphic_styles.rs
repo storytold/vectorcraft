@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::overlay::{Align, Side};
@@ -237,18 +239,28 @@ impl<'a> Paints<'a> {
         Self { patterns: &d.patterns, brushes, mode: d.color_mode }
     }
 
-    /// The patterns and brushes of a library, whose styles have no document.
+    /// The patterns and brushes of a library. An empty brush list uses no brushes.
     fn library(lib: &'a StyleLibrary) -> Self {
-        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes[..]).filter(|b| !b.is_empty()), mode: ColorMode::Rgb }
+        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), mode: ColorMode::Rgb }
+    }
+
+    /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
+    /// brushes. 0 when none of `styles` strokes with a brush, since [`look_hash`] then reads no hash.
+    fn brush_hash(self, styles: &[GraphicStyle]) -> u64 {
+        if !styles.iter().any(uses_brush) {
+            return 0;
+        }
+        let mut h = DefaultHasher::new();
+        self.brushes.map(|brushes| serde_json::to_vec(brushes).unwrap_or_default()).hash(&mut h);
+        h.finish()
     }
 }
 
-/// The look of `g` hashed: its appearance and transparency, the patterns and brushes it paints
-/// with, and the color mode, active color settings and profiles it is drawn in. A thumbnail is
-/// made again only when its look changes.
-fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+/// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
+/// and profiles of `g`. For a style with a brushed stroke, include the hash of the entire brush
+/// list that [`render`] makes available to pattern tiles and brush artwork.
+fn look_hash(paints: Paints, brush_hash: u64, g: &GraphicStyle) -> u64 {
+    let mut h = DefaultHasher::new();
     super::color_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
@@ -259,7 +271,7 @@ fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
         }
     }
     if uses_brush(g) {
-        paints.brushes.map(|b| serde_json::to_vec(b).unwrap_or_default()).hash(&mut h);
+        brush_hash.hash(&mut h);
     }
     h.finish()
 }
@@ -271,7 +283,9 @@ fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
-            let looks: Arc<Vec<u64>> = Arc::new(st.doc.graphic_styles.iter().map(|g| look_hash(Paints::of(&st.doc), g)).collect());
+            let paints = Paints::of(&st.doc);
+            let brush_hash = paints.brush_hash(&st.doc.graphic_styles);
+            let looks: Arc<Vec<u64>> = Arc::new(st.doc.graphic_styles.iter().map(|g| look_hash(paints, brush_hash, g)).collect());
             panel.looks = Some((key, looks.clone()));
             looks
         }
@@ -346,10 +360,13 @@ pub(crate) struct StyleThumbs<'a> {
 
 impl ThumbSource<StyleKey> for StyleThumbs<'_> {
     fn revision(&self, key: &StyleKey, _: &ThumbRequest) -> Revision {
-        let look = self
-            .d
-            .graphic_style_index(key)
-            .map(|i| self.looks.get(i).copied().unwrap_or_else(|| look_hash(Paints::of(self.d), &self.d.graphic_styles[i])));
+        let look = self.d.graphic_style_index(key).map(|i| {
+            self.looks.get(i).copied().unwrap_or_else(|| {
+                let g = &self.d.graphic_styles[i];
+                let paints = Paints::of(self.d);
+                look_hash(paints, paints.brush_hash(std::slice::from_ref(g)), g)
+            })
+        });
         thumb_revision(look.unwrap_or_default(), self.look)
     }
 
@@ -374,6 +391,12 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
         let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
+}
+
+#[cfg(test)]
+pub(super) fn library_thumbnail(app: &VectorcraftApp, style: &LibStyle) -> ThumbRender {
+    let source = LibThumbs { style, look: ThumbLook::of(app, Preview::Square) };
+    source.render(&style.style().name, &ThumbRequest::for_cell(100.0, 1.0))
 }
 
 /// Paint `key`'s thumbnail of `source` into `rect`; white until the picture is there.
@@ -1062,8 +1085,10 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
             return shown.clone();
         }
         let paints = Paints::library(&lib);
-        let shown: LibStyles =
-            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, g) }).collect());
+        let brush_hash = paints.brush_hash(&lib.styles);
+        let shown: LibStyles = Arc::new(
+            lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, brush_hash, g) }).collect(),
+        );
         if c.len() >= 16 {
             c.remove(0);
         }
@@ -1447,7 +1472,23 @@ mod tests {
         assert!(picture(Paints::library(&lib), style) == own);
         let without = StyleLibrary { brushes: vec![], ..(*lib).clone() };
         assert!(picture(Paints::library(&without), style) != own);
-        assert_ne!(look_hash(Paints::library(&lib), style), look_hash(Paints::library(&without), style));
+        assert_ne!(shown_library(lib.clone())[0].look, shown_library(Arc::new(without))[0].look);
+    }
+
+    #[test]
+    fn a_library_style_with_a_brushed_stroke_tracks_the_whole_brush_list() {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let plain = GraphicStyle::new("Plain", Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() });
+        stroke.brush = Some("Nib".into());
+        let inked = GraphicStyle::new("Inked", Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        let nib = |name: &str, size: f64| json!({"name": name, "type": "calligraphic", "angle": 30.0, "roundness": 20.0, "size": size});
+        let mut lib = StyleLibrary { styles: vec![inked, plain], brushes: vec![nib("Nib", 10.0), nib("Other", 20.0)], ..Default::default() };
+        let original = shown_library(Arc::new(lib.clone()));
+        // Pattern tiles and brush artwork can use Other even though Inked only names Nib.
+        lib.brushes[1] = nib("Other", 40.0);
+        let updated = shown_library(Arc::new(lib));
+        assert_ne!(updated[0].look, original[0].look, "the brushed style tracks changes to other brushes");
+        assert_eq!(updated[1].look, original[1].look, "the plain stroke keeps its thumbnail hash");
     }
 
     /// Is `c` the slash's red?
@@ -1484,7 +1525,9 @@ mod tests {
             let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
             assert!(near(centre(&cmyk), want), "opacity {opacity}: {:?} vs the page's {want:?}", centre(&cmyk));
             assert!(!near(centre(&rgb), want), "opacity {opacity}: an RGB document shows the Gray fill another way");
-            assert_ne!(look_hash(Paints::of(&rgb), &g), look_hash(Paints::of(&cmyk), &g));
+            let (rgb_paints, cmyk_paints) = (Paints::of(&rgb), Paints::of(&cmyk));
+            let one = std::slice::from_ref(&g);
+            assert_ne!(look_hash(rgb_paints, rgb_paints.brush_hash(one), &g), look_hash(cmyk_paints, cmyk_paints.brush_hash(one), &g));
         }
     }
 

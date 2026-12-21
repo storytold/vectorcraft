@@ -5,16 +5,18 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
-use vectorcraft_brush::{self as brush, Brush};
+use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::unlink_paint;
 use vectorcraft_doc::swatches::{graph_paints, map_node_paints, node_paints, walk_with_masks};
 use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
+use crate::cmd::brushsym::referenced_brush_names;
 use crate::cmd::unique_name;
 
-/// `b` as a library holds it: its art unlinked from swatches and graphic styles. The art keeps its
-/// ids, which seed the random settings of its effects. `None` when the brush art holds an object
+/// `b` as a library holds it: its art unlinked from swatches and graphic styles, with pattern tiles
+/// detached from their source swatches. The art keeps its ids, which seed the random settings of
+/// its effects. `None` when the brush art holds an object
 /// other than a path, compound path or group (an image, type or a gradient mesh, for example), or
 /// uses a symbol, a pattern or another brush.
 fn standalone(b: &Brush) -> Option<Brush> {
@@ -22,6 +24,13 @@ fn standalone(b: &Brush) -> Option<Brush> {
         return None;
     }
     let mut b = b.clone();
+    if let BrushKind::Pattern(pattern) = &mut b.kind {
+        pattern.side_swatch = None;
+        pattern.outer_corner_swatch = None;
+        pattern.inner_corner_swatch = None;
+        pattern.start_swatch = None;
+        pattern.end_swatch = None;
+    }
     for art in b.art_mut() {
         map_node_paints(art, &mut |p| {
             let mut plain = p.clone();
@@ -109,8 +118,11 @@ pub(super) struct Brushes {
     plain: Vec<Option<Brush>>,
     /// Library brush name → its name in the document, filled in as they come.
     names: HashMap<String, String>,
-    /// The brush names the styles of the library and the document use.
-    used: HashSet<String>,
+    /// The brush names the library's styles use.
+    lib_used: HashSet<String>,
+    /// Brush names referenced by document strokes, including in type paths, opacity masks,
+    /// symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
+    doc_used: HashSet<String>,
 }
 
 impl Brushes {
@@ -120,16 +132,9 @@ impl Brushes {
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
         let plain = ours.iter().map(standalone).collect();
         let had = ours.len();
-        let used = lib.styles.iter().chain(&d.graphic_styles).flat_map(GraphicStyle::brushes).map(str::to_string).collect();
-        Self { theirs, ours, had, plain, names: HashMap::new(), used }
-    }
-
-    /// Is the document's brush `ours` the library's brush `theirs`, whatever their names? `None`
-    /// when the library has no such brush.
-    fn same(&self, ours: &str, theirs: &str) -> Option<bool> {
-        let def = self.theirs.iter().find(|b| b.name == theirs)?;
-        let i = self.ours.iter().position(|b| b.name == ours);
-        Some(i.is_some_and(|i| self.is_at(i, def)))
+        let lib_used = lib.styles.iter().flat_map(GraphicStyle::brushes).map(str::to_string).collect();
+        let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
+        Self { theirs, ours, had, plain, names: HashMap::new(), lib_used, doc_used }
     }
 
     fn is_at(&self, i: usize, def: &Brush) -> bool {
@@ -137,7 +142,8 @@ impl Brushes {
     }
 
     /// Name the brushes of library style `candidate` as the document's style `have` names the same
-    /// ones. False when a brush of theirs differs.
+    /// ones. A missing brush matches a library definition of the same name, which can be restored
+    /// by [`Self::restore`]. False when a brush of theirs differs.
     pub(super) fn match_names(&self, candidate: &mut GraphicStyle, have: &GraphicStyle) -> bool {
         candidate.appearance.items.iter_mut().zip(&have.appearance.items).all(|(item, have)| {
             let AppearanceItem::Stroke(stroke) = item else { return true };
@@ -146,16 +152,41 @@ impl Brushes {
                 AppearanceItem::Stroke(s) => s.brush.as_deref(),
                 AppearanceItem::Fill(_) => None,
             };
-            match kept.map(|kept| (kept, self.same(kept, name))) {
-                Some((kept, Some(true))) => {
-                    *name = kept.to_string();
-                    true
+            let (Some(kept), Some(def)) = (kept, self.theirs.iter().find(|b| b.name == *name)) else {
+                // Leave the names for the style comparison to check.
+                return true;
+            };
+            if let Some(i) = self.ours.iter().position(|b| b.name == kept) {
+                if !self.is_at(i, def) {
+                    return false;
                 }
-                Some((_, Some(false))) => false,
-                // The library lacks the brush, or the document's stroke has none: the names decide.
-                Some((_, None)) | None => true,
+                *name = kept.to_string();
+                true
+            } else {
+                kept == name.as_str()
             }
         })
+    }
+
+    /// Restore the missing brushes of a reused style under the names it already references.
+    pub(super) fn restore(&mut self, style: &GraphicStyle) {
+        for name in style.brushes() {
+            if !self.ours.iter().any(|b| b.name == name)
+                && let Some(def) = self.theirs.iter().find(|b| b.name == name)
+            {
+                self.add(def.clone());
+            }
+        }
+    }
+
+    /// Whether any brushes will be added to the document.
+    pub(super) fn has_additions(&self) -> bool {
+        self.ours.len() > self.had
+    }
+
+    fn add(&mut self, new: Brush) {
+        self.plain.push(Some(new.clone()));
+        self.ours.push(new);
     }
 
     /// Bring along the brushes of library style `g`, naming them as the document does: its own
@@ -176,17 +207,18 @@ impl Brushes {
 
     fn place(&mut self, name: &str) -> String {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return name.to_string() };
-        if self.same(name, name) == Some(true) {
+        if self.ours.iter().position(|b| b.name == name).is_some_and(|i| self.is_at(i, def)) {
             return name.to_string();
         }
         if let Some(i) = (0..self.ours.len()).find(|&i| self.is_at(i, def)) {
             return self.ours[i].name.clone();
         }
-        // A number that gives a name some style uses would draw that style with this brush.
-        let placed = unique_name(name, |n| self.ours.iter().any(|b| b.name == n) || (n != name && self.used.contains(n)));
-        let new = Brush { name: placed.clone(), kind: def.kind.clone() };
-        self.plain.push(Some(new.clone()));
-        self.ours.push(new);
+        // Reserving names referenced by document strokes or other library styles keeps those
+        // strokes from picking up this brush by accident. The checks above find a reused style's
+        // missing brush after [`Self::restore`] brings it in.
+        let placed =
+            unique_name(name, |n| self.ours.iter().any(|b| b.name == n) || self.doc_used.contains(n) || (n != name && self.lib_used.contains(n)));
+        self.add(Brush { name: placed.clone(), kind: def.kind.clone() });
         placed
     }
 

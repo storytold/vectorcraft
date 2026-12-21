@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again; a name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along (a name taken by another pattern or swatch, or by another brush, gets a number; one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with); refuses to save a style whose pattern tile contains an image or placed document, or whose brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses a symbol, a pattern or another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with, with brush art unlinked from swatches and graphic styles and pattern brush tiles detached from their source swatches); refuses to save a style whose pattern tile contains an image or placed document, or whose brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses a symbol, a pattern or another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -257,7 +257,11 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
     let existing: Vec<Option<String>> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
-    if existing.iter().all(Option::is_some) {
+    // Restore the names reused styles already reference before assigning brushes to new styles.
+    for style in existing.iter().flatten().filter_map(|name| d.graphic_style(name)) {
+        brushes.restore(style);
+    }
+    if existing.iter().all(Option::is_some) && !brushes.has_additions() {
         return Ok(existing.into_iter().flatten().map(|name| (name, false)).collect());
     }
     s.edit("Add to Graphic Styles", |d, _| {
@@ -280,7 +284,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
     })
 }
 
-/// A style can keep the tiles and brushes it already names when their options and artwork match the library's.
+/// A style can keep matching tiles and brushes, including a missing brush the library can restore by name.
 fn reusable_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, style: &GraphicStyle) -> Option<String> {
     let name = unique_name(&style.name, |name| d.graphic_style(name).is_some_and(|have| !matches_plain_style(d, lib, brushes, have, style)));
     d.graphic_style(&name).map(|_| name)

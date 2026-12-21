@@ -1214,6 +1214,36 @@ fn brush_unused_lists_the_brushes_no_stroke_paints_with() {
     assert_eq!(unused(&mut s), ["3 pt. Round", "6 pt. Flat", "Charcoal"]);
 }
 
+#[test]
+fn brush_unused_counts_strokes_on_a_type_path() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M20 160 L180 160"})).unwrap()["id"].clone();
+    let text = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Ink", "at": [80, 160]})).unwrap()["id"].clone();
+    s.execute("select.typePath", &json!({"ids": [text]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    assert!(unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    s.execute("stroke.setAdvanced", &json!({"brush": "3 pt. Round"})).unwrap();
+    assert!(!unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+}
+
+#[test]
+fn renaming_and_deleting_a_brush_updates_type_path_strokes() {
+    let mut s = session();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Ink"})).unwrap()["id"].clone();
+    s.execute("select.typePath", &json!({"ids": [text]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.setAdvanced", &json!({"brush": "3 pt. Round"})).unwrap();
+    let path_brush = |s: &Session| {
+        let node = s.doc().unwrap().doc.node(NodeId(text.as_u64().unwrap())).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("expected area type") };
+        t.type_path_appearance().unwrap().stroke().unwrap().brush.clone()
+    };
+    s.execute("brush.options", &json!({"name": "3 pt. Round", "newName": "Round Nib"})).unwrap();
+    assert_eq!(path_brush(&s).as_deref(), Some("Round Nib"));
+    s.execute("brush.delete", &json!({"name": "Round Nib"})).unwrap();
+    assert_eq!(path_brush(&s), None);
+}
+
 /// A stroke in the tile that pattern editing's Cancel puts back counts as a use, as `brush.delete`
 /// clears it there.
 #[test]

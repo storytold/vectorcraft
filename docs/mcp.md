@@ -7938,11 +7938,12 @@ already walks Image Trace. Short agent entry points:
   an error and keeps its saved size, as does an unknown panel or a panel without display sizes. It answers
   `{panel, size, sizes}`, where `size` 0 is the largest. The order of the sizes and the panels that have them are VectorCraft's own.
 - The Brushes panel menu's Select All Unused: `brush.unused` (a query) lists the brushes no stroke paints with, in
-  library order, and the panel selects them. Strokes in the art (opacity masks included), symbols, graph designs,
-  pattern tiles (with the tiles that pattern editing's Cancel puts back) and graphic styles count, and so do the
+  library order, and the panel selects them. Strokes in the art (type paths and opacity masks included), symbols,
+  graph designs, pattern tiles (with the tiles that pattern editing's Cancel puts back) and graphic styles count, and so do the
   strokes in the art of a brush that is used. The art of a brush that is not used does not count, so a brush whose own
   art is the only art that paints with it is listed. The panel's Delete Brush asks Yes/No when every brush it deletes
-  is unused, and offers Remove Strokes or Cancel when one of them is in use.
+  is unused, and offers Remove Strokes or Cancel when one of them is in use. Renaming a brush updates its references
+  in type path strokes, and deleting it removes those references.
 - Brushes: `brush.list`, `brush.get {name}`, `brush.apply {name, ids?}`, `brush.new {type, name?, params?, ids?}`,
   `brush.setCurrent {name}`, `brush.options {name, params?, newName?}`, `brush.delete {name} | {names}`,
   `brush.duplicate {name, newName?} | {names}`, `brush.freehand {…path.freehand params, brush?}`,
@@ -10174,8 +10175,11 @@ Sack (`texture.texturizer`), Cracked Glaze (`texture.craquelure`), Mosaic Floor 
 styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphicStyle.addFromLibrary {library, name? |
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
 document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
-the patterns and brushes the styles paint with come along. A brush the document already has, under any name, is used
-as it is, and a name another brush has gets a number. The random placement of a scatter, calligraphic or bristle brush
+the patterns and brushes the styles paint with come along. If a matching style names a missing brush that the library
+supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
+document already has under any name is used as it is. An incoming brush gets a number when its name belongs to a different
+brush or is referenced by a document stroke whose brush is missing. That reservation includes type paths, opacity masks,
+graphic styles and the art of every stored brush, even unused ones. The random placement of a scatter, calligraphic or bristle brush
 follows its name in the document, so it can differ when that name differs. When a brush is in neither the library nor the document (a
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
@@ -10184,8 +10188,9 @@ brush, and the result names the brush in `warning` and `warningDetails`. `apply:
 `graphicStyle.apply`, and the result has `newArt: true` in place of `applied`. Undoing the add then takes the style out
 of the document; the next object still takes the look that was set, and is not linked to the style. A pattern or brush
 that the undo takes out with the style is not drawn on that object. Setting a style the
-document already has is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
-Clicking a style in the library panel runs this with `apply: true`. Library styles keep placed gradients in unit-box
+document already has with all its library brushes is not an undo step. With `apply`, an empty `ids` list or a library without styles is refused before anything is added.
+Clicking a style in the library panel runs this with `apply: true`. Library thumbnails use only the brushes in that
+library. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
@@ -10205,7 +10210,8 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 ```
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns and brushes
-they paint with, the brushes' art unlinked from swatches and graphic styles too); without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
+they paint with). Brush art is unlinked from swatches and graphic styles, and pattern brush tiles are detached from
+their source swatches. Without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
 (category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
 save to stop before writing. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
 So does a style whose brush art holds an object other than a path, compound path or group (an image, type or a

@@ -151,11 +151,21 @@ pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     Ok(lib)
 }
 
-/// Does `text` look like a `.vcstyles` file (its header names the format)?
+/// Does `text` look like a `.vcstyles` file? It must be a JSON object (after a BOM and leading
+/// whitespace) that has `"vcstyles"` in its first 256 characters, where [`write`] puts the
+/// header, or whose top-level `format` is `"vcstyles"`, as in a file saved with its keys sorted.
 pub fn sniff(text: &str) -> bool {
+    /// The top-level `format` of a JSON object; every other value is skipped.
+    #[derive(Deserialize)]
+    struct Header {
+        format: Option<String>,
+    }
     let t = text.trim_start_matches('\u{feff}').trim_start();
+    if !t.starts_with('{') {
+        return false;
+    }
     let head = t.char_indices().nth(256).map_or(t, |(i, _)| &t[..i]);
-    t.starts_with('{') && head.contains(&format!("\"{STYLES_EXT}\""))
+    head.contains(&format!("\"{STYLES_EXT}\"")) || serde_json::from_str::<Header>(t).is_ok_and(|h| h.format.as_deref() == Some(STYLES_EXT))
 }
 
 // ---------- built-in libraries ----------
@@ -818,6 +828,20 @@ mod tests {
         let unnamed = write(&StyleLibrary { name: " ".into(), ..lib.clone() });
         assert_eq!(read(&unnamed, "Mine").unwrap().name, "Mine");
         assert!(read("{\"format\": \"vcswatches\", \"version\": 1, \"name\": \"x\"}", "x").is_err());
+    }
+
+    #[test]
+    fn a_library_saved_with_sorted_keys_is_still_a_library() {
+        let lib = (*builtin_style_library("gradient-finishes").unwrap()).clone();
+        // serde_json's Value sorts keys, so `brushes` and `name` come before `format`.
+        let mut v: Value = serde_json::from_str(&write(&lib)).unwrap();
+        v["brushes"] = json!([{"name": "x".repeat(300)}]);
+        let text = v.to_string();
+        assert!(text.find("\"vcstyles\"").unwrap() > 256);
+        assert!(sniff(&text));
+        // Outside the prefix, a nested format cannot override the top-level format.
+        let nested = json!({"brushes": [{"name": "x".repeat(300)}], "inner": {"format": "vcstyles"}, "format": "vectorcraft"});
+        assert!(!sniff(&nested.to_string()));
     }
 
     #[test]

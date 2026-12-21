@@ -184,6 +184,89 @@ fn a_numbered_brush_does_not_take_the_name_of_a_missing_one() {
     assert!(r["warning"].as_str().unwrap().contains("`Nib 2`"), "{r}");
 }
 
+/// The number a library brush gets also skips a missing brush that an object of the document,
+/// not a style, names, so that object isn't drawn with the brush that came in.
+#[test]
+fn a_numbered_brush_does_not_take_a_name_the_documents_art_uses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let lost = rect(&mut target);
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib 2"}));
+    assert!(brush(&target, "Nib 2").is_none());
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 3"));
+    assert!(brush(&target, "Nib 2").is_none(), "the object's missing brush stays missing");
+    let n = doc(&target).node(lost).unwrap();
+    assert_eq!(n.appearance.stroke().and_then(|st| st.brush.as_deref()), Some("Nib 2"));
+}
+
+/// A library brush whose own name a missing brush of the document's art has comes in under a
+/// number, so that art isn't drawn with it; only a reused style gets its missing brush back.
+#[test]
+fn a_library_brush_does_not_take_the_name_of_a_brush_the_documents_art_misses() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let lost = rect(&mut target);
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib"}));
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib").is_none(), "the object's missing brush stays missing");
+    let n = doc(&target).node(lost).unwrap();
+    assert_eq!(n.appearance.stroke().and_then(|st| st.brush.as_deref()), Some("Nib"));
+}
+
+#[test]
+fn a_library_brush_does_not_fill_a_missing_reference_in_unused_brush_art() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    let art = rect(&mut target);
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib"}));
+    run(&mut target, "brush.new", json!({"type": "art", "name": "Idle", "ids": [art.0]}));
+    run(&mut target, "edit.clear", json!({"ids": [art.0]}));
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 2"));
+    assert!(brush(&target, "Nib 2").is_some());
+    assert!(brush(&target, "Nib").is_none(), "the reference in the unused brush's art stays unresolved");
+}
+
+#[test]
+fn a_numbered_brush_skips_a_missing_name_used_by_text_on_a_path() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    let data = saved(&mut source, &["Inked"]);
+
+    let mut target = session();
+    nib(&mut target, "Nib", 4.0);
+    let path = run(&mut target, "path.create", json!({"d": "M20 160 L180 160"}))["id"].clone();
+    let text = run(&mut target, "text.createInPath", json!({"path": path, "mode": "onPath", "text": "Ink", "at": [80, 160]}))["id"].clone();
+    run(&mut target, "select.typePath", json!({"ids": [text]}));
+    run(&mut target, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut target, "stroke.setAdvanced", json!({"brush": "Nib 2"}));
+
+    let library = loaded(&mut target, &data);
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib 3"));
+    assert!(brush(&target, "Nib 2").is_none());
+}
+
 /// A brush the document already has is used as it is, whatever its name there, and a style that
 /// uses it is the library's style.
 #[test]
@@ -235,6 +318,37 @@ fn a_library_brushs_art_stands_alone() {
     assert_eq!(brush(&s, "Slab"), Some(own), "the document's own brush keeps its links");
 }
 
+#[test]
+fn a_library_pattern_brush_keeps_its_tiles_without_their_source_swatches() {
+    let mut source = session();
+    let tile = rect(&mut source);
+    run(&mut source, "brush.new", json!({"type": "pattern", "name": "Trim", "ids": [tile.0]}));
+    let swatch = run(&mut source, "object.pattern.make", json!({"ids": [tile.0], "edit": false}))["name"].clone();
+    run(
+        &mut source,
+        "brush.options",
+        json!({"name": "Trim", "params": {
+            "side_tile": swatch, "outer_corner_tile": swatch, "inner_corner_tile": swatch, "start_tile": swatch, "end_tile": swatch
+        }}),
+    );
+    brushed_style(&mut source, "Trimmed", "Trim");
+    let original = brush(&source, "Trim").unwrap();
+    let mut data: Value = serde_json::from_str(&saved(&mut source, &["Trimmed"])).unwrap();
+    let sources = ["side_swatch", "outer_corner_swatch", "inner_corner_swatch", "start_swatch", "end_swatch"];
+    let saved_brush = &data["brushes"][0];
+    assert!(sources.iter().all(|key| saved_brush.get(*key).is_none()));
+
+    // A file carrying old source names must also lose them when its style is imported.
+    data["brushes"][0] = serde_json::to_value(&original).unwrap();
+    let mut target = session();
+    let library = loaded(&mut target, &data.to_string());
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    let imported = brush(&target, "Trim").unwrap();
+    assert_eq!(imported.art(), original.art());
+    let imported = serde_json::to_value(imported).unwrap();
+    assert!(sources.iter().all(|key| imported.get(*key).is_none()));
+}
+
 /// A library file saved before libraries held brushes still adds its styles, naming each brush
 /// that the document doesn't have once.
 #[test]
@@ -259,6 +373,42 @@ fn a_style_whose_brush_is_missing_is_added_with_a_warning() {
     assert_eq!((&again["existing"], &again["warningDetails"]), (&json!(["B"]), &json!([warning("Thin Nib")])));
     let found = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "name": "D"}));
     assert_eq!(found.get("warning"), None, "a brush every new document has is there");
+}
+
+#[test]
+fn adding_a_style_again_restores_its_missing_brush_in_one_step() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Wide Nib");
+    let data = saved(&mut source, &["Inked"]);
+    let mut old: Value = serde_json::from_str(&data).unwrap();
+    old.as_object_mut().unwrap().remove("brushes");
+
+    let mut target = session();
+    let shape = rect(&mut target);
+    let library = loaded(&mut target, &old.to_string());
+    run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [shape.0]}));
+    let existing = doc(&target).graphic_style("Inked").unwrap().clone();
+    let dark_pixels = |s: &Session| render(s).chunks_exact(4).filter(|pixel| pixel[0] < 128).count();
+    let without = dark_pixels(&target);
+    assert!(brush(&target, "Wide Nib").is_none());
+    // An equivalent brush under another name does not satisfy the existing reference.
+    nib(&mut target, "Spare Nib", 28.0);
+
+    let library = loaded(&mut target, &data);
+    let undo = undo_len(&target);
+    let result = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(result["existing"], json!(["Inked"]));
+    assert_eq!(result["added"], json!([]));
+    assert!(result.get("warning").is_none());
+    assert_eq!(doc(&target).graphic_style("Inked"), Some(&existing));
+    assert_eq!(brush(&target, "Wide Nib"), brush(&source, "Wide Nib"));
+    assert!(dark_pixels(&target) > without);
+    assert_eq!(undo_len(&target), undo + 1);
+
+    run(&mut target, "edit.undo", json!({}));
+    assert_eq!(doc(&target).graphic_style("Inked"), Some(&existing));
+    assert!(brush(&target, "Wide Nib").is_none());
 }
 
 /// A brush whose art paints with another brush, with a pattern in its opacity mask or with a
