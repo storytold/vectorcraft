@@ -733,7 +733,8 @@ impl Session {
         // The tools check their geometry against the document's coordinate limit.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         let (unit, stroke_unit) = (self.general_unit(), self.stroke_unit());
-        let smart_guides = view.smart_guides && !view.pixel_preview;
+        let allow_snapping = self.prefs.allow_snapping;
+        let smart_guides = allow_snapping && view.smart_guides && !view.pixel_preview;
         let (pick_stop, armed_for_tool) = self.pick_stop();
         let menu = &self.menu;
         let cancel_selection = st.interaction.as_ref().map(|it| {
@@ -762,13 +763,13 @@ impl Session {
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,
-            snap_to_grid: view.snap_to_grid,
+            snap_to_grid: allow_snapping && view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid
             // wins instead of pixels quietly rounding every drag to whole points (#1816).
-            snap_to_pixel: view.snap_to_pixel && !view.snap_to_grid,
+            snap_to_pixel: allow_snapping && view.snap_to_pixel && !view.snap_to_grid,
             pixel_snap: self.prefs.pixel_snap,
-            snap_to_point: view.snap_to_point,
+            snap_to_point: allow_snapping && view.snap_to_point,
             snap_tangent: self.prefs.snap_tangent,
             snap_perpendicular: self.prefs.snap_perpendicular,
             snap_to_glyph: view.snap_to_glyph && smart_guides && !view.snap_to_grid,

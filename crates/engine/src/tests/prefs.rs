@@ -1270,6 +1270,16 @@ fn snap_to_point_lands_a_dragged_selection_on_anchors() {
         at
     };
     assert_eq!(drag(&mut s, v), (275.0, 75.0), "the centre lands on the anchor");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(drag(&mut s, v), (276.5, 76.0), "Allow Snapping suppresses the enabled point snap");
+    set_pref(&mut s, "allowSnapping", json!(true));
+    assert_eq!(drag(&mut s, v), (275.0, 75.0), "the point mode resumes without changing the view");
+    gesture(&mut s, v, &[(Down, 125.0, 125.0), (Drag, 200.0, 110.0)]);
+    set_pref(&mut s, "allowSnapping", json!(false));
+    gesture(&mut s, v, &[(Drag, 301.5, 101.0), (Up, 301.5, 101.0)]);
+    assert_eq!(top_left(&s, a), (276.5, 76.0), "an active drag stops using its cached point targets");
+    s.execute("edit.undo", &json!({})).unwrap();
+    set_pref(&mut s, "allowSnapping", json!(true));
     set_pref(&mut s, "snapToPointTolerance", json!(1));
     assert_eq!(drag(&mut s, v), (276.5, 76.0), "1.8 px is beyond 1 px");
     set_pref(&mut s, "snapToPointTolerance", json!(2));
