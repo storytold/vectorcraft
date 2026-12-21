@@ -31,10 +31,11 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// (clip groups inside the region they clip to, with what the clipping path paints); other objects
 /// by the bounds they are drawn in. Geometry effects and the perspective that type is drawn in are
 /// applied. The 3D effects of paths, type and groups, and every raster effect, are left out.
-/// `symbols` measures the symbol instances of `n`'s document. `None` when `n` paints nothing,
-/// hidden or at an opacity of 0 included.
+/// `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
+/// nor do objects, fills, or strokes at 0% opacity. `None` when `n` paints nothing.
 pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
-    if !n.visible || n.opacity <= 0.0 || n.opacity.is_nan() {
+    let has_opacity = |opacity: f32| opacity > 0.0;
+    if !n.visible || !has_opacity(n.opacity) {
         return None;
     }
     let doc = Some(symbols.document());
@@ -61,10 +62,10 @@ pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
         _ => return effects::preview::visual_bounds(symbols, n).map(shapes::rectangle),
     };
     let mut parts: Vec<PathData> = vec![];
-    if n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none())) {
+    if n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && has_opacity(f.opacity))) {
         parts.push(po::normalize(&path, rule));
     }
-    for st in n.appearance.painted_strokes().filter(|st| st.width > 0.0 && st.width.is_finite()) {
+    for st in n.appearance.painted_strokes().filter(|st| st.width > 0.0 && st.width.is_finite() && has_opacity(st.opacity)) {
         parts.push(effects::stroke::outline_region(&path, rule, st));
     }
     unite(parts)
@@ -638,6 +639,19 @@ mod tests {
         let mut clear = (*square(2, 5.0)).clone();
         clear.opacity = 0.0;
         let f = faces(&Document::new(100.0, 100.0), &[square(1, 0.0), Arc::new(clear)]);
+        assert!(f.is_empty(), "{f:?}");
+    }
+
+    #[test]
+    fn a_fill_at_no_opacity_paints_no_overlap_area() {
+        let d = Document::new(100.0, 100.0);
+        let mut clear = bar(2, 5.0, 15.0);
+        clear.appearance.fill_mut().unwrap().opacity = 0.0;
+        let f = faces(&d, &[square(1, 0.0), Arc::new(clear.clone())]);
+        assert!(f.is_empty(), "{f:?}");
+
+        clear.appearance.fill_mut().unwrap().effects.push(moved_by(1.0));
+        let f = faces(&d, &[square(1, 0.0), Arc::new(clear)]);
         assert!(f.is_empty(), "{f:?}");
     }
 
