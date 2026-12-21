@@ -1,6 +1,6 @@
 //! The Selection tool's on-canvas widgets as one canvas control: the symbol 9-slice guides, the Shaper mode widget,
 //! the live mirror axis, the Image Trace split divider, the grid and radial repeat handles and the Repeater's spacing
-//! and shift handles.
+//! and shift handles; and, with the selection and Smart Connector tools, the handles of selected smart connectors.
 //!
 //! Each widget is a set of parts in the canvas's press arena, so a press on one stays with the control and one
 //! elsewhere reaches the tool. Bounding-box handles and shown center points keep their own drags: widget parts
@@ -20,7 +20,7 @@ use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
 use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Vec2};
 use vectorcraft_tools::{Action, Mods, PointerEvent, PointerKind, ToolContext};
-use vectorcraft_tools::{mirror, repeat_grid, repeat_radial, repeater, select, shaperwidget, trace_split};
+use vectorcraft_tools::{connector_edit, mirror, repeat_grid, repeat_radial, repeater, select, shaperwidget, trace_split};
 
 use super::BodyKind;
 use crate::VectorcraftApp;
@@ -52,6 +52,7 @@ pub(super) enum Widget {
     Radial,
     Repeater,
     Trace,
+    Connector,
 }
 
 impl Widget {
@@ -64,12 +65,13 @@ impl Widget {
             Widget::Radial => PartKey::new("radial_repeat"),
             Widget::Repeater => PartKey::new("repeater"),
             Widget::Trace => PartKey::new("trace_split"),
+            Widget::Connector => PartKey::new("smart_connector"),
         }
     }
 
     /// Whether a press with Cmd, Ctrl or Alt held still takes the widget; the modules refuse those for the others.
     const fn takes_modified(self) -> bool {
-        matches!(self, Widget::Nine | Widget::Shaper)
+        matches!(self, Widget::Nine | Widget::Shaper | Widget::Connector)
     }
 }
 
@@ -105,6 +107,19 @@ struct ShaperMark {
     color: DataColor,
 }
 
+/// The handles of selected smart connectors as drawn, and what a dragged end shows.
+#[derive(Clone, Debug)]
+struct ConnectorMarks {
+    color: DataColor,
+    ends: Vec<Pos2>,
+    waypoints: Vec<Pos2>,
+    /// Where a new waypoint is offered.
+    middles: Vec<Pos2>,
+    /// Lines of the route a dragged end would give and of the signs where it would attach.
+    lines: Vec<Vec<Pos2>>,
+    dots: Vec<Pos2>,
+}
+
 /// Everything the control draws and declares in one pass, in screen points.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Layout {
@@ -114,6 +129,7 @@ pub(super) struct Layout {
     trace: Option<[Pos2; 2]>,
     grid: Vec<GridMark>,
     radial: Option<RadialMark>,
+    connector: Option<ConnectorMarks>,
     items: Vec<Item>,
 }
 
@@ -287,6 +303,79 @@ impl Layout {
         }
     }
 
+    /// The handles of the selected smart connectors. While `drag` holds one, only the part it took is declared, under
+    /// the key the press found, so the press keeps it as the route changes under the pointer.
+    pub(super) fn connectors(&mut self, cx: &ToolContext, view: &CanvasView, drag: Option<&connector_edit::ConnectorDrag>) {
+        let at = |p: Point| view.to_screen(p);
+        let all = connector_edit::Handles::of(cx);
+        if all.is_empty() {
+            return;
+        }
+        let mut marks =
+            ConnectorMarks { color: doc_rgb(cx.smart_guide_color), ends: vec![], waypoints: vec![], middles: vec![], lines: vec![], dots: vec![] };
+        let (grab, cross) = (tool_cursor(vectorcraft_tools::Cursor::Move), tool_cursor(vectorcraft_tools::Cursor::Crosshair));
+        let flat = |path: &craft_geom::BezPath| {
+            let mut lines: Vec<Vec<Pos2>> = vec![];
+            craft_geom::kurbo::flatten(path.iter(), 0.25 / cx.zoom.max(1e-6), |el| match el {
+                craft_geom::PathEl::MoveTo(p) => lines.push(vec![at(p)]),
+                craft_geom::PathEl::LineTo(p) => {
+                    if let Some(line) = lines.last_mut() {
+                        line.push(at(p));
+                    }
+                }
+                craft_geom::PathEl::ClosePath => {
+                    if let Some(line) = lines.last_mut()
+                        && let Some(first) = line.first().copied()
+                    {
+                        line.push(first);
+                    }
+                }
+                _ => {}
+            });
+            lines.retain(|line| line.len() > 1 && line.iter().all(|p| p.is_finite()));
+            lines
+        };
+        for (ordinal, handles) in all.iter().enumerate() {
+            if drag.is_none() {
+                for line in flat(&handles.path) {
+                    let hit = HitShape::polyline_within(line, false, connector_edit::LEG_REACH as f32);
+                    self.indexed_item(Widget::Connector, connector_edit::part_key(ordinal, connector_edit::Part::Leg), hit, cross.clone(), 0);
+                }
+            }
+            for (part, p) in handles.parts() {
+                let c = at(p);
+                if !c.is_finite() {
+                    continue;
+                }
+                match part {
+                    connector_edit::Part::End(_) => marks.ends.push(c),
+                    connector_edit::Part::Waypoint(_) => marks.waypoints.push(c),
+                    _ => marks.middles.push(c),
+                }
+                if drag.is_none() {
+                    let priority = if matches!(part, connector_edit::Part::Middle(_)) { 1 } else { 2 };
+                    let disc = HitShape::circle(c, connector_edit::REACH as f32);
+                    self.indexed_item(Widget::Connector, connector_edit::part_key(ordinal, part), disc, grab.clone(), priority);
+                }
+            }
+        }
+        if let Some(drag) = drag {
+            let c = at(drag.at());
+            if c.is_finite() {
+                self.indexed_item(Widget::Connector, drag.key(), HitShape::circle(c, 4.0 * connector_edit::REACH as f32), grab, 2);
+            }
+            for overlay in drag.overlays(cx) {
+                match overlay {
+                    vectorcraft_tools::Overlay::Path { path, .. } => marks.lines.extend(flat(&path)),
+                    vectorcraft_tools::Overlay::Line { a, b, .. } => marks.lines.push(vec![at(a), at(b)]),
+                    vectorcraft_tools::Overlay::CurvePoint { p, .. } => marks.dots.push(at(p)),
+                    _ => {}
+                }
+            }
+        }
+        self.connector = Some(marks);
+    }
+
     fn trace_divider(&mut self, cx: &ToolContext, view: &CanvasView, holes: Vec<(Pos2, f32)>) {
         let Some(d) = trace_split::TraceDivider::of(cx.doc, cx.selection, cx.zoom) else { return };
         let ends = d.ends.map(|p| view.to_screen(p));
@@ -451,6 +540,32 @@ impl Component for SelectionWidgets {
                     handle(draw, *at, r, style);
                 }
             }
+            if let Some(m) = &l.connector {
+                for line in &m.lines {
+                    draw.stroke(&PaintShape::Path(line.clone()), StrokeWidth::Thin, m.color);
+                }
+                for at in &m.dots {
+                    draw.data_fill(&PaintShape::Circle(*at, r * 0.6), m.color);
+                }
+                // An end is a ring, a waypoint a filled square, and a place for a new waypoint a small plus sign.
+                for at in &m.ends {
+                    let ring = PaintShape::Circle(*at, r);
+                    draw.fill(&ring, style.halo);
+                    draw.stroke(&ring, StrokeWidth::Medium, m.color);
+                }
+                for at in &m.waypoints {
+                    let square = PaintShape::Rect(Rect::from_center_size(*at, Vec2::splat(style.handle)), CornerRadius::same(1));
+                    draw.data_fill(&square, m.color);
+                    draw.stroke(&square, StrokeWidth::Thin, style.halo);
+                }
+                for at in &m.middles {
+                    for arm in [Vec2::new(r, 0.0), Vec2::new(0.0, r)] {
+                        let bar = PaintShape::Path(vec![*at - arm, *at + arm]);
+                        draw.stroke(&bar, StrokeWidth::Thick, style.halo);
+                        draw.stroke(&bar, StrokeWidth::Medium, m.color);
+                    }
+                }
+            }
         });
     }
 
@@ -474,6 +589,7 @@ pub(super) enum Drag {
     Repeater(repeater::RepeaterDrag),
     Trace(trace_split::SplitDrag),
     Nine(vectorcraft_tools::nineslice::GuideDrag),
+    Connector(connector_edit::ConnectorDrag),
 }
 
 impl Drag {
@@ -488,6 +604,7 @@ impl Drag {
             Widget::Trace => trace_split::SplitDrag::hit(cx, p, mods).map(Drag::Trace),
             Widget::Nine => vectorcraft_tools::nineslice::GuideDrag::hit(cx, &PointerEvent::new(PointerKind::Down, p.x, p.y)).map(Drag::Nine),
             Widget::Shaper => None,
+            Widget::Connector => connector_edit::ConnectorDrag::hit(cx, p, mods).map(Drag::Connector),
         }
     }
 
@@ -499,6 +616,7 @@ impl Drag {
             Drag::Repeater(d) => d.drag(p),
             Drag::Trace(d) => d.drag(cx, p),
             Drag::Nine(d) => d.drag(cx, p),
+            Drag::Connector(d) => d.drag(cx, p, mods),
         }
     }
 
@@ -510,6 +628,7 @@ impl Drag {
             Drag::Repeater(d) => d.finish(),
             Drag::Trace(d) => d.finish(),
             Drag::Nine(d) => d.finish(),
+            Drag::Connector(d) => d.finish(),
         }
     }
 
@@ -521,6 +640,7 @@ impl Drag {
             Drag::Repeater(d) => d.cancel(),
             Drag::Trace(d) => d.cancel(),
             Drag::Nine(d) => d.cancel(),
+            Drag::Connector(d) => d.cancel(),
         }
     }
 }
@@ -630,7 +750,19 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         Drag::Radial(drag) => Some(drag),
         _ => None,
     });
-    let layout = app.session.with_tool_context(info, |cx| Layout::of(cx, &space.view, visible, repeater_drag, radial_drag));
+    let connector_drag = held.as_ref().and_then(|held| match &held.drag {
+        Drag::Connector(drag) => Some(drag),
+        _ => None,
+    });
+    // A selected smart connector shows its handles with the tools that select and with its own.
+    let connectors = matches!(tool, "selection" | "directSelection" | vectorcraft_tools::connector::ID) && app.ui.view.edges;
+    let layout = app.session.with_tool_context(info, |cx| {
+        let mut layout = Layout::of(cx, &space.view, visible, repeater_drag, radial_drag);
+        if connectors {
+            layout.connectors(cx, &space.view, connector_drag);
+        }
+        layout
+    });
     end_hidden(app, &mut held, &layout);
     let out = SelectionWidgets::new(layout).show_at(ui, space.view.rect);
     for (widget, press) in out.presses {
@@ -646,8 +778,9 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
             _ => continue,
         };
         let mut mods = super::tool_adapter::tool_mods(press.mods, false);
-        // The lent tool takes the press as a plain one, as the session lends it.
-        mods.cmd &= !lent;
+        // The lent tool takes the press as a plain one, as the session lends it. A connector's handles are the same
+        // with every tool, and read Cmd themselves.
+        mods.cmd &= !lent || widget == Widget::Connector;
         advance(app, &mut held, widget, g, mods);
     }
     ui.data_mut(|d| {

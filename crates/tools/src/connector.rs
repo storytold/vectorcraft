@@ -9,14 +9,15 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 
 pub const ID: &str = "smartConnector";
 
-#[derive(Clone, Copy)]
-struct End {
-    at: Point,
-    binding: Option<Binding>,
+/// One end of a connector: where it is, and the port that holds it there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct End {
+    pub(crate) at: Point,
+    pub(crate) binding: Option<Binding>,
 }
 
 impl End {
-    fn current(self, cx: &ToolContext) -> Option<Self> {
+    pub(crate) fn current(self, cx: &ToolContext) -> Option<Self> {
         let Some(binding) = self.binding else { return Some(self) };
         let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
         if !cx.doc.is_editable(binding.object)
@@ -34,13 +35,13 @@ impl End {
         AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, ..self })
     }
 
-    fn params(self) -> Value {
+    pub(crate) fn params(self) -> Value {
         self.binding.map_or_else(|| json!([self.at.x, self.at.y]), |b| json!(b))
     }
 }
 
 /// Where a route from `start` to `end` attaches: each bound end at its port, each free end at its point.
-fn route_ends(cx: &ToolContext, start: End, end: End) -> [Attachment; 2] {
+pub(crate) fn route_ends(cx: &ToolContext, start: End, end: End) -> [Attachment; 2] {
     let [from, to] = attach(cx.doc, &cx.doc.symbol_boxes(), [(start.binding, start.at), (end.binding, end.at)], false);
     [from.unwrap_or(Attachment::free(start.at)), to.unwrap_or(Attachment::free(end.at))]
 }
@@ -65,7 +66,7 @@ impl Rewire {
     }
 }
 
-fn connector_ends(node: &Node) -> Option<[Point; 2]> {
+pub(crate) fn connector_ends(node: &Node) -> Option<[Point; 2]> {
     let [part] = node.path_data()?.subpaths.as_slice() else { return None };
     (!part.closed && part.anchors.len() >= 2).then(|| Some([part.anchors.first()?.p, part.anchors.last()?.p]))?
 }
@@ -78,6 +79,7 @@ fn plus(overlays: &mut Vec<Overlay>, at: Point, reach: f64, color: [u8; 3]) {
 }
 
 /// Last document and view whose usable ports were measured, ordered front to back.
+#[derive(Clone, Debug)]
 struct PortTargets {
     revision: (u64, u64),
     isolation: Option<NodeId>,
@@ -136,30 +138,44 @@ fn walk_port_objects(node: &Node, scope: Option<NodeId>, collect: &mut impl FnMu
     }
 }
 
+/// Finds where a connector's end attaches for a pointer position.
+#[derive(Clone, Debug)]
+pub(crate) struct Snap {
+    /// A place over an object, away from its ports, attaches to the whole object.
+    pub(crate) float: bool,
+    /// The outline segment the pointer is on, whose quarter marks are shown.
+    pub(crate) hint: Option<PathSeg>,
+    targets: Option<PortTargets>,
+}
+
+impl Default for Snap {
+    fn default() -> Self {
+        Self { float: true, hint: None, targets: None }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct ConnectorTool {
     start: Option<End>,
     cursor: Option<End>,
     route: Route,
     arrow: bool,
-    /// A release over an object, away from its ports, attaches to the whole object.
-    float: bool,
     rewire: Option<Rewire>,
-    /// The outline segment the pointer is on, whose quarter marks are shown.
-    hint: Option<PathSeg>,
-    targets: Option<PortTargets>,
+    snap: Snap,
 }
 
 /// The places along an outline segment that the pointer sticks to.
 const QUARTERS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 
-impl Default for ConnectorTool {
-    fn default() -> Self {
-        Self { start: None, cursor: None, route: Route::default(), arrow: false, float: true, rewire: None, hint: None, targets: None }
+impl Snap {
+    /// Forgets the measured ports.
+    pub(crate) fn clear(&mut self) {
+        self.hint = None;
+        self.targets = None;
     }
-}
 
-impl ConnectorTool {
-    fn snap(&mut self, cx: &ToolContext, at: Point) -> End {
+    /// The end a pointer at `at` gives: on an outline, at a port, on a whole object, or free.
+    pub(crate) fn at(&mut self, cx: &ToolContext, at: Point) -> End {
         if self.targets.as_ref().is_none_or(|targets| !targets.is_current(cx)) {
             self.targets = Some(PortTargets::gather(cx));
         }
@@ -235,7 +251,35 @@ impl ConnectorTool {
             Some(End { at, binding: Some(binding) })
         })
     }
+}
 
+/// The marks for the ends of a route being placed: each attached end's sign, and the quarters of the outline
+/// segment under the pointer, unless they would crowd each other.
+pub(crate) fn end_marks(cx: &ToolContext, overlays: &mut Vec<Overlay>, ends: &[(End, Point)], hint: Option<PathSeg>) {
+    let color = cx.smart_guide_color;
+    let symbols = cx.doc.symbol_boxes();
+    for &(end, at) in ends {
+        let Some(binding) = end.binding else { continue };
+        // An automatic attachment outlines the whole object it holds on to.
+        if binding.port == Port::Auto
+            && let Some(bounds) = cx.doc.node(binding.object).and_then(|node| target_bounds(cx.doc, node, &symbols))
+        {
+            overlays.push(Overlay::Path { path: bounds.to_path(0.1), color, width: 1.0, dashed: true });
+        }
+        if matches!(binding.port, Port::Outline { .. }) {
+            plus(overlays, at, cx.tol(6.0), color);
+        } else {
+            overlays.push(Overlay::CurvePoint { p: at, color, filled: true, size: 5.0 });
+        }
+    }
+    if let Some(piece) = hint.filter(|piece| piece.arclen(0.5) / 4.0 >= cx.tol(14.0)) {
+        for q in QUARTERS {
+            plus(overlays, piece.eval(q), cx.tol(3.0), color);
+        }
+    }
+}
+
+impl ConnectorTool {
     /// The end of a selected connector under `at`, to drag to a new attachment.
     fn rewire_at(cx: &ToolContext, at: Point) -> Option<Rewire> {
         let reach = cx.tol(8.0);
@@ -248,7 +292,7 @@ impl ConnectorTool {
     }
 
     fn reset(&mut self) {
-        self.hint = None;
+        self.snap.hint = None;
         self.start = None;
         self.cursor = None;
         self.rewire = None;
@@ -272,7 +316,7 @@ impl Tool for ConnectorTool {
     }
 
     fn options(&self) -> Value {
-        json!({"route":self.route,"arrow":self.arrow,"float":self.float})
+        json!({"route":self.route,"arrow":self.arrow,"float":self.snap.float})
     }
 
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
@@ -301,7 +345,7 @@ impl Tool for ConnectorTool {
             }
             "float" => {
                 if let Some(float) = value.as_bool() {
-                    self.float = float;
+                    self.snap.float = float;
                 }
             }
             _ => {}
@@ -325,7 +369,7 @@ impl Tool for ConnectorTool {
         } else {
             self.start = self.start.and_then(|start| start.current(cx));
         }
-        let end = self.snap(cx, ev.pos);
+        let end = self.snap.at(cx, ev.pos);
         self.cursor = Some(end);
         match ev.kind {
             PointerKind::Down => {
@@ -374,7 +418,7 @@ impl Tool for ConnectorTool {
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.reset();
-        self.targets = None;
+        self.snap.clear();
         vec![]
     }
 
@@ -391,27 +435,7 @@ impl Tool for ConnectorTool {
             }
             None => vec![(end, end.at)],
         };
-        let symbols = cx.doc.symbol_boxes();
-        for (end, at) in ends {
-            let Some(binding) = end.binding else { continue };
-            // An automatic attachment outlines the whole object it holds on to.
-            if binding.port == Port::Auto
-                && let Some(bounds) = cx.doc.node(binding.object).and_then(|node| target_bounds(cx.doc, node, &symbols))
-            {
-                overlays.push(Overlay::Path { path: bounds.to_path(0.1), color, width: 1.0, dashed: true });
-            }
-            if matches!(binding.port, Port::Outline { .. }) {
-                plus(&mut overlays, at, cx.tol(6.0), color);
-            } else {
-                overlays.push(Overlay::CurvePoint { p: at, color, filled: true, size: 5.0 });
-            }
-        }
-        // The quarters of the segment under the pointer, unless they would crowd each other.
-        if let Some(piece) = self.hint.filter(|piece| piece.arclen(0.5) / 4.0 >= cx.tol(14.0)) {
-            for q in QUARTERS {
-                plus(&mut overlays, piece.eval(q), cx.tol(3.0), color);
-            }
-        }
+        end_marks(cx, &mut overlays, &ends, self.snap.hint);
         overlays
     }
 
@@ -477,7 +501,7 @@ mod tests {
         let down = PointerEvent::new(PointerKind::Down, 150.0, 150.0);
         let up = PointerEvent::new(PointerKind::Up, 300.0, 300.0);
         let mut tool = ConnectorTool::default();
-        assert!(tool.snap(&normal, down.pos).binding.is_none());
+        assert!(tool.snap.at(&normal, down.pos).binding.is_none());
         tool.pointer(&construction, &down);
         assert_eq!(tool.start.unwrap().binding, Some(Binding { object, port: Port::Center }));
         assert_eq!(tool.pointer(&construction, &up).len(), 1);
@@ -550,18 +574,18 @@ mod tests {
         let mut tool = ConnectorTool::default();
         let at = Point::new(150.0, 150.0);
         let ctx = cx(&doc, &selection, &paint);
-        assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object: top, port: Port::Center }), "the front object wins a tie");
+        assert_eq!(tool.snap.at(&ctx, at).binding, Some(Binding { object: top, port: Port::Center }), "the front object wins a tie");
         assert_eq!(
-            tool.snap(&ctx, Point::new(175.0, 150.0)).binding,
+            tool.snap.at(&ctx, Point::new(175.0, 150.0)).binding,
             Some(Binding { object: top, port: Port::Auto }),
             "away from the ports, the interior attaches to the whole front object"
         );
         tool.set_option("float", &json!(false));
-        assert_eq!(tool.snap(&ctx, Point::new(175.0, 150.0)).binding, None, "the interior alone does not snap");
+        assert_eq!(tool.snap.at(&ctx, Point::new(175.0, 150.0)).binding, None, "the interior alone does not snap");
         tool.set_option("float", &json!(true));
         doc.node_mut(top).unwrap().locked = true;
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
-        assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object, port: Port::Center }), "a revision drops the locked front object's ports");
+        assert_eq!(tool.snap.at(&ctx, at).binding, Some(Binding { object, port: Port::Center }), "a revision drops the locked front object's ports");
     }
 
     /// A second live rectangle like the first, moved by `(dx, dy)`.
@@ -620,7 +644,7 @@ mod tests {
         assert_eq!(lines(&tool, &ctx), 12, "a plus at the pointer and one at each quarter of the segment");
 
         // Near a quarter the place is the quarter, on the same segment.
-        let stuck = tool.snap(&ctx, Point::new(201.0, 127.0));
+        let stuck = tool.snap.at(&ctx, Point::new(201.0, 127.0));
         assert_eq!(stuck.at, Point::new(200.0, 125.0));
         assert!(matches!(stuck.binding, Some(Binding { port: Port::Outline { segment: s, t }, .. }) if s == segment && (t == 0.25 || t == 0.75)));
 
@@ -646,7 +670,7 @@ mod tests {
         let mut node =
             Node::path(wire, Route::Straight.path(Point::new(200.0, 150.0), Point::new(300.0, 300.0), Vec2::ZERO, Vec2::ZERO), Default::default());
         let start = Some(Binding { object: left, port: Port::Right });
-        node.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false });
+        node.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false, radius: None });
         doc.insert(Some(doc.layers[0].id), 2, node).unwrap();
         let paint = paint();
         let press = PointerEvent::new(PointerKind::Down, 301.0, 299.0);
@@ -689,11 +713,11 @@ mod tests {
         let mut tool = ConnectorTool::default();
         let at = Point::new(450.0, 450.0);
         let ctx = cx(&doc, &selection, &paint);
-        assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object: art, port: Port::Center }));
+        assert_eq!(tool.snap.at(&ctx, at).binding, Some(Binding { object: art, port: Port::Center }));
         tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         *doc.node_mut(clip).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 430.0, 500.0));
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
-        assert_eq!(tool.snap(&ctx, at).binding, None, "the clipping mask now hides the center port");
+        assert_eq!(tool.snap.at(&ctx, at).binding, None, "the clipping mask now hides the center port");
         assert!(tool.overlays(&ctx).is_empty());
         assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 550.0, 550.0)).is_empty());
     }
@@ -705,11 +729,11 @@ mod tests {
         let paint = paint();
         let mut tool = ConnectorTool::default();
         for at in [Point::new(500.0, 450.0), Point::new(450.0, 500.0), Point::new(450.0, 450.0)] {
-            assert!(tool.snap(&cx(&doc, &selection, &paint), at).binding.is_some(), "{at:?}");
+            assert!(tool.snap.at(&cx(&doc, &selection, &paint), at).binding.is_some(), "{at:?}");
         }
         *doc.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 540.0, 500.0));
         let ctx = ToolContext { revision: (2, 2), ..cx(&doc, &selection, &paint) };
-        assert!(tool.snap(&ctx, Point::new(540.0, 450.0)).binding.is_none());
+        assert!(tool.snap.at(&ctx, Point::new(540.0, 450.0)).binding.is_none());
     }
 
     #[test]
@@ -741,19 +765,19 @@ mod tests {
         let selection = Selection::default();
         let paint = paint();
         let mut tool = ConnectorTool::default();
-        assert!(tool.snap(&cx(&doc, &selection, &paint), Point::new(150.0, 150.0)).binding.is_none());
+        assert!(tool.snap.at(&cx(&doc, &selection, &paint), Point::new(150.0, 150.0)).binding.is_none());
         let isolated = ToolContext { isolation: Some(object), ..cx(&doc, &selection, &paint) };
-        assert!(tool.snap(&isolated, Point::new(150.0, 150.0)).binding.is_none());
+        assert!(tool.snap.at(&isolated, Point::new(150.0, 150.0)).binding.is_none());
         if let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(id).unwrap().kind {
             *editing = true;
         }
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
-        assert!(tool.snap(&ctx, Point::new(150.0, 150.0)).binding.is_some());
+        assert!(tool.snap.at(&ctx, Point::new(150.0, 150.0)).binding.is_some());
         let isolated = ToolContext { isolation: Some(object), ..ctx };
-        assert!(tool.snap(&isolated, Point::new(150.0, 150.0)).binding.is_some());
+        assert!(tool.snap.at(&isolated, Point::new(150.0, 150.0)).binding.is_some());
         let rect = doc.node(object).unwrap().clone();
         *doc.node_mut(id).unwrap() = Node::group(id, vec![Arc::new(rect)]);
         let isolated = ToolContext { revision: (3, 3), isolation: Some(object), ..cx(&doc, &selection, &paint) };
-        assert!(tool.snap(&isolated, Point::new(150.0, 150.0)).binding.is_some(), "ordinary group isolation retains ports");
+        assert!(tool.snap.at(&isolated, Point::new(150.0, 150.0)).binding.is_some(), "ordinary group isolation retains ports");
     }
 }

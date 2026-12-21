@@ -203,7 +203,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Drag", true),
             (" from one outline to another to attach the connector there, or inside a shape to attach to the whole shape  |  ", false),
             ("Drag", true),
-            (" an end of a selected connector to attach it elsewhere  |  ", false),
+            (" an end of a selected connector to attach it elsewhere, or its line to add a waypoint  |  ", false),
             ("Esc", true),
             (" cancels", false),
         ],

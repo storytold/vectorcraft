@@ -23828,8 +23828,18 @@ Rounded Elbow (`rounded`) routing, an optional arrowhead and Attach to Whole Sha
 corner by 8 pt, or half of a shorter leg. No route avoids objects: a connector may cross the shapes it joins and
 any others. With a connector selected, the Properties panel's Smart Connector section changes its route and the
 port each end holds, detaches an end, and switches its start arrowhead, end arrowhead and dashes; weight, color
-and every other dash and arrowhead choice stay in the Stroke panel. Dragging an end of a selected connector with
-the Smart Connector tool attaches that end somewhere else, or leaves it at a free point.
+and every other dash and arrowhead choice stay in the Stroke panel. A rounded elbow also has a Corner Radius
+field there. A connector's arrowheads have their tips on its ends.
+
+A connector's route is generated, so a selected connector shows its own handles in place of a bounding box and
+anchor points, with the Selection, Direct Selection and Smart Connector tools: a ring at each end, a square at each
+waypoint and a plus sign at the middle of each piece of the route. Dragging an end attaches it somewhere else, as
+when drawing; with Alt it stays a free point, and with Shift a free end keeps to 45° steps from its neighbour.
+Dragging a plus sign, or anywhere on the line, adds a waypoint that the route then passes through; dragging a
+waypoint moves it, with Shift in 45° steps, and dropping it on the line between its neighbours removes it. A press
+with Cmd (Ctrl) that does not move adds a waypoint on the line or removes the waypoint pressed. Each drag is one
+undo step and Esc cancels it. A waypoint of an elbow sets where one leg runs. Waypoints stay where they are when
+one attached object moves, and go along when both move alike or the connector is moved with them.
 
 A bound end follows its shape when it moves, scales, or rotates. Moving an end with
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
@@ -23843,6 +23853,9 @@ segment of the object's path, counting the segments of every subpath in order. `
 default), `curved`, `elbow` or `rounded`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings
 and current positions. `connector.set {id?, route?, start?, end?}` changes the routing of the given connector, or
 of every selected connector, and with `start` or `end` moves that end of one connector to a free point or a port.
+`radius` sets the corner radius of a rounded route (`null` for the default), and `waypoints` (`[[x, y], …]`, at
+most 64) the points one connector's route passes through; `connector.get` reports both, and `handles`, the middle
+of each piece of the route, where handle `i` is the place for a new waypoint at index `i`.
 
 ### Selection Tools
 

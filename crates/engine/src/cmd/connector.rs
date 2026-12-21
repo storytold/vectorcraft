@@ -4,7 +4,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::connector::{Attachment, Binding, Connector, Route, attach};
+use vectorcraft_doc::connector::{Attachment, Binding, Connector, MAX_WAYPOINTS, Route, attach};
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::dimension::DimensionSource;
 use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector Options",
             [],
             None,
-            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|rounded, start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto, or {outline: {segment, t}}). An end that is not named keeps its attachment → {ids}",
+            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|rounded, radius?: pt | null (the corner radius of a rounded route; null is the default), waypoints?: [[x, y], …] (the points one connector's route passes through in order; [] removes them), start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto, or {outline: {segment, t}}). An end that is not named keeps its attachment → {ids}",
             has_doc,
             set
         ),
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector Info",
             [],
             None,
-            "{id} reports a connector's route, endpoints and attached ports → {id, route, start, end, points}",
+            "{id} reports a connector's route, endpoints and attached ports → {id, route, radius, start, end, points, waypoints, handles (the middle of each piece of the route between ends and waypoints; a waypoint added for handle i goes at index i)}",
             has_doc,
             get
         ),
@@ -98,15 +98,16 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = st.target_parent_for_path()?;
     let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
     let mut appearance = Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0));
-    if switch_or(p, "arrow", false, CREATE)?
-        && let Some(stroke) = appearance.stroke_mut()
-    {
-        stroke.end_arrow = Some(Arrowhead::Triangle);
+    let arrow = switch_or(p, "arrow", false, CREATE)?;
+    if let Some(stroke) = appearance.stroke_mut() {
+        // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
+        stroke.arrow_align = vectorcraft_doc::appearance::ArrowAlign::Tip;
+        stroke.end_arrow = arrow.then_some(Arrowhead::Triangle);
     }
     let id = s.edit("Smart Connector", |doc, selection| {
         let id = doc.alloc_id();
         let mut node = Node::path(id, route.path_between(from, to), appearance);
-        node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false });
+        node.extras_mut().connector = Some(Connector { route, start, end, keep_copied_route: false, radius: None });
         doc.insert(parent, usize::MAX, node)?;
         selection.set([id]);
         Ok(id)
@@ -135,11 +136,30 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             *slot = Some(endpoint(doc, st.isolation, p, key, SET)?);
         }
     }
-    if route.is_none() && moved == [None, None] {
-        return Err(bad(SET, "Give a route, a start or an end to change"));
+    let radius = match p.get("radius") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(r) => Some(Some(r.as_f64().filter(|r| r.is_finite() && *r >= 0.0).ok_or_else(|| bad(SET, "`radius` must be 0 or more, or null"))?)),
+    };
+    let waypoints = match p.get("waypoints") {
+        None => None,
+        Some(list) => {
+            let list = list.as_array().ok_or_else(|| bad(SET, "`waypoints` must be a list of [x, y] points"))?;
+            if list.len() > MAX_WAYPOINTS {
+                return Err(bad(SET, format!("A connector keeps at most {MAX_WAYPOINTS} waypoints")));
+            }
+            let point = |v: &Value| match v.as_array().map(Vec::as_slice) {
+                Some([x, y]) => x.as_f64().zip(y.as_f64()).map(|(x, y)| Point::new(x, y)).filter(|p| p.is_finite()),
+                _ => None,
+            };
+            Some(list.iter().map(|v| point(v).ok_or_else(|| bad(SET, "Each waypoint must be [x, y]"))).collect::<Result<Vec<Point>>>()?)
+        }
+    };
+    if route.is_none() && moved == [None, None] && radius.is_none() && waypoints.is_none() {
+        return Err(bad(SET, "Give a route, a radius, waypoints, a start or an end to change"));
     }
-    if moved != [None, None] && ids.len() != 1 {
-        return Err(bad(SET, "An end can be moved on one connector at a time"));
+    if (moved != [None, None] || waypoints.is_some()) && ids.len() != 1 {
+        return Err(bad(SET, "An end can be moved and waypoints set on one connector at a time"));
     }
     let changed = ids.clone();
     s.edit("Smart Connector Options", move |doc, selection| {
@@ -151,6 +171,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut connector = node.extras().connector.ok_or_else(|| bad(SET, "The object is not a smart connector"))?;
                 let mut points = node.path_data().and_then(ends).ok_or_else(|| bad(SET, "The connector has no endpoints"))?;
                 connector.route = route.unwrap_or(connector.route);
+                connector.radius = radius.unwrap_or(connector.radius);
+                let waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
                 for (i, end) in moved.into_iter().enumerate() {
                     let Some((binding, at)) = end else { continue };
                     *(if i == 0 { &mut connector.start } else { &mut connector.end }) = binding;
@@ -161,7 +183,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 if from.at == to.at {
                     return Err(bad(SET, "The endpoints must be at different positions"));
                 }
-                changes.push((id, RouteChange { connector: Some(connector), path: Some(connector.route.path_between(from, to)) }));
+                let path = connector.route.path_through(from, to, &waypoints, connector.radius);
+                changes.push((id, RouteChange { connector: Some(connector), path: Some(path), waypoints: Some(waypoints) }));
             }
         }
         for (id, change) in changes {
@@ -175,10 +198,18 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 fn get(s: &mut Session, p: &Value) -> Result<Value> {
     const GET: &str = "connector.get";
     let id = p.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| bad(GET, "Missing connector id"))?;
-    let node = s.doc()?.doc.node(id).ok_or_else(|| bad(GET, "Unknown connector"))?;
+    let st = s.doc()?;
+    let node = st.doc.node(id).ok_or_else(|| bad(GET, "Unknown connector"))?;
     let c = node.extras().connector.ok_or_else(|| bad(GET, "The object is not a smart connector"))?;
-    let points = node.path_data().and_then(ends).ok_or_else(|| bad(GET, "The connector has no endpoints"))?.map(|p| [p.x, p.y]);
-    Ok(json!({"id":id,"route":c.route,"start":c.start,"end":c.end,"points":points}))
+    let [a, b] = node.path_data().and_then(ends).ok_or_else(|| bad(GET, "The connector has no endpoints"))?;
+    let [from, to] = route_ends(&st.doc, &st.doc.symbol_boxes(), [(c.start, a), (c.end, b)], true);
+    let waypoints = &node.extras().connector_waypoints;
+    let xy = |p: &Point| [p.x, p.y];
+    let handles: Vec<_> = c.route.span_middles(from, to, waypoints).iter().map(xy).collect();
+    let waypoints: Vec<_> = waypoints.iter().map(xy).collect();
+    Ok(
+        json!({"id":id,"route":c.route,"radius":c.radius,"start":c.start,"end":c.end,"points":[xy(&a), xy(&b)],"waypoints":waypoints,"handles":handles}),
+    )
 }
 
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
@@ -279,7 +310,7 @@ impl PreparedRoute {
     }
 
     fn change(&self, node: &Node, doc: &Document, boxes: &SymbolBoxes, cyclic: bool) -> Option<RouteChange> {
-        let Some(mut connector) = self.connector else { return Some(RouteChange { connector: None, path: None }) };
+        let Some(mut connector) = self.connector else { return Some(RouteChange { connector: None, path: None, waypoints: None }) };
         let path = node.path_data()?;
         let [a, b] = ends(path)?;
         let [start, end] = attach(doc, boxes, [(connector.start, a), (connector.end, b)], true);
@@ -289,22 +320,36 @@ impl PreparedRoute {
         connector.keep_copied_route &= (start.is_some() != end.is_some()) && from.at == a && to.at == b;
         // Old files and a newly attached object can form a cycle. Keep the explicit endpoints
         // and stored links until an edit breaks the cycle. A repeated reroute can drift forever.
-        let path = (!cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some()))
-            .then(|| connector.route.path_between(from, to))
+        let reroutes = !cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some());
+        // Waypoints go along when both ends move alike, as when the two attached objects move together.
+        let shift = from.at - a;
+        let stored = &node.extras().connector_waypoints;
+        let waypoints =
+            (reroutes && !stored.is_empty() && shift != craft_geom::Vec2::ZERO && shift.is_finite() && ((to.at - b) - shift).hypot() < 1e-6)
+                .then(|| stored.iter().map(|w| *w + shift).collect::<Vec<_>>());
+        let path = reroutes
+            .then(|| connector.route.path_through(from, to, waypoints.as_ref().unwrap_or(stored), connector.radius))
             .filter(|next| next != path);
-        (node.extras().connector != Some(connector) || path.is_some()).then_some(RouteChange { connector: Some(connector), path })
+        (node.extras().connector != Some(connector) || path.is_some()).then_some(RouteChange { connector: Some(connector), path, waypoints })
     }
 }
 
 struct RouteChange {
     connector: Option<Connector>,
     path: Option<PathData>,
+    /// The waypoints to store, where they change.
+    waypoints: Option<Vec<Point>>,
 }
 
 impl RouteChange {
     fn apply(self, doc: &mut Document, id: NodeId, selection: &mut Selection) {
         let Some(node) = doc.node_mut(id) else { return };
         node.extras_mut().connector = self.connector;
+        if let Some(waypoints) = self.waypoints
+            && node.extras().connector_waypoints != waypoints
+        {
+            node.extras_mut().connector_waypoints = waypoints;
+        }
         if let Some(new) = self.path
             && let Some(path) = node.path_data_mut()
         {
@@ -531,6 +576,54 @@ mod tests {
             assert_eq!((&now["start"], &now["end"]), (&before["start"], &before["end"]), "the attachments are kept");
             session.execute("edit.undo", &json!({})).unwrap();
             assert_eq!(session.execute("connector.get", &query).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn waypoints_stay_on_the_route_and_follow_when_both_shapes_move_together() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "rounded", "arrow": true});
+        let id = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        let query = json!({"id": id});
+        let info = session.execute("connector.get", &query).unwrap();
+        assert_eq!(info["handles"].as_array().unwrap().len(), 1, "a route without waypoints offers one new waypoint");
+        let node = |session: &Session| session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone();
+        assert_eq!(node(&session).appearance.stroke().unwrap().arrow_align, vectorcraft_doc::appearance::ArrowAlign::Tip);
+        let on_route = |session: &Session, p: Point| {
+            let path = node(session).path_data().unwrap().to_bezpath();
+            path.segments().any(|piece| craft_geom::kurbo::ParamCurveNearest::nearest(&piece, p, 1e-6).distance_sq < 1e-6)
+        };
+        let waypoint = |session: &mut Session| {
+            let w = session.execute("connector.get", &query).unwrap()["waypoints"][0].clone();
+            Point::new(w[0].as_f64().unwrap(), w[1].as_f64().unwrap())
+        };
+        session.execute("connector.set", &json!({"id": id, "waypoints": [[180.0, 20.0]], "radius": 3.0})).unwrap();
+        let first = waypoint(&mut session);
+        assert!(on_route(&session, first), "the route passes through the waypoint");
+        assert_eq!(session.execute("connector.get", &query).unwrap()["handles"].as_array().unwrap().len(), 2);
+
+        // One shape moves: the waypoint stays and the route still passes through it.
+        session.execute("object.move", &json!({"ids": [right], "dx": 15.0, "dy": 60.0})).unwrap();
+        assert_eq!(waypoint(&mut session), first);
+        assert!(on_route(&session, first));
+
+        // Both shapes move alike: the waypoint goes with them.
+        session.execute("object.move", &json!({"ids": [left, right], "dx": 40.0, "dy": -10.0})).unwrap();
+        let moved = waypoint(&mut session);
+        assert!((moved - first - Vec2::new(40.0, -10.0)).hypot() < 1e-6, "{moved:?}");
+        assert!(on_route(&session, moved));
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(waypoint(&mut session), first, "undo puts the waypoint back with the shapes");
+
+        // The connector moved with its shapes carries its waypoint once.
+        session.execute("object.move", &json!({"ids": [left, right, id], "dx": 5.0, "dy": 5.0})).unwrap();
+        assert!((waypoint(&mut session) - first - Vec2::new(5.0, 5.0)).hypot() < 1e-6);
+
+        session.execute("connector.set", &json!({"id": id, "waypoints": []})).unwrap();
+        assert!(session.execute("connector.get", &query).unwrap()["waypoints"].as_array().unwrap().is_empty());
+        for bad in [json!({"id": id, "waypoints": [[1.0]]}), json!({"id": id, "radius": -1.0}), json!({"id": id, "waypoints": "none"})] {
+            assert!(session.execute("connector.set", &bad).is_err(), "{bad}");
         }
     }
 
@@ -801,7 +894,7 @@ mod tests {
             if segment {
                 selection.segments.insert(id, [(0, 1)].into_iter().collect());
             }
-            RouteChange { connector: None, path: Some(new) }.apply(&mut doc, id, &mut selection);
+            RouteChange { connector: None, path: Some(new), waypoints: None }.apply(&mut doc, id, &mut selection);
             assert_eq!(selection.anchors.get(&id).cloned().unwrap_or_default(), expected.into_iter().collect());
             assert_eq!(selection.key_anchor, expected_key.map(|anchor| (id, anchor)));
             assert!(!selection.segments.contains_key(&id));
@@ -1893,7 +1986,8 @@ mod tests {
                 let outer = doc.alloc_id();
                 let mut node =
                     Node::path(outer, Route::Straight.path(Point::new(450.0, 80.0), end, Vec2::ZERO, direction), Appearance::default_art());
-                node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: Some(binding), keep_copied_route: false });
+                node.extras_mut().connector =
+                    Some(Connector { route: Route::Straight, start: None, end: Some(binding), keep_copied_route: false, radius: None });
                 doc.insert(Some(layer), usize::MAX, node)?;
                 Ok((outer, binding))
             })

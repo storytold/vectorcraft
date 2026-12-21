@@ -86,7 +86,9 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
     }
     let deferred = if resizing || drawing_boxed { app.session.deferred_transform_box() } else { None };
     let st = app.session.active()?;
-    let selected_whole = !st.selection.is_empty() && st.selection.anchors.is_empty();
+    // Smart connectors show their own handles in place of the box.
+    let selected_whole =
+        !st.selection.is_empty() && st.selection.anchors.is_empty() && !vectorcraft_tools::connector_edit::only_connectors(&st.doc, &st.selection);
     let first = st.selection.objects.first().map(|id| st.doc.layer_color(*id));
     let (obox, color) = if let Some((b, color)) = deferred {
         (b, Some(color))

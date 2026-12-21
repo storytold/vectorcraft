@@ -663,3 +663,45 @@ fn review_shift_handles_keep_their_grab_offset_during_preview() {
         assert!(held.is_none());
     }
 }
+
+#[test]
+fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_handle_drag_is_one_undo_step() {
+    let mut app = app();
+    let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let right = app.run("shape.rectangle", json!({"x": 260, "y": 160, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "elbow"});
+    let id = app.run("connector.create", ends).unwrap()["id"].clone();
+    assert!(crate::canvas::widgets::bounding_box(&mut app, "selection").is_none(), "a connector has no box to scale or turn");
+    let connectors = |app: &mut VectorcraftApp, drag: Option<&connector_edit::ConnectorDrag>| {
+        let (view, info) = (view(app), app.view_info());
+        app.session.with_tool_context(info, |cx| {
+            let mut layout = Layout::default();
+            layout.connectors(cx, &view, drag);
+            layout
+        })
+    };
+    let shown = connectors(&mut app, None);
+    let marks = shown.connector.clone().unwrap();
+    assert_eq!((marks.ends.len(), marks.waypoints.len(), marks.middles.len()), (2, 0, 1));
+    assert!(widgets(&shown, Widget::Connector) >= 3, "the ends, the middle and the legs take a press");
+
+    // Dragging the middle adds a waypoint; the press keeps its part while the route changes under it.
+    let (v, from) = (view(&app), marks.middles[0]);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Press(v.to_doc(from)), Mods::default());
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Move(v.to_doc(from + Vec2::new(30.0, 0.0))), Mods::default());
+    let Some(Held { drag: Drag::Connector(drag), .. }) = held.as_ref() else { panic!("the middle takes the press") };
+    let during = connectors(&mut app, Some(drag));
+    assert_eq!(during.items.iter().map(|item| item.index).collect::<Vec<_>>(), [drag.key()], "only the held part is declared");
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Release(v.to_doc(from + Vec2::new(40.0, 0.0))), Mods::default());
+    let waypoints = |app: &mut VectorcraftApp| app.run("connector.get", json!({"id": id})).unwrap()["waypoints"].as_array().unwrap().len();
+    assert_eq!(waypoints(&mut app), 1);
+    assert_eq!(connectors(&mut app, None).connector.unwrap().waypoints.len(), 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(waypoints(&mut app), 0, "one undo takes the whole drag back");
+
+    // With another object selected too, the ordinary box is back.
+    app.run("select.set", json!({"ids": [id, left]})).unwrap();
+    assert!(connectors(&mut app, None).connector.is_none());
+    assert!(crate::canvas::widgets::bounding_box(&mut app, "selection").is_some());
+}

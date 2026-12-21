@@ -735,7 +735,7 @@ mod tests {
         use crate::connector::{Binding, Connector, Port, Route};
         let to = |object| Some(Binding { object: NodeId(object), port: Port::Top });
         let mut n = rect(id);
-        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false });
+        n.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(start), end: to(end), keep_copied_route: false, radius: None });
         Arc::new(n)
     }
 

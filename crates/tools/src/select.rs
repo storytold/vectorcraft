@@ -1055,7 +1055,10 @@ pub(crate) fn lone_anchors(cx: &ToolContext, read: impl FnOnce() -> std::sync::A
 /// anchor selected, so Cmd/Ctrl lending the Selection tool doesn't scale it by hidden handles (#4980).
 /// The shape tools press it too (#5477).
 pub(crate) fn shown_box(cx: &ToolContext) -> Option<OrientedBox> {
-    (cx.show_bbox && cx.selection.anchors.is_empty()).then(|| selection_box(cx)).flatten()
+    // Smart connectors show their own handles in place of the box.
+    (cx.show_bbox && cx.selection.anchors.is_empty() && !crate::connector_edit::only_connectors(cx.doc, cx.selection))
+        .then(|| selection_box(cx))
+        .flatten()
 }
 
 /// The selected object whose centre point (Attributes panel › Show Center), drawn while it is

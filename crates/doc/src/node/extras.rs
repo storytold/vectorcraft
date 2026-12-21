@@ -72,6 +72,8 @@ pub struct NodeExtras {
     pub dimension: Option<Box<crate::dimension::Dimension>>,
     /// The path endpoints linked to ports on other objects, with the routing rule.
     pub connector: Option<crate::connector::Connector>,
+    /// The points a connector's route passes through between its ends, in order, in document coordinates.
+    pub connector_waypoints: Vec<craft_geom::Point>,
     /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
     pub port_frame: Option<craft_geom::Affine>,
     /// The straight segment's local vector from first to last anchor before its frame became singular.
@@ -213,6 +215,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     dimension: None,
     connector: None,
     port_frame: None,
+    connector_waypoints: Vec::new(),
     port_segment_delta: None,
     flare: None,
     intertwine: None,

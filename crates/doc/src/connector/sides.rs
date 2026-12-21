@@ -7,7 +7,7 @@ pub(super) const LEAD: f64 = 12.0;
 /// Length a route may grow to save one corner.
 pub(super) const BEND_COST: f64 = 24.0;
 /// Radius of a rounded elbow's corners, in document units, where the legs are long enough for it.
-pub(super) const CORNER_RADIUS: f64 = 8.0;
+pub const CORNER_RADIUS: f64 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Heading {

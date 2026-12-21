@@ -1114,6 +1114,21 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(value) = picked.filter(|value| route != Mixed::Same(*value)) {
             set = Some(json!({"route": value}));
         }
+        // The corners of a rounded elbow, where its legs are long enough for them.
+        if connectors.iter().all(|(_, other, _)| other.route == vectorcraft_doc::connector::Route::Rounded) {
+            let radius = connector.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS);
+            let same = connectors.iter().all(|(_, other, _)| other.radius.unwrap_or(vectorcraft_doc::connector::CORNER_RADIUS) == radius);
+            let picked = Field::new(tl!("Corner Radius:"))
+                .show(ui, |ui, _| {
+                    let field = NumberField::new(tl!("Corner Radius:"), Bind::given(same.then_some(radius))).range(0.0..=1000.0);
+                    field.show(ui).value().copied().flatten()
+                })
+                .inner
+                .flatten();
+            if let Some(value) = picked.filter(|value| !same || *value != radius) {
+                set = Some(json!({"radius": value}));
+            }
+        }
         for (key, label, binding, at) in single.into_iter().flatten() {
             let Some((binding, current)) = binding.and_then(|binding| Some((binding, port_key(binding.port)?))) else {
                 Field::new(label).show(ui, |ui, _| craft::ui::display::Text::new(tl!("Not attached")).show(ui));
@@ -1138,7 +1153,12 @@ pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             for (key, label, on, value) in &look {
                 let picked = Checkbox::new(Bind::given(*on)).label(*label).id_salt(*key).show(ui).value().copied();
                 if let Some(now) = picked.filter(|now| now != on) {
-                    restyle = Some(json!({ *key: if now { value.clone() } else { Value::Null } }));
+                    // An arrowhead's tip sits on the connector's end, so that it touches the attached shape.
+                    let mut params = json!({ *key: if now { value.clone() } else { Value::Null } });
+                    if now && *key != "dash" {
+                        params["arrowAlign"] = json!("tip");
+                    }
+                    restyle = Some(params);
                 }
             }
         }
