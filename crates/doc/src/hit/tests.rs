@@ -386,7 +386,13 @@ fn half_clipped(d: &mut Document) -> (Node, Node) {
 
 /// A stand-in for the engine's [`ClipRegion`]: with an effect named `test.move` in the clipping
 /// path, its first shape moved 100 pt right; with one named `test.empty`, no region left to clip
-/// by; without either, no geometry effect.
+/// by; without either, no geometry effect, except that a group that clips by the overlap of members
+/// that are all upright rectangles clips to the box they share, which is their overlap.
+///
+/// The registration lasts for the rest of the test process, so tests elsewhere in this crate that
+/// run after one also meet it: like the engine, it measures such an overlap clip instead of leaving
+/// it without a region, so those tests measure the same box whichever runs first. Other overlap
+/// clips get no region, and their plain parts clip exactly, as without a registration.
 fn moved_clip_region(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
     let (mut moves, mut empty) = (false, false);
     clip.walk(&mut |n| {
@@ -397,12 +403,38 @@ fn moved_clip_region(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
         return Some(None);
     }
     if !moves {
-        return None;
+        return (clip.clips_by_overlap() && overlaps_upright_rectangles(clip))
+            .then(|| shared_box(clip).map(|r| (shapes::rectangle(r).to_bezpath(), FillRule::NonZero)));
     }
     Some(clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
         bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
         (bp, rule)
     }))
+}
+
+/// Is every plain part of `clip` ([`clip_plain_parts`]) one shape that fills its own box, an upright
+/// rectangle, so that the box the parts share is exactly their overlap?
+fn overlaps_upright_rectangles(clip: &Node) -> bool {
+    use craft_geom::kurbo::Shape;
+    let parts = clip_plain_parts(clip);
+    !parts.is_empty()
+        && parts.iter().all(|part| match part.as_slice() {
+            [(bp, _)] => (bp.area().abs() - bp.bounding_box().area()).abs() < 1e-9,
+            _ => false,
+        })
+}
+
+/// The box every plain part of `clip` ([`clip_plain_parts`]) covers, each part by the box of its
+/// shapes; `None` when they share none or it has no part.
+fn shared_box(clip: &Node) -> Option<Rect> {
+    use craft_geom::kurbo::Shape;
+    let mut boxes = clip_plain_parts(clip).into_iter().map(|part| part.iter().map(|(bp, _)| bp.bounding_box()).reduce(|a, b| a.union(b)));
+    let first = boxes.next()??;
+    boxes.try_fold(first, |acc, b| {
+        let b = b?;
+        let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
+        (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
+    })
 }
 
 /// A visible effect named `test.move`, which [`moved_clip_region`] reads as moving the region.
