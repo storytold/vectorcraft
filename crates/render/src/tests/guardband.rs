@@ -46,6 +46,19 @@ fn blank(img: &Rendered) -> bool {
     img.pixels.as_chunks::<4>().0.iter().all(|[r, g, b, _]| *r > 250 && *g > 250 && *b > 250)
 }
 
+#[test]
+fn an_infinite_canvas_draws_a_large_solid_fill_at_maximum_zoom() {
+    use crate::kurbo::Shape as _;
+    let path = Rect::new(0.0, 0.0, 1_000_000.0, 1_000_000.0).to_path(0.1);
+    let mut doc = doc_with(&path, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))]);
+    doc.canvas = vectorcraft_doc::CanvasKind::Infinite;
+    let center = 500_000.0;
+    let view = Affine::translate((50.0, 50.0)) * Affine::scale(100_000.0) * Affine::translate((-center, -center));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let rendered = Renderer::new().render(&doc, SIZE, SIZE, view, &opts);
+    assert!(inked(&rendered, 50, 50));
+}
+
 /// A horizontal line from x = -`reach` to `reach` at y = 0.
 fn line(reach: f64) -> BezPath {
     let mut bp = BezPath::new();

@@ -32,6 +32,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
+    (
+        "newDocumentClipboardPreset",
+        "New Document lists a Clipboard preset the size of the art you copied, opens on it, and marks the presets smaller than that art.",
+    ),
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",

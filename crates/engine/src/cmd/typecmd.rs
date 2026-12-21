@@ -810,11 +810,13 @@ fn take_instances(letters: &mut Node, placed: &Node) {
 }
 
 /// Apply the geometry effects of each path in `n` whose fills or strokes have a visible random
-/// Transform effect, which draws the path by its id.
+/// Transform effect, which draws the path by its id. [`INCOMPLETE_PLANE_OUTLINES`] when one of them
+/// cannot be applied in full.
 fn bake_random_transforms(d: &mut Document, n: &mut Node) -> Result<()> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         if n.appearance.items.iter().any(|i| i.effects().iter().any(super::expand::seeded)) {
-            *n = vectorcraft_render::effects::bake_art(d, n).ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
+            let baked = vectorcraft_render::effects::try_whole_effects(|| vectorcraft_render::effects::bake_art(d, n));
+            *n = baked.ok().flatten().ok_or_else(|| EngineError::Other(INCOMPLETE_PLANE_OUTLINES.into()))?;
         }
         return Ok(());
     }

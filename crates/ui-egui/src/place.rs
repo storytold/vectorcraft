@@ -1257,6 +1257,33 @@ impl SelectedFile {
     }
 }
 
+pub(crate) fn object_link(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::LinkInfo> {
+    match &node.kind {
+        NodeKind::Image(im) => im.link.as_ref(),
+        NodeKind::PlacedDocument(doc) => Some(&doc.link),
+        _ => None,
+    }
+}
+
+pub(crate) fn can_edit_original(app: &VectorcraftApp, id: u64) -> bool {
+    app.session
+        .active()
+        .and_then(|st| st.doc.node(vectorcraft_doc::NodeId(id)))
+        .and_then(object_link)
+        .is_some_and(|link| crate::addons::select::link_status::available(app, link))
+}
+
+pub(crate) fn selection_can_edit_original(app: &VectorcraftApp) -> bool {
+    crate::addons::select::link_status::selection_original_available(app)
+}
+
+pub(crate) fn selected_original_link(st: &vectorcraft_engine::DocState) -> Option<&vectorcraft_doc::LinkInfo> {
+    let mut links = st.selection.objects.iter().copied().filter_map(|id| Some((id, object_link(st.doc.node(id)?)?)));
+    let first = links.next()?;
+    let Some(second) = links.next() else { return Some(first.1) };
+    [first, second].into_iter().chain(links).max_by_key(|(id, _)| st.doc.index_path(*id)).map(|(_, link)| link)
+}
+
 /// The one selected image or placed document ([`selected_image_info`], [`selected_placed_info`]).
 pub(crate) fn selected_file(app: &mut VectorcraftApp) -> Option<SelectedFile> {
     if let Some(i) = selected_image_info(app) {
@@ -1288,6 +1315,10 @@ pub(crate) enum LinkAction {
 }
 
 impl LinkAction {
+    pub(crate) fn enabled(self, app: &VectorcraftApp, id: u64) -> bool {
+        self != Self::EditOriginal || can_edit_original(app, id)
+    }
+
     /// The actions that apply to an image or a placed document, `linked` or embedded. An image
     /// placed from a DCS file (`dcs`) stays linked, as `links.embed` refuses it, so it has no Embed.
     pub(crate) fn shown(linked: bool, dcs: bool) -> &'static [LinkAction] {
@@ -1437,7 +1468,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
             if MenuItem::new(tl!("Go To Link").to_string()).enabled(shown).show(ui).ran {
                 crate::panels::links::go_to(app, id);
             }
-            if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(linked && shown).show(ui).ran {
+            if MenuItem::new(LinkAction::EditOriginal.label().to_string()).enabled(shown && can_edit_original(app, id)).show(ui).ran {
                 LinkAction::EditOriginal.run(app, id, &name);
             }
             if MenuItem::new(tl!("Update Link").to_string()).enabled(linked).show(ui).ran {
@@ -1461,7 +1492,7 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
     for action in actions {
         let at = if *action == LinkAction::EditOriginal { rank::DETAIL } else { rank::GROUP };
         Row::new().fit_rank(at).show(ui, |ui, _| {
-            if clicked(&Button::new(action.label().to_string()).show(ui)) {
+            if clicked(&Button::new(action.label().to_string()).enabled(action.enabled(app, id)).show(ui)) {
                 action.run(app, id, &name);
             }
         });
@@ -1478,7 +1509,8 @@ pub fn control_bar_details(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> bool 
         (tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND),
     ] {
         Row::new().fit_rank(rank::GROUP).show(ui, |ui, _| {
-            if clicked(&Button::new(label.to_string()).show(ui)) {
+            let enabled = cmd != crate::addons::image::REMOVE_BACKGROUND || crate::menus::enabled(app, cmd);
+            if clicked(&Button::new(label.to_string()).enabled(enabled).show(ui)) {
                 crate::menus::invoke(app, cmd, json!({}));
             }
         });
