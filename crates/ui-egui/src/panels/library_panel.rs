@@ -809,12 +809,14 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     if picked != view {
         set(app, &panel, json!({ "view": picked }));
     }
-    let names: Vec<String> = chosen.items.iter().map(|k| k.name.clone()).collect();
+    let footer_out = footer_out.into_inner();
+    let names =
+        if footer_out.as_ref().is_some_and(|out| out.picked == Some(3)) { chosen.items.iter().map(|k| k.name.clone()).collect() } else { Vec::new() };
     app.ui.library_selection.insert(panel.clone(), chosen);
     if let Some(name) = clicked {
         K::click(app, ui, id, &name);
     }
-    if let Some(out) = footer_out.into_inner() {
+    if let Some(out) = footer_out {
         footer::<K>(app, ui, id, names, out);
     }
 }
