@@ -17,6 +17,24 @@ fn app() -> VectorcraftApp {
     app
 }
 
+#[test]
+fn localized_swatch_labels_and_search_keep_document_names() {
+    let app = app();
+    let index = index_of(&app);
+    let previous = crate::i18n::current();
+    let japanese = crate::i18n::Lang::from_code("ja").unwrap();
+    crate::i18n::set_current(japanese);
+    let labels = localized_labels(&groups(&app, &index, Kind::All, ""));
+    let translated = groups(&app, &index, Kind::All, "ホワイト");
+    let original = groups(&app, &index, Kind::All, "White");
+    crate::i18n::set_current(previous);
+    assert_eq!(labels.get(&SwatchKey::Swatch("White".into())).map(String::as_str), Some("ホワイト"));
+    assert_eq!(labels.get(&SwatchKey::Group("Brights".into())).map(String::as_str), Some("ビビッド"));
+    for groups in [translated, original] {
+        assert!(groups.iter().flat_map(|group| &group.entries).any(|entry| entry.name == "White"));
+    }
+}
+
 /// One frame of the panel at `time` on the app's window context.
 fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) {
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(280.0, 700.0)));

@@ -7,7 +7,7 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft::behavior::{EditEvent, IconId, Selection};
@@ -444,7 +444,9 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     let q = query.trim().to_lowercase();
-    let found = |n: &str| q.is_empty() || n.to_lowercase().contains(&q);
+    let localized = crate::i18n::current() != crate::i18n::Lang::EN;
+    let found =
+        |n: &str| q.is_empty() || n.to_lowercase().contains(&q) || (localized && crate::i18n::t_name("swatch", n).to_lowercase().contains(&q));
     let mut top = vec![];
     let (specials, rest): (Vec<_>, Vec<_>) = d.swatches.iter().partition(|s| s.paint.is_none());
     top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
@@ -464,6 +466,29 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
         out.push(SwatchGroup { name: g.name.clone(), entries: items.into_iter().map(|s| entry(d, index, s)).collect() });
     }
     out
+}
+
+/// The translated presentation names of the built-in swatches and groups. All stored keys remain the document's names.
+fn localized_labels(groups: &[SwatchGroup]) -> BTreeMap<SwatchKey, String> {
+    if crate::i18n::current() == crate::i18n::Lang::EN {
+        return BTreeMap::new();
+    }
+    let translated = |name: &str| {
+        let label = crate::i18n::t_name("swatch", name);
+        (label != name).then(|| label.to_owned())
+    };
+    let mut labels = BTreeMap::new();
+    for group in groups {
+        if let Some(label) = translated(&group.name) {
+            labels.insert(SwatchKey::Group(group.name.clone()), label);
+        }
+        for entry in &group.entries {
+            if let Some(label) = translated(&entry.name) {
+                labels.insert(SwatchKey::Swatch(entry.name.clone()), label);
+            }
+        }
+    }
+    labels
 }
 
 /// The swatch the active paint comes from ([`swatch_of`]); nothing for selected images.
@@ -577,6 +602,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     let focus = model.focus(app, active.as_deref());
     let query = if model.show_find { model.state.browser.filter.clone() } else { String::new() };
     let data = groups(app, &index, model.kind, &query);
+    let labels = localized_labels(&data);
     // Without a selection the swatch of the active paint is highlighted.
     let picked = model.names();
     let base = if picked.is_empty() { active.into_iter().collect() } else { picked };
@@ -616,6 +642,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
             let start = start.clone();
             let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
             let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
+                .labels(&labels)
                 .thumb_range(View::thumb_range())
                 .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&start, &drag.grabbed, dragged_rows(drag))))
                 .thumb(thumbs, thumb)
@@ -651,7 +678,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                                 if folder.take_focus {
                                     took_focus = focus::request(ui.ctx(), FocusTarget::Id(button.response.id));
                                 }
-                                Text::new(folder.name.clone()).show(ui);
+                                Text::new(crate::i18n::t_name("swatch", &folder.name)).show(ui);
                             });
                         }
                         if show_recent {
