@@ -1988,7 +1988,13 @@ impl DirectSelectionTool {
     }
 
     /// The direction-handle tip a press at `p` takes, after controls with higher priority.
-    fn hovered_handle(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Point> {
+    pub fn hovered_handle(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Point> {
+        if cx.plane_widget.is_some() {
+            let grid = PerspectiveGrid::current(cx.doc);
+            if grid.visible && grid.widget_hit_cx(cx, p).is_some() {
+                return None;
+            }
+        }
         let (id, si, ai, out) = hit_handle(cx, p, cx.point_tol())?;
         if (mods.cmd && !self.keeps_cmd_press(cx, p, mods))
             || self.press_comes_before_mesh_point(cx, p, mods)
