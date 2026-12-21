@@ -1067,10 +1067,12 @@ fn with_mesh<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, envelopes: b
 }
 
 /// The grid an edit of envelope `n`'s points starts from: a mesh envelope's own grid, or a warp's
-/// grid ([`live::warp_grid`]), which the edit turns into a mesh envelope. `None` for other nodes.
+/// grid ([`live::warp_grid`]), which the edit turns into a mesh envelope. An error while its contents
+/// are edited. `None` for other nodes.
 pub(super) fn envelope_edit_grid(n: &Node, cmd: &str) -> Option<Result<GradientMesh>> {
-    let NodeKind::Envelope { kind, .. } = &n.kind else { return None };
+    let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return None };
     match &**kind {
+        EnvelopeKind::Mesh { .. } | EnvelopeKind::Warp { .. } if *editing => Some(Err(contents_edited(cmd))),
         EnvelopeKind::Mesh { rows, cols, points, handles } => {
             Some(live::envelope_grid(*rows, *cols, points, handles).ok_or_else(|| bad(cmd, "the envelope's mesh is malformed")))
         }
@@ -1156,19 +1158,24 @@ fn edit_node<T>(n: &mut Node, cmd: &str, envelopes: bool, f: impl FnOnce(&mut Gr
 }
 
 /// Is `n` a top object envelope, whose outline's anchors the point commands edit?
-pub(super) fn is_top_object(n: &Node) -> bool {
+pub(in crate::cmd) fn is_top_object(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
 }
 
 /// A top object envelope's outline and the anchors its corners lie on.
 type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
 
+/// The error of an edit of an envelope's points while its contents are edited.
+pub(super) fn contents_edited(cmd: &str) -> EngineError {
+    bad(cmd, "the envelope's contents are being edited: finish Edit Contents first")
+}
+
 /// The outline of top object envelope `n`, to edit; refused while its contents are edited.
 fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
     let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
     let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
     if *editing {
-        return Err(bad(cmd, "the envelope's contents are being edited: finish Edit Contents first"));
+        return Err(contents_edited(cmd));
     }
     Ok((path, corners))
 }
@@ -1197,9 +1204,8 @@ fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit
 
 /// Remove anchors `points` from the outline of top object envelope `id`, which stays a top object
 /// envelope ([`live::remove_outline_anchors`]).
-pub(in crate::cmd) fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
-    let n = d.node(id).ok_or(EngineError::NoNode(id))?;
-    if is_top_object(n) && !d.is_editable(id) {
+fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
+    if !d.is_editable(id) {
         return Err(bad(cmd, "the object is hidden or locked"));
     }
     let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
@@ -1226,6 +1232,23 @@ pub(in crate::cmd) fn remove_anchors(d: &mut Document, id: NodeId, points: &BTre
     } else {
         Err(bad(cmd, format!("a top object's outline keeps at least {} anchor points", live::MIN_OUTLINE_ANCHORS)))
     }
+}
+
+/// Remove points `points` of object `id`: the interior mesh lines through them on a gradient mesh or
+/// a mesh or warp envelope (a warp becomes a mesh envelope), or those anchors of a top object
+/// envelope's outline ([`remove_anchors`]). Fails when there is no line to remove, when too few anchors would
+/// be left, and while an envelope's contents are edited.
+pub(in crate::cmd) fn remove_points(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
+    if d.node(id).is_some_and(is_top_object) {
+        return remove_anchors(d, id, points, cmd);
+    }
+    edit_grid(d, id, cmd, true, |m| {
+        if points.last().is_some_and(|i| *i >= m.points.len()) {
+            return Err(bad(cmd, "index out of range"));
+        }
+        if m.remove_lines_through(points) { Ok(()) } else { Err(bad(cmd, "only interior mesh lines can be deleted")) }
+    })?;
+    check_edited_mesh_bounds(d, &[id], cmd)
 }
 
 /// Place anchor `index` of top object envelope `id`'s outline, or the end of its `handle`, at `q`
@@ -1559,13 +1582,8 @@ pub(super) fn mesh_delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.deletePoint";
     let index = index_param(p, "index", C)?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
-    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
-        s.edit("Delete Anchor Point", |d, _| remove_anchors(d, id, &BTreeSet::from([index]), C))?;
-    } else {
-        with_mesh(s, p, C, "Delete Mesh Point", true, |m| {
-            if m.remove_point_lines(index) { Ok(()) } else { Err(bad(C, "only interior mesh lines can be deleted")) }
-        })?;
-    }
+    let label = if s.doc()?.doc.node(id).is_some_and(is_top_object) { "Delete Anchor Point" } else { "Delete Mesh Point" };
+    s.edit(label, |d, _| remove_points(d, id, &BTreeSet::from([index]), C))?;
     ok()
 }
 

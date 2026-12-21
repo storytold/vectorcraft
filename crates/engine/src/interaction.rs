@@ -1,6 +1,15 @@
 use std::collections::BTreeSet;
 
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
+use vectorcraft_tools::meshedit::MeshPointSelection;
+
+#[derive(Clone, Debug)]
+pub(crate) struct MeshPickSnapshot {
+    pub(crate) doc: Arc<Document>,
+    pub(crate) picks: MeshPointSelection,
+    /// The empty selection left by a preview that selects objects whole.
+    pub(crate) cleared: Option<MeshPointSelection>,
+}
 
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
@@ -20,7 +29,7 @@ pub struct Interaction {
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
     /// The baseline document and mesh picks before the first drop, for the active and lending tools respectively.
-    pub(crate) mesh_picks_before_drop: [Option<(Arc<Document>, vectorcraft_tools::meshedit::MeshPointSelection)>; 2],
+    pub(crate) mesh_picks_before_drop: [Option<MeshPickSnapshot>; 2],
     /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
     /// Row at the document baseline, independent of panel actions during a preview.
