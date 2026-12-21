@@ -417,6 +417,51 @@ impl PressureProfile {
         simplified(pts, Self::TOLERANCE).map(|points| Self { points })
     }
 
+    /// Smooth the pressure over a distance along the stroke, preserving the readings at its
+    /// two ends. The radius is a fraction of the stroke length. Integrate the linear segments
+    /// rather than averaging sample values, so an uneven pen event rate does not bias the width.
+    pub fn smoothed(&self, radius: f64) -> Self {
+        if !radius.is_finite() || radius <= 0.0 || self.points.len() < 3 {
+            return self.clone();
+        }
+        let radius = radius.min(1.0);
+        if radius < f64::EPSILON {
+            return self.clone();
+        }
+        let points = &self.points;
+        let mut area = Vec::with_capacity(points.len());
+        area.push(points[0].0 * points[0].1);
+        for pair in points.windows(2) {
+            let [(a, p), (b, q)] = pair else { continue };
+            let next = area.last().copied().unwrap_or_default() + (b - a) * (p + q) * 0.5;
+            area.push(next);
+        }
+        let integral = |t: f64| {
+            let i = points.partition_point(|&(at, _)| at <= t);
+            if i == 0 {
+                return t * points[0].1;
+            }
+            let (at, value) = points[i - 1];
+            let end = points.get(i).map_or(value, |&(next, after)| value + (after - value) * ((t - at) / (next - at)));
+            area[i - 1] + (t - at) * (value + end) * 0.5
+        };
+        // The window begins and ends on each knot at these positions. Sampling them preserves
+        // the transition around a narrow pressure peak as well as its smoothed centre.
+        let mut positions = vec![0.0, 1.0];
+        positions.extend(points.iter().flat_map(|&(t, _)| [t, (t - radius).max(0.0), (t + radius).min(1.0)]));
+        positions.sort_by(f64::total_cmp);
+        positions.dedup();
+        let values = positions.into_iter().map(|t| {
+            if t == 0.0 || t == 1.0 {
+                return (t, self.at(t));
+            }
+            let left = (t - radius).max(0.0);
+            let right = (t + radius).min(1.0);
+            (t, (integral(right) - integral(left)) / (right - left))
+        });
+        Self::from_samples(values).unwrap_or_else(|| self.clone())
+    }
+
     /// The pressure of a path `old_len` long (`old`; None: drawn without pressure) continued at its
     /// end by a stroke `added_len` long (`added`). None when neither has pressure.
     pub fn extended(old: Option<&Self>, old_len: f64, added: Option<&Self>, added_len: f64) -> Option<Self> {
@@ -907,6 +952,16 @@ mod tests {
         }
         assert_eq!(WidthProfile::lens().widest(), 1.0);
         assert_eq!(WidthProfile::default().widest(), 1.0);
+    }
+
+    #[test]
+    fn smoothing_pressure_preserves_ends_and_removes_a_narrow_peak() {
+        let profile = PressureProfile::from_samples([(0.0, 0.2), (0.49, 0.2), (0.5, 1.0), (0.51, 0.2), (1.0, 0.7)]).unwrap();
+        let smooth = profile.smoothed(0.1);
+        assert_eq!(smooth.at(0.0), profile.at(0.0));
+        assert_eq!(smooth.at(1.0), profile.at(1.0));
+        assert!(smooth.at(0.5) < 0.4);
+        assert_eq!(profile.smoothed(0.0), profile);
     }
 
     /// Widths read from a file may be absurd: the curve stays finite or falls back to the line.
