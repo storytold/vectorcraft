@@ -109,15 +109,18 @@ pub(super) fn settle_ends(pts: &[Point], by: Settle) -> Vec<(usize, Point)> {
 fn pause_wobbles(pts: &[(usize, Point)], stretch: f64) -> Vec<(usize, Option<usize>)> {
     let (Some(&(_, first)), Some(&(_, last))) = (pts.first(), pts.last()) else { return vec![] };
     let gap = stretch * MIN_STEP;
-    let mut kept: Vec<(usize, Point)> = vec![];
-    for (at, &(_, p)) in pts.iter().enumerate() {
-        if kept.last().is_none_or(|(_, q)| q.distance(p) >= gap) {
-            kept.push((at, p));
+    // Each sharp turn: where in `pts` it is, where it lies and whether it turns back. Only the last
+    // two points at least `gap` apart need to be retained between accepted samples.
+    let mut previous = None;
+    let mut latest: Option<(usize, Point)> = None;
+    let sharp = pts.iter().enumerate().filter_map(|(index, &(_, c))| {
+        if !latest.is_none_or(|(_, q)| q.distance(c) >= gap) {
+            return None;
         }
-    }
-    // Each sharp turn: where in `pts` it is, where it lies and whether it turns back.
-    let sharp = kept.windows(3).filter_map(|w| {
-        let &[(_, a), (at, b), (_, c)] = w else { return None };
+        let before = previous;
+        previous = latest.replace((index, c));
+        let (_, a) = before?;
+        let (at, b) = previous?;
         let (into, out) = (b - a, c - b);
         let cos = into.dot(out) / (into.hypot() * out.hypot());
         (cos < WOBBLE_COS).then_some((at, b, cos < TURN_BACK_COS))
