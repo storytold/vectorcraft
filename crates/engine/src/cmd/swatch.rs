@@ -1053,12 +1053,13 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
                 .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| old.stops.get(index))
                 .and_then(|source| mixed_stop_key(source, &source.color, source.tint * 100.0));
-            Some((key, color, source == Some(key)))
+            Some((key, color, provided.get("sourceStop").is_some(), source == Some(key)))
         })
         .collect::<Vec<_>>();
     let mut preserved = vec![false; supplied.len()];
     for (i, (stop, value)) in new.stops.iter().zip(&supplied).enumerate() {
-        if let Some((key, _, _)) = value
+        if let Some((key, _, sourced, explicit_source)) = value
+            && (!*sourced || *explicit_source)
             && let Some(count) = positions.get_mut(&(*key, stop.offset.to_bits()))
             && *count > 0
             && let Some(remaining) = occurrences.get_mut(key)
@@ -1070,9 +1071,9 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
     }
     let profiles = vectorcraft_color::cms::active();
     for (i, (stop, value)) in new.stops.iter_mut().zip(supplied).enumerate() {
-        let Some((key, color, explicit_source)) = value else { continue };
+        let Some((key, color, sourced, explicit_source)) = value else { continue };
         let relocated = !preserved[i]
-            && !explicit_source
+            && !sourced
             && occurrences.get_mut(&key).is_some_and(|count| {
                 if *count == 0 {
                     return false;
