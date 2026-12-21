@@ -367,12 +367,10 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
         } else {
             existing.as_ref().map(|(id, _)| *id).ok_or_else(|| bad(C, "nothing selected"))?
         };
-        let source = d.node(original).cloned().ok_or(EngineError::NoNode(original))?;
-        let (parent, index, _) = d.position(original).ok_or(EngineError::NoNode(original))?;
-        let mut duplicate = d.reid_with_connectors(&source);
-        duplicate.transform(Affine::translate(offset), false);
-        let id = d.insert(parent, index + 1, duplicate)?;
-        sel.set([id]);
+        let id = crate::cmd::edit::duplicate_in(d, sel, &[original], Affine::translate(offset))?
+            .into_iter()
+            .next()
+            .ok_or(EngineError::NoNode(original))?;
         Ok((original, id))
     })?;
     Ok(json!({"name": name, "original": original.0, "id": id.0}))
