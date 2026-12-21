@@ -3,7 +3,7 @@
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
 use vectorcraft_doc::{NodeKind, TextObject};
 
-fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
+pub(super) fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
     let mut bytes = format!("<< /Length {} {entries} >>\nstream\n", content.len()).into_bytes();
     bytes.extend_from_slice(content);
     bytes.extend_from_slice(b"\nendstream");

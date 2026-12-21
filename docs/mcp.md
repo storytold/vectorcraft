@@ -2935,6 +2935,13 @@ Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 
+Editable PDF import preserves ligatures that the retained embedded font can draw in horizontal lines and vertical
+columns. It keeps adjacent glyphs separate when the PDF drew them separately and preserves spaces inside a ligature.
+Retained vertical glyphs keep their PDF positions when the shaped clusters match the file glyphs.
+If the retained font cannot store a glyph, the importer keeps the affected text as outlines and reports a glyph
+conflict. Editable `.ai` text uses a substitute font when a character mapped only as a ligature component remains
+separate after shaping. SVG export writes text that depends on the retained PDF font's glyph boundaries as outlines.
+
 The document then has what the file's page doesn't print: hidden objects and layers, layers that don't print, guides and
 the art outside the artboards, as the app that wrote the file shows them. Exports and `artboard.fitToArt` leave out the
 hidden art, the guides and template layers; an EPS's artboard is the file's artboard, not the page's bounding box. A
@@ -19211,7 +19218,8 @@ the type's id and its effects, live. Type in perspective that is not outlined on
 region those effects make instead. Type in a group that is the clipping path of a group or layer gives its letters
 alone, or those run paths when it has geometry effects of its own. When geometry effects on a group around unpainted or hidden
 type in a clipping path, or on the clipping group or layer itself, reshape the type, its outlines are one path per run
-of characters, letters and bars together, and the effects stay live. Type in a live object that clips (a repeat) gives
+of characters, letters and bars together, and the effects stay live. The type's separated frame and strokes remain
+outside the clipping container's geometry effect bounds. Type in a live object that clips (a repeat) gives
 a path of the region the live object clips to, which takes its place; Create Outlines refuses it, leaving the type
 editable, when the geometry effects of type on a perspective plane that shapes that region cannot be applied in full.
 Create Outlines also refuses the replacement if the layout omits a ruby reading from any text the replacement would consume.
