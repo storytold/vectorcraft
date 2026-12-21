@@ -57,7 +57,6 @@ mod fields;
 mod file_asks;
 pub mod find_font;
 pub mod font_menu;
-pub mod session_fonts;
 mod font_studio;
 mod frame_rate;
 mod free_transform;
@@ -74,6 +73,7 @@ pub mod menus;
 pub mod opening;
 mod original_editor;
 pub mod os_window;
+pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
