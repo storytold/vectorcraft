@@ -489,6 +489,24 @@ fn define_grid_preserves_and_edits_small_scale_parts() {
     }
 }
 
+#[test]
+fn define_grid_accepts_small_scale_from_ordinary_custom_ratio() {
+    for name in ["Artboard:", "Real World:"] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        assert_eq!(scale(&panel), json!([1.0, 1.0]));
+        type_scale(&mut panel, name, "0.0003");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let expected = if name == "Artboard:" { json!([0.0003, 1.0]) } else { json!([1.0, 0.0003]) };
+        assert_eq!(scale(&panel), expected);
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], expected);
+    }
+}
+
 /// Choosing Custom shows the Artboard and Real World fields on the scale there was, and typing a ratio the menu names
 /// keeps them. OK defines the grid with the ratio in one undo step, and Cancel changes nothing.
 #[test]
