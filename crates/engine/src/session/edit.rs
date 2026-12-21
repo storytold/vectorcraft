@@ -1545,7 +1545,9 @@ impl Session {
         let at = journal_start.min(last).max(self.journal.first_kept());
         for n in (at..last).rev() {
             if let Some(moved) = self.journal.get(n).cloned() {
+                let moved_live = self.journal.take_live(n);
                 self.journal.replace(n + 1, moved);
+                self.journal.set_live(n + 1, moved_live);
             }
         }
         self.journal.replace(at, entry);
@@ -2151,7 +2153,10 @@ impl Session {
         self.journal.push(entry.clone());
         // The Live Action list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
-        self.record_live_action(&entry.0, &entry.1);
+        let live = self.record_live_action(&entry.0, &entry.1);
+        if let Some(slot) = self.journal.len().checked_sub(1) {
+            self.journal.set_live(slot, live);
+        }
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();

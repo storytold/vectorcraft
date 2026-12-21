@@ -11,6 +11,7 @@ use craft::ui::text::NumberField;
 use egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vectorcraft_doc::LiveAction;
 
 use super::actions::{ActionDialog, Form, label, open as open_dialog};
 use crate::VectorcraftApp;
@@ -39,7 +40,7 @@ pub struct LiveLimitDialog {
 
 /// Open History Limit with the active document's limit now.
 pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
-    let limit = app.session.active().map_or(0, |st| st.live_action.limit) as u32;
+    let limit = app.session.active().map_or(0, |st| u32::try_from(st.live_action.limit).unwrap_or(LiveAction::MAX_LIMIT as u32));
     let dialog = LiveLimitDialog { id: dialog_id(KEY), form: Form::new(LimitFields { limit }, check) };
     open_dialog(app, dialog)
 }
@@ -77,7 +78,7 @@ impl StackDialog for LiveLimitDialog {
             FieldGroup::new(label("History Limit")).show(ui, |ui, _| {
                 let limit = NumberField::new(label("Entries Kept"), Bind::given(Some(f64::from(fields.limit))))
                     .codec(NumberCodec::new(units.reader(None), 0))
-                    .range(0.0..=100_000.0)
+                    .range(0.0..=LiveAction::MAX_LIMIT as f64)
                     .id_salt("limit")
                     .show(ui)
                     .edit
@@ -85,7 +86,7 @@ impl StackDialog for LiveLimitDialog {
                     .copied()
                     .flatten();
                 if let Some(limit) = limit.filter(|limit| limit.is_finite()) {
-                    fields.limit = limit.round().clamp(0.0, 100_000.0) as u32;
+                    fields.limit = limit.round().clamp(0.0, LiveAction::MAX_LIMIT as f64) as u32;
                 }
             });
         })

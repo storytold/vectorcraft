@@ -643,7 +643,8 @@ impl DocState {
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
-        let live_action = std::mem::take(&mut doc.live_action);
+        let mut live_action = std::mem::take(&mut doc.live_action);
+        live_action.normalize();
         let transparency_grid = std::mem::take(&mut doc.transparency_grid);
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);

@@ -35,22 +35,23 @@ const NAME: ColumnKey = ColumnKey::new("name");
 /// The Live Action panel's session state, which is not saved.
 #[derive(Clone, Debug, Default)]
 pub struct LiveActionUi {
-    /// The document the selection and playback belong to: entry ids restart at 1 in each
-    /// document, so both are dropped when another document comes to the front.
-    pub doc: Option<u64>,
+    /// The document version `(uid, reverts)` the selection and playback belong to: entry
+    /// ids restart at 1 in each document and reverting resets the list, so both are dropped
+    /// when another document comes to the front or the active document reverts.
+    pub doc: Option<(u64, u64)>,
     /// The selected entry or group.
     pub selection: Selection<u64>,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
 }
 
-/// A stepped playback in progress: the document it plays in, the entries still to play
-/// and when the next one runs (seconds on the egui clock). `pause_pending` marks that a
-/// step just ran: the pause before the next step starts in the following frame, as
-/// ordinary Actions start theirs, so a slow step does not shorten it.
+/// A stepped playback in progress: the document version `(uid, reverts)` it plays in, the
+/// entries still to play and when the next one runs (seconds on the egui clock).
+/// `pause_pending` marks that a step just ran: the pause before the next step starts in
+/// the following frame, as ordinary Actions start theirs, so a slow step does not shorten it.
 #[derive(Clone, Debug)]
 pub struct LivePlaying {
-    pub document: u64,
+    pub document: (u64, u64),
     pub entries: Vec<u64>,
     pub next: usize,
     pub due: f64,
@@ -123,7 +124,7 @@ fn flatten(live: &LiveAction) -> Vec<Row> {
                 group: false,
                 open: false,
                 name: e.name.clone(),
-                detail: detail(&e.command, &e.hotkey),
+                detail: entry_detail(&e.command, &e.hotkey, e.lock),
                 lock: e.lock,
                 pause: e.pause_type,
             }),
@@ -134,7 +135,7 @@ fn flatten(live: &LiveAction) -> Vec<Row> {
                     group: true,
                     open: !g.collapsed,
                     name: g.name.clone(),
-                    detail: child_count(&g.children.len()),
+                    detail: group_detail(g.children.len(), &g.hotkey, g.lock),
                     lock: g.lock,
                     pause: false,
                 });
@@ -146,7 +147,7 @@ fn flatten(live: &LiveAction) -> Vec<Row> {
                             group: false,
                             open: false,
                             name: e.name.clone(),
-                            detail: detail(&e.command, &e.hotkey),
+                            detail: entry_detail(&e.command, &e.hotkey, e.lock),
                             lock: e.lock,
                             pause: e.pause_type,
                         });
@@ -162,11 +163,34 @@ fn child_count(n: &usize) -> String {
     crate::i18n::fmt(tl!("{n} entries"), &[("n", &n.to_string())])
 }
 
-fn detail(command: &str, hotkey: &Option<String>) -> String {
-    match hotkey {
-        Some(key) => format!("{command} · {key}"),
-        None => command.to_string(),
+fn lock_detail(lock: Lock) -> Option<&'static str> {
+    match lock {
+        Lock::None => None,
+        Lock::History => Some(tl!("history lock")),
+        Lock::Full => Some(tl!("full lock")),
     }
+}
+
+fn entry_detail(command: &str, hotkey: &Option<String>, lock: Lock) -> String {
+    let mut parts = vec![command];
+    if let Some(key) = hotkey.as_deref() {
+        parts.push(key);
+    }
+    if let Some(lock_text) = lock_detail(lock) {
+        parts.push(lock_text);
+    }
+    parts.join(" · ")
+}
+
+fn group_detail(count: usize, hotkey: &Option<String>, lock: Lock) -> String {
+    let mut parts = vec![child_count(&count)];
+    if let Some(key) = hotkey.as_deref() {
+        parts.push(key.to_string());
+    }
+    if let Some(lock_text) = lock_detail(lock) {
+        parts.push(lock_text.to_string());
+    }
+    parts.join(" · ")
 }
 
 /// What a row's menu or the footer asked for, run after the list's pass.
@@ -180,20 +204,28 @@ enum Act {
 
 /// Draws the panel and runs what the user did in it.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some((document, live)) = app.session.active().map(|st| (st.uid, st.live_action.clone())) else {
+    let Some(doc_key) = app.session.active().map(|st| (st.uid, st.reverts)) else {
         super::empty_state(ui, ID, tl!("No document"), tl!("Open a document to see its Live Action list."));
         return;
     };
-    // Entry ids restart at 1 per document: a selection or playback from another document
-    // would act on this one's entries, so both go when the document changes.
-    if app.ui.live_action_ui.doc != Some(document) {
-        app.ui.live_action_ui.doc = Some(document);
+    let document = doc_key.0;
+    // Entry ids restart at 1 per document and revert resets the list: a selection or
+    // playback from another document or version would act on the wrong entries.
+    if app.ui.live_action_ui.doc != Some(doc_key) {
+        app.ui.live_action_ui.doc = Some(doc_key);
         app.ui.live_action_ui.selection = Selection::default();
         app.ui.live_action_ui.playing = None;
     }
-    let rows = flatten(&live);
     let now = ui.ctx().input(|i| i.time);
     advance_playback(app, ui, now);
+    // A stepped command may have switched, closed, or reverted the active document.
+    let Some(live) = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key).map(|st| st.live_action.clone()) else {
+        app.ui.live_action_ui.doc = app.session.active().map(|st| (st.uid, st.reverts));
+        app.ui.live_action_ui.selection = Selection::default();
+        app.ui.live_action_ui.playing = None;
+        return;
+    };
+    let rows = flatten(&live);
     let mut selection = std::mem::take(&mut app.ui.live_action_ui.selection);
     let mut acts: Vec<Act> = Vec::new();
     let mut pending: Vec<(&'static str, Value)> = Vec::new();
@@ -245,8 +277,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 if row.group {
                     item = item.group(icx.row.open);
                 }
-                if row.lock != Lock::None {
-                    item = item.icon(IconId::new("lock").into());
+                match row.lock {
+                    Lock::None => {}
+                    Lock::History => item = item.icon(IconId::new("lock-open").into()),
+                    Lock::Full => item = item.icon(IconId::new("lock").into()),
                 }
                 if !row.detail.is_empty() {
                     item = item.detail(row.detail.clone());
@@ -335,10 +369,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let _ = app.run(command, params);
     }
     // Hotkeys play their entry or group while the panel is open and no text field takes
-    // the keys. They are read from the model, not the shown rows: a collapsed group's
-    // children keep theirs.
+    // the keys. Require unmodified function keys and stop at the first match so
+    // shortcuts like Shift+F5 / Cmd+F5 never fire a hotkey and duplicates never double-run.
     if !ui.ctx().egui_wants_keyboard_input() {
-        for node in &live.nodes {
+        'hotkeys: for node in &live.nodes {
             let keyed: Vec<(u64, &Option<String>)> = match node {
                 LiveNode::Entry(e) => vec![(e.id, &e.hotkey)],
                 LiveNode::Group(g) => std::iter::once((g.id, &g.hotkey)).chain(g.children.iter().map(|e| (e.id, &e.hotkey))).collect(),
@@ -346,9 +380,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             for (id, hotkey) in keyed {
                 if let Some(hotkey) = hotkey
                     && let Some(key) = fkey(hotkey)
-                    && ui.ctx().input(|i| i.key_pressed(key))
+                    && ui.ctx().input(|i| {
+                        i.modifiers.is_none()
+                            && i.events.iter().any(|e| {
+                                matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. } if *k == key && modifiers.is_none())
+                            })
+                    })
                 {
                     acts.push(Act::Play(id));
+                    break 'hotkeys;
                 }
             }
         }
@@ -408,7 +448,7 @@ fn move_commands(live: &LiveAction, rows: &[Row], mv: &craft::ui::contract::Reor
         .map(|key| match mv.parent {
             // Dropped into a group, or onto an entry (which groups the pair).
             Some(parent) if live.find_group(parent).is_some() => {
-                ("liveAction.move", json!({ "id": key, "parent": parent, "index": child_index_at(rows, mv, parent) }))
+                ("liveAction.move", json!({ "id": key, "parent": parent, "index": child_index_at(live, rows, mv, parent) }))
             }
             Some(target) => ("liveAction.group", json!({ "id": key, "target": target })),
             None => {
@@ -420,8 +460,13 @@ fn move_commands(live: &LiveAction, rows: &[Row], mv: &craft::ui::contract::Reor
 }
 
 /// The child index in group `parent` that a drop at `mv.to` (a display position in the order
-/// without the dragged rows) names.
-fn child_index_at(rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>, parent: u64) -> usize {
+/// without the dragged rows) names. Dropping into a collapsed group appends to its children.
+fn child_index_at(live: &LiveAction, rows: &[Row], mv: &craft::ui::contract::ReorderMove<u64>, parent: u64) -> usize {
+    if let Some(group) = live.find_group(parent)
+        && group.collapsed
+    {
+        return group.children.len();
+    }
     let dragged: Vec<u64> = mv.keys.clone();
     let mut index = 0;
     let mut in_group = false;
@@ -485,7 +530,7 @@ fn play(app: &mut VectorcraftApp, live: &LiveAction, id: u64) {
             } else {
                 return;
             };
-            let Some(document) = app.session.active().map(|st| st.uid) else { return };
+            let Some(document) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
             if entries.is_empty() {
                 return;
             }
@@ -498,8 +543,8 @@ fn play(app: &mut VectorcraftApp, live: &LiveAction, id: u64) {
 /// nothing else wakes the panel while a stepped group plays.
 fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
     let Some(mut playing) = app.ui.live_action_ui.playing.take() else { return };
-    // The steps name entries of one document; switch documents and the playback stops.
-    if app.session.active().map(|st| st.uid) != Some(playing.document) {
+    // The steps name entries of one document version; switch or revert and playback stops.
+    if app.session.active().map(|st| (st.uid, st.reverts)) != Some(playing.document) {
         return;
     }
     if playing.next >= playing.entries.len() {
@@ -649,7 +694,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             let live = app.session.active()?.live_action.clone();
             // The selection belongs to its document (see `show`); another document's
             // selection plays nothing here.
-            if app.ui.live_action_ui.doc != app.session.active().map(|st| st.uid) {
+            if app.ui.live_action_ui.doc != app.session.active().map(|st| (st.uid, st.reverts)) {
                 return Some(Ok(Value::Null));
             }
             let id = app.ui.live_action_ui.selection.lead?;
@@ -729,5 +774,59 @@ mod tests {
         }
         panel.frame();
         assert_eq!(entries(&panel.app()), before, "nothing was recorded while paused");
+    }
+
+    #[test]
+    fn dropping_into_a_collapsed_group_appends_to_its_children() {
+        let mut live = LiveAction::default();
+        let a = live.record("a".into(), "a".into(), json!({})).unwrap();
+        let b = live.record("b".into(), "b".into(), json!({})).unwrap();
+        let c = live.record("c".into(), "c".into(), json!({})).unwrap();
+        let group = live.group_onto(b, a).unwrap();
+        assert!(live.set_collapsed(group, true));
+        let rows = flatten(&live);
+        let mv = craft::ui::contract::ReorderMove { key: c, keys: vec![c], parent: Some(group), to: 0, copy: false };
+        assert_eq!(child_index_at(&live, &rows, &mv, group), 2);
+    }
+
+    #[test]
+    fn modified_function_key_does_not_fire_live_action_hotkey() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let entry = app
+            .session
+            .active()
+            .unwrap()
+            .live_action
+            .nodes
+            .iter()
+            .find(|n| matches!(n, LiveNode::Entry(e) if e.command == "shape.rectangle"))
+            .unwrap()
+            .id();
+        run(&mut app, "liveAction.setHotkey", json!({ "id": entry, "hotkey": "F5" }));
+        let mut panel = Panel::new(app, show);
+        let key = |pressed, modifiers| egui::Event::Key { key: egui::Key::F5, physical_key: None, pressed, repeat: false, modifiers };
+        panel.frame_with(vec![key(true, egui::Modifiers::SHIFT), key(false, egui::Modifiers::SHIFT)]);
+        {
+            let mut app = panel.app();
+            run(&mut app, "select.all", json!({}));
+            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F5 event modifiers must not fire an F5 hotkey");
+        }
+        panel.frame_with(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+            key(true, egui::Modifiers::SHIFT),
+            key(false, egui::Modifiers::SHIFT),
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]);
+        {
+            let mut app = panel.app();
+            run(&mut app, "select.all", json!({}));
+            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F5 must not fire an F5 hotkey");
+        }
+        panel.frame_with(vec![key(true, egui::Modifiers::NONE), key(false, egui::Modifiers::NONE)]);
+        let mut app = panel.app();
+        run(&mut app, "select.all", json!({}));
+        assert_eq!(app.session.active().unwrap().selection.len(), 2, "unmodified F5 fires its hotkey");
     }
 }

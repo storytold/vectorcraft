@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::Lock;
 
-use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, text_param, u64_req};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, u64_req};
 
 /// Register the Live Action commands.
 pub fn specs() -> Vec<CommandSpec> {
@@ -134,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Live Action History Limit",
             [],
             None,
-            "{limit: a count of entries (0 keeps none)} set the history limit: at most this many entries are kept, the oldest removable ones going first; padlocked entries stay. A negative or non-numeric limit is an error → {limit}",
+            "{limit: a count of entries (0..=100000; 0 keeps none)} set the history limit: at most this many entries are kept, the oldest removable ones going first; padlocked entries stay. A negative, out-of-range or non-numeric limit is an error → {limit}",
             has_doc,
             set_limit
         ),
@@ -212,7 +212,7 @@ fn set_lock(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_pause_type(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "liveAction.setPauseType";
     let id = u64_req(p, "id", C)?;
-    let paused = bool_or(p, "paused", true);
+    let paused = switch_or(p, "paused", true, C)?;
     if !live(s, C)?.set_pause_type(id, paused) {
         return Err(bad(C, format!("no Live Action entry {id}")));
     }
@@ -246,7 +246,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, "`parent` must be a group id"))?),
     };
-    let index = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(C, "`index` must be a count"))? as usize;
+    let index = p.get("index").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`index` must be a count"))?;
     let live = live(s, C)?;
     if live.find_entry(id).is_none() && live.find_group(id).is_none() {
         return Err(bad(C, format!("no Live Action item {id}")));
@@ -268,7 +268,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_collapsed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "liveAction.setCollapsed";
     let id = u64_req(p, "id", C)?;
-    let collapsed = bool_or(p, "collapsed", true);
+    let collapsed = switch_or(p, "collapsed", true, C)?;
     if !live(s, C)?.set_collapsed(id, collapsed) {
         return Err(bad(C, format!("no Live Action group {id}")));
     }
@@ -420,21 +420,28 @@ fn steps(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn set_recording(s: &mut Session, p: &Value) -> Result<Value> {
-    let paused = bool_or(p, "paused", true);
-    live(s, "liveAction.setRecording")?.recording_paused = paused;
+    const C: &str = "liveAction.setRecording";
+    let paused = switch_or(p, "paused", true, C)?;
+    live(s, C)?.recording_paused = paused;
     Ok(json!({ "recordingPaused": paused }))
 }
 
 fn set_limit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "liveAction.setLimit";
-    let limit = p.get("limit").and_then(Value::as_u64).ok_or_else(|| bad(C, "`limit` must be a count of entries"))? as usize;
+    let limit = p
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n <= vectorcraft_doc::LiveAction::MAX_LIMIT)
+        .ok_or_else(|| bad(C, format!("`limit` must be a count between 0 and {}", vectorcraft_doc::LiveAction::MAX_LIMIT)))?;
     live(s, C)?.set_limit(limit);
     Ok(json!({ "limit": limit }))
 }
 
 fn set_persist_locked(s: &mut Session, p: &Value) -> Result<Value> {
-    let persist = bool_or(p, "persist", true);
-    live(s, "liveAction.setPersistLocked")?.persist_locked = persist;
+    const C: &str = "liveAction.setPersistLocked";
+    let persist = switch_or(p, "persist", true, C)?;
+    live(s, C)?.persist_locked = persist;
     Ok(json!({ "persistLocked": persist }))
 }
 

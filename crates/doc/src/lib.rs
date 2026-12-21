@@ -58,7 +58,7 @@ pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
 pub mod links;
 pub mod live;
 pub mod live_action;
-pub use live_action::{LiveAction, LiveEntry, LiveGroup, LiveNode, Lock};
+pub use live_action::{LiveAction, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
 pub mod marks;
 mod mem;

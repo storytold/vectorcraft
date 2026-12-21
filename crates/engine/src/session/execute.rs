@@ -662,8 +662,11 @@ impl Session {
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p.clone()));
                 // The Live Action list records what the journal records, into the document
-                // the command leaves in front.
-                self.record_live_action(id, &p);
+                // the command leaves in front, bound to this exact journal entry slot.
+                let live = self.record_live_action(id, &p);
+                if let Some(slot) = self.journal.len().checked_sub(1) {
+                    self.journal.set_live(slot, live);
+                }
             }
         }
         if self.depth == 0 {
@@ -740,36 +743,21 @@ impl Session {
     /// Record a journaled command in the active document's Live Action list, named by its
     /// command's label: what the journal block above and the preview commit both do.
     /// Nothing is recorded while saved steps play, or for the Live Action commands, which
-    /// are not journaled anyway.
-    pub(crate) fn record_live_action(&mut self, id: &str, params: &Value) {
-        // Whatever this call records (or does not) replaces the take-back target: only
-        // the entry recorded here may go when this command's journal entry is taken back.
+    /// are not journaled anyway. Returns the take-back target bound to the journal slot.
+    pub(crate) fn record_live_action(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
         if self.replaying || id.starts_with("liveAction.") {
-            self.clear_live_record();
-            return;
+            return None;
         }
         // A PDF password is never recorded: a padlocked entry is saved with the
         // document, and an action does not keep PDF passwords either.
         if Self::has_pdf_password(params) {
-            self.clear_live_record();
-            return;
+            return None;
         }
-        let Some(label) = crate::cmd::find_command(id).map(|spec| spec.label) else {
-            self.clear_live_record();
-            return;
-        };
-        if let Some(st) = self.active_mut() {
-            st.live_action.record(label.to_string(), id.to_string(), params.clone());
-        } else {
-            self.clear_live_record();
-        }
-    }
-
-    /// Forget every document's take-back target: the next take-back removes nothing.
-    fn clear_live_record(&mut self) {
-        for st in &mut self.docs {
-            st.live_action.clear_last_recorded();
-        }
+        let label = crate::cmd::find_command(id).map(|spec| spec.label)?;
+        let st = self.active_mut()?;
+        let (doc_uid, reverts) = (st.uid, st.reverts);
+        let recorded = st.live_action.record_tracked(label.to_string(), id.to_string(), params.clone())?;
+        Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them.
@@ -880,7 +868,10 @@ impl Session {
         self.journal.push((id.to_string(), params.clone()));
         self.journal_in_undo_groups(doc, &grouped, from);
         // The final accepted command (with its file) is what Live Action records.
-        self.record_live_action(id, params);
+        let live = self.record_live_action(id, params);
+        if let Some(slot) = self.journal.len().checked_sub(1) {
+            self.journal.set_live(slot, live);
+        }
         true
     }
 
@@ -892,17 +883,13 @@ impl Session {
     pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
         let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
         self.journal.get(last).filter(|(entry, _)| entry == id)?;
-        let (_, params) = self.journal.pop_provisional()?;
-        // The Live Action entry that mirrored this provisional entry goes with it; the
-        // final accepted command is recorded again by `journal_written`. Only the entry
-        // the recording call made goes: the match is by that call's identity, never by
-        // searching for the command and params.
-        if !self.active_mut().is_some_and(|st| st.live_action.take_back_provisional(id, &params)) {
-            for st in &mut self.docs {
-                if st.live_action.take_back_provisional(id, &params) {
-                    break;
-                }
-            }
+        let ((_, params), live) = self.journal.pop_provisional()?;
+        // Undo only the Live Action entry bound to this exact journal slot and document
+        // version; never search other documents or touch a reverted document.
+        if let Some(take_back) = live
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
+        {
+            st.live_action.undo_tracked(&take_back.recorded);
         }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {

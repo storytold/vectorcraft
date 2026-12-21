@@ -93,18 +93,14 @@ impl LiveNode {
     }
 }
 
-/// The last call to [`LiveAction::record`]: what it recorded (or nothing, when the call
-/// recorded nothing), so taking back a provisional journal entry removes exactly that
-/// entry instead of searching by command and params. Boxed: [`Document`] budgets the
-/// heap an unchanged copy keeps, and this flow state rides along in it.
+/// What a [`LiveAction::record_tracked`] call changed, stored with its journal entry so
+/// taking that entry back removes exactly what that call recorded.
 #[derive(Clone, Debug, PartialEq)]
-struct LastRecorded {
-    command: String,
-    params: serde_json::Value,
-    /// The entry's id, when the call recorded one.
-    entry: Option<u64>,
+pub struct RecordedEntry {
+    /// The entry's id, when the call recorded one that survived limit enforcement.
+    pub id: Option<u64>,
     /// The list before the call, when it may have evicted an accepted entry.
-    pre_image: Option<Vec<LiveNode>>,
+    pub pre_image: Option<Vec<LiveNode>>,
 }
 
 /// A document's Live Action list and its settings. (Playback Options are the Actions
@@ -114,10 +110,6 @@ struct LastRecorded {
 pub struct LiveAction {
     #[serde(default)]
     pub nodes: Vec<LiveNode>,
-    /// What the last [`LiveAction::record`] call recorded, if anything: session flow
-    /// state, never saved with the document.
-    #[serde(skip)]
-    last_recorded: Option<Box<LastRecorded>>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
     /// History limit: at most this many entries are kept (0 keeps none). The oldest
@@ -143,18 +135,91 @@ fn default_limit() -> usize {
 
 impl Default for LiveAction {
     fn default() -> Self {
-        Self {
-            nodes: Vec::new(),
-            last_recorded: None,
-            next_id: default_next_id(),
-            limit: default_limit(),
-            recording_paused: false,
-            persist_locked: false,
-        }
+        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: false, persist_locked: false }
     }
 }
 
 impl LiveAction {
+    /// Maximum history limit allowed by commands, dialogs, and loaded documents.
+    pub const MAX_LIMIT: usize = 100_000;
+
+    /// Allocate the next non-zero item id without wrapping or panicking on overflow.
+    fn alloc_id(&mut self) -> Option<u64> {
+        let id = self.next_id.max(1);
+        let next = id.checked_add(1)?;
+        self.next_id = next;
+        Some(id)
+    }
+
+    /// Repair invariants on a list loaded from a document: clamp the history limit,
+    /// ensure unique non-zero ids, advance `next_id` past every existing id, and drop
+    /// duplicate function-key assignments (keeping the first).
+    pub fn normalize(&mut self) {
+        self.limit = self.limit.min(Self::MAX_LIMIT);
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut max_id = 0u64;
+        for node in &self.nodes {
+            match node {
+                LiveNode::Entry(e) => {
+                    max_id = max_id.max(e.id);
+                    if e.id != 0 {
+                        seen_ids.insert(e.id);
+                    }
+                }
+                LiveNode::Group(g) => {
+                    max_id = max_id.max(g.id);
+                    if g.id != 0 {
+                        seen_ids.insert(g.id);
+                    }
+                    for e in &g.children {
+                        max_id = max_id.max(e.id);
+                        if e.id != 0 {
+                            seen_ids.insert(e.id);
+                        }
+                    }
+                }
+            }
+        }
+        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
+        let mut used_ids = std::collections::HashSet::new();
+        let mut used_hotkeys = std::collections::HashSet::new();
+        let mut next_id = self.next_id;
+        let mut assign_id = |id: &mut u64| {
+            if *id == 0 || !used_ids.insert(*id) {
+                while next_id == 0 || seen_ids.contains(&next_id) || used_ids.contains(&next_id) {
+                    let Some(n) = next_id.checked_add(1) else { return };
+                    next_id = n;
+                }
+                *id = next_id;
+                used_ids.insert(next_id);
+                next_id = next_id.saturating_add(1);
+            }
+        };
+        let mut dedup_hotkey = |hotkey: &mut Option<String>| {
+            if let Some(k) = hotkey.as_ref()
+                && !used_hotkeys.insert(k.clone())
+            {
+                *hotkey = None;
+            }
+        };
+        for node in &mut self.nodes {
+            match node {
+                LiveNode::Entry(e) => {
+                    assign_id(&mut e.id);
+                    dedup_hotkey(&mut e.hotkey);
+                }
+                LiveNode::Group(g) => {
+                    assign_id(&mut g.id);
+                    dedup_hotkey(&mut g.hotkey);
+                    for e in &mut g.children {
+                        assign_id(&mut e.id);
+                        dedup_hotkey(&mut e.hotkey);
+                    }
+                }
+            }
+        }
+        self.next_id = next_id;
+    }
     /// Whether nothing would be saved for this list: no entries, and no setting that
     /// differs from the defaults (a changed limit or persist choice is saved even when
     /// every entry went, so a reopened document keeps it).
@@ -182,68 +247,55 @@ impl LiveAction {
     }
 
     /// Record a command as a new entry at the end of the list. Returns the entry's id, or
-    /// nothing when recording is paused, the command's type is paused, or the limit is 0.
-    /// Reaching the limit removes the oldest removable entries first.
+    /// nothing when recording is paused, the command's type is paused, the limit is 0, or
+    /// ids are exhausted. Reaching the limit removes the oldest removable entries first.
     pub fn record(&mut self, name: String, command: String, params: serde_json::Value) -> Option<u64> {
+        self.record_tracked(name, command, params)?.id
+    }
+
+    /// Record a command and return take-back info for the journal entry that recorded it,
+    /// or `None` when nothing was recorded (paused, type-paused, limit 0, or id overflow).
+    pub fn record_tracked(&mut self, name: String, command: String, params: serde_json::Value) -> Option<RecordedEntry> {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
-            self.last_recorded = None;
             return None;
         }
         // A provisional record taken back later must not have evicted an accepted entry:
         // keep the list from before, when this record may evict one.
         let pre_image = (self.entry_count() >= self.limit).then(|| self.nodes.clone());
-        let id = self.next_id;
-        self.next_id += 1;
-        self.nodes.push(LiveNode::Entry(LiveEntry {
-            id,
-            name,
-            command: command.clone(),
-            params: params.clone(),
-            lock: Lock::None,
-            pause_type: false,
-            hotkey: None,
-        }));
+        let id = self.alloc_id()?;
+        self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
         self.enforce_limit();
         // The new entry itself can go again when everything older is padlocked.
         let entry = self.find_entry(id).is_some().then_some(id);
-        self.last_recorded = Some(Box::new(LastRecorded { command, params, entry, pre_image }));
-        entry
+        Some(RecordedEntry { id: entry, pre_image })
     }
 
-    /// Forget a provisional record: the last [`LiveAction::record`] call's entry goes, and a
-    /// list it evicted an accepted entry from comes back. Only the call's own command with
-    /// its own params qualifies, so a paused recording or a take-back for another entry
-    /// changes nothing.
-    pub fn take_back_provisional(&mut self, command: &str, params: &serde_json::Value) -> bool {
-        let Some(last) = self.last_recorded.take() else { return false };
-        if last.command != command || last.params != *params {
-            self.last_recorded = Some(last);
-            return false;
-        }
-        if let Some(pre_image) = last.pre_image {
-            // Nothing else ran between the record and its take-back, and enforcement only
-            // removes older entries (or the provisional one, handled below): with the
-            // provisional entry still the last node, the list is the one from before plus
-            // it, minus what its own enforcement evicted. Restoring the list from before
-            // brings those evicted entries back.
-            let provisional_at_end = last.entry.is_some_and(|eid| self.nodes.last().is_some_and(|n| n.id() == eid));
+    /// Undo a [`LiveAction::record_tracked`] call: remove the entry it recorded and
+    /// restore the list before it when limit enforcement evicted accepted entries.
+    pub fn undo_tracked(&mut self, recorded: &RecordedEntry) -> bool {
+        if let Some(pre_image) = &recorded.pre_image {
+            let provisional_at_end = recorded.id.is_some_and(|eid| self.nodes.last().is_some_and(|n| n.id() == eid));
             if provisional_at_end {
-                self.nodes = pre_image;
+                self.nodes = pre_image.clone();
                 return true;
             }
-            if last.entry.is_none() && self.nodes == pre_image {
+            if recorded.id.is_none() && self.nodes == *pre_image {
                 // The provisional entry evicted itself; nothing to remove.
                 return true;
             }
         }
-        // Best effort: the provisional entry itself, if it is still a top-level node.
-        if let Some(eid) = last.entry
-            && let Some(index) = self.nodes.iter().position(|n| n.id() == eid)
-        {
+        let Some(eid) = recorded.id else { return true };
+        if let Some(index) = self.nodes.iter().position(|n| n.id() == eid) {
             self.nodes.remove(index);
             return true;
         }
-        last.entry.is_none()
+        if let Some(parent) = self.nodes.iter().position(|n| matches!(n, LiveNode::Group(g) if g.children.iter().any(|e| e.id == eid))) {
+            let LiveNode::Group(mut group) = self.nodes.remove(parent) else { return false };
+            group.children.retain(|e| e.id != eid);
+            self.settle_group(parent, group);
+            return true;
+        }
+        false
     }
 
     /// Remove the oldest removable entries until the list fits the limit. Entries and
@@ -257,24 +309,38 @@ impl LiveAction {
     }
 
     fn remove_oldest_removable(&mut self) -> bool {
+        // Pick by recording age (smallest id), not list position, so reordering or
+        // grouping does not protect an older entry over a newer one.
+        let mut oldest: Option<(u64, usize, Option<usize>)> = None;
         for (index, node) in self.nodes.iter().enumerate() {
             match node {
                 LiveNode::Entry(e) if !e.lock.survives_limit() => {
-                    self.nodes.remove(index);
-                    return true;
+                    if oldest.is_none_or(|(id, _, _)| e.id < id) {
+                        oldest = Some((e.id, index, None));
+                    }
                 }
                 LiveNode::Group(g) if !g.lock.survives_limit() => {
-                    if let Some(child) = g.children.iter().position(|e| !e.lock.survives_limit()) {
-                        let LiveNode::Group(mut group) = self.nodes.remove(index) else { return false };
-                        group.children.remove(child);
-                        self.settle_group(index, group);
-                        return true;
+                    for (child_idx, e) in g.children.iter().enumerate() {
+                        if !e.lock.survives_limit() && oldest.is_none_or(|(id, _, _)| e.id < id) {
+                            oldest = Some((e.id, index, Some(child_idx)));
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        false
+        let Some((_, index, child)) = oldest else { return false };
+        match child {
+            None => {
+                self.nodes.remove(index);
+            }
+            Some(child_idx) => {
+                let LiveNode::Group(mut group) = self.nodes.remove(index) else { return false };
+                group.children.remove(child_idx);
+                self.settle_group(index, group);
+            }
+        }
+        true
     }
 
     /// Put a group back after a child was taken out, disbanding it under two children.
@@ -359,9 +425,10 @@ impl LiveAction {
         }
     }
 
-    /// Set the history limit, removing the oldest removable entries when it shrinks.
+    /// Set the history limit (clamped to [`Self::MAX_LIMIT`]), removing the oldest
+    /// removable entries when it shrinks.
     pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit;
+        self.limit = limit.min(Self::MAX_LIMIT);
         self.enforce_limit();
     }
 
@@ -379,13 +446,6 @@ impl LiveAction {
         }
     }
 
-    /// Forget the last [`LiveAction::record`] call: a later take-back removes nothing.
-    /// A journaled command that records nothing (a replay, a password-bearing export, an
-    /// unknown command) calls this, so an older entry with the same command and params stays.
-    pub fn clear_last_recorded(&mut self) {
-        self.last_recorded = None;
-    }
-
     /// Untick every entry's pause-this-type field.
     pub fn clear_pause_types(&mut self) {
         for node in &mut self.nodes {
@@ -396,8 +456,33 @@ impl LiveAction {
         }
     }
 
-    /// Assign (or clear, with an empty key) an entry's or a group's function key.
+    /// Assign (or clear, with `None`) an entry's or a group's function key.
+    /// Assigning a key clears it from any other entry or group that held it.
     pub fn set_hotkey(&mut self, id: u64, hotkey: Option<String>) -> bool {
+        if self.find_entry(id).is_none() && self.find_group(id).is_none() {
+            return false;
+        }
+        if let Some(ref key) = hotkey {
+            for node in &mut self.nodes {
+                match node {
+                    LiveNode::Entry(e) => {
+                        if e.id != id && e.hotkey.as_deref() == Some(key.as_str()) {
+                            e.hotkey = None;
+                        }
+                    }
+                    LiveNode::Group(g) => {
+                        if g.id != id && g.hotkey.as_deref() == Some(key.as_str()) {
+                            g.hotkey = None;
+                        }
+                        for e in &mut g.children {
+                            if e.id != id && e.hotkey.as_deref() == Some(key.as_str()) {
+                                e.hotkey = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(entry) = self.find_entry_mut(id) {
             entry.hotkey = hotkey;
             return true;
@@ -596,8 +681,11 @@ impl LiveAction {
                 return None;
             }
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        let Some(id) = self.alloc_id() else {
+            self.nodes.insert(at, LiveNode::Entry(target));
+            self.nodes.push(LiveNode::Entry(moving));
+            return None;
+        };
         let group = LiveGroup { id, name: "Group".into(), lock: Lock::None, collapsed: false, hotkey: None, children: vec![target, moving] };
         self.nodes.insert(at, LiveNode::Group(group));
         Some(id)
@@ -809,44 +897,122 @@ mod tests {
     }
 
     #[test]
-    fn take_back_provisional_removes_only_the_last_record_with_its_params() {
-        let mut live = recorded(&["a", "b"]);
-        live.record("a".into(), "a".into(), serde_json::json!({ "x": 1 }));
-        assert!(!live.take_back_provisional("a", &serde_json::json!({})), "params must match the last record");
-        assert_eq!(commands(&live), ["a", "b", "a"]);
-        assert!(live.take_back_provisional("a", &serde_json::json!({ "x": 1 })), "the last record goes");
-        assert_eq!(commands(&live), ["a", "b"]);
-        assert!(!live.take_back_provisional("a", &serde_json::json!({ "x": 1 })), "a consumed record cannot go twice");
-    }
-
-    #[test]
-    fn take_back_provisional_changes_nothing_when_the_last_record_recorded_nothing() {
-        let mut live = recorded(&["a", "b"]);
-        live.recording_paused = true;
-        assert_eq!(live.record("c".into(), "c".into(), serde_json::json!({})), None);
-        assert!(!live.take_back_provisional("c", &serde_json::json!({})), "a paused recording leaves no entry to take back");
-        assert_eq!(commands(&live), ["a", "b"]);
-    }
-
-    #[test]
-    fn take_back_provisional_restores_an_entry_evicted_at_the_limit() {
-        let mut live = LiveAction { limit: 2, ..LiveAction::default() };
+    fn eviction_follows_recording_age_not_list_order() {
+        let mut live = LiveAction { limit: 3, ..LiveAction::default() };
         live.record("a".into(), "a".into(), serde_json::json!({}));
         live.record("b".into(), "b".into(), serde_json::json!({}));
         live.record("c".into(), "c".into(), serde_json::json!({}));
-        assert_eq!(commands(&live), ["b", "c"], "the provisional entry evicts a");
-        assert!(live.take_back_provisional("c", &serde_json::json!({})));
-        assert_eq!(commands(&live), ["a", "b"], "canceling the provisional entry brings the evicted one back");
+        let a = live.find_entry(1).unwrap().id;
+        // Move the oldest entry to the end of the list.
+        assert!(live.move_to(a, None, 2));
+        assert_eq!(commands(&live), ["b", "c", "a"]);
+        // Recording a fourth entry must evict `a` (id 1), not `b` (id 2).
+        live.record("d".into(), "d".into(), serde_json::json!({}));
+        assert_eq!(commands(&live), ["b", "c", "d"]);
+        // Also verify grouping does not protect an older child from eviction.
+        let b = live.find_entry(2).unwrap().id;
+        let d = live.find_entry(4).unwrap().id;
+        assert!(live.group_onto(b, d).is_some());
+        live.record("e".into(), "e".into(), serde_json::json!({}));
+        assert_eq!(commands(&live), ["c", "d", "e"]);
     }
 
     #[test]
-    fn take_back_provisional_keeps_a_list_whose_provisional_evicted_itself() {
+    fn undo_tracked_restores_evicted_entries_and_handles_multiple_records() {
+        let mut live = LiveAction { limit: 2, ..LiveAction::default() };
+        let _r1 = live.record_tracked("a".into(), "a".into(), serde_json::json!({})).unwrap();
+        let r2 = live.record_tracked("b".into(), "b".into(), serde_json::json!({})).unwrap();
+        let r3 = live.record_tracked("c".into(), "c".into(), serde_json::json!({})).unwrap();
+        assert_eq!(commands(&live), ["b", "c"]);
+        assert!(live.undo_tracked(&r3));
+        assert_eq!(commands(&live), ["a", "b"]);
+        assert!(live.undo_tracked(&r2));
+        assert_eq!(commands(&live), ["a"]);
+    }
+
+    #[test]
+    fn undo_tracked_keeps_a_list_whose_provisional_evicted_itself() {
         let mut live = LiveAction { limit: 1, ..LiveAction::default() };
         live.record("a".into(), "a".into(), serde_json::json!({}));
         live.set_lock(1, Lock::Full);
-        assert_eq!(live.record("b".into(), "b".into(), serde_json::json!({})), None, "the provisional entry evicts itself");
-        assert!(live.take_back_provisional("b", &serde_json::json!({})));
+        let r = live.record_tracked("b".into(), "b".into(), serde_json::json!({})).unwrap();
+        assert_eq!(r.id, None, "the provisional entry evicted itself");
+        assert!(live.undo_tracked(&r));
         assert_eq!(commands(&live), ["a"]);
+    }
+
+    #[test]
+    fn normalize_repairs_ids_limits_and_duplicate_hotkeys() {
+        let mut live = LiveAction {
+            nodes: vec![
+                LiveNode::Entry(LiveEntry {
+                    id: 0,
+                    name: "Zero".into(),
+                    command: "a".into(),
+                    params: serde_json::json!({}),
+                    lock: Lock::None,
+                    pause_type: false,
+                    hotkey: Some("F5".into()),
+                }),
+                LiveNode::Entry(LiveEntry {
+                    id: 5,
+                    name: "First".into(),
+                    command: "b".into(),
+                    params: serde_json::json!({}),
+                    lock: Lock::None,
+                    pause_type: false,
+                    hotkey: Some("F5".into()),
+                }),
+                LiveNode::Entry(LiveEntry {
+                    id: 5,
+                    name: "Dup".into(),
+                    command: "c".into(),
+                    params: serde_json::json!({}),
+                    lock: Lock::None,
+                    pause_type: false,
+                    hotkey: Some("F6".into()),
+                }),
+            ],
+            next_id: 1,
+            limit: LiveAction::MAX_LIMIT + 50,
+            recording_paused: false,
+            persist_locked: false,
+        };
+        live.normalize();
+        assert_eq!(live.limit, LiveAction::MAX_LIMIT);
+        let ids: Vec<u64> = live.nodes.iter().map(LiveNode::id).collect();
+        assert!(ids.iter().all(|&id| id > 0));
+        let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "all ids must be unique: {ids:?}");
+        assert!(live.next_id > *ids.iter().max().unwrap());
+        let hotkeys: Vec<Option<&str>> = live
+            .nodes
+            .iter()
+            .map(|n| match n {
+                LiveNode::Entry(e) => e.hotkey.as_deref(),
+                LiveNode::Group(g) => g.hotkey.as_deref(),
+            })
+            .collect();
+        assert_eq!(hotkeys, [Some("F5"), None, Some("F6")]);
+    }
+
+    #[test]
+    fn set_hotkey_replaces_conflicting_assignment() {
+        let mut live = recorded(&["a", "b"]);
+        let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
+        assert!(live.set_hotkey(a, Some("F5".into())));
+        assert!(live.set_hotkey(b, Some("F5".into())));
+        assert_eq!(live.find_entry(a).unwrap().hotkey, None);
+        assert_eq!(live.find_entry(b).unwrap().hotkey.as_deref(), Some("F5"));
+        assert!(!live.set_hotkey(999, Some("F6".into())));
+        assert_eq!(live.find_entry(b).unwrap().hotkey.as_deref(), Some("F5"));
+    }
+
+    #[test]
+    fn overflow_next_id_does_not_panic() {
+        let mut live = LiveAction { next_id: u64::MAX, ..LiveAction::default() };
+        assert_eq!(live.record("a".into(), "a".into(), serde_json::json!({})), None);
+        assert!(live.nodes.is_empty());
     }
 
     #[test]
