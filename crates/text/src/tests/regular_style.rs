@@ -52,7 +52,7 @@ fn condensed() -> Vec<u8> {
     face(&records, 400, 4)
 }
 
-fn bold() -> Vec<u8> {
+pub(crate) fn bold() -> Vec<u8> {
     face(&[(1, FAMILY), (2, "Bold"), (4, "Widthtest Sans Bold"), (6, "WidthtestSans-Bold")], 700, 5)
 }
 

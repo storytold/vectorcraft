@@ -443,10 +443,15 @@ impl FontDb {
     fn files_written_again(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // The count moves before the record is cleared: a family recorded as read meanwhile
+            // either is cleared or sees the new count ([`FontDb::load_family_for_style`] checks it
+            // under the record's lock, taking `sys` inside it, so `sys` is released first here).
+            {
+                let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+                sys.scans = sys.scans.wrapping_add(1);
+                sys.misses.clear();
+            }
             self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
-            let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            sys.scans = sys.scans.wrapping_add(1);
-            sys.misses.clear();
         }
         self.changed();
     }
