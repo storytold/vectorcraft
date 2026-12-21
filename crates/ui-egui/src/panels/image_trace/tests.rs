@@ -1690,10 +1690,13 @@ fn image_trace_preset_labels_follow_the_interface_language() {
     let unchanged = presets(&mut app);
     set_current(Lang::EN);
     let restored = presets(&mut app);
+    // The shown text of the entry whose value is `name`.
+    let label =
+        |list: &PresetList, name: &str| list.entries.iter().find(|e| e.value().is_some_and(|v| v == name)).map(|e| e.label().as_str().to_owned());
 
-    assert!(english.entries.contains(&Entry::new("Outline".to_string(), "Outline")));
-    assert!(french.entries.contains(&Entry::new("Outline".to_string(), "Contour")));
-    assert!(french.entries.contains(&Entry::new("My Outline".to_string(), "My Outline")));
+    assert_eq!(label(&english, "Outline").as_deref(), Some("Outline"));
+    assert_eq!(label(&french, "Outline").as_deref(), Some("Contour"));
+    assert_eq!(label(&french, "My Outline").as_deref(), Some("My Outline"));
     assert_eq!(french.presets, english.presets);
     assert!(Arc::ptr_eq(&french, &unchanged));
     assert_eq!(restored.entries, english.entries);
