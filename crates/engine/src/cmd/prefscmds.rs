@@ -166,6 +166,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("radialRepeatCenterHandle", "General", "Repeat", "Show a Center Handle on Radial Repeats", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
+    p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("alignOutsideEdges", "General", "Options", "Show Outside Edge Align Buttons", bool),
@@ -204,6 +205,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
     p!("selectWidthEditedPaths", "Selection & Anchor Display", "Selection", "Select Paths Edited with Width Tool", bool),
+    p!("widthToolStartArrow", "Selection & Anchor Display", "Selection", "Show a Start Arrow with the Width Tool", bool),
     p!("highlightSimilarObjects", "Selection & Anchor Display", "Selection", "Highlight Similar Objects", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Cmd/Ctrl-Click to Select Objects Behind", bool),
@@ -230,6 +232,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
         "Highlight Anchors on Mouse Over",
+        bool
+    ),
+    p!(
+        "highlightNearestScissorsCut",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Highlight Nearest Scissors Cut Point",
         bool
     ),
     p!(
@@ -418,6 +427,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     ),
     p!("showArtboardShadows", "User Interface", "", "Show Artboard Shadows", bool),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
+    p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
@@ -523,6 +533,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("appendConverted", "File Handling", "Files", "Mark Older Files as [Converted] When Opened", bool),
     // Native saves (`document.save {compress}`)
     p!("useCompression", "File Handling", "Files", "Use Compression", bool),
+    // Windows: carried to the Explorer thumbnail handler by the desktop app
+    p!("explorerAppIcon", "File Handling", "Files", "Show App Icon Instead of Artwork in File Explorer", bool),
     // Web: files the hosting page opens (`vectorcraft:open`, `window.vectorcraft.openFile`)
     p!("hostSaveInPlace", "File Handling", "Files", "Save Files Opened by the Host Page Back Under Their Name", bool),
     // The W/H link of the Transform panel, the Properties panel and the Control bar
@@ -895,7 +907,7 @@ impl Session {
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
-                st.history.trim();
+                st.trim_history();
             }
             if similar_turned_off {
                 super::globaledit::forget_similar(st);

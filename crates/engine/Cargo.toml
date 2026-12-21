@@ -9,7 +9,7 @@ description = "VectorCraft engine: sessions, history, selection, the command reg
 workspace = true
 
 [features]
-default = ["bundled-fonts", "heif", "craft-objects"]
+default = ["bundled-fonts", "heif", "craft-objects", "material-archives"]
 # The fonts vectorcraft-text bundles (see its `bundled-fonts`). Embedders that supply every font at
 # run time (`vectorcraft_text::FontDb::add_font`) build with `default-features = false`.
 bundled-fonts = ["vectorcraft-text/bundled-fonts"]
@@ -22,6 +22,10 @@ heif = ["dep:heic-rs", "dep:rayon"]
 # the feature belongs to the apps, not to a library build of the engine. vectorcraft-ui-egui turns it
 # on for the apps that use its clipboard.
 craft-objects = ["dep:craft-objects", "dep:md-5"]
+# The upstream ZIP writer selects the browser random source on wasm32. Native archives remain
+# available in all engine builds; the browser-facing apps opt in on wasm, while an engine-only
+# embedder can supply its own randomness backend and use non-archive material formats.
+material-archives = ["dep:craft-zip"]
 
 [dependencies]
 craft-codepage = { workspace = true }
@@ -29,8 +33,16 @@ craft-codepage = { workspace = true }
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-font-features = { workspace = true }
+craft-font-cmap = { workspace = true }
+craft-font-color = { workspace = true }
+craft-font-metrics = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
+craft-texture = { workspace = true }
+craft-materialx = { workspace = true }
+craft-mesh = { workspace = true }
+craft-mesh-ops = { workspace = true }
+craft-pbr = { workspace = true, features = ["mesh", "materialx"] }
 craft-objects = { workspace = true, optional = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
@@ -115,8 +127,12 @@ same-file = "1.0.6"
 # Credential Manager, the system key store of grant_keys.rs on Windows (see keyring-core below).
 windows-native-keyring-store = "1.1"
 
-# The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+craft-zip = { workspace = true, optional = true }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-zip = { workspace = true }
+# The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
 craft-font-catalog = { workspace = true }

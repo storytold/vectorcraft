@@ -122,7 +122,7 @@ impl SectionInputs {
     /// canvas has the keyboard focus), the type units and the fonts. While the section
     /// runs in every pass ([`Live`]), none of them is read. With the inputs, the values, for the section to show.
     fn character(app: &mut VectorcraftApp, ctx: &egui::Context) -> (Self, Option<CharacterValues>) {
-        let live = Live::of(app);
+        let live = Live::character(app);
         if live.0 {
             return (Self { shown: 0, live, lang: crate::i18n::current() }, None);
         }
@@ -151,7 +151,7 @@ impl SectionInputs {
     /// shows, the frames Dynamic Text's fields edit, and the length unit of those fields. While the section runs in
     /// every pass ([`Live`]), none of them is read. With the inputs, the reading, for the section to show.
     fn paragraph(app: &VectorcraftApp, ctx: &egui::Context) -> (Self, Option<ParagraphReading>) {
-        let live = Live::of(app);
+        let live = Live::paragraph(app);
         if live.0 {
             return (Self { shown: 0, live, lang: crate::i18n::current() }, None);
         }
@@ -162,20 +162,25 @@ impl SectionInputs {
 }
 
 /// Whether a control other than the current window's canvas has the keyboard focus.
-fn focus_off_canvas(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+pub(crate) fn focus_off_canvas(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     ctx.memory(|m| m.focused()).is_some_and(|focused| Some(focused) != canvas)
 }
 
-/// Whether a type section runs in every pass: while a scrubbed field, a font hover or a dialog previews its edit
-/// ([`previewing`]). The active tool's own gesture (a drag on the canvas, the Type tool's typing) is not such a preview:
-/// [`SectionInputs`] follows the values it changes.
+/// Whether a type section runs in every pass: while a scrubbed field or a dialog previews its edit ([`previewing`]), and
+/// for the Character section also while the font menu previews a font. The active tool's own gesture (a drag on the
+/// canvas, the Type tool's typing) is not such a preview: [`SectionInputs`] follows the values it changes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Live(bool);
 
 impl Live {
-    /// Whether the sections of `app` run in every pass now.
-    fn of(app: &VectorcraftApp) -> Self {
+    /// Whether the Character section, which shows the font menu, runs in every pass now.
+    fn character(app: &VectorcraftApp) -> Self {
+        Live(previewing(app) || crate::font_menu::owns_preview(app))
+    }
+
+    /// Whether the Paragraph section runs in every pass now.
+    fn paragraph(app: &VectorcraftApp) -> Self {
         Live(previewing(app))
     }
 }
@@ -194,7 +199,7 @@ impl MemoProps for Live {
 mod tests {
     use serde_json::json;
 
-    use super::super::selection_sections::tests::{pointer, start_drag};
+    use super::super::selection_sections::tests::{Section, pointer, runs_during, start_drag};
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_tools::PointerKind;
@@ -497,5 +502,84 @@ mod tests {
         let runs = runs_of_a_corner_drag(&mut panel);
         eprintln!("perf steps=6 character_runs={} paragraph_runs={}", runs.0, runs.1);
         assert_eq!(runs, (6, 0), "each step runs the Character section once and the Paragraph section never");
+    }
+
+    /// The font family of the selected type in the document, with the font menu's preview.
+    fn family(panel: &Panel) -> Option<String> {
+        character::first_selected_text(&panel.app()).map(|text| text.first_style().font_family)
+    }
+
+    /// While the font menu of selected type is open, the sections that do not show it run only when the row under the
+    /// pointer changes the font: a scroll that keeps the row runs none of them, and the Transform section shows the width
+    /// of each hovered font. Escape, a pick and Undo leave the sections with the type's own width. It runs in a process of
+    /// its own, as the tests above do.
+    #[test]
+    fn scrolling_the_font_menu_runs_no_section_that_does_not_show_it() {
+        if !crate::testing::in_own_process("panels::properties::type_sections::tests::scrolling_the_font_menu_runs_no_section_that_does_not_show_it")
+        {
+            return;
+        }
+        let _faces = crate::testing::add_menu_faces();
+        let open = |panel: &mut Panel| {
+            panel.focus("Font family");
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+            runs_in(panel, 10);
+            // Three rows down, which brings the rows after the type's font into view.
+            for _ in 0..3 {
+                panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+                runs_in(panel, 3);
+            }
+            assert_eq!(family(panel).as_deref(), Some("Menu Face 13"), "the row the keys reach previews its font");
+        };
+        let idle = |panel: &mut Panel| {
+            runs_in(panel, 10);
+            let mut type_runs = (0, 0);
+            let others = runs_during(|| type_runs = runs_in(panel, 5));
+            (type_runs.1, others)
+        };
+        let mut panel = selected_type(json!({"x": 40, "y": 140, "text": "HHHHHHHH", "size": 36, "font": "Menu Face 10"}), false);
+        let width = panel.value("Width");
+        open(&mut panel);
+        let hovered = runs_during(|| {
+            panel.hover("Menu Face 11");
+            runs_in(&mut panel, 10);
+        });
+        assert_eq!(family(&panel).as_deref(), Some("Menu Face 11"), "the row under the pointer previews its font");
+        assert!(hovered[Section::Transform as usize] > 0, "the hovered font runs the Transform section: {hovered:?}");
+        let wider = panel.value("Width");
+        assert_ne!(wider, width, "the Transform section shows the width in the hovered font");
+
+        let row = panel.rect("Menu Face 11");
+        let mut paragraph = 0;
+        let others = runs_during(|| {
+            for _ in 0..10 {
+                let before = runs();
+                panel.frame_with(vec![craft::ui::testing::pointer::wheel(-0.5)]);
+                paragraph += runs().1 - before.1;
+            }
+        });
+        assert_ne!(panel.rect("Menu Face 11").top(), row.top(), "the wheel scrolls the list");
+        assert_eq!(family(&panel).as_deref(), Some("Menu Face 11"), "the pointer stays on the row");
+        eprintln!("perf scrolled=10 paragraph_runs={paragraph} others={others:?}");
+        assert_eq!((paragraph, others), (0, [0; 5]), "no scrolled frame runs the Paragraph section or a section of the selection");
+
+        panel.hover("Menu Face 12");
+        runs_in(&mut panel, 10);
+        assert!(![&width, &wider].contains(&&panel.value("Width")), "another row shows its font's width");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(idle(&mut panel), (0, [0; 5]), "the closed menu leaves the sections to replay");
+        assert_eq!((family(&panel).as_deref(), panel.value("Width")), (Some("Menu Face 10"), width.clone()), "Escape shows the first font's width");
+
+        let undo_steps = |panel: &Panel| panel.app().session.doc().unwrap().history.undo.len();
+        let steps = undo_steps(&panel);
+        open(&mut panel);
+        panel.hover("Menu Face 11");
+        panel.click("Menu Face 11");
+        assert_eq!(idle(&mut panel), (0, [0; 5]), "the pick leaves the sections to replay");
+        assert_eq!(undo_steps(&panel), steps + 1, "the pick is one undo step");
+        assert_eq!((family(&panel).as_deref(), panel.value("Width")), (Some("Menu Face 11"), wider), "the pick shows its font's width");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        runs_in(&mut panel, 2);
+        assert_eq!((family(&panel).as_deref(), panel.value("Width")), (Some("Menu Face 10"), width), "Undo shows the first font's width");
     }
 }

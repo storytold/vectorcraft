@@ -3,18 +3,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::kurbo::{ParamCurveExtrema, ParamCurveNearest, QuadBez};
-use craft_geom::{Affine, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
+use craft_geom::{Affine, Anchor, BezPath, FillRule, Line, ParamCurve, PathData, PathSeg, Rect, Vec2};
 use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::oncanvas::{holding, stored_offset};
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
     Color, Document, EngineError, EnvelopeKind, GradientMesh, MeshAppearance, Node, NodeId, NodeKind, Paint, Point, Result, Session, Value, bad,
-    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param,
+    check_numbers, color_param, f64_or, f64_req, finite_numbers, gradient_sampler, json, live, object_param, ok, str_param, switch_or,
 };
 
 // ---------- Gradient mesh ----------
@@ -959,9 +960,10 @@ fn image_mesh_samples(
         return Ok((grid.into_iter().map(|([c, m, y, k], alpha)| (Color::cmyk(c, m, y, k), alpha)).collect(), warning.into_iter().collect()));
     }
     if d.color_mode == ColorMode::Rgb {
-        let grid = blob.grid_samples(rows, cols).ok_or(UNREADABLE)?;
+        let (grid, working) = blob.grid_samples_rgb8_for_working(rows, cols).ok_or(UNREADABLE)?;
+        let space = super::super::colormgmt::ImageSampleSpace::from_working(working);
         return Ok((
-            grid.into_iter().map(|[r, g, b, alpha]| (Color::rgb8(r, g, b), unit(alpha))).collect(),
+            grid.into_iter().map(|[r, g, b, alpha]| (space.color([r, g, b].map(unit)), unit(alpha))).collect(),
             recovered.then_some(RECOVERED).into_iter().collect(),
         ));
     }
@@ -1001,11 +1003,67 @@ fn image_mesh_samples(
     Ok((samples, warning.into_iter().chain(bpc_skipped.then_some(CMYK_BPC_WARNING)).collect()))
 }
 
+/// Fail an edit of points of the objects `ids` if their bounds or any grid point or handle end
+/// lie outside the canvas's coordinate range or are not finite. The bounds can miss interior grid points.
+/// `Session::edit` checks the selected objects alone, and a command can name others. The edits of a
+/// top object's outline check its points themselves ([`check_outline_points`]).
+pub(super) fn check_edited_mesh_bounds(d: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let grids_in_range = ids.iter().filter_map(|id| d.node(*id)).all(|n| match &n.kind {
+        NodeKind::Mesh(m) => m.points.iter().all(|q| in_range(q.p) && q.handles.iter().all(|h| in_range(q.p + *h))),
+        NodeKind::Envelope { kind, .. } => match &**kind {
+            EnvelopeKind::Mesh { points, handles, .. } => {
+                points.iter().copied().all(in_range) && points.iter().zip(handles).all(|(p, hs)| hs.iter().all(|h| in_range(*p + *h)))
+            }
+            _ => true,
+        },
+        _ => true,
+    });
+    if !grids_in_range || !crate::sanity::objects_in_range(d, ids) {
+        return Err(out_of_range(cmd));
+    }
+    Ok(())
+}
+
+/// Is `p` finite and inside the canvas's coordinate range?
+fn in_range(p: Point) -> bool {
+    let limit = crate::coord_limit();
+    p.x.abs() <= limit && p.y.abs() <= limit
+}
+
+fn out_of_range(cmd: &str) -> EngineError {
+    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::coord_limit()))
+}
+
+/// The anchors and handle ends ([`live::outline_handles`]) of a top object's outline `path` that
+/// are not [`in_range`], by the anchor's number and `None` for the anchor or its handle's number.
+fn far_outline_points(path: &PathData) -> BTreeMap<(usize, Option<usize>), Point> {
+    let mut far = BTreeMap::new();
+    let anchors = path.subpaths.iter().flat_map(|sp| sp.anchors.iter().enumerate().map(move |(i, a)| (live::outline_handles(sp, i), a)));
+    for (number, ([to_next, to_previous, ..], a)) in anchors.enumerate() {
+        let ends = [(Some(0), a.h_out, to_next != Vec2::ZERO), (Some(1), a.h_in, to_previous != Vec2::ZERO)];
+        let points = std::iter::once((None, a.p, true)).chain(ends);
+        far.extend(points.filter(|(_, p, there)| *there && !in_range(*p)).map(|(handle, p, _)| ((number, handle), p)));
+    }
+    far
+}
+
+/// Fail an edit that puts an anchor or handle end of a top object's outline `path` outside the
+/// canvas's coordinate range: the curve's bounds can miss a handle end. The points that were
+/// outside `before` it ([`far_outline_points`]), as a path's handles can be, may stay there.
+fn check_outline_points(path: &PathData, before: &BTreeMap<(usize, Option<usize>), Point>, cmd: &str) -> Result<()> {
+    let stayed = far_outline_points(path).iter().all(|(of, p)| before.get(of) == Some(p));
+    if stayed { Ok(()) } else { Err(out_of_range(cmd)) }
+}
+
 /// Run `f` on the gradient mesh `p.id` (one undo step `label`); with `envelopes`, a mesh
 /// envelope's grid too (see [`edit_grid`]).
 fn with_mesh<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, envelopes: bool, f: impl FnOnce(&mut GradientMesh) -> Result<T>) -> Result<T> {
     let id = object_param(p, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
-    s.edit(label, move |d, _| edit_grid(d, id, cmd, envelopes, f))
+    s.edit(label, move |d, _| {
+        let result = edit_grid(d, id, cmd, envelopes, f)?;
+        check_edited_mesh_bounds(d, &[id], cmd)?;
+        Ok(result)
+    })
 }
 
 /// The grid an edit of envelope `n`'s points starts from: a mesh envelope's own grid, or a warp's
@@ -1097,12 +1155,135 @@ fn edit_node<T>(n: &mut Node, cmd: &str, envelopes: bool, f: impl FnOnce(&mut Gr
     Ok(r)
 }
 
+/// Is `n` a top object envelope, whose outline's anchors the point commands edit?
+pub(super) fn is_top_object(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
+}
+
+/// A top object envelope's outline and the anchors its corners lie on.
+type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
+
+/// The outline of top object envelope `n`, to edit; refused while its contents are edited.
+fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
+    let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
+    if *editing {
+        return Err(bad(cmd, "the envelope's contents are being edited: finish Edit Contents first"));
+    }
+    Ok((path, corners))
+}
+
+/// An edit of one anchor of a top object's outline, given its envelope's id.
+type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
+
+/// Run `f` on anchors `points` of top object envelope `n`'s outline
+/// ([`live::outline_anchor`] numbers; one past the last fails it, and so does a point it puts
+/// outside the coordinate range).
+fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
+    let id = n.id;
+    let (path, corners) = outline_mut(n, cmd)?;
+    let far = far_outline_points(path);
+    live::reshape_outline(path, corners, |path| {
+        let pairs = live::outline_anchor_pairs(path, points);
+        if pairs.len() != points.len() {
+            return Err(bad(cmd, "index out of range"));
+        }
+        for (si, ai) in pairs {
+            f(id, path.anchor_mut(si, ai).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+        }
+        check_outline_points(path, &far, cmd)
+    })
+}
+
+/// Remove anchors `points` from the outline of top object envelope `id`, which stays a top object
+/// envelope ([`live::remove_outline_anchors`]).
+pub(in crate::cmd) fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &str) -> Result<()> {
+    let n = d.node(id).ok_or(EngineError::NoNode(id))?;
+    if is_top_object(n) && !d.is_editable(id) {
+        return Err(bad(cmd, "the object is hidden or locked"));
+    }
+    let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
+    if points.last().is_some_and(|i| *i >= path.anchor_count()) {
+        return Err(bad(cmd, "index out of range"));
+    }
+    let far = far_outline_points(path);
+    // The numbers the anchors left have now. A subpath that would keep one anchor goes whole.
+    let (mut kept, mut start) = (vec![], 0);
+    for sp in &path.subpaths {
+        let end = start + sp.anchors.len();
+        let left: Vec<usize> = (start..end).filter(|i| !points.contains(i)).collect();
+        if left.len() >= 2 || left.len() == sp.anchors.len() {
+            kept.extend(left);
+        }
+        start = end;
+    }
+    if live::remove_outline_anchors(path, corners, points) {
+        let stayed = |(number, handle): &(usize, Option<usize>), p: &Point| kept.get(*number).and_then(|was| far.get(&(*was, *handle))) == Some(p);
+        if !far_outline_points(path).iter().all(|(of, p)| stayed(of, p)) {
+            return Err(out_of_range(cmd));
+        }
+        check_edited_mesh_bounds(d, &[id], cmd)
+    } else {
+        Err(bad(cmd, format!("a top object's outline keeps at least {} anchor points", live::MIN_OUTLINE_ANCHORS)))
+    }
+}
+
+/// Place anchor `index` of top object envelope `id`'s outline, or the end of its `handle`, at `q`
+/// (one undo step; none when it is there already). Handles on an open outline's straight closing
+/// segment are refused. `p.independent` as in `object.mesh.movePoint`.
+pub(super) fn place_outline_point(
+    s: &mut Session,
+    id: NodeId,
+    (index, handle): (usize, Option<usize>),
+    q: Point,
+    p: &Value,
+    cmd: &str,
+) -> Result<()> {
+    let independent = switch_or(p, "independent", false, cmd)?;
+    let place = |n: &mut Node| {
+        let (path, corners) = outline_mut(n, cmd)?;
+        let far = far_outline_points(path);
+        live::reshape_outline(path, corners, |path| {
+            let past = || bad(cmd, "index out of range");
+            let (si, ai) = live::outline_anchor(path, index).ok_or_else(past)?;
+            let sp = path.subpaths.get_mut(si).ok_or_else(past)?;
+            match handle {
+                Some(h) if live::set_outline_handle(sp, ai, h, q, independent) => {}
+                Some(0 | 1) => return Err(bad(cmd, "an open outline has no handle on its straight closing segment")),
+                Some(_) => {
+                    return Err(bad(cmd, "an anchor of a top object's outline has only handle 0 (to the next anchor) and 1 (to the one before)"));
+                }
+                None => {
+                    let a = sp.anchors.get_mut(ai).ok_or_else(past)?;
+                    a.translate(q - a.p);
+                    a.p = q;
+                }
+            }
+            check_outline_points(path, &far, cmd)
+        })
+    };
+    let doc = &s.doc()?.doc;
+    if !doc.is_editable(id) {
+        return Err(bad(cmd, "the object is hidden or locked"));
+    }
+    let mut edited = doc.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let before = edited.kind.clone();
+    place(&mut edited)?;
+    if edited.kind == before {
+        return Ok(());
+    }
+    s.edit("Move Envelope Point", |d, _| {
+        place(d.node_mut(id).ok_or(EngineError::NoNode(id))?)?;
+        check_edited_mesh_bounds(d, &[id], cmd)
+    })
+}
+
 /// Most mesh points one command names, over all its meshes.
 const MAX_POINTS: usize = 1 << 20;
 
 /// The mesh points `p` names: `{id, index}`, `{id, points: [index…]}` or `{items: [{id, index |
 /// points}…]}`. Each mesh comes once, with its points in order and without repeats.
-fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
+pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
     let one = |q: &Value| -> Result<(NodeId, BTreeSet<usize>)> {
         let id = object_param(q, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
         let points = match q.get("points") {
@@ -1130,25 +1311,38 @@ fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
     Ok(merged.into_iter().collect())
 }
 
-/// Run `f` on each mesh point `items` names, as one undo step `label` (an index out of range
-/// fails it, changing nothing); with `envelopes`, on warp and mesh envelopes' points too. When `f`
-/// changes no point, nothing changes and no undo step is recorded.
+/// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
+/// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
+/// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
+/// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
     items: &[(NodeId, BTreeSet<usize>)],
     cmd: &str,
     label: &str,
-    envelopes: bool,
-    mut f: impl FnMut(&mut live::MeshPoint) -> Result<()>,
+    anchors: Option<AnchorEdit>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
 ) -> Result<()> {
+    let envelopes = anchors.is_some();
     let doc = &s.doc()?.doc;
     let mut changes = false;
     for (id, points) in items {
+        if let Some(anchors) = anchors
+            && let Some(n) = doc.node(*id).filter(|n| is_top_object(n))
+        {
+            if !doc.is_editable(*id) {
+                return Err(bad(cmd, "the object is hidden or locked"));
+            }
+            let mut edited = n.clone();
+            edit_anchors(&mut edited, points, cmd, anchors)?;
+            changes |= edited.kind != n.kind;
+            continue;
+        }
         let mut m = grid_to_edit(doc, *id, cmd, envelopes)?;
         for i in points {
             let q = m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?;
             let before = q.clone();
-            f(q)?;
+            f(*id, q)?;
             changes |= *q != before;
         }
     }
@@ -1157,14 +1351,21 @@ fn with_points(
     }
     s.edit(label, |d, _| {
         for (id, points) in items {
+            if let Some(anchors) = anchors
+                && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
+            {
+                edit_anchors(n, points, cmd, anchors)?;
+                continue;
+            }
             edit_grid(d, *id, cmd, envelopes, |m| {
                 for i in points {
-                    f(m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
                 }
                 Ok(())
             })?;
         }
-        Ok(())
+        let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+        check_edited_mesh_bounds(d, &ids, cmd)
     })
 }
 
@@ -1218,7 +1419,7 @@ pub(super) fn mesh_set_color(s: &mut Session, p: &Value) -> Result<Value> {
     if paint.is_none() && opacity.is_none() {
         return Err(bad(C, "missing `color` or `opacity`"));
     }
-    with_points(s, &items, C, "Mesh Point Color", false, |pt| {
+    with_points(s, &items, C, "Mesh Point Color", None, |_, pt| {
         if let Some(c) = &paint {
             pt.set_paint(c);
         }
@@ -1236,6 +1437,12 @@ pub(super) fn mesh_move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let handle = handle_param(p, C)?;
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
+        place_outline_point(s, id, (index, handle), q, p, C)?;
+        return ok();
+    }
+    // A mesh's handles are always independent.
+    switch_or(p, "independent", false, C)?;
     if warp_point_stays(&s.doc()?.doc, id, index, handle, q, C)? {
         return ok();
     }
@@ -1274,12 +1481,28 @@ pub(super) fn mesh_slide_point(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mesh_move_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.movePoints";
     let items = point_items(p, C)?;
-    let (dx, dy) = (f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    // `Session::edit` refuses a move past the canvas's coordinate range.
-    with_points(s, &items, C, "Move Mesh Points", true, |pt| {
-        pt.p = Point::new(pt.p.x + dx, pt.p.y + dy);
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    let drawn = switch_or(p, "drawn", false, C)?;
+    let doc = &s.doc()?.doc;
+    // The move as each mesh is stored.
+    let offsets: BTreeMap<NodeId, Vec2> = items.iter().map(|(id, _)| (*id, if drawn { stored_offset(doc, *id, d) } else { d })).collect();
+    let offset = |id: NodeId| offsets.get(&id).copied().unwrap_or(d);
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(offset(id));
         Ok(())
-    })?;
+    };
+    // `Session::edit` refuses a move past the canvas's coordinate range.
+    let edit = |s: &mut Session| {
+        with_points(s, &items, C, "Move Mesh Points", Some(&anchors), |id, pt| {
+            pt.p += offset(id);
+            Ok(())
+        })
+    };
+    if drawn {
+        holding(s, offsets.keys().copied(), edit)?
+    } else {
+        edit(s)?
+    }
     ok()
 }
 
@@ -1335,9 +1558,14 @@ pub(super) fn mesh_add_line(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn mesh_delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.deletePoint";
     let index = index_param(p, "index", C)?;
-    with_mesh(s, p, C, "Delete Mesh Point", true, |m| {
-        if m.remove_point_lines(index) { Ok(()) } else { Err(bad(C, "only interior mesh lines can be deleted")) }
-    })?;
+    let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
+    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
+        s.edit("Delete Anchor Point", |d, _| remove_anchors(d, id, &BTreeSet::from([index]), C))?;
+    } else {
+        with_mesh(s, p, C, "Delete Mesh Point", true, |m| {
+            if m.remove_point_lines(index) { Ok(()) } else { Err(bad(C, "only interior mesh lines can be deleted")) }
+        })?;
+    }
     ok()
 }
 
@@ -1809,6 +2037,132 @@ mod tests {
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// Making a mesh from untagged pixels keeps their displayed color and opacity,
+    /// even when the document stores RGB colors in a wider working space.
+    #[test]
+    fn image_mesh_preserves_display_rgb_in_working_space() {
+        use vectorcraft_color::cms;
+
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        let png = vectorcraft_trace::Raster::from_fn(4, 4, |_, _| [200, 60, 40, 128]).encode_png();
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+                run(&mut s, "edit.assignProfile", json!({"rgb": profile}));
+                run(&mut s, "file.place", json!({"name": "mesh.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+                let before = s.doc().unwrap();
+                let id = before.selection.objects[0];
+                let n = before.doc.node(id).unwrap();
+                let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
+                assert!(before.doc.images[&im.key].grid_samples_with_profile(1, 1).unwrap().1.is_none(), "untagged source");
+                let bounds = n.geometric_bounds().unwrap();
+                let undo = before.history.undo.len();
+                if profile == cms::PROPHOTO_RGB {
+                    let misread = Color::rgb(want[0], want[1], want[2]).to_rgb();
+                    assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0));
+                }
+                run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+                let after = s.doc().unwrap();
+                assert_eq!(after.history.undo.len(), undo + 1);
+                let n = after.doc.node(id).unwrap();
+                assert_eq!(n.geometric_bounds().unwrap(), bounds);
+                let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+                assert_eq!(mesh.points.len(), 4);
+                for point in &mesh.points {
+                    assert!((point.opacity - 128.0 / 255.0).abs() < 1e-6);
+                    let shown = point.color.to_rgb();
+                    assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                }
+                run(&mut s, "edit.undo", json!({}));
+                assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Image(_)));
+                run(&mut s, "edit.redo", json!({}));
+                assert!(matches!(s.doc().unwrap().doc.node(id).unwrap().kind, NodeKind::Mesh(_)));
+            });
+        }
+    }
+
+    #[test]
+    fn image_mesh_preserves_tagged_working_rgb() {
+        image_mesh_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+    }
+
+    #[test]
+    fn image_mesh_uses_displayed_colors_of_other_rgb_profiles() {
+        image_mesh_tagged_rgb(vectorcraft_color::cms::SRGB);
+        image_mesh_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+    }
+
+    #[test]
+    fn image_mesh_averages_profiled_pixels_before_the_display_color_is_created() {
+        use crate::tests::prophoto_png;
+        use vectorcraft_color::cms;
+
+        let png = prophoto_png(4, 4, |x, _| if x % 2 == 0 { [140, 75, 60, 255] } else { [20, 160, 190, 128] });
+        let src = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        let shown = vectorcraft_doc::source_icc::in_srgb(decoded, Some(&src)).into_rgba8();
+        let [r, g, b, _] = shown.get_pixel(0, 0).0;
+        let [r2, g2, b2, _] = shown.get_pixel(1, 0).0;
+        let expected = [r, g, b]
+            .map(f32::from)
+            .into_iter()
+            .zip([r2, g2, b2].map(f32::from))
+            .map(|(a, b)| ((a * 255.0 + b * 128.0) / 383.0).round() / 255.0)
+            .collect::<Vec<_>>();
+        let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+            run(&mut s, "edit.assignProfile", json!({"rgb": cms::SRGB}));
+            run(&mut s, "file.place", json!({"name": "mixed.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+            let id = s.doc().unwrap().selection.objects[0];
+            run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+            let n = s.doc().unwrap().doc.node(id).unwrap();
+            let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+            assert_eq!(mesh.points.len(), 4);
+            for point in &mesh.points {
+                assert!((point.opacity - 192.0 / 255.0).abs() < 1e-6);
+                let rgb = point.color.to_rgb();
+                assert!(rgb.iter().zip(&expected).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{rgb:?} vs {expected:?}");
+            }
+        });
+    }
+
+    fn image_mesh_tagged_rgb(working: &str) {
+        use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+        use vectorcraft_color::cms;
+
+        let [r, g, b] = TAGGED_INK;
+        let png = prophoto_png(4, 4, |_, _| [r, g, b, 128]);
+        let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+            run(&mut s, "edit.assignProfile", json!({"rgb": working}));
+            run(&mut s, "file.place", json!({"name": "tagged.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+            let before = s.doc().unwrap();
+            let id = before.selection.objects[0];
+            let n = before.doc.node(id).unwrap();
+            let NodeKind::Image(im) = &n.kind else { panic!("a placed image") };
+            let expected = tagged_working_display(&before.doc.images[&im.key]);
+            let bounds = n.geometric_bounds().unwrap();
+            let undo = before.history.undo.len();
+            run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+            let after = s.doc().unwrap();
+            assert_eq!(after.history.undo.len(), undo + 1);
+            let n = after.doc.node(id).unwrap();
+            assert_eq!(n.geometric_bounds().unwrap(), bounds);
+            let NodeKind::Mesh(mesh) = &n.kind else { panic!("an image mesh") };
+            assert_eq!(mesh.points.len(), 4);
+            for point in &mesh.points {
+                assert!((point.opacity - 128.0 / 255.0).abs() < 1e-6);
+                assert_tagged_ink(point.color, expected);
+            }
+        });
     }
 
     /// A selected 2 × 2 gradient mesh on a 40 pt square at `x`, its points shading across both sides.

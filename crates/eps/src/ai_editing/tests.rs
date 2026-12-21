@@ -6826,8 +6826,8 @@ fn the_isolation_and_knockout_of_type_come_back() {
     }
 }
 
-/// The end marker of the text document stays on one line wherever the ASCII85 ends: the reader
-/// looks for `~>` in the lines as they are, before it joins them.
+/// The end marker of the text document stays on one line wherever the ASCII85 ends: earlier
+/// versions of the reader look for `~>` in the lines as they are, before they join them.
 #[test]
 fn the_end_marker_of_the_text_document_stays_on_one_line() {
     let mut at_the_boundary = 0;
@@ -9172,6 +9172,37 @@ fn read_one(make: impl FnOnce(&mut Document) -> Node) -> (Arc<Node>, Vec<String>
     let out = export_ai_editing(&doc, &opts()).unwrap();
     let back = read_back(&doc);
     (back.layers[0].children().unwrap()[0].clone(), out.warnings, shown(&out.program))
+}
+
+/// Stroke widths that run on across the start of a closed path still do when the file is reopened,
+/// with width points a short way from the start too. Ends with a width of their own keep it, as
+/// near the curve through the other points as they may be.
+#[test]
+fn a_smooth_width_across_a_closed_paths_start_is_read_back_smooth() {
+    let reopened = |profile: &vectorcraft_doc::WidthProfile, start: f64| {
+        let (n, _, _) = read_one(|doc| {
+            let mut stroke = StrokeLayer::new(black_fill(), 4.0);
+            (stroke.profile, stroke.profile_start) = (Some(profile.clone()), start);
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects: vec![drop_shadow()], contents_index: None };
+            Node::path(doc.alloc_id(), shapes::ellipse(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+        });
+        n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile")
+    };
+    let wide = [(0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0)];
+    let steep = [(0.000149, 6.0, 6.0), (0.9999, 1.0, 1.0)];
+    for (inner, start) in [(wide, 0.0), (wide, 0.3), (steep, 0.0)] {
+        let mut points = vec![(0.0, 1.0, 1.0), inner[0], inner[1], (1.0, 1.0, 1.0)];
+        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
+        let smooth = vectorcraft_doc::WidthProfile { points };
+        let back = reopened(&smooth, start);
+        assert!(back.smooth_seam(), "{start}: {back:?}");
+        assert_eq!(back, smooth.shifted_by(start), "{start}");
+    }
+    for (end, a, b) in [(3.53, 0.0001, 0.9999), (3.50004, 0.25, 0.75)] {
+        let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, end, end), (a, 6.0, 6.0), (b, 1.0, 1.0), (1.0, end, end)] };
+        assert_eq!(reopened(&own, 0.0), own);
+        assert!(!own.smooth_seam(), "{own:?}");
+    }
 }
 
 /// A filled path or compound path with live effects that fills by the even-odd rule is written as its
@@ -14143,6 +14174,53 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
     }
 }
 
+/// A top object envelope whose outline was edited on the canvas, a corner dragged inside past
+/// another anchor, is written live and opens as a top object envelope with the same patch.
+#[test]
+fn an_edited_top_object_is_read_back_live() {
+    use vectorcraft_doc::live::{Coons, EnvelopeKind, EnvelopeOptions, reshape_outline};
+    let (mut path, mut corners) = (PathData::from_bezpath(&uneven_top_object(3)), None);
+    let moved: Result<(), ()> = reshape_outline(&mut path, &mut corners, |p| {
+        p.anchor_mut(0, 0).unwrap().translate(kurbo::Vec2::new(60.0, 30.0));
+        Ok(())
+    });
+    moved.unwrap();
+    let edited = EnvelopeKind::TopObject { path: path.clone(), corners };
+    let doc = envelope_doc(edited.clone(), 50.0, false, EnvelopeOptions::NEW);
+    let (back, warnings, _) = envelope_back(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
+    assert!(same_top_object_patch(&edited, kind), "{kind:?}");
+    // The content's corner went with the dragged anchor, which the outline alone wouldn't give.
+    let EnvelopeKind::TopObject { path: read, corners } = &**kind else { panic!("{kind:?}") };
+    let dragged = kurbo::Point::new(90.0, 40.0);
+    assert!(Coons::from_top_object(read, *corners).unwrap().corners()[0].distance(dragged) < 1e-3, "{kind:?}");
+    assert_ne!(Coons::from_top_object(&path, None).unwrap().corners()[0], dragged);
+}
+
+/// Stored corners that run against their outline keep their patch when written live, though the
+/// outline's area is positive: its top side crosses itself in a loop larger than the rest.
+#[test]
+fn a_top_object_with_reverse_order_corners_is_read_back_live() {
+    use vectorcraft_doc::live::{Coons, EnvelopeKind, EnvelopeOptions};
+    let mut path = kurbo::BezPath::new();
+    path.move_to((30.0, 90.0));
+    for p in [(170.0, 90.0), (170.0, 10.0), (-200.0, -300.0), (400.0, -300.0), (30.0, 10.0)] {
+        path.line_to(p);
+    }
+    path.close_path();
+    let (path, corners) = (PathData::from_bezpath(&path), Some([5, 2, 1, 0]));
+    assert!(path.subpaths[0].signed_area() > 0.0);
+    let at = [(30.0, 10.0), (170.0, 10.0), (170.0, 90.0), (30.0, 90.0)].map(kurbo::Point::from);
+    assert_eq!(Coons::from_top_object(&path, corners).unwrap().corners(), at);
+    let original = EnvelopeKind::TopObject { path, corners };
+    let doc = envelope_doc(original.clone(), 50.0, false, EnvelopeOptions::NEW);
+    let (back, warnings, _) = envelope_back(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
+    assert!(same_top_object_patch(&original, kind), "{kind:?}");
+}
+
 /// An envelope of type is written live with room for every object the reader reads of it, the
 /// copy of its type it reads in the envelope's dictionary included. Written as its art, it takes
 /// its type's story out of the text document with it: where its record doesn't fit within the
@@ -16161,6 +16239,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             winding: None,
             fold: None,
             parts: vec![],
+            splits: Default::default(),
         }];
         vec![vectorcraft_doc::BlendPairMatches { keys: [vectorcraft_doc::NodeId(0); 2], layout: vec![[4, 4]], members: vec![], contours }]
     }

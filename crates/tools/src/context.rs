@@ -244,7 +244,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
-    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
+    /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
@@ -346,6 +347,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
+    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
+    /// width profile, which drags where the profile starts.
+    pub width_start_arrow: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
@@ -384,6 +389,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Highlight anchors on mouse over: Direct Selection marks the
     /// anchor under the pointer.
     pub highlight_anchors: bool,
+    /// Selection & Anchor Display → Highlight Nearest Scissors Cut Point: while hovering with
+    /// the Scissors tool, the nearest point a click could cut is highlighted even while the
+    /// pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     /// Selection & Anchor Display → Snap to Point (screen pixels): how near an anchor or a ruler
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,

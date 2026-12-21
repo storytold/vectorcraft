@@ -20,6 +20,7 @@ use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Pro
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
 use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
+use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
 use vectorcraft_tools::{HoverTarget, Mods};
@@ -207,9 +208,9 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
         }
     } else {
         for id in &sel.objects {
-            let Some(node) = st.doc.node(*id) else { continue };
+            let Some(node) = drawn_object(&st.doc, *id) else { continue };
             // Linked images and placed documents are also crossed from corner to corner.
-            for path in [node_outline(node, &symbols, hides), linked_crosses(node, hides)] {
+            for path in [node_outline(&node, &symbols, hides), linked_crosses(&node, hides)] {
                 if !path.elements().is_empty() {
                     group(&mut out, color_of(*id)).paths.push(path);
                 }
@@ -219,11 +220,11 @@ pub(super) fn outlines(app: &VectorcraftApp, st: &DocState) -> Vec<Outlined> {
             group(&mut out, color_of(blend)).paths.push(spine.to_bezpath());
         }
     }
-    if let Some((key, node)) = sel.key.and_then(|key| Some((key, st.doc.node(key)?))) {
-        let path = if too_many_anchors([node], hides) {
+    if let Some((key, node)) = sel.key.and_then(|key| Some((key, drawn_object(&st.doc, key)?))) {
+        let path = if too_many_anchors([&*node], hides) {
             node.geometric_bounds_with(&symbols).map(bounds_path)
         } else {
-            Some(node_outline(node, &symbols, hides))
+            Some(node_outline(&node, &symbols, hides))
         };
         if let Some(path) = path {
             group(&mut out, color_of(key)).key = Some(path);
@@ -270,7 +271,7 @@ fn edit_path(key: u64, path: &PathData, color: Color32) -> EditPath {
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
 }
 
-/// The points of a gradient mesh or an envelope's mesh, each an open subpath of one corner anchor.
+/// The points of a gradient mesh, an envelope's mesh or a top object's outline, each an open subpath of one corner anchor.
 fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> EditPath {
     let subpaths = points.map(|p| EditSubpath::new(vec![Knot::corner(p)], false)).collect();
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
@@ -310,10 +311,10 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let mut plain: Vec<(u64, Vec<KnotRef>)> = vec![];
     let mut segment: Option<(u64, KnotRef)> = None;
     for id in &sel.objects {
-        let Some(node) = st.doc.node(*id) else { continue };
+        let Some(node) = drawn_object(&st.doc, *id) else { continue };
         let partial = sel.partial(*id);
         let color = c32(st.doc.layer_color(*id));
-        walk_drawn(node, hides, &mut |c| {
+        walk_drawn(&node, hides, &mut |c| {
             let envelope = vectorcraft_doc::live::envelope_overlay(c).and_then(|(_, grid)| grid);
             let grid = match &c.kind {
                 NodeKind::Mesh(m) => Some(m),
@@ -321,6 +322,11 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             };
             if let Some(grid) = grid {
                 out.paths.push(grid_path(c.id.0, grid.points.iter().map(|q| q.p), color));
+                return;
+            }
+            // A top object envelope's points are the anchors of its outline.
+            if let Some(path) = vectorcraft_doc::live::envelope_outline(c) {
+                out.paths.push(grid_path(c.id.0, path.anchors().map(|(.., a)| a.p), color));
                 return;
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };
@@ -446,8 +452,9 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
 fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
     let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides };
     cache.resolve(key, || {
-        let node = st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
-        Some(Hovered { path: node_outline(node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+        st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
+        let node = drawn_object(&st.doc, id)?;
+        Some(Hovered { path: node_outline(&node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
     })
 }
 
@@ -616,7 +623,7 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     }
     let symbols = st.doc.symbol_boxes();
     for id in &st.selection.objects {
-        let Some(node) = st.doc.node(*id) else { continue };
+        let Some(node) = drawn_object(&st.doc, *id) else { continue };
         let color = c32(st.doc.layer_color(*id));
         if node.shows_center()
             && let Some(c) = node.center_point_with(&symbols)
@@ -629,8 +636,11 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
             out.origins.push((tx.xf * Point::ZERO, color));
         }
     }
-    if let Some(((id, _), at)) = st.selection.key_anchor.zip(st.selection.key_anchor_point(&st.doc)) {
-        out.key_anchor = Some((at, c32(st.doc.layer_color(id))));
+    if let Some((id, (si, ai))) = st.selection.key_anchor
+        && let Some(node) = drawn_object(&st.doc, id)
+        && let Some(anchor) = node.path_data().and_then(|path| path.subpaths.get(si)?.anchors.get(ai))
+    {
+        out.key_anchor = Some((anchor.p, c32(st.doc.layer_color(id))));
     }
     out
 }

@@ -32,8 +32,8 @@ fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
 }
 
-/// Only a saved boolean enables per-object export; malformed values leave other preferences intact.
-fn export_selection_per_object<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+/// An off-by-default option that only a saved `true` turns on; malformed values leave other preferences intact.
+fn saved_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
     let saved = <Value as serde::Deserialize>::deserialize(d)?;
     Ok(saved.as_bool().unwrap_or(false))
 }
@@ -105,6 +105,10 @@ pub struct Prefs {
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
+    /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
+    /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
+    pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
@@ -224,6 +228,11 @@ pub struct Prefs {
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
     pub select_width_edited_paths: bool,
+    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a selected or
+    /// hovered stroke with a width profile that drags where the profile starts. Off (the default),
+    /// the tool does not draw it and it takes no clicks or drags; a start already set keeps drawing
+    /// as it was set.
+    pub width_tool_start_arrow: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -243,6 +252,10 @@ pub struct Prefs {
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
+    /// Selection & Anchor Display › Highlight Nearest Scissors Cut Point (off by default): while
+    /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
+    /// while the pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
@@ -362,6 +375,8 @@ pub struct Prefs {
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
+    /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
+    pub task_bar_paint_popover: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
@@ -434,7 +449,7 @@ pub struct Prefs {
     /// File Handling › Export Selection: one asset per object; an object inside another selected
     /// object is part of that object's asset. The default for `multiple` when File › Export
     /// Selection is invoked without that parameter. Off by default.
-    #[serde(deserialize_with = "export_selection_per_object")]
+    #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
@@ -567,6 +582,12 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Show App Icon Instead of Artwork in File Explorer (Windows desktop app, off
+    /// by default): File Explorer and the file dialogs show the app icon for native documents and
+    /// templates instead of a picture of the first artboard. The desktop app carries it to the
+    /// Explorer thumbnail handler (`apps/vectorcraft/src/windows_explorer_icons.rs`).
+    #[serde(deserialize_with = "saved_true")]
+    pub explorer_app_icon: bool,
     /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
     /// format when that format saves back; off, the document opens untitled and its first Save asks.
@@ -783,6 +804,7 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,
             align_outside_edges: false,
@@ -825,6 +847,7 @@ impl Default for Prefs {
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
             select_width_edited_paths: false,
+            width_tool_start_arrow: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -835,6 +858,7 @@ impl Default for Prefs {
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
+            highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
@@ -910,6 +934,7 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
+            task_bar_paint_popover: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
             ui_tool_icons: s("classic"),
@@ -983,6 +1008,7 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            explorer_app_icon: false,
             host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),

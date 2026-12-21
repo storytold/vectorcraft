@@ -32,6 +32,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
+    (
+        "newDocumentClipboardPreset",
+        "New Document lists a Clipboard preset the size of the art you copied, opens on it, and marks the presets smaller than that art.",
+    ),
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
@@ -115,6 +119,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "selectWidthEditedPaths",
         "Select an unselected path when the Width tool or its Width Point Edit dialog changes its variable-width stroke. Turn this off to keep the previous selection instead.",
+    ),
+    (
+        "widthToolStartArrow",
+        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts.",
     ),
     ("escapeDeselects", "Escape without modifier keys deselects everything when no tool, drag, mode, rotated view or full screen mode is using it."),
     ("boundingBoxWhileMovingAndDrawing", "Shows the bounding box while you move the selection or draw a shape."),
@@ -243,6 +251,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
     ("highlightAnchorsOnHover", "With the Direct Selection tool, the anchor under the pointer is highlighted."),
+    (
+        "highlightNearestScissorsCut",
+        "With the Scissors tool, the nearest point a click could cut is highlighted while you hover, even while the pointer is not on that point.",
+    ),
     (
         "showHandlesMultipleAnchors",
         "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",
@@ -380,6 +392,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
+    ),
+    (
+        "taskBarPaintPopover",
+        "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (
@@ -520,6 +536,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "useCompression",
         "VectorCraft files and templates are saved compressed, so they are smaller, unless a save says otherwise; saves for versions that cannot open compressed files stay uncompressed.",
+    ),
+    (
+        "explorerAppIcon",
+        "File Explorer and file dialogs show VectorCraft files and templates with the icon of the app that opens them, so they don't look like exported images; off, they show a picture of the artwork.",
     ),
     (
         "hostSaveInPlace",

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 
 use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::{
     Affine, Arc, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Scaling, Session, Value, Vec2, bad, json,
@@ -168,6 +169,15 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> bool {
     for id in ids {
         if let Some(n) = doc.node_mut(id) {
             snapped |= keep_pixel_aligned(n, Scaling::default());
+        }
+    }
+    // An anchor edit that left a path as it was, or that the snap took back, is no edit of its
+    // stored shape.
+    let mut unedited = vec![];
+    unedited_shapes(&before.layers, &doc.layers, &mut unedited);
+    for id in unedited {
+        if let (Some(was), Some(n)) = (before.node(id), doc.node_mut(id)) {
+            CustomShape::restore_unchanged(was, n);
         }
     }
     snapped | refresh_symbols(before, doc)
@@ -481,6 +491,19 @@ fn changed_aligned(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<Node
     }
 }
 
+/// The paths of `after` noted as edited whose outline is the one of their counterparts in `before`
+/// ([`CustomShape::left_unchanged`]).
+fn unedited_shapes(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
+    // Only a node with a counterpart can be one, so a new object is not walked.
+    for (a, b) in changed_nodes(before, after).filter_map(|(_, a, b)| Some((a, b?))) {
+        if CustomShape::left_unchanged(b, a) {
+            out.push(a.id);
+        } else if let (Some(was), Some(children)) = (b.children(), a.children()) {
+            unedited_shapes(was, children, out);
+        }
+    }
+}
+
 /// After an edit that replaces object `id`'s geometry: snap it, or the pixel-aligned compound path
 /// that holds it, to the pixel grid again when it is pixel-aligned.
 pub(crate) fn resnap(d: &mut Document, id: NodeId) {
@@ -619,10 +642,17 @@ fn round_strokes(n: &mut Node) -> (bool, bool) {
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
 /// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
-/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). A shape with stored
+/// settings keeps them ([`CustomShape::outline_snapped`]). Returns whether it changed.
 fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
-    let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
+    let Some(shape) = live.as_deref_mut() else {
+        let changed = snap_segments(path, half);
+        if changed {
+            CustomShape::outline_snapped(n);
+        }
+        return changed;
+    };
     if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
         let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
@@ -632,6 +662,7 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
             vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
+        CustomShape::outline_snapped(n);
         return true;
     }
     let mut snapped = path.clone();

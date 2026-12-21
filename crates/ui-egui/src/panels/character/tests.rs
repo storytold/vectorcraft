@@ -786,6 +786,51 @@ fn variable_fonts_get_a_slider_per_axis() {
     assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(None), "only the selected range changed");
 }
 
+/// A variable font with an `opsz` axis shows its Optical size slider and numeric field with the
+/// selected instance's value in both the Character panel and Properties panel, and editing it sets
+/// `fontAxes.opsz` without disturbing the other axes.
+#[test]
+fn variable_font_popover_shows_and_edits_optical_size() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{OPTICAL_SIZE_FAMILY, optical_size_font};
+    vectorcraft_text::FontDb::global().add_font(optical_size_font().unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": "Opt", "font": OPTICAL_SIZE_FAMILY, "style": "10pt Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    // Properties panel shows the same Character controls and Variable Font popover.
+    let mut props = Panel::new(app, crate::panels::properties::show);
+    props.click("Variable Font");
+    assert!(props.shows_role("Optical size", Role::SLIDER), "Properties Variable Font popover shows the Optical size slider");
+    assert!(props.shows_role("Optical size", Role::SPIN_BUTTON), "Properties Variable Font popover shows the Optical size field");
+    assert_eq!(props.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(10.0));
+
+    // Character panel shows Optical size and commits an edit to `fontAxes.opsz` alone.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 80, "text": "Opt", "font": OPTICAL_SIZE_FAMILY, "style": "10pt Bold"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let mut p = Panel::new(app, show);
+    p.click("Variable Font");
+    assert!(p.shows_role("Optical size", Role::SLIDER), "Character Variable Font popover shows the Optical size slider");
+    assert_eq!(p.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(10.0));
+    assert_eq!(p.numeric_role("Weight", Role::SPIN_BUTTON).and_then(|n| n.value), Some(700.0));
+    p.click_role("Optical size", Role::SPIN_BUTTON);
+    p.key(egui::Key::A, egui::Modifiers::COMMAND);
+    p.type_text("24");
+    p.key(egui::Key::Enter, egui::Modifiers::NONE);
+    let axes = story_frame(&p.app(), id).runs[0].style.font_axes.clone();
+    assert_eq!(axes.get("opsz").copied(), Some(24.0), "editing Optical size sets fontAxes.opsz");
+    assert_eq!(axes.get("wght").copied(), None, "other axes keep the instance's setting");
+    assert_eq!(p.numeric_role("Optical size", Role::SPIN_BUTTON).and_then(|n| n.value), Some(24.0));
+}
+
 /// The number fields of the Variable Font popover keep a value typed and not yet committed while the
 /// text it was typed for stays selected, and drop it when other text with the same settings is
 /// selected.
@@ -1203,6 +1248,24 @@ fn reset_panel_closes_only_its_own_undo_group() {
     app.run("text.setFormat", json!({"id": a, "antiAlias": "crisp"})).unwrap();
     app.run("edit.undoGroup.end", json!({})).unwrap();
     assert_eq!(steps(app.session.active().unwrap()), a_steps, "the later edit is part of the Batch step");
+}
+
+/// Reset Panel sets the Warichu Settings Line Breaking Options back to their defaults.
+#[test]
+fn reset_panel_resets_the_warichu_line_breaking_options() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "abcd"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setFormat", json!({"warichuCharsBefore": 3, "warichuCharsAfter": 4})).unwrap();
+    let breaks = |app: &VectorcraftApp| {
+        let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
+        t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>()
+    };
+    assert_eq!(breaks(&app), [(3, 4)]);
+    reset_panel(&mut app).unwrap();
+    let d = CharStyle::default();
+    assert_eq!(breaks(&app), [(d.warichu_chars_before, d.warichu_chars_after)]);
 }
 
 #[test]

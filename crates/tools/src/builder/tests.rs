@@ -696,6 +696,328 @@ fn map_of(d: &Document, s: &Selection) -> BuilderMap {
     BuilderMap::new(d, &sorted_roots(d, &s.objects), true, true).0
 }
 
+/// Each closed path a merge changes keeps its lines outside the merged region where its curves
+/// cross themselves, and gets no lines of the other paths: three rings of six looped curves, each
+/// turned from the last, where three clicks one after another each merge a region (#12847).
+#[test]
+fn shape_builder_merge_keeps_the_loops_of_curves_that_cross_themselves() {
+    let ring = |turn: f64| {
+        let anchors = (0..6)
+            .map(|k| {
+                let (sin, cos) = (60.0 * f64::from(k) + turn - 90.0).to_radians().sin_cos();
+                let p = Point::new(300.0 + 120.0 * cos, 300.0 + 120.0 * sin);
+                craft_geom::Anchor::smooth(p, p + kurbo::Vec2::new(-sin, cos) * 480.0)
+            })
+            .collect();
+        PathData::new(vec![SubPath { anchors, closed: true }])
+    };
+    let mut paths: Vec<PathData> = [0.0, -15.0, -30.0].map(ring).into();
+    // The last region is in all three rings' middles, less what the first two clicks took.
+    for (y, changed) in [(529.0, 2), (300.0, 3), (71.0, 2)] {
+        let mut d = Document::new(600.0, 600.0);
+        let l = d.layers[0].id;
+        let mut s = Selection::default();
+        for (k, path) in paths.iter().enumerate() {
+            let id = d.alloc_id();
+            d.insert(Some(l), k, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+            s.add(id);
+        }
+        let map = map_of(&d, &s);
+        let touched = map.merge_touched(&[Point::new(300.0, y)], None, None);
+        assert_eq!(touched.regions.len(), 1);
+        let inputs: Vec<MergeInput> = paths.iter().map(|p| MergeInput { outline: Some(p.clone()), fill_closes: true }).collect();
+        let geometry = merge_geometry(&map, &touched, 0.0, &inputs);
+        assert_eq!(geometry.rests.iter().flatten().count(), changed, "the paths the region at {y} is in");
+        for (path, rest) in paths.iter_mut().zip(geometry.rests) {
+            let Some(rest) = rest else { continue };
+            assert_lines_kept(path, &rest, &geometry.union);
+            assert_no_lines_added(path, &rest, &geometry.union);
+            *path = rest.path;
+        }
+        paths.push(geometry.union);
+    }
+}
+
+/// Every point along the outline of `rest` is on the outline of `path` or of `merged`.
+#[track_caller]
+fn assert_no_lines_added(path: &PathData, rest: &Rest, merged: &PathData) {
+    use kurbo::ParamCurve as _;
+    for seg in rest.path.to_bezpath().segments() {
+        for i in 0..=20 {
+            let p = seg.eval(f64::from(i) / 20.0);
+            let off = distance_to_outline(path, p).min(distance_to_outline(merged, p));
+            assert!(off < 0.01, "{p:?} on the rest's outline is {off} pt from the outlines it came from");
+        }
+    }
+}
+
+/// Every point along `path`'s outline outside `merged` is on the outline of `rest`.
+#[track_caller]
+fn assert_lines_kept(path: &PathData, rest: &Rest, merged: &PathData) {
+    use kurbo::ParamCurve as _;
+    let inside = merged.to_bezpath();
+    let mut checked = 0;
+    for seg in path.to_bezpath().segments() {
+        for i in 0..=100 {
+            let p = seg.eval(f64::from(i) / 100.0);
+            if inside.winding(p) != 0 || distance_to_outline(merged, p) < 0.5 {
+                continue;
+            }
+            checked += 1;
+            let off = distance_to_outline(&rest.path, p);
+            assert!(off < 0.01, "{p:?} is {off} pt from the rest's outline");
+        }
+    }
+    assert!(checked > 300, "the lines outside the merged shape were checked: {checked}");
+}
+
+/// The point `dist` from the middle (200, 200) of [`crossing_star`] towards its point `k` (0 at
+/// the top, then clockwise).
+fn star_point(k: usize, dist: f64) -> Point {
+    let a = (-90.0 + 72.0 * k as f64).to_radians();
+    Point::new(200.0 + dist * a.cos(), 200.0 + dist * a.sin())
+}
+
+/// A closed five-pointed star, 100 pt from middle to point, drawn in one stroke so its five sides
+/// cross around a pentagon.
+fn crossing_star() -> PathData {
+    PathData::new(vec![SubPath::polyline(&[0, 2, 4, 1, 3].map(|k| star_point(k, 100.0)), true)])
+}
+
+/// The middle of the side between the pentagon and point `k` of [`crossing_star`].
+fn star_crossing(k: usize) -> Point {
+    let [half, tip] = [36f64, 18.0].map(f64::to_radians);
+    star_point(k, 100.0 * half.cos() * tip.sin() / (half + tip).sin())
+}
+
+/// The distance from `p` to the nearest point of `path`'s outline.
+fn distance_to_outline(path: &PathData, p: Point) -> f64 {
+    path.nearest(p).map_or(f64::INFINITY, |(.., d)| d)
+}
+
+/// What [`merge_geometry`] leaves of [`crossing_star`], filled, behind the shapes `front` when a
+/// marquee inside its top point and the points `pts` merge, or with `erase` delete, what they
+/// touch; and the merged shape.
+fn star_rest(front: &[PathData], pts: &[Point], erase: bool) -> (Rest, PathData) {
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let mut s = Selection::default();
+    let paths: Vec<PathData> = std::iter::once(crossing_star()).chain(front.iter().cloned()).collect();
+    for (k, path) in paths.iter().enumerate() {
+        let id = d.alloc_id();
+        d.insert(Some(l), k, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+        s.add(id);
+    }
+    let map = map_of(&d, &s);
+    let top = star_point(0, 70.0);
+    let marquee = (Point::new(top.x - 2.0, top.y - 2.0), Point::new(top.x + 2.0, top.y + 2.0));
+    let touched = map.merge_touched(pts, Some(marquee), erase.then_some(2.0));
+    assert_eq!(touched.regions, [map.region_at(top).unwrap()], "the top point alone");
+    assert_eq!(touched.edges.len(), pts.len());
+    let inputs: Vec<MergeInput> = paths.into_iter().map(|p| MergeInput { outline: Some(p), fill_closes: true }).collect();
+    let mut geometry = merge_geometry(&map, &touched, 0.0, &inputs);
+    (geometry.rests.remove(0).unwrap(), geometry.union)
+}
+
+/// A closed path that crosses itself keeps its own edges outside the merged region: the lines
+/// that cross its middle stay where they were drawn (#12847).
+#[test]
+fn shape_builder_merge_keeps_the_crossings_of_a_path_outside_the_merged_region() {
+    let (rest, union) = star_rest(&[], &[], false);
+    let star = crossing_star();
+    let [whole, left, merged] = [&star, &rest.path, &union].map(|p| po::area(p, FillRule::NonZero));
+    assert!(merged > 0.0 && (left + merged - whole).abs() < 1.0, "the rest fills the other faces: {left} and {merged} of {whole}");
+    assert_lines_kept(&star, &rest, &union);
+}
+
+/// What a merge leaves of a path that crosses itself is divided by the same lines for the next
+/// merge, also where parts of it wind round the other way (#12847).
+#[test]
+fn shape_builder_merges_one_region_after_another_out_of_a_path_that_crosses_itself() {
+    let mut other = crossing_star();
+    other.reverse();
+    other.transform(kurbo::Affine::translate((250.0, 0.0)));
+    let two = PathData::new(crossing_star().subpaths.into_iter().chain(other.subpaths).collect());
+    for (mut path, mut regions) in [(crossing_star(), 6), (two, 12)] {
+        let whole = po::area(&path, FillRule::NonZero);
+        let mut taken = 0.0;
+        for k in 0..4 {
+            let mut d = Document::new(700.0, 500.0);
+            let l = d.layers[0].id;
+            let id = d.alloc_id();
+            d.insert(Some(l), 0, Node::path(id, path.clone(), Appearance::default_art())).unwrap();
+            let mut s = Selection::default();
+            s.add(id);
+            let map = map_of(&d, &s);
+            assert_eq!(map.regions.len(), regions, "before merge {k}");
+            let touched = map.merge_touched(&[star_point(k, 60.0)], None, None);
+            assert_eq!(touched.regions.len(), 1, "the point {k} alone");
+            let geometry = merge_geometry(&map, &touched, 0.0, &[MergeInput { outline: Some(path.clone()), fill_closes: true }]);
+            let rest = geometry.rests[0].clone().expect("the rest of the star");
+            assert_lines_kept(&path, &rest, &geometry.union);
+            taken += po::area(&geometry.union, FillRule::NonZero);
+            path = rest.path;
+            regions -= 1;
+            let left = po::area(&path, FillRule::NonZero);
+            assert!((left + taken - whole).abs() < 1.0, "{left} left and {taken} taken of {whole}");
+        }
+    }
+}
+
+/// Neighboring squares of one path drawn opposite ways round stay two regions once a merge takes
+/// the square beside them.
+#[test]
+fn shape_builder_merge_keeps_an_edge_between_parts_that_wind_opposite_ways() {
+    let mut path = PathData::default();
+    for k in 0..3 {
+        let x = f64::from(k) * 50.0;
+        let mut square = shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0));
+        if k % 2 == 1 {
+            square.reverse();
+        }
+        path.subpaths.extend(square.subpaths);
+    }
+    let shapes = [po::Shape::new(path, FillRule::NonZero, 0)];
+    let regions = po::shape_builder(&shapes, false).regions;
+    assert_eq!(regions.len(), 3);
+    let mut d = Document::new(200.0, 200.0);
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, shapes[0].path.clone(), Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.add(id);
+    let map = map_of(&d, &s);
+    let touched = map.merge_touched(&[Point::new(25.0, 25.0)], None, None);
+    let geometry = merge_geometry(&map, &touched, 0.0, &[MergeInput { outline: Some(shapes[0].path.clone()), fill_closes: true }]);
+    let rest = geometry.rests[0].clone().expect("the other two squares").path;
+    assert_eq!(po::shape_builder(&[po::Shape::new(rest, FillRule::NonZero, 0)], false).regions.len(), 2);
+}
+
+/// The counts of many points are each the outline's winding there, and a point in one part of a
+/// compound path is not measured against the parts above, below, or beside it.
+#[test]
+fn windings_measure_each_point_against_the_segments_level_with_it() {
+    use super::map::{WINDING_SEGMENTS, windings};
+    let mut star = crossing_star();
+    star.subpaths.extend(shapes::ellipse(Rect::new(150.0, 120.0, 280.0, 260.0)).subpaths);
+    let mut outline = star.to_bezpath();
+    let points: Vec<Option<Point>> = (0..400).map(|i| Some(Point::new(95.0 + f64::from(i % 20) * 10.3, 95.0 + f64::from(i / 20) * 10.7))).collect();
+    let counts = windings(&outline, &points);
+    assert_eq!(counts, points.iter().map(|p| p.map(|p| outline.winding(p))).collect::<Vec<_>>());
+    assert!((0..=3).all(|w| counts.contains(&Some(w))), "points at every depth: {counts:?}");
+    assert_eq!(windings(&outline, &[None]), [None]);
+
+    outline.move_to(Point::new(90.0, 100.0));
+    outline.line_to(Point::new(90.0, 300.0));
+    assert_eq!(windings(&outline, &points), points.iter().map(|p| p.map(|p| outline.winding(p))).collect::<Vec<_>>());
+
+    let n = 500;
+    for row in [false, true] {
+        let point = |x, y| if row { Point::new(y, x) } else { Point::new(x, y) };
+        let squares = PathData::new(
+            (0..n)
+                .flat_map(|k| {
+                    let offset = k as f64 * 20.0;
+                    shapes::rectangle(Rect::from_points(point(0.0, offset), point(10.0, offset + 10.0))).subpaths
+                })
+                .collect(),
+        );
+        let middles: Vec<Option<Point>> = (0..n).rev().map(|k| Some(point(5.0, k as f64 * 20.0 + 5.0))).collect();
+        let before = WINDING_SEGMENTS.with(std::cell::Cell::get);
+        let outline = squares.to_bezpath();
+        assert_eq!(windings(&outline, &middles), middles.iter().map(|p| p.map(|p| outline.winding(p))).collect::<Vec<_>>());
+        let measured = WINDING_SEGMENTS.with(std::cell::Cell::get) - before;
+        assert!(measured <= 5 * n, "{measured} candidates for {n} squares (row={row})");
+    }
+    let side = 24;
+    let origins = (0..side).flat_map(|y| (0..side).map(move |x| Point::new(f64::from(x) * 20.0, f64::from(y) * 20.0)));
+    let mut squares = PathData::default();
+    let mut middles = vec![];
+    for p in origins {
+        squares.subpaths.extend(shapes::rectangle(Rect::new(p.x, p.y, p.x + 10.0, p.y + 10.0)).subpaths);
+        middles.push(Some(Point::new(p.x + 5.0, p.y + 5.0)));
+    }
+    let outline = squares.to_bezpath();
+    let before = WINDING_SEGMENTS.with(std::cell::Cell::get);
+    assert_eq!(windings(&outline, &middles), middles.iter().map(|p| p.map(|p| outline.winding(p))).collect::<Vec<_>>());
+    let measured = WINDING_SEGMENTS.with(std::cell::Cell::get) - before;
+    assert!(measured <= 32 * middles.len(), "{measured} candidates for {} grid squares", middles.len());
+}
+
+/// An input keeps the edges between its faces up to a bound on the unions they take, and every
+/// face past it stays in the last of them.
+#[test]
+fn shape_builder_merge_bounds_the_unions_of_nested_loops() {
+    let n = super::map::MAX_LEVELS + 4;
+    let nested = |k: usize| shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 600.0).inset(-(k as f64)));
+    let path = PathData::new((0..n).flat_map(|k| nested(k).subpaths).collect());
+    let mut shape = po::Shape::new(path, FillRule::NonZero, 0);
+    let regions = po::shape_builder(std::slice::from_ref(&shape), false).regions;
+    assert_eq!(regions.len(), n);
+    let (groups, limited) = super::map::by_winding(&shape, &regions.iter().collect::<Vec<_>>());
+    assert!(limited);
+    assert_eq!(groups.len(), super::map::MAX_LEVELS);
+    assert_eq!(groups[0].1.len(), n, "every face is in the first");
+    assert_eq!(groups.last().unwrap().1.len(), 5, "the faces past the bound are in the last");
+
+    for k in 0..n {
+        let mut other = shapes::rectangle(Rect::new(1500.0, 0.0, 2100.0, 600.0).inset(-(k as f64)));
+        other.reverse();
+        shape.path.subpaths.extend(other.subpaths);
+    }
+    let regions = po::shape_builder(std::slice::from_ref(&shape), false).regions;
+    assert_eq!(regions.len(), 2 * n);
+    let (groups, limited) = super::map::by_winding(&shape, &regions.iter().collect::<Vec<_>>());
+    assert!(limited);
+    assert!(groups.len() <= super::map::MAX_LEVELS + 1);
+    assert!(regions.iter().all(|r| groups.iter().any(|(_, group)| group.iter().any(|&f| std::ptr::eq(f, r)))));
+}
+
+/// Faces of a path that only another shape's edge divides are still united.
+#[test]
+fn shape_builder_merge_unites_the_faces_another_shape_divides() {
+    // The rectangle's left edge runs through the middle of point 1.
+    let on_edge = star_point(1, 60.0);
+    let front = shapes::rectangle(Rect::new(on_edge.x, 100.0, 320.0, 300.0));
+    let (rest, _) = star_rest(&[front], &[], false);
+    let gap = distance_to_outline(&rest.path, on_edge);
+    assert!(gap > 5.0, "the star's rest has no edge along the rectangle: {gap} pt");
+    let off = distance_to_outline(&rest.path, star_crossing(1));
+    assert!(off < 0.01, "the star's own edge stays: {off} pt");
+}
+
+/// An open line of a compound path beside some of its faces does not set them apart from the
+/// others, so another shape's edge between them is not kept.
+#[test]
+fn shape_builder_merge_ignores_open_subpaths_when_grouping_faces() {
+    let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    for x in [-20.0, 120.0] {
+        path.subpaths.push(SubPath::polyline(&[Point::new(x, 40.0), Point::new(x, 0.0)], false));
+    }
+    let shapes =
+        [po::Shape::new(path, FillRule::NonZero, 0), po::Shape::new(shapes::rectangle(Rect::new(-50.0, 50.0, 150.0, 150.0)), FillRule::NonZero, 1)];
+    let regions = po::shape_builder(&shapes, false).regions;
+    let kept: Vec<_> = regions.iter().filter(|r| r.sources.contains(&0)).collect();
+    assert_eq!(kept.len(), 2);
+    let (groups, limited) = super::map::by_winding(&shapes[0], &kept);
+    assert!(!limited);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].1.len(), 2);
+}
+
+/// An edge deleted between two faces a path that crosses itself keeps goes from both of them, and
+/// the other edges between its faces stay (#12847).
+#[test]
+fn shape_builder_erase_takes_a_crossing_edge_from_the_faces_on_both_sides() {
+    let (rest, _) = star_rest(&[], &[star_crossing(1)], true);
+    let gap = distance_to_outline(&rest.path, star_crossing(1));
+    assert!(gap > 5.0, "nothing runs along the deleted edge: {gap} pt");
+    for k in [2, 3, 4] {
+        let off = distance_to_outline(&rest.path, star_crossing(k));
+        assert!(off < 0.01, "the edge under point {k} is {off} pt away");
+    }
+}
+
 #[test]
 fn shape_builder_keeps_a_line_under_an_edge_in_front_and_alt_click_there_takes_the_edge() {
     // A line from (0, 50) to (200, 50), then a rectangle in front of it whose bottom edge lies

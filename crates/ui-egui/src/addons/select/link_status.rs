@@ -31,7 +31,7 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, LinkInfo};
 use vectorcraft_engine::DocState;
 
 use super::{finished, label};
@@ -123,6 +123,61 @@ pub struct Present {
     source: Option<Source>,
     at: f64,
     pub has: [bool; 4],
+    original: Option<Original>,
+}
+
+#[derive(Clone, Debug)]
+struct Original {
+    source: Source,
+    selection: Vec<vectorcraft_doc::NodeId>,
+    path: Option<String>,
+    at: f64,
+    available: bool,
+}
+
+impl Original {
+    fn matches(&self, st: &DocState) -> bool {
+        self.source.matches(st) && self.selection == st.selection.objects
+    }
+}
+
+pub(crate) fn available(app: &VectorcraftApp, link: &LinkInfo) -> bool {
+    app.session.active().is_some_and(|st| {
+        original_for(app, st)
+            .filter(|original| original.path.as_ref() == Some(&link.path))
+            .map_or_else(|| app.session.edit_original_file_exists(&link.path), |original| original.available)
+    })
+}
+
+pub(crate) fn selection_original_available(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        original_for(app, st).map_or_else(
+            || crate::place::selected_original_link(st).is_some_and(|link| app.session.edit_original_file_exists(&link.path)),
+            |original| original.available,
+        )
+    })
+}
+
+fn original_for<'a>(app: &'a VectorcraftApp, st: &DocState) -> Option<&'a Original> {
+    app.ui.link_statuses.original.as_ref().filter(|original| original.matches(st))
+}
+
+fn refresh_original(app: &mut VectorcraftApp, now: f64) {
+    let Some(st) = app.session.active() else {
+        app.ui.link_statuses.original = None;
+        return;
+    };
+    let original = &mut app.ui.link_statuses.original;
+    if let Some(cache) = original.as_mut().filter(|cache| cache.matches(st)) {
+        if now - cache.at >= RECHECK {
+            cache.at = now;
+            cache.available = cache.path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+        }
+    } else {
+        let path = crate::place::selected_original_link(st).map(|link| link.path.clone());
+        let available = path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+        *original = Some(Original { source: Source::new(st), selection: st.selection.objects.clone(), path, at: now, available });
+    }
 }
 
 /// The statuses the rows of the `links.list` result `list` that can be selected hold, in
@@ -156,6 +211,7 @@ fn command_status(row: &Value) -> &str {
 /// asks the file system about every linked file), and every [`RECHECK`] seconds while it has
 /// linked files.
 pub fn refresh(app: &mut VectorcraftApp, now: f64) {
+    refresh_original(app, now);
     let active = app.session.active();
     let p = &app.ui.link_statuses;
     let linked = p.has.iter().zip(STATUSES).any(|(on, (status, ..))| *on && status != "embedded");
@@ -171,7 +227,8 @@ pub fn refresh(app: &mut VectorcraftApp, now: f64) {
     }
     let source = active.map(Source::new);
     let has = if source.is_some() { app.session.links_view_list(&json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
-    app.ui.link_statuses = Present { source, at: now, has };
+    let snapshot = &mut app.ui.link_statuses;
+    (snapshot.source, snapshot.at, snapshot.has) = (source, now, has);
 }
 
 /// Is menu item `status` (a [`STATUSES`] value) on: does an image or placed document have it?

@@ -1,3 +1,9 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use vectorcraft_doc::Document;
+use vectorcraft_tools::meshedit::{EditPoints, MeshPointSelection};
+
 use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
@@ -74,6 +80,26 @@ fn buffer_preview_command(
     it.preview_selection_changed |= selection_changed;
     it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
     it.preview_commands.push((id.to_string(), params));
+}
+
+/// IDs of picked objects whose point layouts differ between the two documents, or that are missing from either.
+pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked: &MeshPointSelection) -> Vec<NodeId> {
+    if std::ptr::eq(before, after) {
+        return Vec::new();
+    }
+    let ids: BTreeSet<NodeId> = picked.iter().map(|(id, _)| *id).collect();
+    let paths = (ids.len() > 1).then(|| before.index_paths(ids.iter().copied()));
+    let old_node = |id| match &paths {
+        Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
+        None => before.node_uncached(id),
+    };
+    let layout = |n| EditPoints::of(n).map(|points| points.layout());
+    ids.into_iter()
+        .filter(|id| match (old_node(*id), after.node(*id)) {
+            (Some(old), Some(new)) => old != new && layout(old) != layout(new),
+            _ => true,
+        })
+        .collect()
 }
 
 impl Session {
@@ -185,9 +211,15 @@ impl Session {
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        let picks = [Some(&self.tool), self.lender.as_ref()]
+            .map(|tool| tool.and_then(|tool| tool.held_mesh_points()).filter(|points| !points.is_empty()).cloned());
+        let points_before = self.active().filter(|_| picks.iter().any(Option::is_some)).map(|st| (st.uid, st.doc.clone(), picks));
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
-        self.poll_fonts();
+        let history_font_poll = self.poll_fonts_before_command(id, params);
+        // So are Repeaters evaluated before a plug-in was installed or removed.
+        self.poll_plugin_art();
+        let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
         let restoration = self.replaying && params[cmd::fileio::RESTORED_SELECTION] == true && cmd::fileio::restores_selection(id);
@@ -198,6 +230,18 @@ impl Session {
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params, run_spec, preview))
         });
         self.restoring_selection = was_restoring;
+        if r.is_err()
+            && let Some(poll) = history_font_poll
+        {
+            self.restore_font_selection_after_failed_history_poll(poll);
+        }
+        if let Some((uid, doc, picks)) = points_before {
+            for (slot, picked) in picks.into_iter().enumerate() {
+                if let Some(picked) = picked {
+                    self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);
+                }
+            }
+        }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
@@ -205,9 +249,78 @@ impl Session {
         {
             st.selections = st.selections.wrapping_add(1);
         }
-        match r {
+        let mut r = match r {
             Err(e) if restoration => cmd::fileio::skipped_restoration(&e).ok_or(e),
             r => r,
+        };
+        // A top-level command may have noticed a change to the available fonts before the
+        // window's next poll. Report the lost range to automation too, in replies to actual edits
+        // or font refreshes. Hybrid commands' query results may be used as dialog parameters,
+        // so even an object reply to a read must keep its exact schema.
+        if self.depth == 0
+            && let Some(uid) = self.active().map(|st| st.uid)
+            && self.font_reflow_selection_lost.contains(&uid)
+            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+                || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
+            && let Ok(Value::Object(fields)) = &mut r
+        {
+            let warning = cmd::FONT_REFLOW_SELECTION_WARNING;
+            let reported = match fields.get_mut("warning") {
+                Some(Value::String(existing)) => {
+                    if !existing.contains(warning) {
+                        if !existing.is_empty() {
+                            existing.push_str("; ");
+                        }
+                        existing.push_str(warning);
+                    }
+                    true
+                }
+                None | Some(Value::Null) => {
+                    fields.insert("warning".into(), Value::String(warning.into()));
+                    true
+                }
+                _ => false,
+            };
+            if reported {
+                if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
+                    && !details.iter().any(|detail| detail.as_str() == Some(warning))
+                {
+                    details.push(Value::String(warning.into()));
+                }
+                self.font_reflow_selection_lost.remove(&uid);
+            }
+        }
+        r
+    }
+
+    /// After a command, a step of a batch included, unpick the held mesh points on each
+    /// object of document `uid` whose points have other numbers than in `doc`, the document from
+    /// before it: an edit, Undo or Redo can renumber them. A command that failed (`failed`: a batch
+    /// that rolled back) gives back `picked`, the points picked before it, where their layout still
+    /// matches. During an interaction, save the baseline with the first dropped picks for restoration.
+    fn keep_valid_mesh_picks(&mut self, uid: u64, doc: &Arc<Document>, picked: MeshPointSelection, failed: bool, slot: usize) {
+        let Some(st) = self.active().filter(|st| st.uid == uid) else { return };
+        let tool = if slot == 0 { Some(&self.tool) } else { self.lender.as_ref() };
+        let Some(tool) = tool else { return };
+        let (same_doc, now) = (Arc::ptr_eq(doc, &st.doc), tool.held_mesh_points().filter(|points| !points.is_empty()));
+        if same_doc && (!failed || now.is_some_and(|now| Arc::ptr_eq(now, &picked))) {
+            return;
+        }
+        let picked = if failed { picked } else { now.cloned().unwrap_or_default() };
+        let renumbered = renumbered_mesh_picks(doc, &st.doc, &picked);
+        let picked = if !renumbered.is_empty() {
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                it.mesh_picks_before_drop[slot].get_or_insert_with(|| (it.doc.clone(), picked.clone()));
+            }
+            Arc::new(picked.iter().copied().filter(|(id, _)| !renumbered.contains(id)).collect())
+        } else if failed {
+            picked
+        } else {
+            return;
+        };
+        let tool = if slot == 0 { Some(&mut self.tool) } else { self.lender.as_mut() };
+        if let Some(tool) = tool {
+            tool.keep_mesh_points(picked);
         }
     }
 
@@ -314,6 +427,10 @@ impl Session {
         run_spec: impl FnOnce(&mut Self, &CommandSpec, &Value) -> Result<Value>,
         preview: Option<&cmd::print::PreviewArtwork>,
     ) -> Result<Value> {
+        // Coordinates the command checks without the document are checked against the active
+        // document's limit (an infinite canvas reaches further); a command with no document open
+        // uses a standard canvas's.
+        let _limit = vectorcraft_doc::canvas::CoordLimit::set(self.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()));
         // A key the command's params description doesn't name is a parameter error (#1442), before
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
@@ -357,7 +474,7 @@ impl Session {
         // Clear's menu needs a selection; an agent supplying explicit targets only needs a
         // document. The command validates those targets before making any edit. Cut and Copy given
         // the artboards the journal recorded need only a document too, whatever is selected and
-        // whichever tool is chosen.
+        // whichever tool is chosen, and so does Change Case given the characters the journal recorded.
         let given = given_ids(spec.params, params);
         // The guide commands take ruler guides by index; an object command given one's id is refused.
         if !TAKES_GUIDE_IDS.contains(&id)
@@ -379,8 +496,9 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear" && params.get("ids").is_some())
+        let enabled = if (id == "edit.clear" && (params.get("ids").is_some() || params.get("points").is_some_and(|v| !v.is_null())))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
+            || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
         {
             cmd::has_doc(self)
         } else if select_first.is_some() {
@@ -450,6 +568,8 @@ impl Session {
         if self.depth != 0 {
             // The next batch step can measure/outline definitions this step adopted.
             cmd::compositefonts::sync(self);
+            // It can read Repeaters whose boundary draws a plug-in effect too.
+            self.evaluate_plugin_art_after_step();
         }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
@@ -490,7 +610,7 @@ impl Session {
                 {
                     after.clone_from(&self.paint);
                     e.recost_paints();
-                    st.history.trim();
+                    st.trim_history();
                 }
             }
         }
@@ -504,7 +624,10 @@ impl Session {
             // composite fonts, also where no frame polls for it (the automation interface), and
             // before the active tool hears of the command below. The Type tool keeps its caret within
             // the text that flowed; Undo and Redo place it by the text as it ends.
-            if self.poll_fonts_quietly().0 && !matches!(id, "edit.undo" | "edit.redo") {
+            let relaid = self.poll_fonts_quietly().0;
+            // The same for Repeaters evaluated before a plug-in was installed or removed, by this
+            // command included.
+            if (self.poll_plugin_art_quietly().0 || relaid) && !matches!(id, "edit.undo" | "edit.redo") {
                 self.notify_text_tool("text.relayoutAfterCommand");
             }
         }

@@ -2043,6 +2043,35 @@ fn change_case_from_the_menu_changes_the_selected_characters_after_the_fonts_cha
     }
 }
 
+#[test]
+fn explicit_font_refresh_preserves_the_type_range_during_font_hover() {
+    if !crate::testing::in_own_process("menus::tests::explicit_font_refresh_preserves_the_type_range_during_font_hover") {
+        return;
+    }
+    let family = "Casefonts Explicit Refresh Hover Sans";
+    let (mut app, frames, story) = story_before_its_font(family);
+    let b = frames[1];
+    let (at, word) = words_of(&app, b)[0].clone();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": at, "caret": at + word.len()}));
+    let history = app.session.active().unwrap().history.undo.len();
+    let owner = egui::Id::unique("font hover refresh");
+    crate::font_menu::apply_preview(&mut app, owner, craft::behavior::Preview::Shows("Source Serif 4".into()), None);
+    assert!(app.session.in_interaction(), "the preview is open");
+
+    add_font_elsewhere(family);
+    let reply = app.run("text.rescanFonts", json!({})).unwrap();
+    let (frame, start, end) = crate::panels::character::text_editing(&app).expect("the editable range is retained");
+    let shown = case_text(&app, frame.0).plain_text();
+    assert_eq!(shown.get(start..end), Some(word.as_str()), "the selected word survives the actual font refresh");
+    assert!(reply["warning"].is_null());
+    assert!(!app.session.in_interaction(), "the font hover has ended before refreshing the fonts");
+    assert!(app.font_preview_owner.is_none());
+    assert_eq!(app.session.active().unwrap().history.undo.len(), history, "font refresh and hover do not add history");
+    assert_eq!(joined(&app, &frames), story);
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()));
+}
+
 /// Type > Change Case while type waits to be laid out in fonts that changed: when the new layout
 /// flows the selected characters into the next frame, the Type tool edits that frame, and they
 /// change there, not the whole frame they left. The anchor stays at the end it was at.
@@ -2064,6 +2093,27 @@ fn change_case_from_the_menu_follows_the_selected_characters_after_the_fonts_cha
     let o = app.session.tool_options();
     assert_eq!((&o["anchor"], &o["caret"]), (&json!(now + word.len()), &json!(now)));
     assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(c)]);
+}
+
+/// An action whose Change Case step names no type, as Insert Menu Item adds it, changes the
+/// characters the Type tool selects when it plays, also when the fonts moved them to another frame.
+#[test]
+fn an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change() {
+    use crate::panels::actions::tests_support::{action, push_set};
+
+    const FAMILY: &str = "Casefonts Action Sans";
+    if !crate::testing::in_own_process("menus::tests::an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change") {
+        return;
+    }
+    let (mut app, frames, story) = story_before_its_font(FAMILY);
+    push_set(&mut app, "Case", vec![action("Capitals", &[("type.changeCase", json!({"case": "upper"}))])]);
+    let (at, word) = words_of(&app, frames[1]).pop().unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": at, "caret": at + word.len()}));
+    add_font_elsewhere(FAMILY);
+    app.run("ui.action.play", json!({"action": "Capitals"})).unwrap();
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
+    let now = case_text(&app, frames[2]).plain_text().find(&word.to_uppercase()).expect("the word flowed into the third frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(frames[2]), now, now + word.len())));
 }
 
 /// Type > Change Case changes nothing, and the status bar says why, when the fonts changed and the

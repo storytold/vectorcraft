@@ -1159,7 +1159,7 @@ pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     }
 }
 
-struct RepeatExpansion<'a> {
+pub(super) struct RepeatExpansion<'a> {
     placed: &'a mut HashSet<NodeId>,
     copies_left: usize,
     symbols_left: u64,
@@ -1167,7 +1167,7 @@ struct RepeatExpansion<'a> {
 }
 
 impl<'a> RepeatExpansion<'a> {
-    fn new(placed: &'a mut HashSet<NodeId>) -> Self {
+    pub(super) fn new(placed: &'a mut HashSet<NodeId>) -> Self {
         Self {
             placed,
             copies_left: vectorcraft_doc::live::MAX_GENERATED,
@@ -1177,7 +1177,7 @@ impl<'a> RepeatExpansion<'a> {
     }
 
     /// Install the completed subtree at the original Repeat's ID and position.
-    fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+    pub(super) fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
         let Some(n) = d.node(id).cloned() else { return Ok(()) };
         let mut art = self.copies(d, &n)?;
         self.finish_copies(d, &mut art, nested, 0)?;
@@ -1185,6 +1185,10 @@ impl<'a> RepeatExpansion<'a> {
         d.remove(id)?;
         d.insert(parent, index, art)?;
         Ok(())
+    }
+
+    pub(super) fn into_linked(self) -> Vec<NodeId> {
+        self.linked_sampled_symbols
     }
 
     /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
@@ -1741,7 +1745,7 @@ mod expansion_tests {
         doc.insert(doc.default_layer(), 0, instance).unwrap();
         let mut doc = Arc::new(doc);
         let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
-        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, false).unwrap();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, None).unwrap();
         assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
     }
 }

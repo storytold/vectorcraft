@@ -347,26 +347,36 @@ fn on_canvas(m: &[f64; 6], s: &[f64; 8]) -> [f64; 8] {
 }
 
 /// The scale of the frame matrix `m` and its turn (the matrix without its scale or its move), or
-/// `None` for a matrix that mirrors, has no size or isn't finite.
+/// `None` for a matrix that mirrors, has no size, isn't finite or can't be turned back.
 fn turn_of(m: &[f64; 6]) -> Option<(f64, Affine)> {
     let [a, b, c, d, ..] = *m;
     let det = a * d - b * c;
     let scale = det.abs().sqrt();
-    (scale.is_finite() && scale > 1e-6 && det > 0.0).then(|| (scale, Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0])))
+    let turn = Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0]);
+    // The norm says how far the type reaches off its path ([`Story::region`]).
+    let usable = turn.spectral_norm().is_finite() && turn.inverse().is_finite();
+    (scale.is_finite() && scale > 1e-6 && det > 0.0 && usable).then_some((scale, turn))
 }
 
-/// The scale and turn of the frame `kind` that its text object takes ([`Story::node`]; `threaded`:
-/// a frame past the first of threaded type), or `None` when no text object is made from it: a
-/// point frame of threaded type, or a frame matrix [`turn_of`] refuses. The glyphs on a path follow
-/// its tangent and grow by one scale, so a path frame whose matrix also stretches or slants them
-/// makes none either (the page draws that type).
+/// How far from a turn and one scale the matrix of a path frame may be, as a share of that scale,
+/// for its type to be made without the stretch: its glyphs are then off by at most about a
+/// thousandth of their size.
+const EVEN_PATH_TYPE: f64 = 1e-3;
+
+/// The scale of the frame `kind` and the transform its text object takes round it
+/// ([`Story::node`]; `threaded`: a frame past the first of threaded type), or `None` when no text
+/// object is made from it: a point frame of threaded type, or a frame matrix [`turn_of`] refuses.
+/// The glyphs on a path follow its tangent and grow by one scale, so type on a path takes no
+/// transform from a matrix that only turns and scales it (within [`EVEN_PATH_TYPE`]). A matrix that
+/// also stretches or slants the type is its transform, with the path in the type's own space.
 fn frame_turn(kind: &FrameKind, threaded: bool) -> Option<(f64, Affine)> {
     match kind {
         FrameKind::Point(m) => turn_of(m).filter(|_| !threaded),
         FrameKind::Area(_, _, m) => turn_of(m),
-        FrameKind::OnPath { matrix, .. } => turn_of(matrix).filter(|(_, turn)| {
+        FrameKind::OnPath { matrix, .. } => turn_of(matrix).map(|(scale, turn)| {
             let [a, b, c, d, ..] = turn.as_coeffs();
-            (a - d).abs() < 1e-6 && (b + c).abs() < 1e-6
+            let even = (a - d).abs() < EVEN_PATH_TYPE && (b + c).abs() < EVEN_PATH_TYPE;
+            (scale, if even { Affine::IDENTITY } else { turn })
         }),
     }
 }
@@ -936,8 +946,8 @@ impl Texts {
         TEXTS_READS.set(TEXTS_READS.get() + 1);
         let start = find(data, b"%AI11_BeginTextDocument", 0)?;
         let from = find(data, b"/ASCII85Decode", start)? + b"/ASCII85Decode".len();
-        let end = find(data, b"~>", from)? + 2;
-        // Each line after the first starts with a `%`.
+        // Each line after the first starts with a `%`, and the end may be split across two of them.
+        let end = super::lex::ascii85_end(data.get(from..)?)?.end + from;
         // ASCII85 makes at most four bytes of a character (`z`): more than this would be over `MAX_BYTES`.
         if end - from > MAX_BYTES / 4 {
             return None;
@@ -2085,7 +2095,8 @@ impl Story {
         let r = match self.frames.first()? {
             FrameKind::Area(s, ..) => bounds(s)?,
             kind @ FrameKind::OnPath { segments, .. } => {
-                let size = size * frame_turn(kind, false).map_or(1.0, |(scale, _)| scale);
+                // Stretched type stands off its path by as much as the stretch takes it.
+                let size = size * frame_turn(kind, false).map_or(1.0, |(scale, turn)| scale * turn.spectral_norm());
                 bounds(segments)?.inflate(size * 1.5, size * 1.5)
             }
             FrameKind::Point(m) => {
@@ -2163,14 +2174,17 @@ impl Story {
             FrameKind::Area(s, _, _) => (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) }),
             FrameKind::OnPath { segments, start, end, options, .. } => {
                 let n = segments.len() as f64;
+                // Stretched type keeps its path in the type's own space, where the brackets are
+                // measured and the glyphs are laid out.
+                let to_own = turn.inverse() * to_doc;
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
                 // full turn, see `TextKind::path_span`); an open one's end at its end is none, unless
                 // a flip makes it the place the type starts.
-                let end = (closed(segments) || options.flip || *end < n - 0.02).then(|| length_fraction(segments, *end, template, to_doc));
+                let end = (closed(segments) || options.flip || *end < n - 0.02).then(|| length_fraction(segments, *end, template, to_own));
                 (
                     scale,
-                    Affine::IDENTITY,
-                    TextKind::OnPath { path: path_of(segments, template, to_doc), start: length_fraction(segments, *start, template, to_doc), end },
+                    turn,
+                    TextKind::OnPath { path: path_of(segments, template, to_own), start: length_fraction(segments, *start, template, to_own), end },
                 )
             }
         };
@@ -3064,17 +3078,20 @@ mod tests {
         s.vertical = false;
         sized(&s, (2.0 * h, 10.0 * w), "level, scaled");
         // Type on a path reaches as far from it as its size at the frame's scale.
-        let on_path = |scale: f64| FrameKind::OnPath {
+        let on_path = |across: f64, down: f64| FrameKind::OnPath {
             segments: vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]],
             start: 0.0,
             end: 1.0,
             options: PathFrame::default(),
-            matrix: [scale, 0.0, 0.0, scale, 0.0, 0.0],
+            matrix: [across, 0.0, 0.0, down, 0.0, 0.0],
         };
-        s.frames = vec![on_path(1.0)];
+        s.frames = vec![on_path(1.0, 1.0)];
         let (w, h) = size(&s);
-        s.frames = vec![on_path(10.0)];
+        s.frames = vec![on_path(10.0, 10.0)];
         sized(&s, (w + 9.0 * h, 10.0 * h), "on a path, scaled");
+        // Stretched, it reaches as far as the longer way takes it.
+        s.frames = vec![on_path(1.0, 10.0)];
+        sized(&s, (w + 9.0 * h, 10.0 * h), "on a path, stretched");
     }
 
     /// A vertical layout's lines run down the canvas from the anchor, each next one further left:
@@ -4763,21 +4780,64 @@ mod tests {
         assert!(turned.width() < 1e-6 && (turned.height() - plain.width()).abs() < 1e-6, "{turned:?}");
     }
 
+    /// Type on an arch from a quarter of the way along it, in a frame that keeps `options`, as it is
+    /// placed on the document, which here has the canvas's own coordinates.
+    fn arched_type(options: &str) -> Option<TextObject> {
+        let arch = [[0.0, 0.0, 0.0, -80.0, 160.0, -80.0, 160.0, 0.0]];
+        let mut st = story("type", &[0.0], &Para::default());
+        st.frames = vec![on_path_frame_with(&arch, [0.25, 1.0], options).unwrap()];
+        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        let mut node = st.node(NodeId(1), 0, (CANVAS_CENTRE, -CANVAS_CENTRE), to_doc)?;
+        st.flip_on_path(&mut node, 0);
+        st.space_on_path(&mut node, 0, to_doc);
+        match node.kind {
+            NodeKind::Text(t) => Some(*t),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn type_on_a_stretched_path_is_left_to_the_page() {
+    fn stretched_type_on_a_path_draws_as_its_frames_matrix_carries_it() {
         // GUARDS: a frame matrix that stretched the path four times and the type not at all came
-        // in with glyphs twice as wide and twice as tall.
-        let open = [[0.0, 0.0, 30.0, 0.0, 70.0, 0.0, 100.0, 0.0], [100.0, 0.0, 130.0, 0.0, 170.0, 0.0, 200.0, 0.0]];
-        let made = |options: &str| {
-            let mut st = story("type", &[0.0], &Para::default());
-            st.frames = vec![on_path_frame_with(&open, [0.0, 2.0], options).unwrap()];
-            st.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY)
+        // in with glyphs twice as wide and twice as tall, then as no type at all, which lost it
+        // where the file has no page to draw it.
+        let glyphs = |t: &TextObject| -> Vec<Rect> {
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            laid.glyphs.iter().map(|g| kurbo::Shape::bounding_box(&(t.xf * g.outline.clone()))).collect()
         };
-        assert!(made("/2 [ 4 0 0 1 0 0 ]").is_none());
-        assert!(made("/2 [ 1 0.5 0 1 0 0 ]").is_none());
-        // A uniform scale and a turn are still made.
-        assert!(made("/2 [ 2 0 0 2 0 0 ]").is_some());
-        assert!(made("/2 [ 0 2 -2 0 0 0 ]").is_some());
+        for options in ["", "/11 << /0 false /4 30 >>", "/11 << /0 true /4 30 >>"] {
+            let plain = arched_type(options).unwrap();
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &plain);
+            assert_eq!(laid.glyphs.len(), 4, "{options}");
+            // Stretched across and down, slanted, and turned a quarter with a stretch.
+            for m in [[4.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 3.0], [1.0, 0.5, 0.0, 1.0], [0.0, 2.0, -1.0, 0.0]] {
+                let [a, b, c, d] = m;
+                let t = arched_type(&format!("/2 [ {a} {b} {c} {d} 0 0 ] {options}")).unwrap();
+                let carried = Affine::new([a, b, c, d, 0.0, 0.0]);
+                let want: Vec<Rect> = laid.glyphs.iter().map(|g| kurbo::Shape::bounding_box(&(carried * g.outline.clone()))).collect();
+                let got = glyphs(&t);
+                assert_eq!(got.len(), want.len(), "{m:?} {options}");
+                for (g, w) in got.iter().zip(&want) {
+                    let off = [g.x0 - w.x0, g.y0 - w.y0, g.x1 - w.x1, g.y1 - w.y1].into_iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+                    assert!(off < 0.05, "{m:?} {options}: {g:?}, not {w:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearly_even_type_on_a_path_takes_no_transform() {
+        // GUARDS: a horizontal scale of 0.99999 made no type on a path.
+        for even in ["/2 [ 0.99999 0 0 1 0 0 ]", "/2 [ 2 0 0 2 0 0 ]", "/2 [ 0 2 -2 0 0 0 ]"] {
+            assert_eq!(arched_type(even).unwrap().xf, Affine::IDENTITY, "{even}");
+        }
+        assert_ne!(arched_type("/2 [ 1.01 0 0 1 0 0 ]").unwrap().xf, Affine::IDENTITY, "a stretch that shows is kept");
+        // Mirrored type makes none, nor does a matrix that flattens it, one whose stretch is past
+        // what a number holds, or one too close to flat to be turned back.
+        let close_to_flat = "/2 [ 97.6 27.4 458.71999999999997 128.78 0 0 ]";
+        for none in ["/2 [ -1 0 0 1 0 0 ]", "/2 [ 1 2 1 2 0 0 ]", "/2 [ 1e160 0 0 1e-160 0 0 ]", close_to_flat] {
+            assert!(arched_type(none).is_none(), "{none}");
+        }
     }
 
     #[test]

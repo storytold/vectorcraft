@@ -2140,18 +2140,26 @@ fn a_spirals_divergence_keeps_the_key_anchor_but_its_turns_clear_it() {
     assert!(selected(&s, id).is_empty());
 }
 
+/// A reversed spiral is a plain path, as a reversed live shape is, so a setting does not draw it
+/// forward again.
 #[test]
-fn configuring_a_reversed_spirals_divergence_clears_the_key_anchor() {
+fn configuring_a_reversed_spiral_leaves_its_anchors_and_key_anchor() {
     let mut s = session();
     let r = s.execute("addon.shapes.spiral", &json!({"cx": 300, "cy": 200, "radius": 60, "turns": 3, "divergence": 1})).unwrap();
     let id = NodeId(r["id"].as_u64().unwrap());
+    let forward = pts(&s, id);
     s.execute("path.reverse", &json!({"ids": [id.0]})).unwrap();
+    let reversed = pts(&s, id);
+    assert_ne!(reversed, forward);
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 3]], "mode": "set"})).unwrap();
     s.execute("select.key", &json!({"id": id.0, "anchor": [0, 3]})).unwrap();
+    let anchors = selected(&s, id);
+    assert_eq!(anchors.len(), 2);
+    let r = s.execute("addon.shapes.configure", &json!({"ids": [id.0], "divergence": 2})).unwrap();
+    assert_eq!(r["updated"], 0);
+    assert_eq!(pts(&s, id), reversed);
     assert_eq!(key_anchor(&s), Some((id, (0, 3))));
-    s.execute("addon.shapes.configure", &json!({"ids": [id.0], "divergence": 2})).unwrap();
-    assert_eq!(key_anchor(&s), None);
-    assert!(selected(&s, id).is_empty());
+    assert_eq!(selected(&s, id), anchors);
 }
 
 #[test]
