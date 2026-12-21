@@ -1,6 +1,6 @@
 //! Bounded ownership of authored replacement text (ISO 32000-1, 14.9.4).
 
-use super::state::{Builder, HeldStroke};
+use super::state::{Builder, GlyphRun, HeldStroke};
 use super::{Affine, Look, Placement, Shape, TextLine, Upright};
 use crate::import_text::TextContent;
 
@@ -63,7 +63,15 @@ impl ActualText {
 impl Builder<'_> {
     /// The authored path never enters ordinary visual glyph reordering. The font was matched
     /// against the glyph's original Unicode, not against this replacement's characters.
-    pub(super) fn actual_glyph(&mut self, o: &craft::pdf::interpret::font::OutlineGlyph, m: Affine, at: Placement, look: Look, opacity: f32) -> bool {
+    pub(super) fn actual_glyph(
+        &mut self,
+        o: &craft::pdf::interpret::font::OutlineGlyph,
+        m: Affine,
+        at: Placement,
+        look: Look,
+        opacity: f32,
+        outline: impl Fn() -> Option<GlyphRun>,
+    ) -> bool {
         let key = o.font_cache_key();
         // A fill and stroke callback for the same glyph consumes its text only once: the stroke
         // goes over the glyph of the span filled, matched as the stroke pass ends as any other
@@ -79,7 +87,7 @@ impl Builder<'_> {
                 text: String::new(),
                 stroke: stroke.clone(),
                 overprint: look.overprint_stroke,
-                glyph: None,
+                glyph: outline(),
                 actual: true,
                 first: (0, 0),
             };
@@ -117,6 +125,7 @@ impl Builder<'_> {
             }
             self.text = Some(line);
         }
+        self.text_glyphs.extend(outline());
         let mut ink = o.outline();
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()

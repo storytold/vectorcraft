@@ -435,7 +435,7 @@ fn wide_tracking_keeps_the_files_ligature() {
     );
 }
 
-fn vertical_file_pdf(glyphs: &[(&str, &str)], spacing: i32, rendering: u8) -> Vec<u8> {
+fn vertical_file_pdf(glyphs: &[(&str, &str)], adjustments: &[i32], rendering: u8, first_actual: Option<&str>) -> Vec<u8> {
     use std::fmt::Write;
 
     let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
@@ -449,7 +449,7 @@ fn vertical_file_pdf(glyphs: &[(&str, &str)], spacing: i32, rendering: u8) -> Ve
         glyphs.len()
     );
     let mut codes = Vec::new();
-    for &(glyph, text) in glyphs {
+    for (i, &(glyph, text)) in glyphs.iter().enumerate() {
         let gid = serif_glyph(&face, glyph);
         write!(map, "<{gid:04X}> <").unwrap();
         for unit in text.encode_utf16() {
@@ -457,37 +457,54 @@ fn vertical_file_pdf(glyphs: &[(&str, &str)], spacing: i32, rendering: u8) -> Ve
         }
         map.push_str("> ");
         codes.push(format!("<{gid:04X}>"));
+        if let Some(adjustment) = adjustments.get(i) {
+            codes.push(adjustment.to_string());
+        }
     }
     map.push_str("endbfchar endcmap end end");
-    let content = format!("{rendering} Tr [{}] TJ", codes.join(&format!(" {spacing} ")));
+    let content = if let Some(actual) = first_actual {
+        format!("{rendering} Tr /Span << /ActualText ({actual}) >> BDC {} Tj EMC [{}] TJ", codes[0], codes[1..].join(" "))
+    } else {
+        format!("{rendering} Tr [{}] TJ", codes.join(" "))
+    };
     custom_pdf(&content, font, "", &[descendant, descriptor, program, stream("", map.as_bytes())])
 }
 
 #[test]
 fn vertical_file_ligature_keeps_its_ink_with_wide_tracking() {
-    let bytes = vertical_file_pdf(&[("o", "o"), ("x", "x"), ("fi", "fi")], 400, 0);
-    let report = import(&bytes);
-    let texts = texts(&report.document);
-    let text = text_of(&texts, "oxfi");
-    assert!(text.vertical);
-    assert!(text.runs.iter().any(|r| r.text.contains("fi") && r.style.tracking > vectorcraft_text::LIGATURE_TRACKING_LIMITS.1));
     let db = FontDb::global();
-    let laid = vectorcraft_text::layout(db, text);
-    assert_eq!(laid.glyphs.len(), 3, "the file drew three glyphs");
-    assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()));
+    for adjustments in [[400, 400], [250, 550]] {
+        let bytes = vertical_file_pdf(&[("o", "o"), ("x", "x"), ("fi", "fi")], &adjustments, 0, None);
+        let report = import(&bytes);
+        let texts = texts(&report.document);
+        let text = text_of(&texts, "oxfi");
+        assert!(text.vertical);
+        assert!(text.runs.iter().any(|r| r.text.contains("fi") && r.style.tracking > vectorcraft_text::LIGATURE_TRACKING_LIMITS.1));
+        let laid = vectorcraft_text::layout(db, text);
+        assert_eq!(laid.glyphs.len(), 3, "the file drew three glyphs");
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()));
+        let steps = [laid.glyphs[0].advance, laid.glyphs[1].advance];
+        let expected = adjustments.map(|n| 20.0 * (1.0 + f64::from(n) / 1000.0));
+        assert!((steps.iter().sum::<f64>() - expected.iter().sum::<f64>()).abs() < 0.05, "{adjustments:?}: {steps:?}");
+        if adjustments[0] == adjustments[1] {
+            assert!((steps[0] - expected[0]).abs() < 0.05, "{steps:?}");
+        }
+    }
 }
 
 #[test]
 fn vertical_file_ligature_too_long_keeps_the_painted_outlines() {
     let long = "f".repeat(MAX_LIGATURE_CHARS + 1);
-    let bytes = vertical_file_pdf(&[("x", "x"), ("f", &long)], 400, 2);
-    let reference = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
-    let report = import(&bytes);
-    assert!(texts(&report.document).is_empty());
-    assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
-    let paths = outlines(&report.document);
-    assert!(!paths.elements().is_empty());
-    assert_eq!(paths.bounding_box(), outlines(&reference.document).bounding_box());
+    for actual in [None, Some("X")] {
+        let bytes = vertical_file_pdf(&[("x", "x"), ("f", &long)], &[400], 2, actual);
+        let reference = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+        let report = import(&bytes);
+        assert!(texts(&report.document).is_empty());
+        assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+        let paths = outlines(&report.document);
+        assert!(!paths.elements().is_empty());
+        assert_eq!(paths.bounding_box(), outlines(&reference.document).bounding_box(), "ActualText {actual:?}");
+    }
 }
 
 #[test]

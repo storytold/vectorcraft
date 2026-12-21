@@ -1153,10 +1153,15 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     }
     let laid = vectorcraft_text::layout(db, &point(t));
     let natural: f64 = laid.glyphs.iter().map(|g| g.advance).sum();
-    let chars: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
+    // A retained vertical ligature takes one tracking step for its entire cluster.
+    let positions = if t.vertical && t.file_fonts.is_some() {
+        laid.glyphs.chunk_by(|a, b| a.byte == b.byte).count()
+    } else {
+        t.runs.iter().map(|r| r.text.chars().count()).sum()
+    };
     let mut bounds = (!on_path).then_some(laid.bounds);
-    if chars > 1 && s.length.is_finite() && (s.length - natural).abs() > s.size * 0.01 {
-        let (tracking, spaces) = spacing(&laid, &s.gaps, s.length - natural, chars, s.size, spacing_em(t, s.size));
+    if positions > 1 && s.length.is_finite() && (s.length - natural).abs() > s.size * 0.01 {
+        let (tracking, spaces) = spacing(&laid, &s.gaps, s.length - natural, positions, s.size, spacing_em(t, s.size));
         t.runs = tracked(std::mem::take(&mut t.runs), tracking, &spaces);
         // Tracked: laid out again for its bounds.
         bounds = None;
@@ -1554,8 +1559,8 @@ pub(crate) fn median(mut v: Vec<f64>) -> Option<f64> {
 /// that would put the glyphs after them more than a tenth of an em off (a barcode's digits, set in
 /// groups apart). Those take their own tracking, given with their byte offsets. `em`: the em the
 /// tracking is thousandths of, in points ([`spacing_em`]).
-fn spacing(laid: &TextLayout, gaps: &[(usize, f64)], extra: f64, chars: usize, size: f64, em: f64) -> (f64, Vec<(usize, f64)>) {
-    let pairs = chars.saturating_sub(1).max(1) as f64;
+fn spacing(laid: &TextLayout, gaps: &[(usize, f64)], extra: f64, positions: usize, size: f64, em: f64) -> (f64, Vec<(usize, f64)>) {
+    let pairs = positions.saturating_sub(1).max(1) as f64;
     // The advance of the first glyph laid out at each byte offset.
     let space: HashMap<usize, f64> = laid.glyphs.iter().rev().map(|g| (g.byte, g.advance)).collect();
     // The space and the character before it take `need` (the gap less the space) between them;

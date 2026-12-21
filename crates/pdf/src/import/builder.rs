@@ -1629,7 +1629,8 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity);
+            let outline = || glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
+            return self.actual_glyph(o, m, at, look, opacity, outline);
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position
