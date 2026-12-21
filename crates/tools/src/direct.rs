@@ -1817,7 +1817,7 @@ impl DirectSelectionTool {
         let point = cx.point_tol();
         self.mesh.hit(cx, &cx.selection.objects, p).is_some()
             || hit_handle(cx, p, point).is_some()
-            || self.spine.is_some_and(|sel| hit_spine_handle(cx, sel, p, point).is_some())
+            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some()
             || hit_spine_point(cx, p, point).is_some()
     }
 

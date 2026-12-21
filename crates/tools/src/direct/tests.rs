@@ -208,6 +208,19 @@ fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
         tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y));
         if focused_handle {
             assert!(matches!(tool.state, State::SpineHandle { id, .. } if id == blend));
+            // Deselecting the blend can leave its last focus stored in the tool,
+            // but the hidden handle must no longer suppress an anchor hover or press.
+            let none = Selection::default();
+            let c = ToolContext { selection: &none, ..c };
+            let mut tool = DirectSelectionTool::new(false);
+            tool.spine = Some((blend, 1));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+            assert_eq!(tool.hover_mark(&c), Some((path_id, p + Vec2::new(4.25, 0.0))));
+            assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
+            assert_eq!(
+                tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+                vec![Action::Exec("select.anchors".into(), json!({"id": path_id.0, "anchors": [[0, 0]], "mode": "set"}))]
+            );
         } else {
             assert!(matches!(tool.state, State::SpinePoint { id, .. } if id == blend));
         }
