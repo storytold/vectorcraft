@@ -10,6 +10,7 @@ use kurbo::{Point, Rect, Shape};
 use vectorcraft_doc::{Document, FILE_FONT_MIME, TextObject};
 use vectorcraft_text::{FontDb, FontMatch, MAX_LIGATURE_CHARS};
 
+use crate::tests::actual_text::{custom_pdf, stream};
 use crate::tests::live_text::{SOURCE_SERIF, outlines, renamed, texts, uninstalled_serif};
 use crate::*;
 
@@ -432,6 +433,61 @@ fn wide_tracking_keeps_the_files_ligature() {
         laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()),
         "every glyph has ink from the font kept with the document"
     );
+}
+
+fn vertical_file_pdf(glyphs: &[(&str, &str)], spacing: i32, rendering: u8) -> Vec<u8> {
+    use std::fmt::Write;
+
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let font = b"<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /Identity-V /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>";
+    let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 /DW2 [880 -1000] >>".to_vec();
+    let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>".to_vec();
+    let program = uninstalled_serif();
+    let program = stream(&format!("/Length1 {}", program.len()), &program);
+    let mut map = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {} beginbfchar ",
+        glyphs.len()
+    );
+    let mut codes = Vec::new();
+    for &(glyph, text) in glyphs {
+        let gid = serif_glyph(&face, glyph);
+        write!(map, "<{gid:04X}> <").unwrap();
+        for unit in text.encode_utf16() {
+            write!(map, "{unit:04X}").unwrap();
+        }
+        map.push_str("> ");
+        codes.push(format!("<{gid:04X}>"));
+    }
+    map.push_str("endbfchar endcmap end end");
+    let content = format!("{rendering} Tr [{}] TJ", codes.join(&format!(" {spacing} ")));
+    custom_pdf(&content, font, "", &[descendant, descriptor, program, stream("", map.as_bytes())])
+}
+
+#[test]
+fn vertical_file_ligature_keeps_its_ink_with_wide_tracking() {
+    let bytes = vertical_file_pdf(&[("o", "o"), ("x", "x"), ("fi", "fi")], 400, 0);
+    let report = import(&bytes);
+    let texts = texts(&report.document);
+    let text = text_of(&texts, "oxfi");
+    assert!(text.vertical);
+    assert!(text.runs.iter().any(|r| r.text.contains("fi") && r.style.tracking > vectorcraft_text::LIGATURE_TRACKING_LIMITS.1));
+    let db = FontDb::global();
+    let laid = vectorcraft_text::layout(db, text);
+    assert_eq!(laid.glyphs.len(), 3, "the file drew three glyphs");
+    assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()));
+}
+
+#[test]
+fn vertical_file_ligature_too_long_keeps_the_painted_outlines() {
+    let long = "f".repeat(MAX_LIGATURE_CHARS + 1);
+    let bytes = vertical_file_pdf(&[("x", "x"), ("f", &long)], 400, 2);
+    let reference = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let report = import(&bytes);
+    assert!(texts(&report.document).is_empty());
+    assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    let paths = outlines(&report.document);
+    assert!(!paths.elements().is_empty());
+    assert_eq!(paths.bounding_box(), outlines(&reference.document).bounding_box());
 }
 
 #[test]

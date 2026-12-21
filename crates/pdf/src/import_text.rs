@@ -280,8 +280,8 @@ pub(crate) struct TextLine {
     pub file_conflict: bool,
 }
 
-/// Where the file put a glyph: the glyph's index in the line, and its advance in the file's font
-/// (points) when it shows one character (`None` for a ligature's several).
+/// Where the file put a glyph and how many characters it shows. `advance` is the advance in
+/// points for a single mapped horizontal character.
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     glyph: usize,
@@ -445,6 +445,8 @@ impl TextLine {
             self.at = at;
             self.opacity = opacity;
             self.runs.clear();
+            self.baseline.clear();
+            self.slots.clear();
             self.filled.clear();
             self.stroked = 0;
             self.column = false;
@@ -454,8 +456,7 @@ impl TextLine {
         let Some((last, _, run)) = self.runs.last_mut() else {
             self.runs.push((look.clone(), 0.0, text.to_string()));
             self.last_start = 0;
-            self.record_filled(look, at, content);
-            self.authored.extend(text.chars().map(|_| content.authored()));
+            self.record_upright_glyph(look, at, content);
             (self.upright, self.next, self.last, self.last_at) = (Some(upright), at.origin + down * at.size, at.origin, at);
             self.last_closed = false;
             return true;
@@ -480,6 +481,7 @@ impl TextLine {
         // out (the tracking set in `finish` keeps narrower gaps).
         if !matches!(content, TextContent::Pen) && step > size * 0.9 && !run.is_empty() && !run.ends_with(is_space) && !text.starts_with(is_space) {
             run.push(' ');
+            self.slots.push(None);
             self.authored.push(false);
         }
         if last.takes(look)
@@ -492,13 +494,26 @@ impl TextLine {
             self.runs.push((look.clone(), 0.0, text.to_string()));
             self.last_start = 0;
         }
-        self.record_filled(look, at, content);
-        self.authored.extend(text.chars().map(|_| content.authored()));
+        self.record_upright_glyph(look, at, content);
         self.next = at.origin + down * at.size;
         self.last = at.origin;
         self.last_at = at;
         self.last_closed = false;
         true
+    }
+
+    /// Records an upright glyph and the characters it represents in the column.
+    fn record_upright_glyph(&mut self, look: &Look, at: Placement, content: TextContent<'_>) {
+        self.record_filled(look, at, content);
+        let glyph = self.baseline.len();
+        self.baseline.push(at.origin);
+        let characters = content.text().chars().count();
+        if characters != 0 {
+            let slot = (!content.authored()).then_some(Slot { glyph, advance: None, characters });
+            self.slots.push(slot);
+            self.slots.extend(std::iter::repeat_n(None, characters - 1));
+            self.authored.extend(std::iter::repeat_n(content.authored(), characters));
+        }
     }
 
     /// Add glyph `text` drawn with `look` at `at` (advancing `advance` points) at `opacity` if
@@ -1126,7 +1141,6 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     let point = |t: &TextObject| TextObject { kind: TextKind::Point, ..t.clone() };
     // The slots also follow reordered text, even when its spacing is measured for the whole line.
     if t.file_fonts.is_some()
-        && !t.vertical
         && let Some(runs) = drawn_ligatures(&point(t), &s.slots)
     {
         t.runs = runs;
