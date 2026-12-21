@@ -1416,6 +1416,8 @@ can tell that a call changed the document. Only the sections the manifest lists 
   `"cmyk"`; `units` are the ruler units as `document.setup` names them; `width` and `height` are the active artboard's
   size in points (`null` without artboards); `bleed` is `[top, bottom, left, right]` in points; `rasterEffectsPpi` is
   the Document Raster Effects Settings resolution; `activeArtboard` is the active artboard's id.
+  When the document has an assigned color profile name, `colorProfiles` gives its `rgb` and `cmyk` names.
+  An unassigned or unavailable name is `null`. Check for the optional object before reading it.
 - `artboards`: every artboard in the Artboards panel's order, with its `id`, which stays the same when artboards are
   reordered, its `index` (its place now), `name`, `rect` (`[x0, y0, x1, y1]` in the document points `bounds` uses) and
   `active`.

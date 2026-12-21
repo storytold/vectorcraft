@@ -491,6 +491,11 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
                 crate::place::window_files(app, ui);
+                if live {
+                    // The child viewport owns the canvas input. Classify it after the canvas
+                    // handles it, so the root's menu refresh sees changes to the text selection.
+                    crate::menus::model::floating_input(app, ui.ctx());
+                }
             }
             crate::canvas::panes::note_fits(app, &areas, &unfitted);
         });

@@ -122,6 +122,26 @@ fn dashes_stay_in_place_as_the_view_pans() {
     assert!(inked(&at_103, left, mid) && !inked(&at_103, right, mid), "a dash, then a gap from x = 103");
 }
 
+#[test]
+fn a_live_transformed_stroke_uses_the_visible_band_after_a_pan() {
+    let mut d = doc_with(&line(4000.0), vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.05))]);
+    let layer = d.layers[0].id;
+    std::sync::Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 20}),
+        visible: true,
+    });
+    let at = Point::new(100.0, 20.0);
+    assert!(cuts(&d, at, ZOOM) > 0, "the effected stroke is cut near the view");
+    let mut r = Renderer::new();
+    let first = render(&mut r, &d, at, false);
+    let mid = SIZE / 2;
+    assert!(inked(&first, 10, mid) && inked(&first, SIZE - 10, mid));
+    assert!(!inked(&first, mid, mid - 20) && !inked(&first, mid, mid + 20));
+    let next = Point::new(500.0, 20.0);
+    assert_eq!(render(&mut r, &d, next, false).pixels, first.pixels, "panning along the stroke preserves its placement");
+}
+
 /// A long plain stroke seen at one place, then at another past the guard band at the same zoom:
 /// the second view draws the line where it is, as a new renderer does.
 #[test]
