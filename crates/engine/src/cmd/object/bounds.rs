@@ -611,11 +611,15 @@ fn fitted_size(
                 let sign = size.signum();
                 let step_fit = whole_copies && sign > 0.0;
                 let start = if (auto_height || step_fit) && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
-                let sample = |magnitude| {
+                let sample = &|magnitude| {
                     let [sx, sy] = scales(sign * magnitude);
                     uniform_spans.as_ref().map_or_else(|| measure(sx, sy), |spans| spans.visual(rp, sx, sy))
                 };
                 refit_uniform(sample, axis, target, start, step_fit)
+                    .or_else(|| {
+                        // Retry an empty whole-copy fit at the unchanged size.
+                        if step_fit && start != 1.0 { refit_uniform(sample, axis, target, 1.0, step_fit) } else { None }
+                    })
                     .map(|(mut magnitude, mut b)| {
                         let side = |b: Rect| [b.width(), b.height()][axis];
                         let tolerance = 1e-9 * target.max(1.0);
@@ -865,7 +869,8 @@ fn refit_preview_floor(
 /// Fit magnitudes while measuring the signed transform. A collapsed seed can miss growing
 /// effects, so try a positive seed. With a `floor`, try that minimum when fixed margins prevent
 /// a closer fit. With no `floor`, sample once at half the current scale when a side is too large
-/// and locally flat, and keep the search result.
+/// and locally flat, keep the search result, and search again from the unchanged size when the
+/// starting scales draw nothing.
 fn fit_drawn_size(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     refi: usize,
@@ -880,7 +885,11 @@ fn fit_drawn_size(
     let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
     let start = (seed(signs[0] * sx, size[0], visual.width()), seed(signs[1] * sy, size[1], visual.height()));
     let measure = |x, y| measure(signs[0] * x, signs[1] * y);
-    let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None, floor.is_none())?;
+    let step_fit = floor.is_none();
+    let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None, step_fit).or_else(|| {
+        // Retry an empty whole-copy fit at the unchanged size.
+        if step_fit && start != (1.0, 1.0) { refit_drawn_box(&measure, size, (1.0, 1.0), free, None, step_fit) } else { None }
+    })?;
     let mut scales = [x, y];
     if let Some(least) = floor {
         let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();

@@ -1254,6 +1254,38 @@ fn proportional_preview_bounds_smaller_than_fixed_stroke_margins_keep_the_repeat
 }
 
 #[test]
+fn preview_bounds_retry_at_unchanged_size_when_the_repeater_seed_has_no_copies() {
+    for params in [
+        json!({"width": 5, "basis": "page", "proportional": true, "strokes": false}),
+        json!({"width": 5, "height": 5, "basis": "page", "strokes": false}),
+    ] {
+        let mut s = session();
+        let outer = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let inner = rect(&mut s, 40.0, 40.0, 20.0, 20.0);
+        select(&mut s, &[outer, inner]);
+        let boundary = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+        let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        s.execute("paint.setStroke", &json!({"ids": [square.0], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [square.0], "weight": 20})).unwrap();
+        s.execute("prefs.set", &json!({"values": {"usePreviewBounds": true, "repeaterResizeChangesCount": true}})).unwrap();
+        select(&mut s, &[boundary, square]);
+        s.execute("object.repeater.make", &json!({"clipped": false})).unwrap();
+        let (w, h, before) = cells_and_copies(&mut s);
+        assert!(before > 0);
+
+        // At the first trial scale, the only cell center within the outer contour lies in the hole.
+        s.execute("object.setBounds", &params).unwrap();
+
+        let width = s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap().width();
+        let (cell_w, cell_h, copies) = cells_and_copies(&mut s);
+        assert!(
+            width > 1.0 && copies > 0 && (cell_w, cell_h) == (w, h),
+            "{params}: boundary width {width}, cells {cell_w} by {cell_h}, copies {copies}"
+        );
+    }
+}
+
+#[test]
 fn reflected_preview_bounds_keep_the_same_fit_with_repeater_extent_on_or_off() {
     let preview = |changes_count| {
         let mut s = session();
