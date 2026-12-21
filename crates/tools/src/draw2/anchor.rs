@@ -184,12 +184,12 @@ fn click_cuts_at(cx: &ToolContext, p: Point) -> bool {
     cut.and_then(|cut| cut.point(cx)).is_some_and(|q| q.distance(p) < 1e-6)
 }
 
-/// Whether pixel or grid snapping would move `p` (past curve-evaluation error). Such a
-/// candidate is dropped before any path search: a click there lands on the moved point,
-/// not on `p`.
+/// Whether the click's snapping would move `p` (past curve-evaluation error), following
+/// the click precedence in [`snap_adjusted`]: pixel snapping wins when both snaps are on.
+/// Such a candidate is dropped before any path search: a click there lands on the moved
+/// point, not on `p`.
 fn snap_moves(cx: &ToolContext, p: Point) -> bool {
-    (cx.snaps_to_pixel(crate::PixelOp::Drawing) && Point::new(p.x.round(), p.y.round()).distance(p) > 1e-9)
-        || (cx.snap_to_grid && cx.snap_grid_point(p).distance(p) > 1e-9)
+    snap_adjusted(cx, p).distance(p) > 1e-9
 }
 
 /// Where pixel or grid snapping puts `p` (arithmetically; target snapping is separate).
@@ -201,6 +201,18 @@ fn snap_adjusted(cx: &ToolContext, p: Point) -> Point {
     } else {
         p
     }
+}
+
+/// The whole-pixel points around `p`; a segment can cross one near its projection even
+/// when the rounded projection itself leaves it.
+fn pixel_points_near(p: Point) -> Vec<Point> {
+    let mut points = Vec::with_capacity(25);
+    for dy in -2..=2 {
+        for dx in -2..=2 {
+            points.push(Point::new(p.x + f64::from(dx), p.y + f64::from(dy)));
+        }
+    }
+    points
 }
 
 /// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
@@ -268,6 +280,11 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
         }
         let adjusted: Vec<Point> = samples.iter().map(|q| snap_adjusted(cx, *q)).filter(|q| !samples.contains(q)).collect();
         samples.extend(adjusted);
+        // With pixel snapping, also search the whole-pixel points around the projection:
+        // the rounded projection can leave the segment while a nearby pixel point crosses it.
+        if cx.snaps_to_pixel(PixelOp::Drawing) {
+            samples.extend(pixel_points_near(snap_adjusted(cx, c.eval(t))));
+        }
         samples.sort_by(|a, b| a.distance(raw).total_cmp(&b.distance(raw)));
         samples.dedup_by(|a, b| a.distance(*b) < 1e-9);
         for q in samples {
