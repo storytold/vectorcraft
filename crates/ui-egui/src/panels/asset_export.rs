@@ -203,7 +203,7 @@ impl DisplayOrder<u64> for Assets<'_> {
     }
 }
 
-impl ItemSource<u64> for Assets {}
+impl ItemSource<u64> for Assets<'_> {}
 
 /// The tile of asset `id`: its art, name, and a 3D badge for a 3D asset.
 fn tile(st: &DocState, id: u64) -> Tile<'_> {
