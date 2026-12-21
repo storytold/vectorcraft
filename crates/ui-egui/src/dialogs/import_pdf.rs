@@ -830,6 +830,12 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         // A `textAs` left with the other params is one `file.place` refuses; null leaves it out.
         if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null) && (!s.ai_preference || s.text_as_given || s.text_as_picked) {
             p["textAs"] = json!(s.text_as.id());
+        } else if !s.places_linked() && s.ai_preference && p.get("textAs").is_none_or(Value::is_null) {
+            // The displayed default belongs to this dialog, even if the preference changes before OK.
+            if p.get("textAsDefault").is_none_or(Value::is_null) {
+                p["textAsDefault"] = json!(s.text_as.id());
+            }
+            p["textAsDefaultForAi"] = json!(true);
         }
         crate::place::run_for_user(app, &p).map(|_| ())
     } else {

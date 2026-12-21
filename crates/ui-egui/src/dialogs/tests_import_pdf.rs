@@ -871,6 +871,22 @@ fn the_text_choice_applies_to_embedded_places_only() {
     assert_eq!(type_objects(&app), before, "placed as outlines");
 }
 
+#[test]
+fn embedded_ai_place_keeps_the_text_default_displayed_at_open() {
+    for (displayed, later, expected) in [("outlines", "text", 0), ("text", "outlines", 1)] {
+        let mut app = app();
+        set_pdf_text(&mut app, displayed);
+        app.run("prefs.set", json!({"key": "pdfTextAsForAi", "value": true})).unwrap();
+        assert!(import_pdf::offer(&mut app, "two.ai", &text_pages(2), None, Some(&json!({"link": false}))));
+        assert_eq!(field(&app, "textAs"), displayed);
+        app.session.prefs.pdf_text_as = later.into();
+        confirm(&mut app).unwrap();
+        opened(&mut app);
+        assert_eq!(type_objects(&app), expected, "the displayed default still applies");
+        assert_eq!(app.session.prefs.pdf_text_as, later);
+    }
+}
+
 /// `file.place` run as a command (MCP, scripts) without the dialog takes the Import PDF Text As preference for
 /// an embedded PDF with no `textAs`, as a place by the user does; a `textAs` given and a linked
 /// place keep their own text.
