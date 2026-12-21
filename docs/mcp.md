@@ -11328,7 +11328,8 @@ alignment and width profile kept as stroke attributes (a brushed stroke: its bru
 under the object's id; each piece takes its fill's or stroke's opacity and blend mode, and the group keeps the
 object's transparency and opacity mask. Type, an image or a symbol instance that is hidden or locked in a selected
 group stays so as its art, except that the region of clipping type can lose its lock. A locked path whose Transform
-effect makes copies stays locked as its art, and the copies inside that art are unlocked. When a blur, feather or
+effect makes copies stays locked as its art, and the copies inside that art are unlocked. A locked path that becomes
+a group of its fills and strokes stays locked as that group, and the pieces inside it are unlocked. When a blur, feather or
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner

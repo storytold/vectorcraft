@@ -924,20 +924,26 @@ fn expanding_transform_copies_of_a_locked_path_locks_only_the_art() {
 /// the group of the image and the art, and the art in that group is unlocked.
 #[test]
 fn expanding_the_shadow_of_a_locked_object_locks_only_the_group() {
-    let (mut s, id) = session_with_rect();
-    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}})).unwrap();
-    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
-    s.execute("object.group", &json!({})).unwrap();
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = true;
-    s.execute("effect.expandAppearance", &json!({})).unwrap();
-    let art = node(&s, id);
-    assert!(art.locked && art.appearance.effects.is_empty(), "{}", art.kind_label());
-    let members = art.children().unwrap();
-    assert!(members.iter().any(|c| matches!(c.kind, NodeKind::Image(_))), "the shadow is an image");
-    assert!(members.len() >= 2);
-    for c in members {
-        c.walk(&mut |c| assert!(!c.locked, "unlocking the group unlocks its art"));
+    // With a stroke the path becomes a group of its fill and stroke; without, one path.
+    for stroked in [true, false] {
+        let (mut s, id) = session_with_rect();
+        if !stroked {
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        }
+        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}})).unwrap();
+        let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = true;
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let art = node(&s, id);
+        assert!(art.locked && art.appearance.effects.is_empty(), "stroked {stroked}: {}", art.kind_label());
+        let members = art.children().unwrap();
+        assert!(members.iter().any(|c| matches!(c.kind, NodeKind::Image(_))), "stroked {stroked}: the shadow is an image");
+        assert_eq!(members.len(), if stroked { 3 } else { 2 }, "stroked {stroked}");
+        for c in members {
+            c.walk(&mut |c| assert!(!c.locked, "stroked {stroked}: unlocking the group unlocks its art"));
+        }
     }
 }
 
