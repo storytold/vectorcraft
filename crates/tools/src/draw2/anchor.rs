@@ -756,7 +756,7 @@ impl AnchorTool {
 
     /// Only the handle that Anchor Point would actually edit gets the hover label. Avoid a full
     /// path hit-test when the pointer is not near any shown handle.
-    fn hovered_handle(cx: &ToolContext, p: Point) -> Option<Point> {
+    pub(crate) fn hovered_handle(cx: &ToolContext, p: Point) -> Option<Point> {
         let point = cx.point_tol();
         let spines = crate::direct::selected_spines(cx);
         if hit_handle_over(cx, p, point, || anchor_owners(cx)).is_none()

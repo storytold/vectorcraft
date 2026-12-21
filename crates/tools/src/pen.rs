@@ -54,6 +54,8 @@ pub struct PenTool {
     hover: Option<Point>,
     /// The pointer at the last hover before snapping: a press picks anchors there first.
     hover_raw: Option<Point>,
+    /// The handle the Alt-borrowed Anchor Point tool would edit in the current view and revision.
+    handle_hover: Option<(Point, (u64, u64), Option<crate::ScreenFrame>, bool)>,
     /// The modifiers at the last hover: with Alt a press may go to the Anchor Point tool.
     hover_mods: Mods,
     /// The incoming handle of the anchor being dragged out, as last previewed.
@@ -301,6 +303,7 @@ impl Tool for PenTool {
         self.vector.filter(|_| self.dragged && (self.drag.is_some() || self.handle.is_some())).map(crate::Readout::drag)
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         let tol = cx.tol(5.0).max(cx.point_tol());
         // A live preview selects the new path before release.
         if self.drawing
@@ -334,6 +337,19 @@ impl Tool for PenTool {
                 self.hover = Some(p);
                 self.hover_raw = Some(ev.pos);
                 self.hover_mods = ev.mods;
+                if !self.busy()
+                    && ev.mods.alt
+                    && cx.smart_guides
+                    && cx.anchor_path_labels
+                    && active.is_none_or(|(id, si, first, last, _)| {
+                        let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
+                        pick_endpoint(closing_end, last, ev.pos, tol, Endpoint::First) != Some(Endpoint::First)
+                    })
+                    && alt_converts(cx, ev.pos, ev.mods)
+                    && let Some(q) = AnchorTool::hovered_handle(cx, ev.pos)
+                {
+                    self.handle_hover = Some((q, cx.revision, cx.screen, cx.handles_multiple));
+                }
                 vec![]
             }
             PointerKind::Down => {
@@ -539,6 +555,7 @@ impl Tool for PenTool {
     /// A dropped press drops only the anchor it was placing, a handle it was dragging or the
     /// close it was making: the path being drawn goes on with the next click.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.drag = None;
         self.first = None;
         self.closing_selection = None;
@@ -550,6 +567,7 @@ impl Tool for PenTool {
     }
     /// Deactivate the pen tool, committing in-flight operations and restoring compound path selection.
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         // A live preview can show the new path before the first release.
         let place = self.drag.take();
         let first_press = place.is_some_and(|p| p.path.is_none());
@@ -596,6 +614,9 @@ impl Tool for PenTool {
             acts.push(Action::Exec("select.set".into(), json!({"ids": [parent.0]})));
         }
         acts
+    }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.handle_hover = None;
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         if let Some(t) = &self.convert {
@@ -644,7 +665,19 @@ impl Tool for PenTool {
                 o.push(Overlay::Measure { p: h + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.segment_measure_label(last, end) });
             }
         }
-        o.extend_from_slice(self.snap.guides());
+        if !self.busy()
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some((p, revision, screen, multiple)) = self.handle_hover
+            && revision == cx.revision
+            && screen == cx.screen
+            && multiple == cx.handles_multiple
+        {
+            o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
+            o.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+        } else {
+            o.extend_from_slice(self.snap.guides());
+        }
         o
     }
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
