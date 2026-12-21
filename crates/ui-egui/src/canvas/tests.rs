@@ -220,7 +220,9 @@ fn canvas_accessibility_describes_a_turned_blend_key_as_it_is_drawn() {
         let nodes = crate::testing::app_frame(&mut app, &ctx, raw).platform_output.accesskit_update.expect("accessibility nodes").nodes;
         let canvas = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Canvas && n.label() == Some("Document"));
         let text = canvas.and_then(|(_, n)| n.description()).expect("the canvas describes the selection");
-        assert!(want.iter().all(|v| text.contains(v)), "{text}, not {want:?}");
+        for v in want {
+            assert!(text.contains(v), "{text}, not {v}");
+        }
     }
 }
 
