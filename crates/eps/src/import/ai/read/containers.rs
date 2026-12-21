@@ -297,9 +297,13 @@ impl<'a> Reader<'a> {
         // Recovery replaces every compound clip with a path and keeps only the first clip's
         // opacity mask. Its discarded members do not contribute to the output depth.
         let replacement_depth = clip.first().and_then(|(_, n)| n.extras().mask.as_ref()).map_or(1, |m| 1 + depth(&m.art));
-        // Clipping paths that share one fill keep the first path, painted, over a group clipped to their common area.
-        let painted = usize::from(clip.first().is_some_and(|(_, n)| !n.appearance.items.is_empty()));
-        let output_depth = rest.iter().map(|(_, n)| depth(n)).fold(replacement_depth, usize::max) + painted;
+        // Clipping paths that share one fill keep the first path whole, painted, beside a group that holds a path of
+        // their common area and the art.
+        let rest_depth = rest.iter().map(|(_, n)| depth(n)).max().unwrap_or(0);
+        let output_depth = match clip.first() {
+            Some((_, first)) if !first.appearance.items.is_empty() => depth(first).max(1 + rest_depth.max(1)),
+            _ => replacement_depth.max(rest_depth),
+        };
         if at + deepest > MAX_DEPTH || at + deepest > vectorcraft_doc::MAX_DEPTH {
             let fits = at + output_depth <= vectorcraft_doc::MAX_DEPTH;
             let one = fits.then(|| self.clip_intersection(clip, rest)).flatten().ok_or("its clipping masks are nested too deeply")?;
@@ -1174,10 +1178,12 @@ type Indexed = (usize, Node);
 pub(super) const CLIPS_COMBINED: &str =
     "clipping masks with more clipping paths than objects can be nested were each read as one clipping path, the area the paths all cover";
 
-/// Whether clipping paths `clip` all paint one opaque solid fill alone, with no stroke, opacity mask or transparency:
+/// Whether clipping paths `clip` all paint one opaque solid fill alone, with no stroke, opacity mask or transparency,
+/// the first of them shown:
 /// nested, each paints its fill inside the paths before it, so together they paint what the first one paints.
 fn one_fill(clip: &[Indexed]) -> bool {
-    let Some((_, first)) = clip.first() else { return false };
+    // A hidden first path keeps its clipping area but paints nothing, so it can't paint for the others.
+    let Some((_, first)) = clip.first().filter(|(_, n)| n.visible) else { return false };
     let opaque = |n: &Node| n.opacity >= 1.0 && n.blend == BlendMode::Normal && n.extras().mask.is_none();
     let solid = match first.appearance.items.as_slice() {
         [AppearanceItem::Fill(f)] => {
@@ -1388,9 +1394,22 @@ mod tests {
         faint.opacity = 0.5;
         let mut first_faint = rect(1, 0.0);
         first_faint.opacity = 0.5;
-        for (label, a, b) in
-            [("another fill", rect(1, 0.0), other), ("translucent", rect(1, 0.0), faint), ("translucent first", first_faint, rect(2, 4.0))]
-        {
+        // A hidden first path paints nothing, so the fill the later paths paint would be lost.
+        let mut first_hidden = rect(1, 0.0);
+        first_hidden.visible = false;
+        // A first path kept whole must fit too: a compound member's opacity mask is one level under the member.
+        let mut member = rect(4, 0.0);
+        member.appearance = Default::default();
+        member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(rect(5, 0.0), true)));
+        let mut masked_member = Node::new(NodeId(1), NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero });
+        masked_member.appearance = rect(1, 0.0).appearance;
+        for (label, a, b) in [
+            ("another fill", rect(1, 0.0), other),
+            ("translucent", rect(1, 0.0), faint),
+            ("translucent first", first_faint, rect(2, 4.0)),
+            ("hidden first", first_hidden, rect(2, 4.0)),
+            ("masked compound member first", masked_member, rect(2, 4.0)),
+        ] {
             let result = Reader::new(&[]).clip_first(vec![a, b, rect(3, 2.0), art.clone()], &[0, 1, 2], false, vectorcraft_doc::MAX_DEPTH - 2);
             assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply", "{label}");
         }
