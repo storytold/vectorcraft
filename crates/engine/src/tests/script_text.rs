@@ -693,7 +693,9 @@ fn text_fonts_list_and_assign_fonts_by_name() {
              vc.log(f.length > 0); var r = app.activeDocument.textFrames[0].textRange, k = f.getByName({name});\
              vc.log([k.family, k.style]); r.textFont = k; vc.log(r.textFont.family === k.family && r.textFont.style === k.style);\
              vc.log(f.index({name}).family === k.family && f.index({name}).style === k.style);\
-             vc.log(f[0].family === f.index(0).family && f[0].style === f.index(0).style); vc.log(f[f.length] === undefined);"
+             var pos = -1; for (var i = f.length - 1; i >= 0; i--) {{ var candidate = f[i];\
+               if (candidate.family === k.family && candidate.style === k.style) {{ pos = i; break; }} }}\
+             vc.log(pos >= 0 && f.index(pos).family === k.family && f.index(pos).style === k.style); vc.log(f[f.length] === undefined);"
         ),
     );
     assert_eq!(
