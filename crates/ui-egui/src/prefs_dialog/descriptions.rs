@@ -99,6 +99,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
     ),
     (
+        "keepEllipseAnchorsLive",
+        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path.",
+    ),
+    (
         "paintbrushClickDrawsDot",
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
