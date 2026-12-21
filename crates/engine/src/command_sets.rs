@@ -162,6 +162,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFontCollection",
     "script.run",
     "command.batch",
+    "liveAction.play",
     "document.find",
     "symbol.selectInstances",
     "view.guides.lock",

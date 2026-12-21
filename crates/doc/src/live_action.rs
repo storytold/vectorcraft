@@ -440,10 +440,10 @@ impl LiveAction {
         }
         // Refuse before taking anything out: the destination group must exist, and a group
         // cannot go inside a group.
-        if let Some(group_id) = parent {
-            if self.find_group(group_id).is_none() || self.find_group(id).is_some() {
-                return false;
-            }
+        if let Some(group_id) = parent
+            && (self.find_group(group_id).is_none() || self.find_group(id).is_some())
+        {
+            return false;
         }
         let Some(node) = self.take(id) else { return false };
         match parent {
