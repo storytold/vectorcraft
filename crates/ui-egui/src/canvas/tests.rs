@@ -10805,6 +10805,7 @@ fn alt_wheel_zoom_off_the_artboard_keeps_the_point_under_the_pointer() {
         for i in 0..10 {
             app.session.execute("shape.rectangle", &json!({"x": f64::from(i) * 30.0, "y": art_y, "width": 20, "height": 20})).unwrap();
         }
+        app.session.prefs.animated_zoom = false;
         app.select_tool("selection");
         let view = app.view_mut().unwrap();
         view.center = Point::new(pointer_doc.x + 60.0, pointer_doc.y + 40.0);
