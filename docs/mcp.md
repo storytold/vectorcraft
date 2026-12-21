@@ -14444,7 +14444,11 @@ control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK an
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
-default: on, a click away from a panel popped out of the icon column puts it away), `toolStripsInRow` (off by default:
+default: on, a click away from a panel popped out of the icon column puts it away), `swatchGroupFolders` (off by
+default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
+folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
+selects the group; on, each color group is a folder that a
+click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
 on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
