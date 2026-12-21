@@ -3137,6 +3137,6 @@ fn a_frame_turned_a_little_keeps_its_first_line_at_its_top() {
     turned.kind = TextKind::Area { frame: PathData::from_bezpath(&(turn * frame.to_path(0.1))) };
     let (a, b) = (layout(db(), &level), layout(db(), &turned));
     let (first_a, first_b) = (a.lines[0].baseline, b.lines[0].baseline);
-    assert!(first_b - first_a < 1.0, "the turned frame's first line drops {}", first_b - first_a);
+    assert!((first_b - first_a).abs() < 1.0, "the turned frame's first line moves {}", first_b - first_a);
     assert_eq!((a.lines.len(), a.overflow), (b.lines.len(), b.overflow));
 }
