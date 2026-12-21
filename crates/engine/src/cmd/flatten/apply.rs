@@ -172,8 +172,15 @@ fn plan_noting(
     // are rendered only once the plan stops changing.
     let mut draw = render;
     loop {
-        let (plan, backdrops) =
-            plan_keeping(src, roots, &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() }, draw, regions, note_regions, preserve_source_order)?;
+        let (plan, backdrops) = plan_keeping(
+            src,
+            roots,
+            &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() },
+            draw,
+            regions,
+            note_regions,
+            preserve_source_order,
+        )?;
         let before = kept_colorize.len();
         for (n, extent) in backdrops.iter().filter_map(|(id, extent)| src.node(*id).map(|n| (n, *extent))) {
             n.walk(&mut |c| {
@@ -387,9 +394,9 @@ fn split_placed_source_groups(src: &Document, roots: &[NodeId], groups: Vec<Vec<
     let paths: Vec<_> = roots.iter().map(|id| indexed.get(id)).collect();
     let mut runs = vec![0; roots.len()];
     for i in 1..paths.len() {
-        let adjacent = paths[i - 1].zip(paths[i]).is_some_and(|(a, b)| {
-            a.split_last().zip(b.split_last()).is_some_and(|((x, p), (y, q))| p == q && x.checked_add(1) == Some(*y))
-        });
+        let adjacent = paths[i - 1]
+            .zip(paths[i])
+            .is_some_and(|(a, b)| a.split_last().zip(b.split_last()).is_some_and(|((x, p), (y, q))| p == q && x.checked_add(1) == Some(*y)));
         runs[i] = runs[i - 1] + usize::from(!adjacent);
     }
     let mut split = vec![];
@@ -3967,7 +3974,8 @@ mod tests {
             s.edit("Translucent type", |d, _| {
                 d.node_mut(text).unwrap().opacity = 0.5;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             let sibling = s.execute("shape.rectangle", &json!({"x": 45, "y": 56, "width": 18, "height": 40})).unwrap();
             s.execute("paint.setFill", &json!({"color": "#00bd40"})).unwrap();
             s.execute("paint.setStroke", &json!({"none": true})).unwrap();
@@ -3980,7 +3988,9 @@ mod tests {
         reference.execute("object.repeat.expand", &json!({"ids": [repeat.0]})).unwrap();
         let mut copies = vec![];
         reference.doc().unwrap().doc.node(repeat).unwrap().walk(&mut |node| {
-            if matches!(node.kind, NodeKind::Text(_)) { copies.push(node.id.0); }
+            if matches!(node.kind, NodeKind::Text(_)) {
+                copies.push(node.id.0);
+            }
         });
         assert_eq!(copies.len(), 2);
         for id in copies {
@@ -4000,7 +4010,10 @@ mod tests {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
         let story = "The quick brown fox jumps over the lazy dog. ".repeat(8);
-        let first = s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 50, "height": 35}})).unwrap()["id"].as_u64().unwrap();
+        let first =
+            s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 50, "height": 35}})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
         let second = s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 50, "height": 35})).unwrap()["id"].as_u64().unwrap();
         s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
         s.execute("text.thread.create", &json!({})).unwrap();
