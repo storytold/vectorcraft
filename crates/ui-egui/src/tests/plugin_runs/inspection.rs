@@ -85,5 +85,4 @@ fn a_document_holding_run_is_inspected(app: &mut VectorcraftApp, fake: &Fake) {
     assert!(inspected(app).as_array().unwrap().is_empty());
     assert!(!plugin_runs::holds_documents(app));
     assert!(fake.worker(3).terminated.get());
-    app.run("plugin.remove", json!({"id": "test.ui.web.holds.documents"})).unwrap();
 }
