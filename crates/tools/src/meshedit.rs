@@ -604,7 +604,9 @@ mod tests {
         let interleaved = [(a, 0), (a, 1), (b, 0), (a, 2)];
         let selected = [(a, true), (b, true), (a, true)];
         assert_eq!(edit.marquee(&interleaved, false), selected);
+        edit.unfocus();
         assert_eq!(edit.lasso(&interleaved, true, false), selected);
+        assert_eq!(edit.selection().len(), 4);
         assert_eq!(edit.lasso(&interleaved, false, true), [(a, false), (b, false), (a, false)]);
     }
 
