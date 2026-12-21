@@ -1047,10 +1047,11 @@ impl GestureTool {
         let Some(last) = self.poses.last_mut() else { return };
         let had_bearing = last.and_then(super::pen_bearing).is_some();
         *last = pose;
+        let previous_bearing = self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten();
         // The bearing is that of the last sample the pen leaned at, as `push` keeps it.
         self.bearing = match pose.and_then(super::pen_bearing) {
             Some(b) => Some(b),
-            None if had_bearing => self.poses.iter().rev().find_map(|q| q.and_then(super::pen_bearing)),
+            None if had_bearing => previous_bearing,
             None => self.bearing,
         };
         if let Some(b) = self.bearings.last_mut() {
@@ -1058,7 +1059,7 @@ impl GestureTool {
         }
         // The bearings carry forward, so the last sample gives the first bearing only when the one
         // before it has none.
-        if self.bearings.len().checked_sub(2).and_then(|i| self.bearings.get(i)).copied().flatten().is_none() {
+        if previous_bearing.is_none() {
             self.first_bearing = self.bearing;
         }
     }
