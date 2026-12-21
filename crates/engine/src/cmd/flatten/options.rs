@@ -352,7 +352,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
-            let planned = plan_placed_sources(d, &roots, &o)?;
+            let planned = plan_placed_sources(d, &roots, &o, true)?;
             warnings = planning_warnings();
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
             let mut linked = expansion.into_linked();

@@ -127,8 +127,8 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
 }
 
 /// Plan placed Repeat sources without combining their copies across unselected artwork.
-pub(super) fn plan_placed_sources(src: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Plan> {
-    plan_noting(src, roots, o, true, None, None, true)
+pub(super) fn plan_placed_sources(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
+    plan_noting(src, roots, o, render, None, None, true)
 }
 
 /// [`plan`], with images that couldn't be decoded noted where they are missing on `note_regions`
@@ -387,17 +387,26 @@ fn plan_keeping(
     Ok((out, backdrops))
 }
 
-/// Consecutive selected siblings can be combined; crossing a gap or a parent boundary could
-/// raise part of an earlier Repeat copy above unrelated artwork.
+/// Consecutive selected roots can be combined across containers. Unselected artwork in
+/// between them must retain its paint order.
 fn split_placed_source_groups(src: &Document, roots: &[NodeId], groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
-    let indexed = src.index_paths(roots.iter().copied());
-    let paths: Vec<_> = roots.iter().map(|id| indexed.get(id)).collect();
+    let selected: HashMap<_, _> = roots.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let ancestors: HashSet<_> = roots.iter().filter_map(|id| src.ancestry(*id)).flatten().collect();
     let mut runs = vec![0; roots.len()];
-    for i in 1..paths.len() {
-        let adjacent = paths[i - 1]
-            .zip(paths[i])
-            .is_some_and(|(a, b)| a.split_last().zip(b.split_last()).is_some_and(|((x, p), (y, q))| p == q && x.checked_add(1) == Some(*y)));
-        runs[i] = runs[i - 1] + usize::from(!adjacent);
+    fn visit(n: &Node, selected: &HashMap<NodeId, usize>, ancestors: &HashSet<NodeId>, runs: &mut [usize], run: &mut usize) {
+        if let Some(&index) = selected.get(&n.id) {
+            runs[index] = *run;
+        } else if ancestors.contains(&n.id) {
+            for child in n.children().into_iter().flatten() {
+                visit(child, selected, ancestors, runs, run);
+            }
+        } else if n.visible && !n.is_ruler_guide() {
+            *run += 1;
+        }
+    }
+    let mut run = 0;
+    for layer in &src.layers {
+        visit(layer, &selected, &ancestors, &mut runs, &mut run);
     }
     let mut split = vec![];
     for group in groups {
