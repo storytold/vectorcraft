@@ -217,7 +217,8 @@ pub(super) fn shared_styles<T: PartialEq>(
 }
 
 /// Whether `f` holds for any of the character styles [`shared`] reads.
-pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
+#[cfg(test)]
+fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
     let mut any = false;
     each_style(app, |_, _, style, _| any = any || f(style));
     any
