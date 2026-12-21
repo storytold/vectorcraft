@@ -2263,6 +2263,30 @@ mod tests {
     }
 
     #[test]
+    fn action_html_is_self_contained() {
+        let rasters = vec![RasterCursor {
+            id: "Pen".into(),
+            group: "Drawing".into(),
+            one: vec![0, 1, 2],
+            two: vec![3, 4, 5, 6],
+            hotspot1: [7, 8],
+            hotspot2: [14, 16],
+        }];
+        let html = action_html(&rasters);
+        for external in ["http://", "https://", "<link", "@import", "fetch(", "XMLHttpRequest", "src=\""] {
+            assert!(!html.contains(external), "action.html must not reference external content: {external}");
+        }
+        assert!(html.contains("<style>") && html.contains("<script>"), "CSS and JS stay inline");
+        assert!(html.contains("data:image/png;base64,"), "the PNGs use data URLs");
+        for bytes in [base64(&rasters[0].one), base64(&rasters[0].two)] {
+            assert!(html.contains(&bytes), "every raster is embedded as base64 in the inline table");
+        }
+        for after in html.split("url(").skip(1) {
+            assert!(after.starts_with("\"data:image/png;base64,"), "cursor URLs stay inline data: {:.60}", after);
+        }
+    }
+
+    #[test]
     fn crosshair_centres_snap_to_pixel_centres_after_fit() {
         for (art, center) in [(crosshair_pointer(), 6.0f32), (crosshair_full(), 12.0f32)] {
             let (snapped, shift) = snap_pixel_centers(&art, 0.9157, 0.8966, 0.5406);
