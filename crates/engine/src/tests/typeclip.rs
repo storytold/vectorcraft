@@ -729,7 +729,7 @@ fn creating_outlines_of_painted_type_in_a_group_that_clips_gives_unpainted_lette
     clip.walk(&mut |n| {
         if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
             paths += 1;
-            assert!(n.appearance.items.iter().all(|i| i.paint().is_none()), "{name}: {:?}", n.appearance);
+            assert!(!n.appearance.items.iter().any(|i| i.paint().is_some()), "{name}: {:?}", n.appearance);
         }
     });
     assert!(paths >= 3, "{name}: a path per letter, {paths}");

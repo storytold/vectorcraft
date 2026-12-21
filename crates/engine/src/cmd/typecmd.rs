@@ -961,6 +961,143 @@ fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
     false
 }
 
+/// Replace live object `live`, in a clipping path that holds type `tid`, by the region it clips to,
+/// since outlines would lay out its copies anew. An error when the geometry effects of type on a
+/// perspective plane that shapes that region cannot be applied in full, and `None` when the live
+/// object gives no region. Otherwise the id of the region.
+fn outline_live_clip(d: &mut Document, tid: NodeId, live: NodeId) -> Result<Option<NodeId>> {
+    validate_live_clip_plane_outlines(d, live)?;
+    Ok(super::flatten::outline_text_in_place(d, tid, &|_| {}).map(|region| region.id))
+}
+
+/// Replace clipping type `n`, which its own geometry effects do not reshape, by its run paths,
+/// letters, bars and separate stroke contours together, when geometry effects of a group around it
+/// or of the clipping group or layer reshape them. `preserved` holds those paths when they were
+/// taken before the type's paint was separated. Visible type whose paint became art (in `pieces`)
+/// clips by its letters alone. The group keeps the type's name, transparency, opacity mask and
+/// effects. The id of the group, or `None` when the type stays for the caller to outline.
+fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, preserved: Option<Node>) -> Result<Option<NodeId>> {
+    let runs = preserved.or_else(|| {
+        let reshapes = (!n.visible || !pieces.contains(&n.id)) && clipping_ancestor_reshapes_runs(d, n.id);
+        reshapes.then(|| vectorcraft_render::effects::clipping_text_outline(n)).flatten()
+    });
+    let Some(runs) = runs.filter(|runs| runs.children().is_some_and(|children| !children.is_empty())) else { return Ok(None) };
+    let mut g = super::flatten::carry(n, d.reid(&runs));
+    (g.visible, g.locked) = (n.visible, n.locked);
+    g.extras_mut().perspective = plane_attachment(n);
+    let gid = g.id;
+    let (par, idx, _) = d.position(n.id).ok_or(EngineError::NoNode(n.id))?;
+    d.remove(n.id)?;
+    d.insert(par, idx, g)?;
+    Ok(Some(gid))
+}
+
+/// The outlines of type `n` (`t`, laid out as `lay`) in the order the canvas paints them: its
+/// glyphs, inline graphics, colour glyphs, ruby, bars, the object's own fills and strokes and its
+/// frame. With `letters`, a path per letter and ruby glyph, without paint, and nothing else, as a
+/// region to clip by. Type in a clipping path (`clipping`) gives no inline graphics and no frame.
+fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraft_text::TextLayout, letters: bool, clipping: bool) -> Vec<Arc<Node>> {
+    let mut children = vec![];
+    // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
+    // run, before the runs after it, so its outlines go there too.
+    let mut run_end: std::collections::BTreeMap<usize, usize> = Default::default();
+    for (gi, g) in lay.glyphs.iter().enumerate() {
+        'glyph: {
+            if letters {
+                children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(unpainted));
+                break 'glyph;
+            }
+            // Inline graphics become instances of their symbols, in place.
+            if let Some(ig) = lay.inlines.iter().find(|i| i.glyph == gi)
+                && let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref())
+            {
+                // No part of a region: they would only widen the box its effects fit.
+                if clipping {
+                    break 'glyph;
+                }
+                let id = d.alloc_id();
+                let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
+                children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
+                break 'glyph;
+            }
+            // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
+            // taken into the document: glyphs that show the same image share them.
+            if let Some(image) = g.placed_image_node(t.xf) {
+                children.push(Arc::new(d.reid(&image)));
+                break 'glyph;
+            }
+            // COLR glyphs become groups of their layers, in place, with ids of the document's.
+            if let Some(art) = g.placed_colour(t.xf) {
+                children.push(Arc::new(d.reid(&art)));
+                break 'glyph;
+            }
+            children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
+        }
+        run_end.insert(g.run, children.len());
+    }
+    // Ruby (furigana) glyphs, where the layout put them, in their base text's run's paint,
+    // right after that run's glyphs, as the canvas draws them (colour glyphs in ruby draw
+    // nothing there either).
+    let mut ruby: Vec<(usize, Arc<Node>)> = vec![];
+    for g in &lay.ruby {
+        // After the glyphs of its run and of the runs before it.
+        let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
+        let piece = type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter();
+        if letters {
+            ruby.extend(piece.take(1).map(|node| (at, unpainted(node))));
+        } else {
+            ruby.extend(piece.map(|node| (at, Arc::new(node))));
+        }
+    }
+    ruby.sort_by_key(|(at, _)| *at);
+    let mut ruby = ruby.into_iter().peekable();
+    let mut placed = Vec::with_capacity(children.len() + ruby.len());
+    for (i, c) in children.into_iter().enumerate() {
+        while let Some((_, r)) = ruby.next_if(|(at, _)| *at == i) {
+            placed.push(r);
+        }
+        placed.push(c);
+    }
+    placed.extend(ruby.map(|(_, r)| r));
+    let mut children = placed;
+    // The whole outline the object's own fills and strokes paint: every glyph, ruby glyph
+    // and bar, as the canvas paints them.
+    let mut all = kurbo::BezPath::new();
+    for g in lay.glyphs.iter().chain(&lay.ruby) {
+        all.extend(g.outline.iter());
+    }
+    // Underline and strikethrough bars become paths of their run's paint too (#847).
+    let bars = if letters { vec![] } else { vectorcraft_text::decorations(lay, vectorcraft_text::FontDb::global(), t) };
+    for (run, bar) in bars {
+        all.extend(bar.iter());
+        children.extend(type_piece(d, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
+    }
+    // The object's own fills and strokes (not its characters') paint the whole outline:
+    // those below the Characters row under the characters, the others over them, with
+    // their unplaced gradients fixed to the layout's bounds in the document.
+    let all = PathData::from_bezpath(&all).transformed(t.xf);
+    if !letters && !n.appearance.items.is_empty() && !all.is_empty() {
+        let (below, above) = n.appearance.split_contents();
+        let tb = t.xf.transform_rect_bbox(lay.bounds);
+        let mut whole = |items: &[AppearanceItem]| {
+            let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
+            ap.pin_gradients(tb);
+            Arc::new(Node::path(d.alloc_id(), all.clone(), ap))
+        };
+        if !below.is_empty() {
+            children.insert(0, whole(below));
+        }
+        if !above.is_empty() {
+            children.push(whole(above));
+        }
+    }
+    if !clipping && let Some(mut path) = n.type_path_shape() {
+        path.id = d.alloc_id();
+        children.insert(0, Arc::new(path));
+    }
+    children
+}
+
 /// Outline `texts`, type among the selected `roots` and what they hold, in one undo step. The other
 /// roots stay selected, with the outlines in place of the type.
 fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>) -> Result<Value> {
@@ -986,17 +1123,16 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let clips = super::flatten::clips_by(d, tid);
             // Outlines would lay out the copies of a live object in a clipping path anew: the
             // region it clips to takes its place.
-            if let Clips::Part { live: Some(live) } = clips {
-                validate_live_clip_plane_outlines(d, live)?;
-                if let Some(region) = super::flatten::outline_text_in_place(d, tid, &|_| {}) {
-                    let kept = new_sel.len();
-                    new_sel.retain(|id| d.node(*id).is_some());
-                    if selected.contains(&tid) || new_sel.len() < kept {
-                        new_sel.push(region.id);
-                    }
-                    out.push(region.id);
-                    continue;
+            if let Clips::Part { live: Some(live) } = clips
+                && let Some(region) = outline_live_clip(d, tid, live)?
+            {
+                let kept = new_sel.len();
+                new_sel.retain(|id| d.node(*id).is_some());
+                if selected.contains(&tid) || new_sel.len() < kept {
+                    new_sel.push(region);
                 }
+                out.push(region);
+                continue;
             }
             let clipping = !matches!(clips, Clips::Nothing);
             let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
@@ -1028,133 +1164,17 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
-            // Container geometry effects reshape the run paths of hidden or unpainted clipping
-            // type, including bars and any separate stroke contours. Visible type whose paint
-            // became art clips by its letters alone.
             if clipping
                 && !reshaped
-                && let Some(runs) = preserved_runs.or_else(|| {
-                    if (!n.visible || !pieces.contains(&tid)) && clipping_ancestor_reshapes_runs(d, tid) {
-                        vectorcraft_render::effects::clipping_text_outline(&n)
-                    } else {
-                        None
-                    }
-                })
-                && runs.children().is_some_and(|children| !children.is_empty())
+                && let Some(gid) = outline_runs_in_place(d, &n, &pieces, preserved_runs)?
             {
-                // The group keeps the type's name, transparency, opacity mask and effects.
-                let mut g = super::flatten::carry(&n, d.reid(&runs));
-                (g.visible, g.locked) = (n.visible, n.locked);
-                g.extras_mut().perspective = plane_attachment(&n);
-                let gid = g.id;
-                let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
-                d.remove(tid)?;
-                d.insert(par, idx, g)?;
                 out.push(gid);
                 if selected.contains(&tid) {
                     new_sel.push(gid);
                 }
                 continue;
             }
-            let letters = clipping && !reshaped;
-            let mut children = vec![];
-            // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
-            // run, before the runs after it, so its outlines go there too.
-            let mut run_end: std::collections::BTreeMap<usize, usize> = Default::default();
-            for (gi, g) in lay.glyphs.iter().enumerate() {
-                'glyph: {
-                    if letters {
-                        children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().take(1).map(unpainted));
-                        break 'glyph;
-                    }
-                    // Inline graphics become instances of their symbols, in place.
-                    if let Some(ig) = lay.inlines.iter().find(|i| i.glyph == gi)
-                        && let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref())
-                    {
-                        // No part of a region: they would only widen the box its effects fit.
-                        if clipping {
-                            break 'glyph;
-                        }
-                        let id = d.alloc_id();
-                        let xf = t.xf * ig.xf * d.symbol_natural_xf(&art.symbol);
-                        children.push(Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf })));
-                        break 'glyph;
-                    }
-                    // Colour bitmap glyphs (emoji) become embedded images, in place, their pixels
-                    // taken into the document: glyphs that show the same image share them.
-                    if let Some(image) = g.placed_image_node(t.xf) {
-                        children.push(Arc::new(d.reid(&image)));
-                        break 'glyph;
-                    }
-                    // COLR glyphs become groups of their layers, in place, with ids of the document's.
-                    if let Some(art) = g.placed_colour(t.xf) {
-                        children.push(Arc::new(d.reid(&art)));
-                        break 'glyph;
-                    }
-                    children.extend(type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter().map(Arc::new));
-                }
-                run_end.insert(g.run, children.len());
-            }
-            // Ruby (furigana) glyphs, where the layout put them, in their base text's run's paint,
-            // right after that run's glyphs, as the canvas draws them (colour glyphs in ruby draw
-            // nothing there either).
-            let mut ruby: Vec<(usize, Arc<Node>)> = vec![];
-            for g in &lay.ruby {
-                // After the glyphs of its run and of the runs before it.
-                let at = run_end.range(..=g.run).map(|(_, end)| *end).max().unwrap_or(0);
-                let piece = type_piece(d, t, lay.bounds, g.run, &g.outline).into_iter();
-                if letters {
-                    ruby.extend(piece.take(1).map(|node| (at, unpainted(node))));
-                } else {
-                    ruby.extend(piece.map(|node| (at, Arc::new(node))));
-                }
-            }
-            ruby.sort_by_key(|(at, _)| *at);
-            let mut ruby = ruby.into_iter().peekable();
-            let mut placed = Vec::with_capacity(children.len() + ruby.len());
-            for (i, c) in children.into_iter().enumerate() {
-                while let Some((_, r)) = ruby.next_if(|(at, _)| *at == i) {
-                    placed.push(r);
-                }
-                placed.push(c);
-            }
-            placed.extend(ruby.map(|(_, r)| r));
-            let mut children = placed;
-            // The whole outline the object's own fills and strokes paint: every glyph, ruby glyph
-            // and bar, as the canvas paints them.
-            let mut all = kurbo::BezPath::new();
-            for g in lay.glyphs.iter().chain(&lay.ruby) {
-                all.extend(g.outline.iter());
-            }
-            // Underline and strikethrough bars become paths of their run's paint too (#847).
-            let bars = if letters { vec![] } else { vectorcraft_text::decorations(&lay, vectorcraft_text::FontDb::global(), t) };
-            for (run, bar) in bars {
-                all.extend(bar.iter());
-                children.extend(type_piece(d, t, lay.bounds, run, &bar).into_iter().map(Arc::new));
-            }
-            // The object's own fills and strokes (not its characters') paint the whole outline:
-            // those below the Characters row under the characters, the others over them, with
-            // their unplaced gradients fixed to the layout's bounds in the document.
-            let all = PathData::from_bezpath(&all).transformed(t.xf);
-            if !letters && !n.appearance.items.is_empty() && !all.is_empty() {
-                let (below, above) = n.appearance.split_contents();
-                let tb = t.xf.transform_rect_bbox(lay.bounds);
-                let mut whole = |items: &[AppearanceItem]| {
-                    let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
-                    ap.pin_gradients(tb);
-                    Arc::new(Node::path(d.alloc_id(), all.clone(), ap))
-                };
-                if !below.is_empty() {
-                    children.insert(0, whole(below));
-                }
-                if !above.is_empty() {
-                    children.push(whole(above));
-                }
-            }
-            if !clipping && let Some(mut path) = n.type_path_shape() {
-                path.id = d.alloc_id();
-                children.insert(0, Arc::new(path));
-            }
+            let children = outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
             // Preserve the clipping region when glyph paths would change its geometry.
