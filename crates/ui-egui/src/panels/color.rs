@@ -293,7 +293,9 @@ pub(crate) fn printable_display(cmyk: bool, shown: Srgba) -> Srgba {
         return shown;
     }
     let lab = cms::lab::srgb_to_lab([shown.r, shown.g, shown.b]);
-    srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)))
+    let mut mapped = srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)));
+    mapped.a = shown.a;
+    mapped
 }
 
 /// The drawn color of the colour rows of a dialog or panel over a CMYK document: each row draws

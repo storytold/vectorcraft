@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{Color, GradientStop, Paint};
-use vectorcraft_doc::{ColorMode, NodeId};
+use vectorcraft_doc::{ColorMode, Document, NodeId};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
@@ -340,14 +340,14 @@ pub(crate) fn open_picker(app: &VectorcraftApp) -> Option<DialogId> {
 /// The document's swatches and the swatch libraries as the picker's Color Swatches view: solid
 /// colours only, tints as their colour.
 pub(crate) fn swatch_view(app: &VectorcraftApp) -> PickerSwatches {
-    swatch_view_of(app, false).0
+    swatch_view_of(app, None, false).0
 }
 
-/// [`swatch_view`], with the document's swatches as they were before the preview when
-/// `before_preview` (over Recolor Artwork, whose `recolor.apply` reads them so), and the libraries
-/// it lists, which a pick's place in the view is read against.
-fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
-    let listed = view_libraries(app, before_preview);
+/// [`swatch_view`] for a background document when supplied. Otherwise, use the active document's
+/// swatches, before the Recolor Artwork preview when `before_preview` is set. Also returns the
+/// listed libraries so a pick can be resolved by its position in the view.
+fn swatch_view_of(app: &VectorcraftApp, background: Option<&Document>, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
+    let listed = view_libraries(app, background, before_preview);
     let libraries = listed
         .iter()
         .map(|(_, name, swatches)| {
@@ -361,7 +361,7 @@ fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches
 
 /// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
 pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
-    let (swatches, listed) = swatch_view_of(app, false);
+    let (swatches, listed) = swatch_view_of(app, None, false);
     drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks)
 }
 
@@ -400,13 +400,15 @@ pub(crate) type ViewSwatches = Vec<(String, Vec<vectorcraft_color::Swatch>)>;
 
 /// The libraries of [`swatch_view_of`] in its order, each with its Limit to Library key, its name
 /// and its colour swatches (the swatches the view lists, one for one).
-fn view_libraries(app: &VectorcraftApp, before_preview: bool) -> Vec<(String, Label, Vec<vectorcraft_color::Swatch>)> {
+fn view_libraries(app: &VectorcraftApp, background: Option<&Document>, before_preview: bool) -> Vec<(String, Label, Vec<vectorcraft_color::Swatch>)> {
     let solid = |swatches: &mut dyn Iterator<Item = &vectorcraft_color::Swatch>| -> Vec<vectorcraft_color::Swatch> {
         swatches.filter(|s| s.paint.color().is_some()).cloned().collect()
     };
-    let doc = app.session.active().map(|st| match &st.interaction {
-        Some(it) if before_preview => &it.doc,
-        _ => &st.doc,
+    let doc = background.or_else(|| {
+        app.session.active().map(|st| match &st.interaction {
+            Some(it) if before_preview => it.doc.as_ref(),
+            _ => st.doc.as_ref(),
+        })
     });
     let mut libraries = vec![(
         swatchlib::DOCUMENT_SWATCHES.to_string(),
@@ -863,7 +865,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         });
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
         let over_recolor = super::recolor::is_recolor(&dialogs, parent);
-        let (swatches, listed) = swatch_view_of(app, over_recolor);
+        let (swatches, listed) = swatch_view_of(app, owner.map(|st| st.doc.as_ref()), over_recolor);
         let printed = cmyk && !is_screen_color(&dialogs, parent, &key);
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)

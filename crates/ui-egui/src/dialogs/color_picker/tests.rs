@@ -2458,7 +2458,7 @@ fn artboard_color_picker_follows_the_opening_drawing() {
             app.run("document.activate", json!({"index": 1})).unwrap();
             let front_printable = printable_display(true, srgba(&VIVID));
             assert_ne!(shown.to_hex(), front_printable.to_hex(), "the two profiles print the color differently");
-            app.run("swatch.new", json!({"name": "Vivid", "color": VIVID.to_hex(), "keepModel": true})).unwrap();
+            app.run("swatch.new", json!({"name": "Front drawing only", "color": "#17683F", "keepModel": true})).unwrap();
             let ctx = app.ui_ctx.clone().unwrap();
             app.dialogs().unwrap().with(|h| {
                 let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
@@ -2467,6 +2467,8 @@ fn artboard_color_picker_follows_the_opening_drawing() {
             frame(app, &ctx);
         });
 
+        assert!(panel.shows("Vivid"), "the opening drawing's swatch is listed");
+        assert!(!panel.shows("Front drawing only"), "the active drawing's swatch is absent");
         let previews = [printable, VIVID].map(|color| previews_of(&mut panel, color));
         let expected = if opening_mode == "cmyk" { [1, 0] } else { [0, 1] };
         assert_eq!(previews, expected, "{opening_mode} owner with {front_mode} in front");
