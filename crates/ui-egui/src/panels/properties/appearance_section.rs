@@ -288,14 +288,14 @@ fn rows(p: &mut RowProps<'_>, ui: &mut Ui) -> bool {
     let app = &mut *p.app;
     let weight = stroke::shown_weight(app, panels::current_stroke(app).as_ref(), &panels::stroke_mixed(app, ui.ctx()));
     Row::new().show(ui, |ui, _| {
-        panels::paint_chip(app, ui, false);
+        panels::properties_paint_chip(app, ui, false);
         Text::new(tl!("Fill")).show(ui);
     });
     let open = Row::new()
         .labels(LabelScheme::Inspector)
         .show(ui, |ui, _| {
-            panels::paint_chip(app, ui, true);
-            stroke::link_field(app, ui, tl!("Stroke"), weight)
+            panels::properties_paint_chip(app, ui, true);
+            stroke::properties_link_field(app, ui, tl!("Stroke"), weight)
         })
         .inner;
     // A row whose body did not run leaves the popover as it was.
@@ -558,6 +558,30 @@ mod tests {
         assert!(!panel.app().ui.properties_panel.stroke_popover_open, "a second click on the link closes the popover");
         let per_frame = runs_per_frame(&mut panel, 20);
         assert_eq!(per_frame[17..], [0; 3], "once the popover closes, idle frames replay the rows: {per_frame:?}");
+    }
+
+    #[test]
+    fn hiding_paint_rows_closes_the_properties_popovers() {
+        for stroke_link in [false, true] {
+            let mut panel = panel(app(true));
+            if stroke_link {
+                panel.click_role("Stroke", Role::LINK);
+                assert!(panel.app().ui.properties_panel.stroke_popover_open);
+            } else {
+                panel.click("Fill");
+                assert!(panel.app().ui.paint_popover.is_some());
+            }
+            panel.app().select_tool("artboard");
+            panel.frame();
+            assert!(!panel.app().ui.properties_panel.stroke_popover_open);
+            assert!(panel.app().ui.paint_popover.is_none());
+            panel.app().select_tool("selection");
+            panel.frame();
+            panel.frame();
+            assert!(weight(&panel).is_some());
+            assert!(!panel.app().ui.properties_panel.stroke_popover_open);
+            assert!(panel.app().ui.paint_popover.is_none());
+        }
     }
 
     /// While an edit is in progress (a tool's gesture, a scrubbed field), the rows run in every pass: a preview can
