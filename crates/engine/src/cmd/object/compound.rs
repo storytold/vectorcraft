@@ -313,7 +313,9 @@ pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
     {
         parent.extras_mut().clip_paint_bounds = None;
     }
-    let Some(n) = d.node_mut(id).filter(|n| n.clips()) else { return };
+    let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) else {
+        return;
+    };
     n.set_clips(false);
     let children = n.children_mut().into_iter().flatten();
     for child in children.filter(|child| child.is_clipping_path() || child.extras().clip_intersect) {

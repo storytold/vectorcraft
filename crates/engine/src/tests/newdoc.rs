@@ -335,16 +335,18 @@ fn new_doc_mm(s: &mut Session, p: Value) -> (f64, f64) {
     (mm(b.width()), mm(b.height()))
 }
 
-/// Print lists the ISO and the JIS B4 and B5 by name after A5, and the B4 and B5 of earlier versions
+/// Print lists the ISO and JIS B3, B4 and B5 by name after A5, and the B4 and B5 of earlier versions
 /// still name the ISO sizes.
 #[test]
-fn print_has_iso_and_jis_b4_and_b5() {
+fn print_has_iso_and_jis_b3_through_b5() {
     let mut s = Session::new();
     let print = presets(&mut s, "Print");
     let names: Vec<&str> = print.iter().map(|p| p["name"].as_str().unwrap()).collect();
     let at = names.iter().position(|n| *n == "A5").unwrap_or_else(|| panic!("{names:?}"));
-    assert_eq!(names[at + 1..at + 5], ["B4 (ISO)", "B5 (ISO)", "B4 (JIS)", "B5 (JIS)"]);
+    assert_eq!(names[at + 1..at + 7], ["B3 (ISO)", "B4 (ISO)", "B5 (ISO)", "B3 (JIS)", "B4 (JIS)", "B5 (JIS)"]);
     assert!(!names.contains(&"B4") && !names.contains(&"B5"), "{names:?}");
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B3 (ISO)", "presetCategory": "Print"})), (353.0, 500.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B3 (JIS)", "presetCategory": "Print"})), (364.0, 515.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (JIS)"})), (257.0, 364.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5 (jis)"})), (182.0, 257.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (ISO)"})), (250.0, 353.0));
