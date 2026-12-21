@@ -285,7 +285,7 @@ fn open_panels(ui: &UiState) -> Vec<String> {
 
 /// Is a library panel of kind `K` open?
 pub(crate) fn any_open<K: LibraryKind>(ui: &UiState) -> bool {
-    open_panels(ui).iter().any(|p| parse(p).is_some_and(|(k, _)| k.kind == K::KIND))
+    ui.dock_workspace.layout().panels().into_iter().any(|p| parse(p).is_some_and(|(k, _)| k.kind == K::KIND))
 }
 
 /// The library panel opened or brought forward last that is open.
