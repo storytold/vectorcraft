@@ -24,8 +24,8 @@ pub(crate) struct EffectCx {
     pub editing: bool,
     /// The width over the height of the selection (Free Distort's box).
     pub aspect: f64,
-    /// The global and spot swatches a Duotone tone can be: (name, colour).
-    pub swatches: Vec<(String, Color)>,
+    /// The global swatches a Duotone tone can be: (name, colour, whether it is a spot ink).
+    pub swatches: Vec<(String, Color, bool)>,
 }
 
 impl EffectCx {
@@ -34,7 +34,7 @@ impl EffectCx {
         let swatches = app
             .session
             .active()
-            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?))).collect())
+            .map(|st| st.doc.swatches_iter().filter_map(|w| Some((w.name.clone(), st.doc.global_color(&w.name)?, w.spot))).collect())
             .unwrap_or_default();
         EffectCx {
             id: id.to_string(),

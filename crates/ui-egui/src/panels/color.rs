@@ -19,6 +19,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
@@ -28,7 +29,9 @@ use craft::color_ui::web_safe;
 use craft::keymap::CommandRef;
 use craft::theme::{Channel, ColorModel, DefaultOn, MAX_CHANNELS, ModelValues, RgbModel, Srgba};
 use craft::ui::contract::{Bind, CommandSet};
+use craft::ui::dialog::DrawnColors;
 use craft::ui::menu::PanelRow;
+use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::runtime::commands::CommandStates;
 use egui::Ui;
 use serde_json::{Map, Value, json};
@@ -291,6 +294,15 @@ pub(crate) fn printable_display(cmyk: bool, shown: Srgba) -> Srgba {
     }
     let lab = cms::lab::srgb_to_lab([shown.r, shown.g, shown.b]);
     srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)))
+}
+
+/// The drawn color of the colour rows of a dialog or panel over a CMYK document: each row draws
+/// [`printable_display`] of its color and keeps its value.
+pub(crate) static PRINTED_ROWS: LazyLock<DrawnColors> = LazyLock::new(|| Arc::new(|shown| printable_display(true, shown)));
+
+/// `rows` drawing their colors as a CMYK document prints them when `cmyk` ([`PRINTED_ROWS`]).
+pub(crate) fn printed_rows(rows: ParamRows<'_>, cmyk: bool) -> ParamRows<'_> {
+    if cmyk { rows.drawn_colors(&PRINTED_ROWS) } else { rows }
 }
 
 /// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.

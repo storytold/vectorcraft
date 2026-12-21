@@ -25,7 +25,7 @@ use craft::cms::Profile;
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch, PickerLibrary, PickerSwatches};
 use craft::theme::{ModelValues, Srgba};
-use craft::ui::dialog::{DialogId, DialogResult};
+use craft::ui::dialog::{DialogId, DialogResult, DrawnColors};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
@@ -39,9 +39,9 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
-use crate::panels::color::{WorkingRgb, gamut, gamut_of, model_values, picked_color, printable_display};
+use crate::panels::color::{PRINTED_ROWS, WorkingRgb, gamut, gamut_of, model_values, picked_color, printable_display};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
-use crate::panels::{color_json, srgba, swatch_paint_params};
+use crate::panels::{color_json, color_key, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
 
 /// What a picker's OK writes.
@@ -261,6 +261,18 @@ pub(crate) struct ColorDialogs {
     pub saturate: Option<super::saturate::Open>,
     pub recolor: Option<super::recolor::Open>,
     pub pickers: Vec<Open>,
+    /// The opening, owner, owner activity, deciding color mode, and working color settings of each dialog's last mapping.
+    drawn_rows: Vec<DrawnRowsKey>,
+}
+
+/// Identifies a dialog's drawing and the color settings used to build its mapping.
+#[derive(PartialEq, Eq)]
+struct DrawnRowsKey {
+    serial: u64,
+    owner: Option<u64>,
+    owner_is_active: bool,
+    cmyk: bool,
+    color_key: u64,
 }
 
 /// The proxy shows the default for new art when the active tool paints with its color.
@@ -721,17 +733,31 @@ fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, 
     dialogs.with(|h| {
         let open = h.open_dialogs();
         let Some(dialog) = open.iter().find(|d| d.id == parent) else { return false };
-        // The shared dialogs use framework keys of their own or have no key.
-        let kind = if h.get_by_id::<craft::ui::patterns::form_dialogs::HostedSaveForWeb>(parent).is_some() {
-            Some(super::save_for_web::KIND)
-        } else if h.get_by_id::<craft::draw::ui::slice::SliceOptionsDialog>(parent).is_some() {
-            Some(super::slices::OPTIONS)
-        } else {
-            dialog.key.as_deref()
-        };
-        match kind {
-            Some(
-                super::save_for_web::KIND
+        match dialog_kind(h, dialog) {
+            Some(super::artboard_options::KIND) => key == super::artboard_options::GUIDE_LABEL,
+            kind => screen_dialog(kind),
+        }
+    })
+}
+
+/// The kind `dialog` is known by: its key, or the kind of a shared dialog that uses a framework key of its own or has
+/// no key.
+fn dialog_kind<'d>(h: &craft::ui::dialog::DialogHost, dialog: &'d craft::ui::dialog::OpenDialog) -> Option<&'d str> {
+    if h.get_by_id::<craft::ui::patterns::form_dialogs::HostedSaveForWeb>(dialog.id).is_some() {
+        Some(super::save_for_web::KIND)
+    } else if h.get_by_id::<craft::draw::ui::slice::SliceOptionsDialog>(dialog.id).is_some() {
+        Some(super::slices::OPTIONS)
+    } else {
+        dialog.key.as_deref()
+    }
+}
+
+/// Whether every color of a dialog of `kind` is a screen or web color.
+fn screen_dialog(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some(
+            super::save_for_web::KIND
                 | super::slices::OPTIONS
                 | super::navigator_panel_options::KEY
                 | super::layer_options::KEY
@@ -741,11 +767,71 @@ fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, 
                 | super::live_paint_gaps::KIND
                 | super::shape_builder_options::KIND
                 | super::tile_edge_color::KIND,
-            ) => true,
-            Some(super::artboard_options::KIND) => key == super::artboard_options::GUIDE_LABEL,
-            _ => false,
+        )
+    )
+}
+
+fn dialog_owners(app: &VectorcraftApp) -> Vec<(DialogId, u64)> {
+    [
+        app.effect_dialogs.effect.as_ref().and_then(super::effect::Open::owner),
+        app.effect_dialogs.halftone.as_ref().map(super::halftone::Open::owner),
+        app.effect_dialogs.gallery.as_ref().map(super::effect_gallery::Open::owner),
+        app.three_d_dialog.as_ref().and_then(super::three_d::Session::owner),
+        app.addon_dialogs.owner(),
+        app.command_dialog.owner(),
+        app.plugin_dialog.as_ref().and_then(super::plugin::PluginDialog::owner),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Draws each dialog's printed color rows in the nearest printable colors of its owning document.
+/// Dialogs without a recorded owner follow the active document. Screen and web colors draw as picked.
+/// The rows keep their values, and their mappings are refreshed when the openings, ownership, owner activity,
+/// deciding color modes, or working color settings change.
+fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs, ctx: &egui::Context) {
+    let owners = dialog_owners(app);
+    let color_key = color_key();
+    let active = app.session.active();
+    let find_owner = |uid| app.session.documents().iter().find(|st| st.uid == uid);
+    let changed = dialogs.with(|h| {
+        let keys: Vec<_> = h
+            .openings()
+            .into_iter()
+            .map(|opening| {
+                let owner = owners.iter().find(|(id, _)| *id == opening.id).map(|(_, uid)| *uid);
+                let owner_is_active = owner.is_some_and(|uid| active.is_some_and(|st| st.uid == uid));
+                let deciding = match owner {
+                    Some(uid) if !owner_is_active => find_owner(uid),
+                    _ => active,
+                };
+                let cmyk = deciding.is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
+                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, color_key }
+            })
+            .collect();
+        if app.color_dialogs.drawn_rows == keys {
+            return None;
         }
-    })
+        for (dialog, key) in h.open_dialogs().into_iter().zip(&keys) {
+            let drawn = if !key.cmyk || screen_dialog(dialog_kind(h, &dialog)) {
+                None
+            } else if let Some(uid) = key.owner.filter(|_| !key.owner_is_active) {
+                find_owner(uid).map(|st| -> DrawnColors {
+                    let gamut = gamut_of(super::color_context::ColorContext::new(&st.doc).profiles);
+                    Arc::new(move |shown| gamut.nearest(shown).unwrap_or(shown))
+                })
+            } else {
+                Some(PRINTED_ROWS.clone())
+            };
+            h.drawn_colors(dialog.id, drawn);
+        }
+        Some(keys)
+    });
+    let Some(keys) = changed else { return };
+    app.color_dialogs.drawn_rows = keys;
+    // The dialogs take the new color at their next pass, which this frame has already drawn.
+    ctx.request_repaint();
 }
 
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
@@ -754,6 +840,7 @@ fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, 
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
+    draw_rows_in_print(app, &dialogs, ctx);
     while let Some((parent, mut request)) = dialogs.with(|h| h.take_color_request()) {
         let key = request.key.clone();
         // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows

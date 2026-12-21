@@ -430,6 +430,37 @@ fn flood_fill_color_keeps_an_rgb_current_fill_in_a_cmyk_document() {
     }
 }
 
+/// Flood Fill Artboards' color row draws as the RGB drawing it opened on keeps it while a CMYK drawing is active.
+#[test]
+fn flood_fill_color_row_follows_the_opening_drawing() {
+    use crate::tests::panel_harness::previews_of;
+    use vectorcraft_color::Color;
+
+    let raw = Color::rgb8(3, 7, 250);
+    let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+    let mut panel = Harness::new(boards(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    let id = {
+        let mut app = panel.app();
+        app.run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "fill", json!("color"));
+        host::set(&app, id, "color", json!(picked));
+        id
+    };
+    panel.frame();
+    panel.frame();
+    assert_eq!(previews_of(&mut panel, raw), 1);
+
+    panel.app().run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    panel.app().run("document.activate", json!({"index": 1})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(previews_of(&mut panel, raw), 1, "the row follows the RGB drawing over the CMYK drawing");
+    assert_eq!(host::read(&panel.app(), id, |fields| fields.color("color")), Some(picked));
+}
+
 #[test]
 fn flood_fill_layer_name_limit_counts_characters_after_trimming() {
     let mut app = boards();

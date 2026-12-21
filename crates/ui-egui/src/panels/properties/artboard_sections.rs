@@ -202,11 +202,13 @@ pub(crate) fn artboard_size_controls(
 }
 
 /// Artboard `i`'s Fill, its background `color`: the chip shows it (the None paint when the artboard
-/// has none) and a click on it opens the Color Picker for the artboard. The list sets None, White or
-/// Black (in the document's color mode) or opens the Color Picker.
+/// has none, the nearest printable color over a CMYK document) and a click on it opens the Color
+/// Picker for the artboard. The list sets None, White or Black (in the document's color mode) or
+/// opens the Color Picker.
 fn artboard_fill_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, color: Option<Color>) {
     let fills = artboards::fill_colors(app);
     let shown = artboards::fill_name(app, color);
+    let drawn = color.map(|c| crate::panels::color::indicator_color(app, c));
     let mut entries: Vec<Entry<usize>> = artboards::FILLS.iter().enumerate().map(|(k, name)| Entry::new(k, *name)).collect();
     entries.push(Entry::new(artboards::FILLS.len(), "Color Picker…"));
     let current = artboards::FILLS.iter().position(|name| *name == shown).map_or(Mixed::Mixed, Mixed::Same);
@@ -214,7 +216,7 @@ fn artboard_fill_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, color: Opt
     let mut pick = false;
     Field::new(tl!("Fill:")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            let paint = color.map_or(Paint::None, |c| Paint::Solid(Srgba::from_rgb_array(c.to_rgb())));
+            let paint = drawn.map_or(Paint::None, |c| Paint::Solid(Srgba::from_rgb_array(c.to_rgb())));
             // A click only reports: the app's Color Picker opens, not the chip's own popover. The chip is named apart from
             // the list beside it.
             let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Fill"))]);

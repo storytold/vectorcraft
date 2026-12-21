@@ -2486,3 +2486,46 @@ fn unchanged_picker_ok_keeps_link_after_large_swatch_import_undo() {
         assert_eq!(undo_len(&app), before);
     }
 }
+
+/// A form dialog's colour row draws an out-of-gamut color as it was picked over an RGB document and, once the document
+/// turns CMYK, as its nearest CMYK color, keeping the picked value. A dialog of screen colors draws it as picked in
+/// both modes.
+#[test]
+fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
+    use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+    use craft::ui::contract::Bind;
+    use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+
+    let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+    for (key, printed) in [("tintRows", true), (super::super::document_setup::KIND, false)] {
+        let (app, _) = app();
+        let mut panel = Panel::new(app, |app, ui| {
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            pump(app, ui.ctx());
+        });
+        panel.room(egui::vec2(900.0, 700.0));
+        let ctx = panel.ctx().clone();
+        let fields = DialogFields::from_pairs([("tint", FieldValue::Color(picked))]);
+        let dialog = HostedParamDialog::new(&ctx, key, fields, move |fields| {
+            ParamDialog::new(key, "Tint", vec![Param::new("tint", "Tint", ParamKind::color(None))]).values(Bind::bound(fields))
+        });
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|h| h.open(dialog));
+        panel.frame();
+        panel.frame();
+        assert_eq!(previews_of(&mut panel, VIVID), 1, "an RGB document's row draws the picked color for {key}");
+
+        panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        panel.frame();
+        panel.frame();
+        if printed {
+            assert_shown_printable(&mut panel, VIVID, 1);
+        } else {
+            assert_eq!(previews_of(&mut panel, VIVID), 1, "a screen color draws as picked over a CMYK document");
+        }
+        let kept = dialogs.with(|h| h.get::<HostedParamDialog>().and_then(|d| d.fields().color("tint")));
+        assert_eq!(kept, Some(picked), "the row keeps the picked value for {key}");
+    }
+}
