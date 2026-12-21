@@ -571,6 +571,54 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
     }
 }
 
+/// Grouping the separated paint must keep it outside the clipping holder's geometry-effect bounds.
+#[test]
+fn grouping_separated_clipping_paint_keeps_the_reference_bounds() {
+    let _fonts = adding_fonts();
+    for layer in [false, true] {
+        let (mut s, mask) = type_clip(painted, false, None, false);
+        let holder = if layer {
+            s.edit("Clipping layer", |d, _| {
+                as_clipping_layer(d, mask);
+                Ok(d.layers[0].id)
+            })
+            .unwrap()
+        } else {
+            mask
+        };
+        let text = the_type(&s.doc().unwrap().doc);
+        s.execute(
+            "effect.apply",
+            &json!({"ids": [holder.0], "effect": "distort.transform", "params": {"moveV": 15.0, "scaleV": 120.0}, "item": null}),
+        )
+        .unwrap();
+        create_outlines(&mut s, text, "outlined clipping paint");
+        let doc = &s.doc().unwrap().doc;
+        let bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        let clip = bounds.clip;
+        let paint = bounds.paint.clone();
+        assert!(!paint.is_empty());
+        // Group one paint object in place, avoiding any change in paint order.
+        let original = paint[0];
+        let before = picture(doc);
+        s.execute("select.set", &json!({"ids": [original.0]})).unwrap();
+        let result = s.execute("object.group", &json!({})).unwrap();
+        let grouped = NodeId(result["id"].as_u64().unwrap());
+        let doc = &s.doc().unwrap().doc;
+        let new_bounds = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        assert_eq!(new_bounds.clip, clip);
+        assert!(new_bounds.excludes(grouped));
+        assert!(!new_bounds.excludes(original));
+        same_look("grouped separated clipping paint", &before, &picture(doc)).unwrap();
+        s.execute("object.ungroup", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let restored = doc.node(holder).unwrap().clip_paint_bounds().unwrap();
+        assert!(restored.excludes(original));
+        assert!(!restored.excludes(grouped));
+        same_look("ungrouped separated clipping paint", &before, &picture(doc)).unwrap();
+    }
+}
+
 /// Roughen on a union mask keeps using the contour order of each text run after outlining.
 #[test]
 fn creating_outlines_of_type_in_a_roughened_union_mask_keeps_its_region() {

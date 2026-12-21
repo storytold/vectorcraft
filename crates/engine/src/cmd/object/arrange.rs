@@ -169,8 +169,22 @@ pub(crate) fn group_nodes(d: &mut Document, ids: &[NodeId]) -> Result<NodeId> {
     if ids.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
+    // A group made entirely of one holder's separated clipping paint still supplies only paint.
+    // A group containing any ordinary artwork must still contribute to its parent's bounds.
+    let paint_parent = ids.first().and_then(|id| d.parent_of(*id)).filter(|parent| {
+        d.node(*parent)
+            .and_then(Node::clip_paint_bounds)
+            .is_some_and(|bounds| ids.iter().all(|id| d.parent_of(*id) == Some(*parent) && bounds.excludes(*id)))
+    });
     let gid = d.alloc_id();
-    Ok(d.wrap(ids, |children| Node::group(gid, children))?)
+    let gid = d.wrap(ids, |children| Node::group(gid, children))?;
+    if let Some(parent) = paint_parent.and_then(|parent| d.node_mut(parent))
+        && let Some(bounds) = parent.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut())
+    {
+        bounds.paint.retain(|id| !ids.contains(id));
+        bounds.paint.push(gid);
+    }
+    Ok(gid)
 }
 
 /// The status message of an Ungroup that leaves every selected group whole because each is a clip group or the
