@@ -519,6 +519,14 @@ pub struct Scaling {
     /// a point (no area left), as a Transform effect leaves them, instead of being fixed to their
     /// fit and flattened to one color with the object.
     pub keep_fit_when_flat: bool,
+    /// A stretch ([`crate::pattern::is_stretch`]: a scale along two perpendicular axes, the page's
+    /// or a turned bounding box's, by positive factors, without a turn, skew or reflection) of a
+    /// Repeater with Grid geometry and no template resizes only its boundary
+    /// ([`crate::RepeatSpec::transform`]; General › Repeat › Resize Repeater Grids by Changing the
+    /// Copy Count). Its cells keep their size and spacing, so more or fewer copies fit. The shapes it
+    /// repeats and its own strokes and effects keep their size, and Fixed Tile Count fits the steps
+    /// to the new boundary.
+    pub repeater_extent: bool,
 }
 
 impl Scaling {

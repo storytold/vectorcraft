@@ -5,7 +5,8 @@ use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
 use super::spans::Spans;
 use super::transform::{
-    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
+    TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, repeater_extent, resize_type_area, scaling, scaling_options, transform_node,
+    transforms_objects, trial_scaling,
 };
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
@@ -18,6 +19,10 @@ pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
     // Replaying a size that scales nothing here can scale objects of another size.
     if fit.sizing.is_some() {
         scaling(s, p);
+        // Replay keeps the copy count choice even when this size needs no scale.
+        if repeater_extent(s, p) {
+            s.note_journal("repeaterExtent", json!(true));
+        }
     }
     apply_bounds_transform(s, fit.ids, fit.xf, p, fit.anchors, warns_on_snap(p))
 }
@@ -85,14 +90,20 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
 /// `object.setBounds` measures them (Use Preview Bounds, `strokes`, `reference`, `proportional`, `basis`),
 /// whatever anchors are direct-selected. The art keeps at least 1e-4 of its width and height.
+/// The fit scales Grid Repeaters whole, as the arrange commands that apply it do.
 pub(crate) fn object_bounds_transform(s: &Session, p: &Value, id: NodeId) -> Result<Affine> {
     object_bounds_transform_keeping(s, p, id, 1e-4)
 }
 
 /// [`object_bounds_transform`] with the art keeping at least `least` of its width and height
 /// (0: any scale the values ask for).
+/// The fit scales Grid Repeaters whole, as the arrange commands that apply it do.
 pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId, least: f64) -> Result<Affine> {
-    bounds_transform(s, p, vec![id], least, false).map(|fit| fit.xf)
+    let mut p = p.clone();
+    if let Some(options) = p.as_object_mut() {
+        options.insert("repeaterExtent".into(), json!(false));
+    }
+    bounds_transform(s, &p, vec![id], least, false).map(|fit| fit.xf)
 }
 
 /// How `object.setBounds` with params `p` changes the objects `ids`. A scale that would leave the
@@ -196,7 +207,7 @@ fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine, required_partners: Opt
     let st = s.doc().ok()?;
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
-    let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    let sc = trial_scaling(s, p, xf);
     let interpolate = xf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] && bool_or(p, "interpolate", s.prefs.interpolate_control_points && !s.replaying());
     if xf != Affine::IDENTITY {
         crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
@@ -250,7 +261,7 @@ fn snapped_box(
     required_partners: Option<&HashSet<NodeId>>,
 ) -> Option<Rect> {
     let st = s.doc().ok()?;
-    let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    let sc = trial_scaling(s, p, xf);
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
     let copy = bool_or(p, "copy", false);
@@ -401,7 +412,10 @@ fn fitted_size(
     // weight when an instance scales, so the rest of the margins stay, unless the scale scales the
     // strokes in symbol instances' art too. Type measured by its glyphs is measured as drawn after
     // each scale tried instead (below).
-    let options = scaling_options(s, p);
+    let options = Scaling { repeater_extent: repeater_extent(s, p), ..scaling_options(s, p) };
+    // A Grid Repeater that resizes only its boundary draws whole copies, so its drawn size changes
+    // in steps and the minimum scale can draw the same size as a larger one.
+    let whole_copies = options.repeater_extent && roots().any(holds_extent_grid);
     let vs = if !s.prefs.use_preview_bounds {
         g
     } else if by_glyphs {
@@ -472,7 +486,8 @@ fn fitted_size(
         #[cfg(test)]
         DRAWN_SIZE_SAMPLES.set(DRAWN_SIZE_SAMPLES.get() + 1);
         let xf = finite_bounds_transform(keep_origin(frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy))))).ok()?;
-        let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
+        // A scale that keeps the area resizes a Grid Repeater's boundary alone too, as the edit does.
+        let sc = if Scaling::factor(xf).is_some() { options } else { Scaling { repeater_extent: options.repeater_extent, ..Scaling::default() } };
         let mut bounds = anchors.map(|b| xf.transform_rect_bbox(b));
         for root in roots() {
             let mut n = root.clone();
@@ -593,16 +608,17 @@ fn fitted_size(
             if measure_art || uniform_spans.is_some() {
                 let target = drawn_target[axis].abs();
                 let sign = size.signum();
-                let start = if auto_height && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
+                let start = if (auto_height || whole_copies) && k == 0.0 && current[axis] > 1e-9 { target / current[axis] } else { k.abs() };
                 let sample = |magnitude| {
                     let [sx, sy] = scales(sign * magnitude);
                     uniform_spans.as_ref().map_or_else(|| measure(sx, sy), |spans| spans.visual(rp, sx, sy))
                 };
-                refit_uniform(sample, axis, target, start)
+                refit_uniform(sample, axis, target, start, whole_copies)
                     .map(|(mut magnitude, mut b)| {
                         let side = |b: Rect| [b.width(), b.height()][axis];
                         let tolerance = 1e-9 * target.max(1.0);
-                        if sign > 0.0
+                        if !whole_copies
+                            && sign > 0.0
                             && magnitude > least
                             && side(b) - target > tolerance
                             && let Some(floor) = sample(least)
@@ -646,7 +662,8 @@ fn fitted_size(
             measure_art = reflows_area || preview_fit && (anchors.is_some() || stroke_only || drawn() || fixed_stroke_needs_measure()) || rebuild_fit;
             let fitted = if measure_art {
                 let free = std::array::from_fn(scalable_axis);
-                fit_drawn_size(measure, refi, size, v, free, least, closed)
+                let floor = (!whole_copies).then_some(least);
+                fit_drawn_size(measure, refi, size, v, free, floor, closed)
             } else if preview_fit {
                 spans()?.refit(rp, refi, size, closed)
             } else {
@@ -729,6 +746,16 @@ fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObjec
 fn has_lone_anchors(node: &vectorcraft_doc::Node) -> bool {
     matches!(&node.kind, vectorcraft_doc::NodeKind::Path { path, .. } if path.subpaths.iter().any(|sp| sp.anchors.len() == 1))
         || node.children().is_some_and(|children| children.iter().any(|child| has_lone_anchors(child)))
+}
+
+/// Does `n` hold a Repeater with Grid geometry and no template, which a stretch with
+/// `repeaterExtent` resizes by its boundary alone ([`vectorcraft_doc::RepeatSpec::is_extent_grid`])?
+/// The source art of a Repeat scales whole, so a Repeater in it does not count.
+fn holds_extent_grid(n: &vectorcraft_doc::Node) -> bool {
+    match &n.kind {
+        vectorcraft_doc::NodeKind::Repeat(spec) => spec.is_extent_grid(),
+        _ => n.children().is_some_and(|children| children.iter().any(|child| holds_extent_grid(child))),
+    }
 }
 
 /// Paths with scaling strokes can reuse their margins under a uniform scale. Containers and
@@ -823,18 +850,20 @@ fn refit_preview_floor(
         let [sx, sy] = with_scale(extra);
         measure(sx, sy)
     };
-    refit_uniform(at, axis, size[axis].abs(), scales[axis].abs() - least).map(|(extra, b)| (with_scale(extra), b))
+    refit_uniform(at, axis, size[axis].abs(), scales[axis].abs() - least, false).map(|(extra, b)| (with_scale(extra), b))
 }
 
 /// Fit magnitudes while measuring the signed transform. A collapsed seed can miss growing
-/// effects, so try a positive seed and keep the minimum if fixed margins prevent a closer fit.
+/// effects, so try a positive seed. With a `floor`, try that minimum when fixed margins prevent
+/// a closer fit. With no `floor`, sample once at half the current scale when a side is too large
+/// and locally flat, and keep the search result.
 fn fit_drawn_size(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     refi: usize,
     size: [f64; 2],
     visual: Rect,
     free: [bool; 2],
-    least: f64,
+    floor: Option<f64>,
     (sx, sy, _): (f64, f64, Point),
 ) -> Option<(f64, f64, Point)> {
     let signs = size.map(|side| 1.0_f64.copysign(side));
@@ -842,22 +871,24 @@ fn fit_drawn_size(
     let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
     let start = (seed(signs[0] * sx, size[0], visual.width()), seed(signs[1] * sy, size[1], visual.height()));
     let measure = |x, y| measure(signs[0] * x, signs[1] * y);
-    let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None)?;
+    let (x, y, mut b) = refit_drawn_box(&measure, size, start, free, None, floor.is_none())?;
     let mut scales = [x, y];
-    let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();
-    let side = |b: Rect, axis: usize| [b.width(), b.height()][axis];
-    for axis in 0..2 {
-        let tolerance = 1e-9 * size[axis].max(1.0);
-        if !free[axis] || signs[axis] < 0.0 || scales[axis] <= least || side(b, axis) - size[axis] <= tolerance {
-            continue;
-        }
-        let mut minimum = scales;
-        minimum[axis] = least;
-        if let Some(floor) = measure(minimum[0], minimum[1])
-            && side(floor, axis) - size[axis] > tolerance
-            && miss(floor) <= miss(b) + tolerance
-        {
-            (scales, b) = (minimum, floor);
+    if let Some(least) = floor {
+        let miss = |b: Rect| (b.width() - size[0]).abs() + (b.height() - size[1]).abs();
+        let side = |b: Rect, axis: usize| [b.width(), b.height()][axis];
+        for axis in 0..2 {
+            let tolerance = 1e-9 * size[axis].max(1.0);
+            if !free[axis] || signs[axis] < 0.0 || scales[axis] <= least || side(b, axis) - size[axis] <= tolerance {
+                continue;
+            }
+            let mut minimum = scales;
+            minimum[axis] = least;
+            if let Some(floor) = measure(minimum[0], minimum[1])
+                && side(floor, axis) - size[axis] > tolerance
+                && miss(floor) <= miss(b) + tolerance
+            {
+                (scales, b) = (minimum, floor);
+            }
         }
     }
     Some((signs[0] * scales[0], signs[1] * scales[1], craft_geom::reference_point(b, refi)))
@@ -883,15 +914,19 @@ pub(crate) fn refit_drawn(
     free: [bool; 2],
     tolerances: Option<[f64; 2]>,
 ) -> Option<(f64, f64, Point)> {
-    refit_drawn_box(&measure, size, start, free, tolerances).map(|(sx, sy, b)| (sx, sy, craft_geom::reference_point(b, refi)))
+    refit_drawn_box(&measure, size, start, free, tolerances, false).map(|(sx, sy, b)| (sx, sy, craft_geom::reference_point(b, refi)))
 }
 
+/// The search of [`refit_drawn`], returning the box measured for the scales it picks in place of a
+/// point of that box. With `probe_smaller`, a side that is too large and does not change at the
+/// current scale is also sampled once at half that scale.
 fn refit_drawn_box(
     measure: &impl Fn(f64, f64) -> Option<Rect>,
     size: [f64; 2],
     start: (f64, f64),
     free: [bool; 2],
     tolerances: Option<[f64; 2]>,
+    probe_smaller: bool,
 ) -> Option<(f64, f64, Rect)> {
     let [w, h] = size;
     let tolerance = 1e-9 * w.max(h).max(1.0);
@@ -912,7 +947,7 @@ fn refit_drawn_box(
                 return Some([0.0, 0.0]);
             }
             let along_axis = |k| if axis == 0 { measure(k, sy) } else { measure(sx, k) };
-            size_slope(along_axis, b, axis, [sx, sy][axis], f[axis] < -tolerances[axis])
+            size_slope(along_axis, b, axis, [sx, sy][axis], f[axis] < -tolerances[axis], probe_smaller && f[axis] > tolerances[axis])
         };
         let (Some(a), Some(c)) = (change(0), change(1)) else { break };
         let dot = |u: [f64; 2], v: [f64; 2]| u[0] * v[0] + u[1] * v[1];
@@ -1008,8 +1043,9 @@ fn fit_uniform(size: f64, geo: f64, scaling: f64, kept: f64, strokes: bool) -> f
 
 /// Estimate how the measured box changes with scale. When the requested side needs to grow but
 /// is locally flat, sample farther out. A fixed stroke can set both edges until other art grows
-/// wide enough to extend past it.
-fn size_slope(measure: impl Fn(f64) -> Option<Rect>, b: Rect, axis: usize, scale: f64, needs_growth: bool) -> Option<[f64; 2]> {
+/// wide enough to extend past it. With `probe_smaller`, sample once at half the current positive
+/// scale on a locally flat side that needs to shrink.
+fn size_slope(measure: impl Fn(f64) -> Option<Rect>, b: Rect, axis: usize, scale: f64, needs_growth: bool, probe_smaller: bool) -> Option<[f64; 2]> {
     let sample = |step| measure(scale + step).map(|next| [(next.width() - b.width()) / step, (next.height() - b.height()) / step]);
     let local = sample((scale * 1e-4).max(1e-6))?;
     if needs_growth && local[axis].abs() < 1e-12 {
@@ -1022,14 +1058,23 @@ fn size_slope(measure: impl Fn(f64) -> Option<Rect>, b: Rect, axis: usize, scale
             step *= 2.0;
         }
     }
+    if probe_smaller
+        && local[axis].abs() < 1e-12
+        && scale > 0.0
+        && let Some(slope) = sample(-scale / 2.0)
+        && slope[axis] > 1e-12
+    {
+        return Some(slope);
+    }
     Some(local)
 }
 
 /// The scale `k`, at least 0, whose measured box has length `size` on `axis`, with that box.
 /// The search returns the nearest sample when its miss is within 1e-9 of the larger of 1 and
 /// `size`, the scale stops moving, a measurement fails, or 16 steps have run. Returns `None`
-/// when the starting scale has no box.
-fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, start: f64) -> Option<(f64, Rect)> {
+/// when the starting scale has no box. With `probe_smaller`, also sample once at half the current
+/// scale when the measured side is too large and the local slope is flat.
+fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, start: f64, probe_smaller: bool) -> Option<(f64, Rect)> {
     let tolerance = 1e-9 * size.max(1.0);
     let side = |b: Rect| [b.width(), b.height()][axis];
     let mut k = start.max(0.0);
@@ -1041,7 +1086,7 @@ fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, 
             break;
         }
         let got = side(b);
-        let Some(slope) = size_slope(&measure, b, axis, k, got < size).map(|slopes| slopes[axis]) else { break };
+        let Some(slope) = size_slope(&measure, b, axis, k, got < size, probe_smaller && got > size).map(|slopes| slopes[axis]) else { break };
         if slope.abs() < 1e-12 {
             break;
         }
@@ -1164,11 +1209,25 @@ mod tests {
     #[test]
     fn refit_uniform_reaches_the_size_of_a_side_that_does_not_scale_in_proportion() {
         // A side whose length grows with the square of the scale: 90 needs a scale of 3.
-        let Some((k, b)) = refit_uniform(|k| Some(Rect::new(0.0, 0.0, 10.0 * k * k, k)), 0, 90.0, 1.0) else { panic!("no box") };
+        let Some((k, b)) = refit_uniform(|k| Some(Rect::new(0.0, 0.0, 10.0 * k * k, k)), 0, 90.0, 1.0, false) else { panic!("no box") };
         assert!((k - 3.0).abs() < 1e-9, "{k}");
         assert!((b.width() - 90.0).abs() < 1e-7 && (b.height() - k).abs() < 1e-9, "{b:?}");
         // No box for the start scale gives None.
-        assert_eq!(refit_uniform(|_| None, 0, 50.0, 1.0), None);
+        assert_eq!(refit_uniform(|_| None, 0, 50.0, 1.0, false), None);
+    }
+
+    #[test]
+    fn refit_uniform_limits_measurements_on_an_oversized_plateau() {
+        let calls = std::cell::Cell::new(0);
+        let copy = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let measure = |_| {
+            calls.set(calls.get() + 1);
+            Some(copy)
+        };
+        let start = 1.0;
+        let (scale, _) = refit_uniform(measure, 0, 5.0, start, true).unwrap();
+        assert_eq!(scale, start);
+        assert!(calls.get() <= 3, "the fit measured {} times", calls.get());
     }
 
     #[test]
@@ -1188,7 +1247,24 @@ mod tests {
     #[test]
     fn a_signed_drawn_fit_returns_no_result_when_the_art_has_no_bounds() {
         let rect = Rect::new(0.0, 0.0, 10.0, 20.0);
-        assert_eq!(fit_drawn_size(|_, _| None, 0, [-20.0, 20.0], rect, [true; 2], 0.0, (-2.0, 1.0, Point::ORIGIN)), None);
+        assert_eq!(fit_drawn_size(|_, _| None, 0, [-20.0, 20.0], rect, [true; 2], Some(0.0), (-2.0, 1.0, Point::ORIGIN)), None);
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_keeps_its_scale_on_a_whole_copy_plateau() {
+        let copy = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let start = (0.05, 1.0, Point::ORIGIN);
+        let (sx, _, _) = fit_drawn_size(|_, _| Some(copy), 4, [5.0, 10.0], copy, [true, false], None, start).unwrap();
+        assert!(sx > 0.01, "the fit kept scale {sx}");
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_shrinks_an_oversized_whole_copy_plateau() {
+        let measure = |x: f64, _| Some(Rect::new(0.0, 0.0, 10.0 + 25.0 * (90.0 * x / 25.0).floor(), 10.0));
+        let start = (1.16, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, sy, _) = fit_drawn_size(measure, 4, [85.0, 10.0], seed, [true, false], None, start).unwrap();
+        assert_eq!(measure(sx, sy).unwrap().width(), 85.0);
     }
 
     #[test]

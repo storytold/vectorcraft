@@ -357,6 +357,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     keep_corners: true,
     patterns: false,
     keep_fit_when_flat: false,
+    repeater_extent: false,
 };
 
 #[test]

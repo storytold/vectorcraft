@@ -10807,6 +10807,19 @@ in opacity masks, in `linkedSampledSymbols` and include a `warning` when this ha
 final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
 The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+Scaling a Repeater scales its shapes, boundary, cells and spacing together, so its copies stretch and their count stays.
+With `repeaterResizeChangesCount` on (General › Repeat › Resize Repeater Grids by Changing the Copy Count), or with
+`repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBounds`, `object.transformEach` or
+`object.transformAgain`, a stretch of a Repeater with Grid geometry and no template resizes only its boundary. A
+stretch scales along two perpendicular axes, the page's or a turned bounding box's, by positive factors, without a
+turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
+shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
+and effects keep their size. Fixed Tile Count fits the steps to the new boundary. Turns, skews and reflections
+transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
+`artboard.setProps {scaleArt}` and the arrange commands that resize art. The journal and Transform Again keep
+`repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
+off, the drawn size changes as whole copies come and go, so `object.setBounds` and Transform Each's Absolute sizes
+can leave a drawn size that differs from the one asked for; the boundary is not collapsed to reach it.
 `object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
 including ones named in `ids`, and then change nothing. New art on a locked artboard, such as art an edit just made,
 is accepted while it stays selected.
@@ -14376,6 +14389,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   repeat follows the fields, Cancel puts it back without a history step and OK keeps the previewed values as one undo
   step. A selection change or repeat conversion made outside the dialog takes effect independently of the preview.
   Off, their fields apply on OK only.
+- `repeaterResizeChangesCount` (General › Repeat › Resize Repeater Grids by Changing the Copy Count, off by default):
+  on, a stretch of a Repeater with Grid geometry and no template, along the page's axes or a turned bounding box's,
+  resizes only its boundary, so its copies and its own strokes and effects keep their size and more or fewer copies
+  fit (see `object.repeater.make`). It is the default of the transforms' `repeaterExtent` param. Off, the whole
+  Repeater scales, copies included.
 
   Object › Repeat › Options… for radial, grid and mirror repeats shows the first target's values. Chosen
   again while its dialog previews, it takes that preview off first and shows the values the repeat had before it, as

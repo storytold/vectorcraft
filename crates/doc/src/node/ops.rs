@@ -844,8 +844,11 @@ impl Node {
             self.pin_gradients();
         }
         let k = Scaling::factor(a);
+        // A Grid Repeater that resizes only its boundary keeps the size of its copies, and its own
+        // strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
         if let Some(k) = k
             && sc.strokes
+            && !(sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)))
         {
             self.appearance.scale_strokes(k);
             if let Some(f) = sc.effects {

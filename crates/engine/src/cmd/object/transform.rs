@@ -111,6 +111,38 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
     }
 }
 
+/// Does a stretch resize only the boundary of a Grid Repeater, so that its copies keep their size
+/// and more or fewer fit ([`Scaling::repeater_extent`])? The `repeaterExtent` param, else General ›
+/// Repeat › Resize Repeater Grids by Changing the Copy Count for fresh commands; false on replay.
+/// The object transform commands and Transform Each read it; the artboard and arrange commands
+/// that scale art scale Repeaters whole.
+pub(crate) fn repeater_extent(s: &Session, p: &Value) -> bool {
+    bool_or(p, "repeaterExtent", s.prefs.repeater_resize_changes_count && !s.replaying())
+}
+
+/// What [`apply_transform`] scales besides geometry for `xf`, without noting it in the journal: a
+/// fitting trial measures the art with these. A transform that scales (by its mean scale) takes
+/// [`scaling_options`], and one that [`can_resize_repeater_extent`] takes `repeaterExtent`
+/// ([`repeater_extent`]).
+pub(super) fn trial_scaling(s: &Session, p: &Value, xf: Affine) -> Scaling {
+    let mut sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    sc
+}
+
+/// Can `xf` resize a Grid Repeater's boundary alone: does it do more than move, and is it a stretch
+/// ([`vectorcraft_doc::pattern::is_stretch`])? A turn, a reflection or a shear is not, so
+/// `object.rotate`, `object.reflect` and `object.shear` never note `repeaterExtent`.
+fn can_resize_repeater_extent(xf: Affine) -> bool {
+    !moves_only(xf) && vectorcraft_doc::pattern::is_stretch(xf)
+}
+
+/// Does `xf` only move, within the tolerance [`apply_transform`] reads a translation with?
+fn moves_only(xf: Affine) -> bool {
+    let c = xf.as_coeffs();
+    (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9
+}
+
 /// Transform Patterns: do the pattern fills and strokes of `ids` transform with them (`patterns`
 /// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of
 /// their linked opacity masks use a pattern, so a replay moves their tiles alike whatever the preference is then.
@@ -139,8 +171,8 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 9] =
-    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 10] =
+    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "repeaterExtent"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -222,7 +254,11 @@ fn apply_transform_moving_guides(
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
     sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
     let c = xf.as_coeffs();
-    let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
+    let is_translation = moves_only(xf);
+    sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    if sc.repeater_extent {
+        s.note_journal("repeaterExtent", json!(true));
+    }
     let delta = guides.unwrap_or(Vec2::new(c[4], c[5]));
     // The selected ruler guides transform with the selection: a move moves them, and any other
     // transform maps the line each one stands for ([`Document::transform_ruler_guides`]).
@@ -358,6 +394,9 @@ fn apply_transform_moving_guides(
         if !is_translation {
             options["guideBox"] = json!(turn_box);
             options["guideLines"] = json!(guide_lines);
+            if sc.repeater_extent {
+                options["repeaterExtent"] = json!(true);
+            }
         }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
@@ -785,6 +824,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
     let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let legacy_art_strokes = s.replaying() && p.get("symbolArtStrokes").is_none_or(Value::is_null);
+    let legacy_extent = s.replaying() && p.get("repeaterExtent").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -800,6 +840,13 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // One without symbolArtStrokes keeps the stroke weights in symbols' art.
         if legacy_art_strokes {
             options["symbolArtStrokes"] = json!(false);
+        }
+        // A transform kept without repeaterExtent scaled Grid Repeaters whole, and its repeat does
+        // too; so does a saved repeat without it, which ran with the choice off.
+        if legacy_extent {
+            options["repeaterExtent"] = json!(false);
+        } else if let Some(o) = options.as_object_mut() {
+            o.entry("repeaterExtent").or_insert(json!(false));
         }
         options
     };
