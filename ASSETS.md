@@ -395,7 +395,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-export-as.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Export As…, on a custom toolbar |
 | `assets/icons/dc-export-css.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export CSS… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-export-cut-file.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export Cut File from the Command Palette, on a custom toolbar |
-| `assets/icons/dc-export-for-screens.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export for Screens, the document command (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-export-for-screens.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Export for Screens dialog button on a custom toolbar |
 | `assets/icons/dc-export-in-background.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Continue in Background, while exporting (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-export-png.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Export As PNG…, on a custom toolbar |
 | `assets/icons/dc-export-selection.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export Selection…, on a custom toolbar |
@@ -821,14 +821,12 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-save-as.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Save As…, on a custom toolbar |
 | `assets/icons/dc-save-as-pdf.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Save as PDF…, on a custom toolbar |
 | `assets/icons/dc-save-as-template.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Save as Template…, on a custom toolbar |
-| `assets/icons/dc-save-color-table.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save Color Table (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-save-copy.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Save a Copy…, on a custom toolbar |
 | `assets/icons/dc-save-document-info.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save Document Info… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-save-flattener-preset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save Transparency Flattener Preset from the Command Palette, on a custom toolbar |
 | `assets/icons/dc-save-for-office.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Save for Office Documents…, on a custom toolbar |
 | `assets/icons/dc-save-for-web.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Save for Web (Legacy)…, on a custom toolbar |
 | `assets/icons/dc-save-in-background.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Continue in Background, while saving (a Command Palette command), on a custom toolbar |
-| `assets/icons/dc-save-metadata-template.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save Metadata Template… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-save-pdf-dialog.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save PDF Dialog (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-save-pdf-preset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save PDF Preset (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-save-print-preset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Save Print Preset (a Command Palette command), on a custom toolbar |

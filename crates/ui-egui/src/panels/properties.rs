@@ -1,5 +1,7 @@
 //! The Properties panel: sections that change with the selection.
 
+use std::sync::Arc;
+
 use craft::behavior::{ColumnWidth, IconId, Proposal};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{BodyCx, LabelScheme, Pad, Props as _, Show as _, ShowContainer as _};
@@ -27,7 +29,7 @@ pub struct PropertiesUi {
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
-    quick_actions: Option<(u64, Vec<quick_actions::Shown>)>,
+    quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
     /// The [`content_key`] the sections were last shown for.
     content: Option<u64>,
     /// The document (uid, revision) the sections were last shown for.
@@ -411,16 +413,17 @@ pub(crate) fn quick_actions_version(app: &VectorcraftApp) -> Option<u64> {
 pub(crate) fn memo_quick_actions(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
     let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     has_actions.then(|| {
-        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.as_slice()).unwrap_or_default();
+        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| Arc::clone(actions)).unwrap_or_default();
         let state = |run: &CommandRef| app.menus.states.get(run).cloned();
-        (actions.iter().map(|action| (action.clone(), state(&action.run))).collect::<Vec<_>>(), state(&CommandRef::new("select.globalEdit")))
+        let states = actions.iter().map(|action| state(&action.run)).collect::<Vec<_>>();
+        (actions, states, state(&CommandRef::new("select.globalEdit")))
     })
 }
 
 /// [`quick_actions::shown`], listed again only when [`quick_actions_key`] changed.
-fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<quick_actions::Shown> {
+fn shown_quick_actions(app: &mut VectorcraftApp) -> Arc<[quick_actions::Shown]> {
     refresh_quick_actions(app);
-    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.clone()).unwrap_or_default()
+    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| Arc::clone(actions)).unwrap_or_default()
 }
 
 fn refresh_quick_actions(app: &mut VectorcraftApp) {
@@ -428,7 +431,7 @@ fn refresh_quick_actions(app: &mut VectorcraftApp) {
     if app.ui.properties_panel.quick_actions.as_ref().is_some_and(|(kept, _)| *kept == key) {
         return;
     }
-    let actions = quick_actions::shown(app);
+    let actions = quick_actions::shown(app).into();
     app.ui.properties_panel.quick_actions = Some((key, actions));
 }
 
