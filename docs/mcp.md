@@ -6976,14 +6976,16 @@ overrides selected anchors or guides. Every explicit id is validated before any 
 or unknown id leaves the document unchanged. An empty `ids` array does nothing. Layers themselves
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
-Without `ids`, `points: [{id, index | points}…]` names points of gradient meshes and envelopes to remove, by default
-those picked with the active tool on a selected one (a saved step without `points` deletes the object whole); the object
-stays selected, while the rest of the selection is deleted in the same undo step. A gradient mesh or a mesh or warp envelope loses the mesh lines through the points (see
-Picking several mesh points), and a top object envelope loses those anchors of its outline (see Editing envelopes).
+Without `ids`, `meshPoints: [{id, index | points}…]` names points of gradient meshes and envelopes to remove.
+`points` takes the same list format and only accepts outline anchors on top object envelopes. When both lists are omitted,
+Clear uses the points the active tool holds on selected meshes and envelopes. A saved step without a list clears those
+objects whole. An object named in a list stays selected, and the rest of the selection is cleared in the same undo step.
+A gradient mesh or a mesh or warp envelope loses the mesh lines through the points (see Picking several mesh points).
+A top object envelope loses the specified outline anchors (see Editing envelopes).
 Another subpath than the outline's largest is removed too when one anchor is left of it, and at least 3 anchors must be
-left in the largest one. Without `points`, a selected object with none or all of its points picked is deleted whole.
-`points` together with `ids` is an error, and so is an object in `points` that is hidden, locked or inside a selected
-object.
+left in the largest one. With neither list supplied, Clear deletes a selected mesh or envelope whole when none or all of
+its points are picked. Clear accepts at most one of `ids`, `meshPoints`, and `points`. It rejects an object in either point
+list when the object is hidden, locked, or inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -22581,10 +22583,11 @@ envelope. The help page linked in Editing envelopes describes deleting anchor po
 way. These are VectorCraft's own rules: a gradient mesh does the same; with every point
 picked, as when a 1×1 mesh has its four corners picked, Delete deletes the object; and otherwise a picked corner has no
 line to remove, so with only corners picked Delete is an error that changes nothing. An object named in `meshPoints`
-of `edit.clear` stays selected. An empty list, `meshPoints: []`, ignores the picked mesh points and deletes the selected
-objects. The `points` parameter only accepts anchors on top object envelopes. A call can supply `meshPoints` or
-`points`. Delete returns an error if a picked point index is outside the object's current mesh or outline. Delete also
-uses points held by the Eyedropper.
+of `edit.clear` stays selected. An empty list, `meshPoints: []`, ignores picked mesh points and applies the usual Clear
+behavior to the selection, including direct-selected path anchors. With `keepJoined: true`, Clear removes the selected
+anchor and keeps the path joined. The `points` parameter only accepts anchors on top object envelopes. A call can
+supply `meshPoints` or `points`. Delete returns an error if a picked point index is outside the object's current mesh or
+outline. Delete also uses points held by the Eyedropper.
 
 While a selected, editable mesh has
 points picked, an Eyedropper click or Shift-click on an image or other art samples the color under the pointer into
