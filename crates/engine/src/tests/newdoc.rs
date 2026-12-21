@@ -1128,22 +1128,21 @@ fn legacy_print_documents_keep_their_original_normal_character_baseline() {
 
 #[test]
 fn normal_style_baseline_follows_mode_conversion_only_when_art_is_converted() {
+    use vectorcraft_color::cms::Model;
     use vectorcraft_color::{Color, Paint};
     for convert in [false, true] {
         let mut s = new_doc(json!({"colorMode": "rgb"}));
         let id = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let expected =
+            if convert { Paint::solid(cms.convert(&Color::BLACK, Model::Cmyk, cms.settings().intent)) } else { Paint::solid(Color::BLACK) };
         s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": convert})).unwrap();
-        let original = first_run(&s, &id).fill;
-        if convert {
-            assert!(matches!(original, Paint::Solid { color: Color::Cmyk { .. }, .. }));
-        } else {
-            assert_eq!(original, Paint::solid(Color::BLACK));
-        }
+        assert_eq!(first_run(&s, &id).fill, expected);
         let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
         s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
         assert_eq!(first_run(&s, &id).fill, cyan);
         s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
-        assert_eq!(first_run(&s, &id).fill, original);
+        assert_eq!(first_run(&s, &id).fill, expected);
     }
 }
 
