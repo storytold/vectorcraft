@@ -2430,6 +2430,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
 /// The state of one [`symbol_art_shows_transparency`] scan.
 struct SymbolScan<'a> {
     doc: &'a Document,
+    inline_bounds: vectorcraft_doc::InlineBounds<'a>,
     /// The definitions, looked up by name.
     symbols: vectorcraft_doc::SymbolBoxes<'a>,
     o: &'a FlattenOptions,
@@ -2458,6 +2459,7 @@ impl<'a> SymbolScan<'a> {
     fn new(doc: &'a Document, o: &'a FlattenOptions, nodes_left: u64) -> Self {
         Self {
             doc,
+            inline_bounds: doc.inline_bounds(),
             symbols: doc.symbol_boxes(),
             o,
             as_defined: HashMap::new(),
@@ -2536,7 +2538,7 @@ impl<'a> SymbolScan<'a> {
                 return true;
             }
             if t.runs.iter().any(|run| run.inline.is_some()) {
-                let resolved = self.doc.inline_resolved(t);
+                let resolved = self.inline_bounds.resolve(t);
                 let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &resolved);
                 for placed in &layout.inlines {
                     let Some(inline) = resolved.runs.get(placed.run).and_then(|run| run.inline.as_ref()) else { continue };
@@ -2561,7 +2563,7 @@ impl<'a> SymbolScan<'a> {
         }
         let changed =
             !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::stain(n).is_some() || n.extras().repeater_color.is_some();
-        let known = self.geometry_known && *xf == Affine::IDENTITY && self.doc.symbol_slice_map(name, *xf).is_none();
+        let known = self.geometry_known && *xf == Affine::IDENTITY && self.doc.symbol_nine_slice(name).is_none();
         let key = (name.clone(), known);
         if !changed && let Some(&shows) = self.as_defined.get(&key) {
             return shows;
