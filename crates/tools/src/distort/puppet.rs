@@ -347,6 +347,9 @@ impl Tool for PuppetWarpTool {
         self.hover = None;
         self.off_mesh = None;
     }
+    fn wants_rehover(&self) -> bool {
+        self.drag.is_none() && self.hover.is_none()
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
