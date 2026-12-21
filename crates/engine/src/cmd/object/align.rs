@@ -8,6 +8,7 @@ use super::{
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::oncanvas::{holding, stored_move};
 use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::pattern::transform_patterns_only;
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -47,35 +48,34 @@ impl Session {
 
 /// How Align and Distribute measure each object: by visual bounds as drawn (`preview`, see
 /// [`effects::preview::bounds_of`]) or geometric bounds, and point type (`point`) or area type
-/// (`area`) by the ink of its glyphs instead of its em box or frame (Align to Glyph Bounds). With
-/// `placed`, an object inside a blend's key is measured where the blend draws it
-/// ([`drawn_transform`]), as the anchor points are.
+/// (`area`) by the ink of its glyphs instead of its em box or frame (Align to Glyph Bounds). An
+/// object inside a blend's key, or the key, is measured where the blend draws it ([`with_placed`]),
+/// as the anchor points are.
 #[derive(Clone, Copy, Default)]
 struct Measure {
     preview: bool,
     point: bool,
     area: bool,
-    placed: bool,
 }
 
 impl Measure {
-    /// The bounds of `ids` together.
+    /// The bounds of `ids`, none inside another, together.
     fn bounds(self, d: &Document, ids: &[NodeId]) -> Option<Rect> {
-        if self.placed {
-            return Self { placed: false, ..self }.bounds(&with_placed(d, ids), ids);
-        }
+        let d = &*with_placed(d, ids);
         if !(self.point || self.area) {
             return effects::preview::bounds_of(d, ids, self.preview);
         }
-        ids.iter().filter_map(|id| self.of(d, *id)).reduce(|a, b| a.union(b))
+        ids.iter().filter_map(|id| self.of_placed(d, *id)).reduce(|a, b| a.union(b))
     }
-    /// The bounds of `id`. Align to Glyph Bounds takes precedence for point or area type with
-    /// ink when enabled for its kind. It measures the original glyph ink, including the
-    /// characters' stroke outset in preview mode. Otherwise use preview or geometric bounds.
+    /// The bounds of `id`.
     fn of(self, d: &Document, id: NodeId) -> Option<Rect> {
-        if self.placed {
-            return Self { placed: false, ..self }.of(&with_placed(d, &[id]), id);
-        }
+        self.of_placed(&with_placed(d, &[id]), id)
+    }
+    /// The bounds of `id`, which `d` holds where it is drawn. Align to Glyph Bounds takes precedence
+    /// for point or area type with ink when enabled for its kind. It measures the original glyph
+    /// ink, including the characters' stroke outset in preview mode. Otherwise use preview or
+    /// geometric bounds.
+    fn of_placed(self, d: &Document, id: NodeId) -> Option<Rect> {
         if let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind)
             && match t.kind {
                 TextKind::Point => self.point,
@@ -95,15 +95,43 @@ impl Measure {
 /// ([`drawn_transform`]): one copy for all of them, and `d` itself when no blend moves any.
 fn with_placed<'a>(d: &'a Document, ids: &[NodeId]) -> Cow<'a, Document> {
     let mut placed = Cow::Borrowed(d);
-    for &id in ids {
-        let m = drawn_transform(d, id);
-        if m != Affine::IDENTITY
-            && let Some(n) = placed.to_mut().node_mut(id)
-        {
+    for (id, m) in placements(d, ids) {
+        if let Some(n) = placed.to_mut().node_mut(id) {
             n.transform(m, false);
         }
     }
     placed
+}
+
+/// The objects of `ids` that a blend draws away from where they are stored, each with its
+/// [`drawn_transform`], looked up once for the members of one container.
+fn placements(d: &Document, ids: &[NodeId]) -> std::collections::HashMap<NodeId, Affine> {
+    let mut known = std::collections::HashMap::new();
+    let placed = ids.iter().map(|&id| {
+        let by = placed_by(d, id);
+        (id, *known.entry(by).or_insert_with(|| drawn_transform(d, by)))
+    });
+    placed.filter(|(_, m)| *m != Affine::IDENTITY).collect()
+}
+
+/// The object whose place decides where the canvas draws `id`: `id` itself when it is a key of a
+/// blend, else its container.
+fn placed_by(d: &Document, id: NodeId) -> NodeId {
+    let holder = d.ancestry(id).and_then(|up| up.iter().rev().nth(1).copied());
+    holder.filter(|up| !d.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }))).unwrap_or(id)
+}
+
+/// `items` in the order of `at`. With `turned`, for places that a blend's turn gives some of them,
+/// items level within the rounding of a turn keep the order they came in.
+fn in_order<T>(items: impl IntoIterator<Item = T>, turned: bool, at: impl Fn(&T) -> f64) -> Vec<T> {
+    let mut ordered: Vec<(usize, T)> = items.into_iter().enumerate().collect();
+    ordered.sort_by(|(_, a), (_, b)| at(a).total_cmp(&at(b)));
+    if turned {
+        for level in ordered.chunk_by_mut(|(_, a), (_, b)| at(b) - at(a) <= 1e-9) {
+            level.sort_by_key(|(i, _)| *i);
+        }
+    }
+    ordered.into_iter().map(|(_, item)| item).collect()
 }
 
 /// How the Align commands measure: preview (visual) bounds from the `bounds` param, else Use
@@ -113,7 +141,7 @@ fn measure(s: &Session, p: &Value, cmd: &str) -> Result<Measure> {
         None => s.prefs.use_preview_bounds,
         Some(b) => b == "preview",
     };
-    Ok(Measure { preview, point: s.prefs.align_glyph_bounds_point, area: s.prefs.align_glyph_bounds_area, placed: false })
+    Ok(Measure { preview, point: s.prefs.align_glyph_bounds_point, area: s.prefs.align_glyph_bounds_area })
 }
 
 /// Param `key` of the Align commands, Shear, Unlock All, Show All, a warp's `orientation` and `text.setFormat`'s lists: one
@@ -180,15 +208,17 @@ fn spacing(p: &Value, cmd: &str) -> Result<Option<f64>> {
     crate::cmd::given(p, "spacing").map(|v| v.as_f64().filter(|g| g.is_finite()).ok_or_else(|| bad(cmd, "`spacing` must be a number"))).transpose()
 }
 
-/// `ids` with their bounds, measured by `m`.
+/// `ids`, none inside another, with their bounds, measured by `m`.
 fn items_bounds(d: &Document, ids: &[NodeId], m: Measure) -> Vec<(NodeId, Rect)> {
-    ids.iter().filter_map(|id| Some((*id, m.of(d, *id)?))).collect()
+    let d = &*with_placed(d, ids);
+    ids.iter().filter_map(|id| Some((*id, m.of_placed(d, *id)?))).collect()
 }
 
-/// Move each object of `moves` by its offset and each ruler guide of `guides` (id, position)
-/// to its position, as undo step `label`; pattern tiles move too when [`transform_patterns`] says
-/// so for `ids`. When every move is a rounding error (1e-9 pt or less on both axes), the document
-/// and its undo history stay as they are.
+/// Move each object of `moves` by its offset on the canvas and each ruler guide of `guides` (id,
+/// position) to its position, as undo step `label`; pattern tiles move too when
+/// [`transform_patterns`] says so for `ids`. A turned blend key that holds an object keeps its
+/// placement ([`holding`]). When every move is a rounding error (1e-9 pt or less on both axes), the
+/// document and its undo history stay as they are.
 fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &[(NodeId, Vec2)], guides: &[(NodeId, f64)]) -> Result<Value> {
     let sc = Scaling { patterns: transform_patterns(s, p, ids)?, ..Scaling::default() };
     let guides: Vec<(NodeId, f64)> = {
@@ -198,24 +228,37 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
     if moves.iter().all(|(_, dv)| dv.x.abs() <= 1e-9 && dv.y.abs() <= 1e-9) && guides.is_empty() {
         return ok();
     }
-    s.edit_with_mesh_transforms(label, |d, _, record| {
-        // This includes a selected key object, whose position is already fixed.
-        for &id in ids {
-            record(id, Affine::IDENTITY, sc);
-        }
-        for (id, dv) in moves {
-            if let Some(n) = d.node_mut(*id) {
-                let xf = Affine::translate(*dv);
-                n.transform(xf, sc);
-                record(*id, xf, sc);
-                super::pixelgrid::keep_pixel_aligned(n, sc);
+    let d = &s.doc()?.doc;
+    let moved: Vec<NodeId> = moves.iter().map(|(id, _)| *id).collect();
+    let placed = placements(d, &moved);
+    let holders: std::collections::HashSet<NodeId> = moved.iter().map(|id| placed_by(d, *id)).collect();
+    holding(s, holders, |s| {
+        s.edit_with_mesh_transforms(label, |d, _, record| {
+            // This includes a selected key object, whose position is already fixed.
+            for &id in ids {
+                record(id, Affine::IDENTITY, sc);
             }
-            super::pixelgrid::keep_compound_aligned(d, *id, sc);
-        }
-        for &(i, pos) in &guides {
-            d.edit_ruler_guide(i, |g| g.pos = pos);
-        }
-        Ok(())
+            for (id, dv) in moves {
+                if let Some(n) = d.node_mut(*id) {
+                    let m = placed.get(id).copied().unwrap_or(Affine::IDENTITY);
+                    let xf = Affine::translate(stored_move(m, *dv));
+                    if m == Affine::IDENTITY || !sc.patterns {
+                        n.transform(xf, sc);
+                    } else {
+                        // A blend turns a key's art but not its pattern tiles: they move as on the canvas.
+                        n.transform(xf, Scaling { patterns: false, ..sc });
+                        transform_patterns_only(n, Affine::translate(*dv));
+                    }
+                    record(*id, xf, sc);
+                    super::pixelgrid::keep_pixel_aligned(n, sc);
+                }
+                super::pixelgrid::keep_compound_aligned(d, *id, sc);
+            }
+            for &(i, pos) in &guides {
+                d.edit_ruler_guide(i, |g| g.pos = pos);
+            }
+            Ok(())
+        })
     })?;
     ok()
 }
@@ -370,7 +413,8 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         let items = items_bounds(&st.doc, &ids, m);
         let brushes = optical_center::BrushCoverage::default();
-        let optical_at = |id| st.doc.node(id).and_then(|n| optical_center::of(&st.doc, n, m.preview, &brushes));
+        let shown = if optical { with_placed(&st.doc, &ids) } else { Cow::Borrowed(&*st.doc) };
+        let optical_at = |id| shown.node(id).and_then(|n| optical_center::of(&shown, n, m.preview, &brushes));
         let measured = optical.then(|| items.iter().map(|&(id, _)| if Some(id) == key { None } else { optical_at(id) }).collect::<Vec<_>>());
         let center = match (&measured, to) {
             (Some(_), Some("key")) if key_guide(s, p).is_none() => st.selection.key.and_then(optical_at).map(|(center, _)| center),
@@ -515,8 +559,8 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
     // Aligning to the key, the points go to the key object or the key anchor, which stays where it
     // is (a key guide lines them up on it).
     let (m, own) = match key {
-        Some(_) => (Measure { placed: true, ..m }, None),
-        None => (Measure { placed: true, ..Measure::default() }, Some(key_anchor_point(s, p).map_or(bounds, |k| Rect::from_points(k, k)))),
+        Some(_) => (m, None),
+        None => (Measure::default(), Some(key_anchor_point(s, p).map_or(bounds, |k| Rect::from_points(k, k)))),
     };
     let (r, along_x, along_y) = align_reference(s, p, ids, m, own)?;
     let (h, v) = (h.filter(|_| along_x), v.filter(|_| along_y));
@@ -630,7 +674,7 @@ fn anchors_key(s: &Session, p: &Value, spacing: Option<f64>, m: Measure, span: i
         return Ok(key_anchor(s, p).map(|(id, r)| AnchorsKey::Point(id, r)));
     };
     let geometry = if spacing.is_some() {
-        let bounds = Measure { placed: true, ..m }.of(&s.doc()?.doc, id).ok_or(EngineError::NoNode(id))?;
+        let bounds = m.of(&s.doc()?.doc, id).ok_or(EngineError::NoNode(id))?;
         Some(span(&bounds))
     } else {
         None
@@ -671,15 +715,8 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
     }
     // Points drawn level keep their selection order: the rounding of a key's turn does not order
     // them.
-    let mut ordered: Vec<(usize, Spot)> = items.into_iter().enumerate().collect();
-    ordered.sort_by(|(_, a), (_, b)| a.at.total_cmp(&b.at));
     let turned_key = matches!(key, Some(AnchorsKey::Object(id, _)) if drawn_transform(&s.doc()?.doc, id) != Affine::IDENTITY);
-    if turned_key || frames.values().any(|m| *m != Affine::IDENTITY) {
-        for level in ordered.chunk_by_mut(|(_, a), (_, b)| b.at - a.at <= 1e-9) {
-            level.sort_by_key(|(i, _)| *i);
-        }
-    }
-    let items: Vec<Spot> = ordered.into_iter().map(|(_, q)| q).collect();
+    let items = in_order(items, turned_key || frames.values().any(|m| *m != Affine::IDENTITY), |q| q.at);
     let (Some(first), Some(last)) = (items.first().map(|q| q.at), items.last().map(|q| q.at)) else {
         return ok();
     };
@@ -787,21 +824,23 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     // The selected guides across the axis are spaced with the objects (#1597). A guide has no
     // size, so its left edge, center and right edge are all its line.
     let doc = &s.doc()?.doc;
+    let turned = !placements(doc, &ids).is_empty();
+    let shown = if optical { with_placed(doc, &ids) } else { Cow::Borrowed(&**doc) };
     let brushes = optical_center::BrushCoverage::default();
-    let mut items: Vec<_> = spaced_items(s, &ids, m, horiz)?
+    let items: Vec<_> = spaced_items(s, &ids, m, horiz)?
         .into_iter()
         .map(|(item, bounds)| {
             let pos = match item {
-                Spaced::Object(id) if optical => doc
+                Spaced::Object(id) if optical => shown
                     .node(id)
-                    .and_then(|n| optical_center::of(doc, n, m.preview, &brushes))
+                    .and_then(|n| optical_center::of(&shown, n, m.preview, &brushes))
                     .map(|(center, _)| if horiz { center.x } else { center.y }),
                 _ => None,
             };
             (item, bounds, pos.unwrap_or_else(|| key(&bounds, horiz)))
         })
         .collect();
-    items.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let items = in_order(items, turned, |item| item.2);
     let n = items.len();
     if spacing.is_some() && key_guide_along(s, p, horiz) {
         return ok();
@@ -856,8 +895,8 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
         check_key_guide(s, p, "object.distributeSpacing")?;
     }
     // The selected guides across the axis are spaced with the objects, as items with no size (#1597).
-    let mut items = spaced_items(s, &ids, m, horiz)?;
-    items.sort_by(|a, b| if horiz { a.1.x0.total_cmp(&b.1.x0) } else { a.1.y0.total_cmp(&b.1.y0) });
+    let turned = !placements(&s.doc()?.doc, &ids).is_empty();
+    let items = in_order(spaced_items(s, &ids, m, horiz)?, turned, |i| if horiz { i.1.x0 } else { i.1.y0 });
     if spacing.is_some() && key_guide_along(s, p, horiz) {
         return ok();
     }
@@ -915,7 +954,7 @@ pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
     if items.len() < 2 {
         return Err(EngineError::Other("select at least two objects".into()));
     }
-    items.sort_by(|a, b| a.1.order(&b.1));
+    items = in_order(items, !placements(d, &ids).is_empty(), |i| i.1.start());
     let kept = key_root(s, &ids).and_then(|key| items.iter().position(|i| i.0 == key)).unwrap_or(0);
     let (order, outlines): (Vec<NodeId>, Vec<Outline>) = items.into_iter().unzip();
     let shifts = contact::shifts(&outlines, kept, gap);
