@@ -277,7 +277,9 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         if n == 1 && is_image {
             items.push((tl!("Image Trace"), "image", TASK_BAR_IMAGE_TRACE, none()));
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
-            items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            if crate::menus::enabled(app, crate::addons::image::REMOVE_BACKGROUND) {
+                items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            }
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
             // A linked image also offers Embed, Relink and Edit Original, and an embedded image Relink, as the help
             // page describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
@@ -741,6 +743,9 @@ fn link_items(app: &VectorcraftApp, id: u64, linked: bool, items: &mut Vec<Actio
             LinkAction::EditOriginal => {
                 if can_relink {
                     items.push(relink());
+                }
+                if !action.enabled(app, id) {
+                    continue;
                 }
                 ("external-link", "links.editOriginal")
             }
