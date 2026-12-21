@@ -368,6 +368,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pluginInstructionBudget",
         "The larger budget raises each object filter run's base instructions fivefold and keeps the same allowance per input byte; heavy filters, live effects, exporters and importers keep their own limits.",
     ),
+    (
+        "pluginZipArchives",
+        "On the desktop, Install Plug-in… also offers .zip files and installs a .wasm or .vcplugin plug-in from inside one, asking which when it holds several. The plug-in still asks for approval like a plug-in file.",
+    ),
     ("showCenterlineCommand", "Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden."),
     ("scratchPrimary", "The first scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),
     ("scratchSecondary", "The second scratch disk choice: Startup, None or a folder path; VectorCraft stores it but does not use scratch disks yet."),

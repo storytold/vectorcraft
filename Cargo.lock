@@ -9355,6 +9355,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-pathops",
+ "craft-zip",
  "egui",
  "egui_extras",
  "egui_kittest",

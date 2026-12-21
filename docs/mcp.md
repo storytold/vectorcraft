@@ -21027,7 +21027,18 @@ WebAssembly plug-ins ([plugins.md](plugins.md)) are reached through commands; th
 them again at startup (`plugin.remove` deletes them there). A window or process locks `disabled.lock` in that folder
 while it changes it, so installs, removals, grants and plug-in settings from two of them do not mix; when the file can't
 be locked, `plugin.install` and `plugin.remove` fail and change nothing:
-`plugin.install {path | dataBase64}` installs one, `plugin.list` / `plugin.info {id}` describe them (parameters,
+`plugin.install {path | dataBase64}` installs one. With Preferences › Plug-ins & Scratch Disks › Plug-ins › Look Inside
+.zip Archives on (`prefs.set {key: "pluginZipArchives", value: true}`, off by default), `path` may also be a `.zip`
+archive of at most 64 MiB and 4,096 entries on the desktop: `plugin.install` and `plugin.inspect` read the `.wasm` or
+`.vcplugin` entry that `entry` names, or the archive's only plug-in when `entry` is left out, and a `.vcplugin` entry's
+script from the same folder of the archive. Entries whose names leave the archive (`..`, an absolute path), contain
+backslashes, or mark AppleDouble metadata (a `__MACOSX` path component or a file name starting with `._`) are skipped.
+An archive with a symbolic-link plug-in entry or two entries of one name is refused. With the preference off, a
+`.zip` path is an error. Install Plug-in… then also offers `.zip` files and asks which plug-in to install when the
+archive holds several (dialog `pluginArchive`, field `entry`). Whether it installs directly or asks which plug-in to
+install, Install Plug-in… passes the listed archive's SHA-256 as `archiveHash`, so an archive changed after listing
+installs nothing. A `.vcplugin` entry's script must be a regular file entry.
+The installed module still needs the same approval as a plug-in file. `plugin.list` / `plugin.info {id}` describe them (parameters,
 schema, defaults). `plugin.list`'s `failed` lists the plug-in files that didn't load in this process, and
 `plugin.retry {file?}` loads one of them, or all of them, again ([plugins.md](plugins.md#plug-ins-that-didnt-load)). An object filter may also be a JavaScript plug-in: a `.vcplugin` manifest with `"runtime": "js"` and
 `script`, the `.js` file beside it, which `plugin.install {path}`, `plugin.inspect {path}` and `plugin.reload` read

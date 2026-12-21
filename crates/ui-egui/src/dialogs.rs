@@ -110,6 +110,8 @@ pub mod pixel_snap_options;
 pub mod place;
 pub mod placement_options;
 pub mod plugin;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_archive;
 mod png_options;
 pub(crate) mod preset_manager;
 pub(crate) mod preview;

@@ -1285,11 +1285,58 @@ const MAX_DATA_CHARS: usize = (32 << 20) / 3 * 4 + 4;
 /// JavaScript plug-in's manifest.
 pub const EXTS: &[&str] = &["wasm", vectorcraft_plugins::js::PACKAGE_EXT];
 
+/// The extension of the archives `plugin.install` and `plugin.inspect` read a plug-in from while
+/// the Look Inside .zip Archives preference is on (desktop only).
+pub const ARCHIVE_EXT: &str = "zip";
+
+/// The error of a `.zip` `path` while the Look Inside .zip Archives preference is off.
+pub const ARCHIVES_OFF: &str =
+    "`path` is a .zip archive: turn on Preferences › Plug-ins & Scratch Disks › Look Inside .zip Archives to install a plug-in from one";
+
+/// Largest `.zip` archive read, in bytes.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ARCHIVE_BYTES: usize = 64 << 20;
+
+/// Most entries a `.zip` archive read may declare.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ARCHIVE_ENTRIES: u64 = 4096;
+
+/// Does `path` name a `.zip` archive ([`ARCHIVE_EXT`], any letter case)?
+pub fn is_archive(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case(ARCHIVE_EXT))
+}
+
+/// The archive param `key` (`entry` or `archiveHash`) command `c`'s params give: `None` when it is
+/// left out (or null). Anything but a non-empty string is an error, which `rule` describes.
+fn archive_param<'a>(c: &str, p: &'a Value, key: &str, rule: &str) -> Result<Option<&'a str>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(e)) if !e.is_empty() => Ok(Some(e)),
+        Some(_) => Err(bad(c, rule)),
+    }
+}
+
 /// The plug-in module command `c`'s params give, loaded and checked, and its bytes: `path` (a
-/// `.wasm` file) or `dataBase64` (the module, with `name` shown as its source). A module that a
+/// `.wasm` file, a `.vcplugin` manifest, or with the Look Inside .zip Archives preference on a
+/// `.zip` archive and the plug-in `entry` names in it, checked against `archiveHash` when given,
+/// [`load_archive`]) or `dataBase64` (the module, with `name` shown as its source). A module that a
 /// load in another place checked ([`Session::hand_in_checked_plugin`]) runs none of its code here.
 fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
-    match (str_param(p, "path").filter(|s| !s.is_empty()), str_param(p, "dataBase64")) {
+    let entry = archive_param(c, p, "entry", "`entry` must be the name of a .wasm or .vcplugin file in the .zip archive `path` gives")?;
+    let archive_hash = archive_param(c, p, "archiveHash", "`archiveHash` must be the SHA-256 of the .zip archive `path` gives")?;
+    let path = str_param(p, "path").filter(|s| !s.is_empty());
+    let data = str_param(p, "dataBase64");
+    if (entry.is_some() || archive_hash.is_some()) && (data.is_some() || !path.is_some_and(is_archive)) {
+        return Err(bad(c, "`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one"));
+    }
+    match (path, data) {
+        (Some(path), None) if is_archive(path) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !s.prefs.plugin_zip_archives {
+                return Err(bad(c, ARCHIVES_OFF));
+            }
+            load_archive(c, path, entry, archive_hash)
+        }
         (_, Some(data)) => {
             if data.len() > MAX_DATA_CHARS {
                 return Err(bad(c, "`dataBase64` is larger than the module limit"));
@@ -1779,8 +1826,8 @@ fn load_path(path: &str) -> Result<(Plugin, Vec<u8>)> {
         };
         registry::read_js_package_bound(file, &allow, &opened).map_err(err)?
     } else {
-        let bound = |f: &std::fs::File| registry::opened_path(f).map_or(Ok(()), |real| opened(&real));
-        crate::store::read_capped_checked(file, limits.max_module_bytes as u64, bound).map_err(EngineError::Other)?
+        // Refused unless a regular file, without waiting on a named pipe put at the path.
+        registry::read_regular_file(file, limits.max_module_bytes, &opened).map_err(err)?
     };
     Ok((Plugin::load(&bytes, limits).map_err(err)?.with_source(path), bytes))
 }
@@ -1788,6 +1835,144 @@ fn load_path(path: &str) -> Result<(Plugin, Vec<u8>)> {
 #[cfg(target_arch = "wasm32")]
 fn load_path(_: &str) -> Result<(Plugin, Vec<u8>)> {
     Err(EngineError::Other("installing from a path is not available on the web; pass the module as `dataBase64`".into()))
+}
+
+/// The `.zip` archive `path`, read whole: at most [`MAX_ARCHIVE_BYTES`], under automation read
+/// roots only inside them, and checked again once open, by its real path ([`opened_check`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_archive(path: &str) -> std::result::Result<Vec<u8>, String> {
+    crate::file_access::check_read(path)?;
+    let opened = opened_check(crate::file_access::ScopeHandle::capture());
+    registry::read_regular_file(std::path::Path::new(path), MAX_ARCHIVE_BYTES, &opened).map_err(|e| e.to_string())
+}
+
+/// The plug-ins the `.zip` archive `archive` holds: the names of its `.wasm` and `.vcplugin` file
+/// entries, in the archive's order. An archive with duplicate raw or decoded entry names, or a
+/// plug-in entry that is a symbolic link, is refused. Entries whose names climb out of the archive
+/// (`..`, an absolute path, a drive), contain backslashes, or hold AppleDouble metadata are left
+/// out. Archive names use `/`: a `__MACOSX` component or a file name starting with `._` marks
+/// AppleDouble metadata.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_entries(archive: &mut craft_zip::Archive<'_>) -> std::result::Result<Vec<String>, String> {
+    const DUPLICATE_NAME: &str = "the .zip archive holds two entries with one name";
+    if archive.has_duplicate_names() {
+        return Err(DUPLICATE_NAME.into());
+    }
+    let show_error = |e: craft_zip::Error| permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for index in 0..archive.len() {
+        let Some(name) = archive.entry_name(index).map_err(show_error)? else { continue };
+        if !seen.insert(name.clone()) {
+            return Err(DUPLICATE_NAME.into());
+        }
+        let mut parts = name.rsplit('/');
+        let file = parts.next().unwrap_or_default();
+        if name.contains('\\') || file.starts_with("._") || file == "__MACOSX" || parts.any(|part| part == "__MACOSX") {
+            continue;
+        }
+        let is_plugin = file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
+        if !is_plugin || archive.entry_is_dir(index).map_err(show_error)? != Some(false) {
+            continue;
+        }
+        if archive.entry_is_symlink(index).map_err(show_error)? != Some(false) {
+            let shown = permissions::display_text(&name, permissions::MAX_SHOWN_FIELD);
+            return Err(format!("the .zip archive's entry {shown} is a symbolic link"));
+        }
+        out.push(name);
+    }
+    Ok(out)
+}
+
+/// The archive `bytes` opened with [`MAX_ARCHIVE_ENTRIES`] and, for what its entries expand to, the
+/// module limit and the largest manifest and script together.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_archive(bytes: &[u8]) -> std::result::Result<craft_zip::Archive<'_>, String> {
+    let total = (vectorcraft_plugins::Limits::default().max_module_bytes + vectorcraft_plugins::js::MAX_SCRIPT_BYTES) as u64
+        + vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES as u64;
+    craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: MAX_ARCHIVE_ENTRIES, max_total_bytes: total }).map_err(|e| e.to_string())
+}
+
+/// The plug-ins the `.zip` archive at `path` holds, as `plugin.install`'s `entry` names them: its
+/// `.wasm` and `.vcplugin` file entries, in the archive's order ([`plugin_entries`]), and the
+/// archive's SHA-256, which `archiveHash` takes. Install Plug-in… asks which one to install when
+/// there are several. Desktop only.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String), String> {
+    let bytes = read_archive(path)?;
+    Ok((plugin_entries(&mut open_archive(&bytes)?)?, permissions::sha256_hex(&bytes)))
+}
+
+/// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
+/// a `.wasm` entry's bytes, or a `.vcplugin` entry's manifest with the text of the `.js` entry
+/// beside it that its `script` names ([`registry::js_package_bundle`]). The folder is taken from
+/// the slash-separated entry name. Without `entry`, the archive must hold one plug-in
+/// ([`plugin_entries`]). With `archive_hash`, an archive whose SHA-256 differs is refused. Each
+/// entry is found by its decoded name, checked to be a regular file, and read at that same index
+/// up to its limit (the module limit, [`vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES`],
+/// [`vectorcraft_plugins::js::MAX_SCRIPT_BYTES`]). Its source is shown as the archive's path and
+/// the entry's name.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&str>) -> Result<(Plugin, Vec<u8>)> {
+    let fail = |e: String| bad(c, format!("{}: {e}", shown_file(path)));
+    let bytes = read_archive(path).map_err(fail)?;
+    if archive_hash.is_some_and(|h| h != permissions::sha256_hex(&bytes)) {
+        return Err(fail("the archive doesn't have the SHA-256 `archiveHash` gives: nothing was read from it".into()));
+    }
+    let mut archive = open_archive(&bytes).map_err(fail)?;
+    let entries = plugin_entries(&mut archive).map_err(fail)?;
+    let name = match (entry, entries.as_slice()) {
+        (Some(e), _) if entries.iter().any(|n| n == e) => e.to_string(),
+        (Some(e), _) => {
+            let shown = permissions::display_text(e, permissions::MAX_SHOWN_FIELD);
+            return Err(fail(format!("the archive holds no .wasm or .vcplugin entry {shown}")));
+        }
+        (None, [only]) => only.clone(),
+        (None, []) => return Err(fail("the archive holds no .wasm or .vcplugin plug-in".into())),
+        (None, many) => {
+            const MAX_NAMES: usize = 8;
+            let names: Vec<_> = many.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
+            let mut message = format!("the archive holds several plug-ins: give `entry` ({} total): {}", many.len(), names.join(", "));
+            if many.len() > MAX_NAMES {
+                message.push_str(&format!(" and {} more", many.len() - MAX_NAMES));
+            }
+            return Err(fail(message));
+        }
+    };
+    let limits = vectorcraft_plugins::Limits::default();
+    let mut read = |name: &str, max: usize| -> vectorcraft_plugins::Result<Vec<u8>> {
+        let io = |e: String| vectorcraft_plugins::Error::Io(e);
+        let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
+        let show_error = |e: craft_zip::Error| {
+            let detail = permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+            io(format!("{shown}: {detail}"))
+        };
+        let index = (0..archive.len()).find(|&i| archive.entry_name(i).ok().flatten().as_deref() == Some(name));
+        let index = index.ok_or_else(|| io(format!("the archive holds no entry {shown}")))?;
+        let symlink = archive.entry_is_symlink(index).map_err(show_error)?;
+        let dir = archive.entry_is_dir(index).map_err(show_error)?;
+        if symlink != Some(false) || dir != Some(false) {
+            return Err(io(format!("the archive's entry {shown} is not a regular file")));
+        }
+        archive.read_index(index, max as u64).map_err(show_error)?.ok_or_else(|| io(format!("the archive holds no entry {shown}")))
+    };
+    let is_js_package = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(vectorcraft_plugins::js::PACKAGE_EXT));
+    let module = if is_js_package {
+        let manifest = read(&name, vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES).map_err(err)?;
+        let folder = name.rfind('/').map_or("", |i| &name[..=i]);
+        let shown = permissions::display_text(&name, permissions::MAX_SHOWN_FIELD);
+        registry::js_package_bundle(&manifest, &shown, |script| read(&format!("{folder}{script}"), vectorcraft_plugins::js::MAX_SCRIPT_BYTES))
+            .map_err(err)?
+    } else {
+        read(&name, limits.max_module_bytes).map_err(err)?
+    };
+    let plugin = Plugin::load(&module, limits).map_err(err)?.with_source(format!("{path} › {name}"));
+    Ok((plugin, module))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_archive(c: &str, _: &str, _: Option<&str>, _: Option<&str>) -> Result<(Plugin, Vec<u8>)> {
+    Err(bad(c, "the web build does not read .zip archives"))
 }
 
 /// The plug-in folder last loaded, the plug-in store whose grants it was loaded with, what
@@ -2622,7 +2807,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install Plug-in",
             [],
             None,
-            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) (desktop) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source) (+ name?: shown as its source), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
+            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names), or, with the pluginZipArchives preference on, a .zip archive of at most 64 MiB and 4096 entries that holds one (desktop) (+ entry?: the .wasm or .vcplugin entry to install, as named in the archive, needed when it holds several; a .vcplugin entry's script is read from the same folder of the archive; archiveHash?: the archive's SHA-256, an archive with other bytes is refused; a .zip path while the preference is off, or entry or archiveHash with anything but a .zip path, is an error) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source) (+ name?: shown as its source), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
             always,
             install
         ),
@@ -2631,7 +2816,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Inspect Plug-in",
             [],
             None,
-            "{path: a .wasm file or a .vcplugin manifest (desktop) | dataBase64: the module or a JavaScript plug-in's JSON, name?: the file name shown as its source (with dataBase64)} validate a plug-in without installing it, running none of its code → the plugin.list entry it would have, plus needsApproval: bool (true when it lists permissions no person has granted this very module, its bytes included: it then needs a person's approval, see plugin.install) and needsReplace: bool (true when it would take the place of another module with its id: plugin.install then needs replace: true), unknownCommands?: [id] (commandAllowlist ids no command has), refusedCommands?: [id] (commandAllowlist ids no plug-in may call: plugin.install refuses the module) and translations?: {language: {name?, params?, groups?, commands?}} (the manifest's translations as declared, when it gives any)",
+            "{path: a .wasm file or a .vcplugin manifest, or with the pluginZipArchives preference on a .zip archive holding one (desktop) (+ entry?, archiveHash?: as plugin.install) | dataBase64: the module or a JavaScript plug-in's JSON, name?: the file name shown as its source (with dataBase64)} validate a plug-in without installing it, running none of its code → the plugin.list entry it would have, plus needsApproval: bool (true when it lists permissions no person has granted this very module, its bytes included: it then needs a person's approval, see plugin.install) and needsReplace: bool (true when it would take the place of another module with its id: plugin.install then needs replace: true), unknownCommands?: [id] (commandAllowlist ids no command has), refusedCommands?: [id] (commandAllowlist ids no plug-in may call: plugin.install refuses the module) and translations?: {language: {name?, params?, groups?, commands?}} (the manifest's translations as declared, when it gives any)",
             always,
             inspect
         ),
