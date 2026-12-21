@@ -55,7 +55,7 @@ pub struct PenTool {
     /// The pointer at the last hover before snapping: a press picks anchors there first.
     hover_raw: Option<Point>,
     /// The handle the Alt-borrowed Anchor Point tool would edit in the current view and revision.
-    handle_hover: Option<(Point, (u64, u64), Option<crate::ScreenFrame>, bool)>,
+    handle_hover: Option<crate::guides::HandleHover>,
     /// The modifiers at the last hover: with Alt a press may go to the Anchor Point tool.
     hover_mods: Mods,
     /// The incoming handle of the anchor being dragged out, as last previewed.
@@ -337,19 +337,7 @@ impl Tool for PenTool {
                 self.hover = Some(p);
                 self.hover_raw = Some(ev.pos);
                 self.hover_mods = ev.mods;
-                if !self.busy()
-                    && ev.mods.alt
-                    && cx.smart_guides
-                    && cx.anchor_path_labels
-                    && active.is_none_or(|(id, si, first, last, _)| {
-                        let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
-                        pick_endpoint(closing_end, last, ev.pos, tol, Endpoint::First) != Some(Endpoint::First)
-                    })
-                    && alt_converts(cx, ev.pos, ev.mods)
-                    && let Some(q) = AnchorTool::hovered_handle(cx, ev.pos)
-                {
-                    self.handle_hover = Some((q, cx.revision, cx.screen, cx.handles_multiple));
-                }
+                self.update_handle_hover(cx, ev, active, tol);
                 vec![]
             }
             PointerKind::Down => {
@@ -666,15 +654,10 @@ impl Tool for PenTool {
             }
         }
         if !self.busy()
-            && cx.smart_guides
-            && cx.anchor_path_labels
-            && let Some((p, revision, screen, multiple)) = self.handle_hover
-            && revision == cx.revision
-            && screen == cx.screen
-            && multiple == cx.handles_multiple
+            && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
         {
             o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
-            o.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+            o.push(label);
         } else {
             o.extend_from_slice(self.snap.guides());
         }
@@ -724,6 +707,22 @@ impl Tool for PenTool {
 }
 
 impl PenTool {
+    fn update_handle_hover(&mut self, cx: &ToolContext, ev: &PointerEvent, active: Option<(NodeId, usize, Point, Point, Point)>, tol: f64) {
+        if !self.busy()
+            && ev.mods.alt
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && active.is_none_or(|(id, si, first, last, _)| {
+                let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
+                pick_endpoint(closing_end, last, ev.pos, tol, Endpoint::First) != Some(Endpoint::First)
+            })
+            && alt_converts(cx, ev.pos, ev.mods)
+            && let Some(q) = AnchorTool::hovered_handle(cx, ev.pos)
+        {
+            self.handle_hover = Some(crate::guides::HandleHover::new(cx, q));
+        }
+    }
+
     /// Whether the selected open path can be the one the first press created.
     fn is_new_path(&self, cx: &ToolContext, id: NodeId) -> bool {
         self.before.as_ref().is_none_or(|before| {

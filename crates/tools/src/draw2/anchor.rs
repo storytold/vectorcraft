@@ -366,7 +366,7 @@ pub struct AnchorTool {
     id: &'static str,
     state: State,
     /// The visible direction handle under the pointer in the current document and view.
-    handle_hover: Option<(Point, (u64, u64), Option<crate::ScreenFrame>, bool)>,
+    handle_hover: Option<crate::guides::HandleHover>,
     /// Smart guides of the handle being dragged, and what it snaps to.
     guides: Vec<Overlay>,
     snap: HandleSnap,
@@ -387,6 +387,16 @@ pub struct AnchorTool {
 }
 
 impl AnchorTool {
+    fn update_handle_hover(&mut self, cx: &ToolContext, p: Point) {
+        if matches!(self.state, State::Idle)
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some(q) = Self::hovered_handle(cx, p)
+        {
+            self.handle_hover = Some(crate::guides::HandleHover::new(cx, q));
+        }
+    }
+
     pub fn new(id: &str) -> Self {
         let id: &'static str = match id {
             "deleteAnchor" => "deleteAnchor",
@@ -941,13 +951,7 @@ impl Tool for AnchorTool {
             }
             ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
             ("anchorPoint", PointerKind::Move) => {
-                if matches!(self.state, State::Idle)
-                    && cx.smart_guides
-                    && cx.anchor_path_labels
-                    && let Some(p) = Self::hovered_handle(cx, p)
-                {
-                    self.handle_hover = Some((p, cx.revision, cx.screen, cx.handles_multiple));
-                }
+                self.update_handle_hover(cx, p);
                 vec![]
             }
             ("anchorPoint", PointerKind::Down) => {
@@ -1188,14 +1192,9 @@ impl Tool for AnchorTool {
             out.extend(self.guides.iter().cloned());
         }
         if matches!(self.state, State::Idle)
-            && cx.smart_guides
-            && cx.anchor_path_labels
-            && let Some((p, revision, screen, multiple)) = self.handle_hover
-            && revision == cx.revision
-            && screen == cx.screen
-            && multiple == cx.handles_multiple
+            && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
         {
-            out.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+            out.push(label);
         }
         if self.id == "scissors"
             && let Some(h) = self.current_scissors_hover(cx)

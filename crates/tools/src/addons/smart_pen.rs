@@ -54,7 +54,7 @@ pub struct SmartPenTool {
     press: Option<Press>,
     hover: Option<Point>,
     /// A visible direction handle under the raw pointer, with the document and view it was hit in.
-    handle_hover: Option<(Point, (u64, u64), Option<crate::ScreenFrame>, bool)>,
+    handle_hover: Option<crate::guides::HandleHover>,
     /// The pointer at the last press or drag (Space moves an anchor being placed by its moves).
     last: Point,
     snap: DrawSnap,
@@ -152,6 +152,18 @@ fn selected_alone(cx: &ToolContext, id: NodeId) -> bool {
 }
 
 impl SmartPenTool {
+    fn update_handle_hover(&mut self, cx: &ToolContext, p: Point, active: Option<&(NodeId, usize, Cow<'_, SubPath>)>) {
+        if !self.busy()
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some(Hit::Handle(id, si, ai, out)) = Self::close_or_handle(cx, p, active)
+            && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
+        {
+            let p = if out { anchor.h_out } else { anchor.h_in };
+            self.handle_hover = Some(crate::guides::HandleHover::new(cx, p));
+        }
+    }
+
     /// The marquee's part of a pointer event: an Alt-press away from paths, with no path being
     /// drawn, starts it; drags move its corner; the release selects the points of the editable
     /// paths inside it (`select.anchorsMany`; Shift: toggled). `None`: the event isn't its.
@@ -521,15 +533,7 @@ impl Tool for SmartPenTool {
         match ev.kind {
             PointerKind::Move => {
                 self.hover = Some(self.snap.hover(cx, ev.pos, path.as_slice(), from.as_ref()));
-                if !self.busy()
-                    && cx.smart_guides
-                    && cx.anchor_path_labels
-                    && let Some(Hit::Handle(id, si, ai, out)) = Self::close_or_handle(cx, ev.pos, active.as_ref())
-                    && let Some(anchor) = drawn::anchor(cx.doc, id, si, ai)
-                {
-                    let p = if out { anchor.h_out } else { anchor.h_in };
-                    self.handle_hover = Some((p, cx.revision, cx.screen, cx.handles_multiple));
-                }
+                self.update_handle_hover(cx, ev.pos, active.as_ref());
                 vec![]
             }
             PointerKind::Down => {
@@ -612,15 +616,10 @@ impl Tool for SmartPenTool {
             }
         }
         if !self.busy()
-            && cx.smart_guides
-            && cx.anchor_path_labels
-            && let Some((p, revision, screen, multiple)) = self.handle_hover
-            && revision == cx.revision
-            && screen == cx.screen
-            && multiple == cx.handles_multiple
+            && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
         {
             o.extend(self.snap.guides().iter().filter(|o| !matches!(o, Overlay::Label { .. })).cloned());
-            o.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+            o.push(label);
         } else {
             o.extend_from_slice(self.snap.guides());
         }
