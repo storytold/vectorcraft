@@ -641,14 +641,20 @@ impl Reader<'_> {
                     st.cmap = cmap;
                     // The installed face of that PostScript name, as type from a text document
                     // takes it; else the name split into a family and style.
+                    // Without one, a family and style that are another installed font's keep the name.
                     let text = super::super::super::text::named_font(name, None, None);
-                    let (family, style, version) = text.unwrap_or_else(|| {
-                        let (family, style) = super::super::super::text::family_style(name);
-                        (family, style, None)
-                    });
+                    let (family, style, version, postscript) = match text {
+                        Some((family, style, version)) => (family, style, version, None),
+                        None => {
+                            let (family, style) = super::super::super::text::fallback_family_style(name);
+                            let kept = super::super::super::text::kept_postscript(name, &family, &style);
+                            (family, style, None, kept)
+                        }
+                    };
                     st.style.font_family = family;
                     st.style.font_style = style;
                     st.style.font_version = version;
+                    st.style.font_postscript = postscript;
                 }
                 if let Some(size) = vals.get(at + 1).and_then(V::num).filter(|s| s.is_finite() && *s > 0.0) {
                     st.style.size = size.min(MAX_SIZE);

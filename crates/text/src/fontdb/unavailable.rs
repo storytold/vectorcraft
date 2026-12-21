@@ -19,6 +19,9 @@ pub const MISSING_STYLES_NOTE: &str = "font styles that aren't available show in
 /// The start of the note on styles that aren't available in a family that is, whose type is drawn
 /// in fonts the file carries, before ": " and their names.
 pub const CARRIED_STYLES_NOTE: &str = "font styles that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the closest style of their family)";
+/// The start of the note on unavailable fonts whose names are close to an installed font's,
+/// before ": " and their PostScript names, each with the font it shows in.
+pub const OTHER_FACES_NOTE: &str = "fonts that aren't available show in an installed font of a similar name until their font is changed";
 
 /// Most fonts each note names.
 const MAX_NAMED: usize = 64;
@@ -37,6 +40,10 @@ pub struct UnavailableFonts {
     /// Families with their styles, where the family is available and the style isn't, whose type is
     /// drawn in the closest style of the family.
     pub missing_styles: Vec<String>,
+    /// PostScript names a file gave fonts that aren't installed, each with the family and style of
+    /// the installed font of a similar name that its type is drawn in
+    /// ([`vectorcraft_doc::CharStyle::font_postscript`]): `Machine-Bold (Machine Bold)`.
+    pub other_faces: Vec<String>,
 }
 
 impl UnavailableFonts {
@@ -47,6 +54,7 @@ impl UnavailableFonts {
             (MISSING_FONTS_NOTE, &self.missing),
             (CARRIED_STYLES_NOTE, &self.carried_styles),
             (MISSING_STYLES_NOTE, &self.missing_styles),
+            (OTHER_FACES_NOTE, &self.other_faces),
         ]
         .into_iter()
         .filter(|(_, names)| !names.is_empty())
@@ -56,19 +64,24 @@ impl UnavailableFonts {
 
     /// Is `warning` one of [`Self::notes`]?
     pub fn is_note(warning: &str) -> bool {
-        [CARRIED_FONTS_NOTE, MISSING_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_STYLES_NOTE].iter().any(|note| warning.starts_with(note))
+        [CARRIED_FONTS_NOTE, MISSING_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE]
+            .iter()
+            .any(|note| warning.starts_with(note))
     }
 }
 
 impl FontDb {
     /// The fonts that the type of `d` ([`for_each_text`]) names and that aren't available as named
     /// ([`Self::resolve`]), at most 64 a list. Type drawn in a font the file carries (bound to that
-    /// type) is listed apart from type in a substitute; a font both happen to is in both lists. Runs
-    /// without text and inline graphics name none.
+    /// type) is listed apart from type in a substitute; a font both happen to is in both lists. Type
+    /// that keeps the PostScript name a file gave its font ([`vectorcraft_doc::CharStyle::font_postscript`])
+    /// and isn't drawn in the fonts the file carries is listed by that name when its family and style
+    /// resolve exactly to a face whose PostScript names all differ from it, ignoring ASCII case.
+    /// Runs without text and inline graphics name none.
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
-        // Each family and style's match, found once.
-        let mut matches: HashMap<(&str, &str), FontMatch> = HashMap::new();
+        // Each family and style's match, and its face's PostScript names, found once.
+        let mut matches: HashMap<(&str, &str), (FontMatch, Vec<String>)> = HashMap::new();
         for_each_text(d, |t| {
             let bound: Vec<(&str, &str)> = t
                 .file_fonts_in_use()
@@ -81,15 +94,18 @@ impl FontDb {
                 if family.is_empty() || run.text.is_empty() || run.inline.is_some() {
                     continue;
                 }
-                let found =
-                    *matches.entry((family, style)).or_insert_with(|| self.resolve(family, style).map_or(FontMatch::Missing, |(_, found)| found));
+                let (found, face_names) = matches.entry((family, style)).or_insert_with(|| {
+                    self.resolve(family, style).map_or((FontMatch::Missing, vec![]), |(face, found)| (found, face.postscript_names()))
+                });
                 let carried = bound.contains(&(family, style));
-                let (list, name) = match (found, carried) {
-                    (FontMatch::Exact, _) => continue,
-                    (FontMatch::Missing, true) => (&mut out.carried, family.to_string()),
-                    (FontMatch::Missing, false) => (&mut out.missing, family.to_string()),
-                    (FontMatch::Style, true) => (&mut out.carried_styles, format!("{family} {style}")),
-                    (FontMatch::Style, false) => (&mut out.missing_styles, format!("{family} {style}")),
+                let other_face = run.style.font_postscript.as_ref().filter(|name| !face_names.iter().any(|alias| alias.eq_ignore_ascii_case(name)));
+                let (list, name) = match (*found, carried, other_face) {
+                    (FontMatch::Exact, false, Some(name)) => (&mut out.other_faces, format!("{name} ({family} {style})")),
+                    (FontMatch::Exact, _, _) => continue,
+                    (FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
+                    (FontMatch::Missing, false, _) => (&mut out.missing, family.to_string()),
+                    (FontMatch::Style, true, _) => (&mut out.carried_styles, format!("{family} {style}")),
+                    (FontMatch::Style, false, _) => (&mut out.missing_styles, format!("{family} {style}")),
                 };
                 if list.len() < MAX_NAMED && !list.contains(&name) {
                     list.push(name);
@@ -206,6 +222,34 @@ mod tests {
         assert_eq!(db.unavailable_fonts(&d), UnavailableFonts { carried_styles: vec!["Unavtest Sans Black".into()], ..Default::default() });
         set_text(&mut d, "xx");
         assert_eq!(db.unavailable_fonts(&d), UnavailableFonts { missing_styles: vec!["Unavtest Sans Black".into()], ..Default::default() });
+    }
+
+    /// Type that keeps the PostScript name a file gave its font is listed by that name when its
+    /// family and style are an installed face of another name, and only then: not when the face has
+    /// that name in any ASCII case, nor apart from the family when the family isn't installed.
+    #[test]
+    fn a_kept_postscript_name_of_another_face_is_listed_with_the_face_it_shows_in() {
+        let mut d = document(&[
+            ("Unavtest Sans", "Regular", "Headline"),
+            ("Unavtest Sans", "Regular", "Body"),
+            ("Unavtest Sans", "Regular", "Caption"),
+            ("Unavtest Nowhere", "Bold", "Note"),
+        ]);
+        let names = ["Unavtest-Sans-Regular", "UnavtestSans-Regular", "UNAVTESTSANS-REGULAR", "UnavtestNowhere-Bold"];
+        for (node, name) in d.layers.iter_mut().zip(names) {
+            let NodeKind::Text(t) = &mut Arc::make_mut(node).kind else { panic!("text") };
+            t.runs[0].style.font_postscript = Some(name.into());
+        }
+        let fonts = db().unavailable_fonts(&d);
+        let want = UnavailableFonts {
+            missing: vec!["Unavtest Nowhere".into()],
+            other_faces: vec!["Unavtest-Sans-Regular (Unavtest Sans Regular)".into()],
+            ..Default::default()
+        };
+        assert_eq!(fonts, want);
+        let notes = fonts.notes();
+        assert_eq!(notes[1], format!("{OTHER_FACES_NOTE}: Unavtest-Sans-Regular (Unavtest Sans Regular)"));
+        assert!(UnavailableFonts::is_note(&notes[1]));
     }
 
     #[test]

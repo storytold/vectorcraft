@@ -1071,6 +1071,7 @@ fn replace_fonts(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 r.style.font_family = family.clone();
                 r.style.font_version = None;
+                r.style.font_postscript = None;
                 r.style.font_axes.clear();
                 runs += 1;
             }
