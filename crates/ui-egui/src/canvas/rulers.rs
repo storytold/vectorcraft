@@ -53,9 +53,9 @@ pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
     }
 }
 
-/// The document unit a ruler menu row stands for.
+/// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
 fn unit_of(kind: UnitKind) -> Option<Unit> {
-    Unit::ALL.into_iter().find(|unit| unit_kind(*unit) == kind)
+    Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
 }
 
 /// Length fields use [`Unit::decimals`] for document units and the framework's maximum for other values of `kind`.
