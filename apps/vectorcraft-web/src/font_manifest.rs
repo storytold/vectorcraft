@@ -46,7 +46,7 @@ pub fn parse(text: &str) -> Vec<FontFile> {
             continue;
         }
         if files.len() == MAX_FILES {
-            break;
+            continue;
         }
         paths.insert(entry.file.clone(), files.len());
         files.push(FontFile { path: entry.file, integrity });
