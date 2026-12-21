@@ -10287,6 +10287,63 @@ fn type_with_a_stacked_art_style_comes_in_as_type_with_that_appearance() {
     check(&r.document, &r.warnings);
 }
 
+#[test]
+fn type_whose_art_style_is_not_read_comes_in_with_a_note() {
+    // GUARDS: type whose look is only copies of itself lost that look when its art style wasn't
+    // read (here for an effect the reader doesn't know), and came in plain with no note (#13218).
+    // A look of one copy (the characters) beside the style's drawing keeps that drawing: no note.
+    let basic = |name: &str, body: &str| {
+        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
+    };
+    let compound = |name: &str, kids: &[String]| format!("/CompoundFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n", kids.concat());
+    let style = |effect: &str| {
+        let fill = basic(
+            "Fill Style Filter",
+            "/FillStyle : 0 O\n0 0 0 0 1 1 1 Xa\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n0 1 Xd\n/Def ;\n (FillStyle) ,\n",
+        );
+        let stroke = basic(
+            "Stroke Style Filter",
+            "2 /FillOrStroke ,\n/StrokeStyle : 0 R\n0 0 0 1 0 0 0 XA\n0 1 0 0 0 Xy\n0 J 0 j 3 w 4 M []0 d0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n",
+        );
+        let stack = compound("Stack Style Filter", &[fill, stroke, basic("Conduit Filter", "")]);
+        let chain: Vec<String> = [stack].into_iter().chain((!effect.is_empty()).then(|| basic(effect, ""))).collect();
+        format!("%AI9_BeginArtStyles\n/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n{}%AI9_EndArtStyles\n", compound("Chain Style Filter", &chain))
+    };
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    // The look: copies of the type, one for each fill and stroke, which the object's own type stands for.
+    let copy = |s: u32| format!("/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n{s} /StoryIndex ,\n2 /TextAntialiasing ,\n;\n9 () XW\n");
+    let copies = format!("u\n{}{}U\n", copy(1), copy(2));
+    let drawn = format!("u\n{}0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", copy(1));
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let read = |effect: &str, look: &str| {
+        let body = format!("{look}0 0 Xd\n6 () XW\n{own}1 (Rim) XW\n");
+        let art = native_with_text(&(style(effect) + &layer("Art", true, &body)), &doc);
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        let mut found = vec![];
+        d.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.push((t.plain_text(), n.appearance.items.len()));
+            }
+        });
+        let mut paths = 0;
+        d.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        let noted = notes.iter().any(|w| w == crate::import::ai::TYPE_STYLE_UNREAD);
+        (found, paths, noted, notes)
+    };
+    // The style read: the type has its fill and stroke, and nothing is noted.
+    let (found, _, noted, notes) = read("", &copies);
+    assert!(matches!(found.as_slice(), [(t, n)] if t == "Bang" && *n > 0), "{found:?}");
+    assert!(!noted, "{notes:?}");
+    // The style unread: the type still comes in, with fewer items, and the note says what went.
+    let (unread, _, noted, notes) = read("Made Up Effect", &copies);
+    assert!(matches!(unread.as_slice(), [(t, n)] if t == "Bang" && *n < found[0].1), "{unread:?}");
+    assert!(noted, "{notes:?}");
+    // The style unread, its drawing beside the characters' copy: the drawing stays, nothing to note.
+    let (kept, paths, noted, notes) = read("Made Up Effect", &drawn);
+    assert!(matches!(kept.as_slice(), [(t, _)] if t == "Bang") && paths > 0, "{kept:?} {paths}");
+    assert!(!noted, "{notes:?}");
+}
+
 /// Where [`warped_style`] puts its Warp.
 #[derive(Clone, Copy)]
 enum WarpOn {
