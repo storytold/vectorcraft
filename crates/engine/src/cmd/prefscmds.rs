@@ -430,6 +430,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("taskBarPaintPopover", "User Interface", "", "Task Bar Fill and Stroke Popovers", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
     p!("toolStripsInRow", "User Interface", "", "Torn-Off Tool Groups in a Row", bool),
+    p!("addToolSubmenus", "User Interface", "", "Add Tool… Menu in Submenus", bool),
     p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),

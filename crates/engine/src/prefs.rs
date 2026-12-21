@@ -383,6 +383,9 @@ pub struct Prefs {
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
+    /// User Interface › Add Tool… Menu in Submenus: the Add Tool… menu of a toolbar made with New Toolbar lists its tools
+    /// in an Add Tool submenu, beside Add Command and Add Menu Item. Off by default, the menu lists the tools itself.
+    pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -937,6 +940,7 @@ impl Default for Prefs {
             task_bar_paint_popover: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
+            add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
