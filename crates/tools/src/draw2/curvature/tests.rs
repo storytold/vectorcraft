@@ -654,6 +654,8 @@ fn a_press_on_a_point_selects_it_and_a_drag_moves_it() {
     let mut t = CurvatureTool::default();
     assert_eq!(t.cursor(&cx, pt(250.0, 81.0), Mods::default()), Cursor::Move);
     assert_eq!(t.cursor(&cx, pt(450.0, 61.0), Mods::default()), Cursor::PenContinue);
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 251.0, 81.0));
+    assert!(t.hover.is_some());
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 251.0, 81.0));
     assert_eq!(a, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 2]], "mode": "set"}))]);
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 140.0));
@@ -662,7 +664,10 @@ fn a_press_on_a_point_selects_it_and_a_drag_moves_it() {
     assert_eq!(op, "move");
     assert_eq!(moved, &json!({"id": id.0, "subpath": 0, "op": "move", "anchor": 2, "x": 260.0, "y": 140.0, "reflow": true}));
     assert!(t.busy());
+    t.hover_ended(&cx);
+    assert!(t.busy(), "leaving the canvas keeps the active drag");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 140.0)), vec![Action::Commit]);
+    assert!(t.hover.is_none(), "the release clears any stale hover preview");
     // A press without a drag only selects.
     assert_eq!(press(&mut t, &cx, 100.0, 0.0, false).len(), 1);
 }

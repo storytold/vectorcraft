@@ -796,6 +796,7 @@ impl Tool for CurvatureTool {
             }
             PointerKind::Up => {
                 self.snap.clear();
+                self.hover = None;
                 match self.drag.take() {
                     Some((_, _, true)) => vec![Action::Commit],
                     _ => vec![],
