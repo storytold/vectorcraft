@@ -252,6 +252,12 @@ pub(crate) struct Studio {
     instance_name: String,
     #[serde(skip)]
     editing_set: Option<u8>,
+    #[serde(skip)]
+    variation_base: String,
+    #[serde(skip)]
+    variation_selector: String,
+    #[serde(skip)]
+    variation_target: String,
     #[serde(rename = "characterSets", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     character_sets: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
@@ -280,6 +286,56 @@ fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> 
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
+fn variation_sequences_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
+    let tr = |text| crate::i18n::tr(lang, text);
+    let mut changed = false;
+    ui.collapsing(tr("Unicode variation sequences"), |ui| {
+        ui.label(tr("Name an alternate artboard glyph:A.alt. Leave the target name empty for the original glyph."));
+        TextField::new(tr("Variation base character (U+0041)"), Bind::bound(&mut studio.variation_base)).show(ui);
+        TextField::new(tr("Variation selector (U+FE00)"), Bind::bound(&mut studio.variation_selector)).show(ui);
+        TextField::new(tr("Alternate glyph name"), Bind::bound(&mut studio.variation_target)).show(ui);
+        if Button::new(tr("Set variation sequence")).show(ui).clicked() {
+            let result = vectorcraft_engine::font_export::parse_variation_sequence(
+                &studio.variation_base,
+                &studio.variation_selector,
+                &studio.variation_target,
+            )
+            .and_then(|sequence| {
+                if let Some(name) = &sequence.glyph
+                    && !vectorcraft_engine::font_export::named_glyph_artboards(doc)?.contains_key(name.as_str())
+                {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
+                Ok(sequence)
+            });
+            match result {
+                Ok(sequence) => {
+                    let rules = &mut studio.features.variation_sequences;
+                    rules.retain(|rule| (rule.base, rule.selector) != (sequence.base, sequence.selector));
+                    rules.push(sequence);
+                    rules.sort_by_key(|rule| (rule.base, rule.selector));
+                    changed = true;
+                }
+                Err(error) => studio.error = error,
+            }
+        }
+        let mut remove = None;
+        for (index, sequence) in studio.features.variation_sequences.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let pair = format!("U+{:04X} U+{:04X}", u32::from(sequence.base), u32::from(sequence.selector));
+                ui.label(format!("{pair}  {}", sequence.glyph.as_deref().unwrap_or_else(|| tr("Original glyph"))));
+                if Button::new(format!("{} {pair}", tr("Remove"))).show(ui).clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            studio.features.variation_sequences.remove(index);
+            changed = true;
+        }
+    });
+    changed
+}
 fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Document, lang: crate::i18n::Lang) -> bool {
     let tr = |s| crate::i18n::tr(lang, s);
     let mut changed = false;
@@ -739,7 +795,8 @@ impl Studio {
                     "components": self.features.components,
                     "baseAnchors": self.features.base_anchors,
                     "markAnchors": self.features.mark_anchors,
-                    "trueTypeBearings": self.features.true_type_bearings
+                    "trueTypeBearings": self.features.true_type_bearings,
+                    "variationSequences": self.features.variation_sequences
                 }
             });
             let result = app.session.execute("document.auditFontOutlines", &params).map_err(|e| match e {
@@ -2318,6 +2375,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     }
                 });
                 changed |= edit_palettes(ui, &mut s, &st.doc, lang);
+                changed |= variation_sequences_ui(ui, &mut s, &st.doc, lang);
             });
             if changed {
                 s.suggestion = None;
@@ -2565,7 +2623,11 @@ fn finish_edits_before_glyph_artboards(app: &mut VectorcraftApp, command: &str) 
 
 /// The audit found no issues and every check ran.
 fn audit_passed(audit: &vectorcraft_engine::font_export::OutlineAudit) -> bool {
-    audit.issues.is_empty() && audit.weight_error.is_none() && audit.component_error.is_none()
+    audit.issues.is_empty()
+        && audit.named_issues.is_empty()
+        && audit.variation_error.is_none()
+        && audit.weight_error.is_none()
+        && audit.component_error.is_none()
 }
 
 /// Lists the outline check's findings one glyph per row and returns the artboard to open.
@@ -2584,17 +2646,27 @@ fn show_outline_audit(
             _ => glyphs.push((issue.character, issue.index, vec![issue])),
         }
     }
+    let mut named: Vec<(&str, usize, Vec<&vectorcraft_engine::font_export::NamedOutlineIssue>)> = Vec::new();
+    for issue in &audit.named_issues {
+        match named.last_mut() {
+            Some((name, _, issues)) if *name == issue.glyph => issues.push(issue),
+            _ => named.push((&issue.glyph, issue.index, vec![issue])),
+        }
+    }
+    let total_glyphs = glyphs.len() + named.len();
+    let total_issues = audit.issues.len() + audit.named_issues.len();
     let summary = if audit_passed(audit) {
         Some((Tone::Good, tr("No outline issues found.").to_owned()))
-    } else if glyphs.is_empty() {
+    } else if total_glyphs == 0 {
         // The notices below say which checks could not run.
         None
     } else {
-        Some((Tone::Neutral, format!("{} {}. {} {}.", tr("Glyphs with outline issues"), glyphs.len(), tr("Outline issues"), audit.issues.len())))
+        Some((Tone::Neutral, format!("{} {}. {} {}.", tr("Glyphs with outline issues"), total_glyphs, tr("Outline issues"), total_issues)))
     };
     let mut notices: Vec<_> = summary.into_iter().collect();
     for (error, heading) in [
         (&audit.weight_error, "Correct the weight master rules to compare master contours."),
+        (&audit.variation_error, "Correct the Unicode variation sequence mappings."),
         // The error can come from a recipe, an anchor or custom glyph metrics, and says what to correct.
         (&audit.component_error, "Some checks of the font settings did not finish."),
     ] {
@@ -2614,21 +2686,37 @@ fn show_outline_audit(
     }
     let mut jump = None;
     ui.push_id("outline-audit", |ui| {
-        let range = glyph_page(ui, glyphs.len(), page, lang);
-        for (ch, index, issues) in &glyphs[range] {
-            ui.horizontal_wrapped(|ui| {
-                if glyph_button(ui, *ch, tr("Go to glyph artboard"), true).clicked() {
-                    jump = Some(*index);
-                }
-                let text: Vec<_> = issues
-                    .iter()
-                    .map(|issue| {
-                        let message = crate::i18n::tr(lang, &issue.message);
-                        if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
-                    })
-                    .collect();
-                ui.label(text.join(" "));
-            });
+        let range = glyph_page(ui, total_glyphs, page, lang);
+        for row in range {
+            if let Some((ch, index, issues)) = glyphs.get(row) {
+                ui.horizontal_wrapped(|ui| {
+                    if glyph_button(ui, *ch, tr("Go to glyph artboard"), true).clicked() {
+                        jump = Some(*index);
+                    }
+                    let text: Vec<_> = issues
+                        .iter()
+                        .map(|issue| {
+                            let message = crate::i18n::tr(lang, &issue.message);
+                            if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                        })
+                        .collect();
+                    ui.label(text.join(" "));
+                });
+            } else if let Some((name, index, issues)) = named.get(row - glyphs.len()) {
+                ui.horizontal_wrapped(|ui| {
+                    if Button::new(format!("{name} {}", tr("Go to glyph artboard"))).show(ui).clicked() {
+                        jump = Some(*index);
+                    }
+                    let text: Vec<_> = issues
+                        .iter()
+                        .map(|issue| {
+                            let message = crate::i18n::tr(lang, &issue.message);
+                            if issue.detail.is_empty() { message.to_owned() } else { format!("{message} {}", issue.detail) }
+                        })
+                        .collect();
+                    ui.label(text.join(" "));
+                });
+            }
         }
     });
     jump
@@ -5603,6 +5691,21 @@ mod tests {
         let mut panel = crate::tests::panel_harness::Panel::showing(app, show);
         panel.room(egui::vec2(800., 1600.)).frame();
         panel
+    }
+
+    #[test]
+    fn check_outlines_reports_draft_variation_mapping_errors() {
+        let mut panel = studio_with_a_clean_glyph();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.features.variation_sequences =
+                vec![vectorcraft_engine::font_export::VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("missing".into()) }];
+        }
+        panel.frame();
+        panel.click("Check Outlines");
+        panel.frame();
+        let audit = panel.app().ui.font_studio.as_ref().and_then(|studio| studio.audit.as_ref().map(|(_, audit)| audit.clone()));
+        assert!(audit.and_then(|audit| audit.variation_error).is_some_and(|error| error.contains("missing")));
+        assert!(!panel.shows("No outline issues found."));
     }
 
     /// Each outline check is announced, also when the report keeps its text.
