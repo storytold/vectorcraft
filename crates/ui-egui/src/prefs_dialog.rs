@@ -53,7 +53,10 @@ pub(crate) fn drawing_page_search_words(lang: crate::i18n::Lang) -> impl Iterato
                     words.push(crate::i18n::tr(lang, section.title));
                 }
                 for key in section.keys {
-                    let label = spec(key).map(|sp| sp.label).or_else(|| UI_FIELDS.iter().find(|field| field.0 == *key).map(|field| field.2));
+                    let label = spec(key)
+                        .map(|sp| sp.label)
+                        .or_else(|| UI_FIELDS.iter().find(|field| field.0 == *key).map(|field| field.2))
+                        .or_else(|| model::OPTION_DIALOGS.iter().find(|dialog| dialog.0 == *key).map(|dialog| dialog.1));
                     if let Some(label) = label {
                         words.push(label);
                         words.push(crate::i18n::tr(lang, label));

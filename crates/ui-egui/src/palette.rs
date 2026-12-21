@@ -1756,6 +1756,7 @@ mod tests {
     fn searching_a_drawing_setting_opens_its_preferences_page() {
         let mut app = app_on(Session::new());
         let built = built_for(&app);
+        assert!(ranked(&built, "glyph").iter().any(|result| result == "preferences:Smart Guides"));
         let id = "preferences:Guides & Grid";
         assert!(ranked(&built, "Gridline Every").iter().any(|result| result == id));
         let command = entry(&built.entries, id).command().clone();
