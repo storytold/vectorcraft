@@ -95,7 +95,8 @@ impl LiveNode {
 
 /// The last call to [`LiveAction::record`]: what it recorded (or nothing, when the call
 /// recorded nothing), so taking back a provisional journal entry removes exactly that
-/// entry instead of searching by command and params.
+/// entry instead of searching by command and params. Boxed: [`Document`] budgets the
+/// heap an unchanged copy keeps, and this flow state rides along in it.
 #[derive(Clone, Debug, PartialEq)]
 struct LastRecorded {
     command: String,
@@ -116,7 +117,7 @@ pub struct LiveAction {
     /// What the last [`LiveAction::record`] call recorded, if anything: session flow
     /// state, never saved with the document.
     #[serde(skip)]
-    last_recorded: Option<LastRecorded>,
+    last_recorded: Option<Box<LastRecorded>>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
     /// History limit: at most this many entries are kept (0 keeps none). The oldest
@@ -205,7 +206,7 @@ impl LiveAction {
         self.enforce_limit();
         // The new entry itself can go again when everything older is padlocked.
         let entry = self.find_entry(id).is_some().then_some(id);
-        self.last_recorded = Some(LastRecorded { command, params, entry, pre_image });
+        self.last_recorded = Some(Box::new(LastRecorded { command, params, entry, pre_image }));
         entry
     }
 
