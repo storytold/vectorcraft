@@ -303,6 +303,10 @@ impl Tool for RepeaterTool {
         ID
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
@@ -317,6 +321,7 @@ impl Tool for RepeaterTool {
                 vec![]
             }
             PointerKind::Up => {
+                self.hover = None;
                 let Some(start) = self.down.take() else { return vec![] };
                 // Only a click picks: a drag that left the press does nothing.
                 if self.dragged || start.distance(p) >= cx.tol(3.0) {
@@ -325,7 +330,6 @@ impl Tool for RepeaterTool {
                 let Some(boundary) = self.boundary_at(cx, p) else {
                     return vec![Action::Status("Click a path or compound path to fill with the selected shapes".into())];
                 };
-                self.hover = None;
                 *self.boundary.get_mut() = None;
                 let mut ids: Vec<u64> = cx.selection.objects.iter().map(|id| id.0).collect();
                 ids.push(boundary.0);
@@ -675,6 +679,10 @@ mod tests {
         let at = Point::new(50.0, 50.0);
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
         assert_eq!(t.overlays(&c).len(), 1, "the boundary is outlined");
+        t.hover_ended(&c);
+        assert!(t.overlays(&c).is_empty(), "the boundary outline disappears on canvas exit");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(t.overlays(&c).len(), 1, "the boundary is outlined again on reentry");
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
         assert_eq!(
@@ -686,6 +694,7 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 20.0, at.y));
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x, at.y));
         assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y)).is_empty());
+        assert!(t.overlays(&c).is_empty(), "a non-picking release clears the last drag outline");
         // A click on the selected shape itself, or on nothing, makes nothing.
         let at = Point::new(205.0, 5.0);
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
