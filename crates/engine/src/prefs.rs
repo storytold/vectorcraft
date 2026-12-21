@@ -405,6 +405,8 @@ pub struct Prefs {
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
+    /// Use fixed labels with checkmarks for menu rows that toggle a state.
+    pub menu_toggle_checkmarks: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -961,6 +963,7 @@ impl Default for Prefs {
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
+            menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
