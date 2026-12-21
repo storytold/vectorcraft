@@ -620,6 +620,34 @@ fn an_api_4_importer_opens_type_images_layers_and_artboards() {
     assert_eq!(structure(&s), opened, "saved and opened again");
 }
 
+#[test]
+fn an_importer_area_type_frame_stays_editable_after_save_and_open() {
+    use craft_geom::Rect;
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let mut s = Session::new();
+    rich_echo(&mut s, "test.area-type", r#"["type"]"#);
+    let output = json!({"objects": [{
+        "type": "type", "text": "Editable text", "fontFamily": "No Such Family Q9617", "fontSize": 12,
+        "frame": [15, 20, 80, 40], "transform": [2, 0, 0, 1, 10, 40]
+    }]});
+    open(&mut s, "Area.trc", output.to_string().as_bytes(), json!({})).unwrap();
+    let check_frame = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let node = &doc.layers[0].children().unwrap()[0];
+        let NodeKind::Text(text) = &node.kind else { panic!("expected editable text") };
+        let TextKind::Area { frame } = &text.kind else { panic!("expected area type") };
+        assert_eq!(text.plain_text(), "Editable text");
+        assert_eq!(frame.bounds(), Some(Rect::new(15.0, 20.0, 95.0, 60.0)));
+        assert_eq!(node.geometric_bounds(), Some(Rect::new(40.0, 60.0, 200.0, 100.0)));
+    };
+    check_frame(&s);
+
+    let native = fileio::encode(&s.doc().unwrap().doc, "vectorcraft", &json!({})).unwrap();
+    open(&mut s, "Area.vectorcraft", &native, json!({})).unwrap();
+    check_frame(&s);
+}
+
 /// An importer at API level 4 that lists only some kinds: output with another kind, a malformed
 /// image, a bad layer, or an image or type that reaches past the canvas opens nothing and leaves the open document as it was; a blank document of
 /// artboards alone opens.
@@ -636,12 +664,16 @@ fn rich_output_that_fails_its_checks_changes_nothing() {
     wide["objects"][1]["transform"] = json!([4000000, 0, 0, 1, 0, 0]);
     let mut far = rich_output();
     far["objects"][0]["transform"] = json!([1, 0, 0, 1, 4000000, 40]);
+    let mut far_frame = rich_output();
+    far_frame["objects"][0]["frame"] = json!([3999900, 0, 100, 40]);
+    far_frame["objects"][0]["transform"] = json!([1, 0, 0, 1, 10, 40]);
     let cases = [
         (rich_output(), "`artboard`"),
         (short, "= 8 bytes"),
         (twice, "exactly one layer"),
         (wide, "objects[1]: it reaches more than 4000000 pt"),
         (far, "objects[0]: it reaches more than 4000000 pt"),
+        (far_frame, "objects[0]: it reaches more than 4000000 pt"),
         (json!({"objects": [], "layers": [{"name": "A\u{202E}B"}]}), "text direction"),
     ];
     for (mut output, says) in cases {
