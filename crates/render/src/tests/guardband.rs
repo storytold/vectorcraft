@@ -121,8 +121,8 @@ fn a_live_transformed_fill_uses_the_visible_band_without_moving_its_edge() {
     assert!(cuts(&d, at, ZOOM) > 0, "the effected fill is cut near the view");
     let img = render(&mut Renderer::new(), &d, at, false);
     let mid = SIZE / 2;
-    assert!(!inked(&img, mid - 10, mid));
-    assert!(inked(&img, mid + 10, mid));
+    assert!(!inked(&img, mid - 1, mid));
+    assert!(inked(&img, mid, mid));
 }
 
 /// A dashed line 8,000 pt long, 3 pt on and 2 pt off from its start, at the closest zoom: the
