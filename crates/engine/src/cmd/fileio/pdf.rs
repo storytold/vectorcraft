@@ -706,11 +706,17 @@ fn encode_carrying_at(
         d.layers = layers;
         d
     });
+    // The writer writes hidden layers only as PDF layers, which a page knockout group rules out.
+    let hidden =
+        if set.writes_layers() && !doc.page_knockout { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted };
+    // Count the pages' type, leaving out hidden type and layers that don't print unless the
+    // options above keep them.
+    let substituted = crate::cmd::fonts::substitution_warning(doc, &written.as_ref().unwrap_or(doc).layers, hidden);
     let (written, band) = super::export::with_band_warning_over(
         doc,
         written.as_ref().unwrap_or(doc),
         &regions,
-        if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
+        hidden,
         || write_pages(cmd, doc, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
@@ -744,7 +750,7 @@ fn encode_carrying_at(
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
+    notes.extend(substituted.map(Note::loss));
     Ok((r.bytes, notes))
 }
 

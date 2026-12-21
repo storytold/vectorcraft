@@ -1142,10 +1142,10 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     {
         enc.warnings.push(w.into());
     }
-    // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
-    // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
+    // Formats that draw type: missing fonts come out in the fallback font. PSD, PDF and SVG
+    // check their own layer options (SVG warns only when it outlines or embeds fonts).
+    if ((f.raster && f.id != "psd") || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
+        && let Some(w) = crate::cmd::fonts::substitution_warning(doc, &doc.layers, super::export::HiddenArtwork::Omitted)
     {
         enc.warnings.push(w);
     }
@@ -1244,7 +1244,7 @@ mod seconds_tests {
     }
 }
 
-/// [`encode_all`] without the font substitution warning.
+/// [`encode_all`], with format-specific font substitution warnings.
 fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     let n = doc.artboards.len();
@@ -1389,6 +1389,9 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             let regions: Vec<Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
             enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+            if format == RasterFormat::Psd {
+                enc.warnings.extend(crate::cmd::fonts::psd_substitution_warning(doc, &settings.psd));
+            }
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

@@ -283,19 +283,23 @@ fn encode_flattening(
             enc.warnings.push(STROKE_OUTLINE_LOBES.into());
         }
     }
+    let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
     if band.is_some() {
         let regions = regions.as_deref().unwrap_or_default();
         // Raster preparation uses sources whose image padding reaches the artboard and keeps
         // the opacity masks and other inputs that contribute to the baked pixels. The SVG writes
         // only the symbols and patterns that art uses.
         let artwork = super::export::raster_art_over_any(doc, regions);
-        let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
         let written_band = match super::export::without_unused_resources(&artwork, hidden) {
             None if regions.is_empty() => band,
             used => without_lobe_fallback(|| prepare(used.as_ref().unwrap_or(&*artwork))).2,
         };
         enc.warnings.extend(written_band.map(str::to_owned));
     }
+    // Outlines and embedded fonts use the fallback font. Check the source while it still
+    // contains type that the raster preparation turns into images.
+    let substitution_warning =
+        if opts.outline_text || opts.embed_fonts { crate::cmd::fonts::substitution_warning(doc, &doc.layers, hidden) } else { None };
     let doc = flat.as_ref().unwrap_or(doc);
     // One renderer measures the art over every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
@@ -332,10 +336,7 @@ fn encode_flattening(
     if let Some(previews) = previews {
         previews.warn(&mut enc.warnings);
     }
-    // Live type names its fonts; outlines and embedded fonts are the fallback font's.
-    if (opts.outline_text || opts.embed_fonts)
-        && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
-    {
+    if let Some(w) = substitution_warning {
         enc.warnings.push(w);
     }
     for warning in text_warnings {

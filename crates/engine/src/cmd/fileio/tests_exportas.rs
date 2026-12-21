@@ -214,6 +214,334 @@ fn what_the_file_loses_comes_before_a_note_on_the_options() {
     assert_eq!(r["warnings"], json!(w));
 }
 
+/// Whether the reply of an export of `s` with `p` warns about type in the font that
+/// [`missing_font_text`] sets.
+fn warns_of_missing_font(s: &mut Session, p: Value) -> bool {
+    let r = s.execute("document.serialize", &p).unwrap();
+    r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().expect("warning must be a string")).any(|w| w.contains("Nonexistent Sans Probe"))
+}
+
+/// Adds type in a font that isn't available to the current layer of `s`, with a visible rectangle
+/// beside it → the type's id.
+fn missing_font_text(s: &mut Session) -> u64 {
+    s.execute("shape.rectangle", &json!({"x": 30, "y": 5, "width": 20, "height": 10})).unwrap();
+    s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap()
+}
+
+/// Exports warn about type written in the fallback font only for the type they write: hidden
+/// type, and type on a hidden layer, give no warning (#13143), while the same type shown does.
+#[test]
+fn the_fallback_font_warning_leaves_out_hidden_type() {
+    for format in ["pdf", "png", "eps"] {
+        let mut s = session(60.0, 40.0, 1);
+        let id = missing_font_text(&mut s);
+        assert!(warns_of_missing_font(&mut s, json!({"format": format})), "{format}: shown type warns");
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.hide", &json!({})).unwrap();
+        assert!(!warns_of_missing_font(&mut s, json!({"format": format})), "{format}: hidden type isn't written");
+    }
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    missing_font_text(&mut s);
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf"})), "type on a hidden layer isn't written");
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "png"})), "type on a hidden layer isn't drawn");
+}
+
+/// A PDF written with layers writes hidden layers (turned off), so their type still warns; a hidden
+/// object on such a layer is not written and doesn't.
+#[test]
+fn a_pdf_with_layers_warns_about_the_type_of_its_hidden_layers() {
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let id = missing_font_text(&mut s);
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    assert!(warns_of_missing_font(&mut s, json!({"format": "pdf", "createLayers": true})));
+    set_visible(&mut s, id, false);
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf", "createLayers": true})));
+}
+
+/// PDF 1.4 leaves out hidden layers even with createLayers on.
+#[test]
+fn a_pdf_14_leaves_out_the_type_of_hidden_layers() {
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    missing_font_text(&mut s);
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf", "createLayers": true, "compatibility": "1.4"})));
+}
+
+/// A PSD with Write Layers and hiddenLayers warns about type on hidden layers. Max Editability
+/// also writes hidden objects, and Preserve Text writes eligible hidden point type as type layers.
+#[test]
+fn a_psd_warns_about_hidden_type_only_when_it_writes_hidden_layers() {
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let id = missing_font_text(&mut s);
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd"})));
+    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true})));
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "layers": false})));
+    set_visible(&mut s, id, false);
+    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "maxEditability": true})), "a hidden object");
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "maxEditability": true})));
+    s.execute("layer.setProps", &json!({"id": layer, "visible": true})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true})));
+    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "maxEditability": true})));
+    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "preserveText": true})));
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "layers": false, "hiddenLayers": true, "maxEditability": true})));
+}
+
+/// A generated blend step can draw type from a hidden key and warn about its missing font.
+#[test]
+fn a_live_blend_warns_about_the_font_of_a_hidden_key_drawn_by_its_steps() {
+    let mut s = session(200.0, 80.0, 1);
+    let hidden = missing_font_text(&mut s);
+    let shown = s.execute("text.create", &json!({"x": 130, "y": 20, "text": "Ab"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [hidden, shown]})).unwrap();
+    let blend = s.execute("object.blend.make", &json!({"steps": 2})).unwrap()["id"].as_u64().unwrap();
+    set_visible(&mut s, hidden, false);
+    assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
+    set_visible(&mut s, blend, false);
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "png"})));
+}
+
+/// A blend step can copy the type inside a hidden group key.
+#[test]
+fn a_live_blend_warns_about_the_font_of_type_in_a_hidden_group_key() {
+    let mut s = session(200.0, 80.0, 1);
+    let text = missing_font_text(&mut s);
+    s.execute("select.set", &json!({"ids": [text]})).unwrap();
+    let hidden = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let shown = s.execute("text.create", &json!({"x": 130, "y": 20, "text": "Ab"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [hidden, shown]})).unwrap();
+    s.execute("object.blend.make", &json!({"steps": 2})).unwrap();
+    set_visible(&mut s, hidden, false);
+    assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
+}
+
+/// A blend step can copy hidden type from a visible group key.
+#[test]
+fn a_live_blend_warns_about_the_font_of_hidden_type_in_a_visible_group_key() {
+    let mut s = session(200.0, 80.0, 1);
+    let text = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+    let rect = s.execute("shape.rectangle", &json!({"x": 30, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [text, rect]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let shown = s.execute("text.create", &json!({"x": 130, "y": 20, "text": "Ab"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group, shown]})).unwrap();
+    s.execute("object.blend.make", &json!({"steps": 2})).unwrap();
+    set_visible(&mut s, text, false);
+    assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
+}
+
+/// A PDF leaves out the layers that don't print, and their type, unless includeNonPrinting keeps
+/// them.
+#[test]
+fn a_pdf_warns_about_the_type_of_non_printing_layers_only_when_it_writes_them() {
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    missing_font_text(&mut s);
+    s.execute("layer.setProps", &json!({"id": layer, "printable": false})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf"})));
+    assert!(warns_of_missing_font(&mut s, json!({"format": "pdf", "includeNonPrinting": true})));
+}
+
+/// An SVG that outlines its type warns about hidden type only when it writes hidden art
+/// (hiddenLayers).
+#[test]
+fn an_svg_warns_about_hidden_type_only_when_it_writes_hidden_art() {
+    let mut s = session(60.0, 40.0, 1);
+    let id = missing_font_text(&mut s);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "svg", "outlineText": true})));
+    assert!(warns_of_missing_font(&mut s, json!({"format": "svg", "outlineText": true, "hiddenLayers": true})));
+}
+
+/// An SVG that outlines its type warns about missing fonts even when the Rasterize effect turns
+/// the type into an image.
+#[test]
+fn an_svg_warns_about_the_font_of_type_in_a_rasterized_group() {
+    let mut s = session(60.0, 40.0, 1);
+    let id = missing_font_text(&mut s);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"ids": [group], "effect": "rasterize", "item": null, "params": {}})).unwrap();
+    assert!(warns_of_missing_font(&mut s, json!({"format": "svg", "outlineText": true})));
+}
+
+/// Sets the visibility of object `id` of `s`'s document, wherever it is (a hidden layer's objects
+/// can't be selected).
+fn set_visible(s: &mut Session, id: u64, visible: bool) {
+    s.edit("Visibility", |d, _| {
+        d.node_mut(vectorcraft_doc::NodeId(id)).unwrap().visible = visible;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A hidden clipping path still clips with its glyph outlines, so its type in a missing font warns.
+#[test]
+fn a_hidden_clipping_path_of_type_warns_about_its_font() {
+    let mut s = session(60.0, 40.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    let rect = s.doc().unwrap().selection.objects[0].0;
+    let id = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "size": 20, "font": "Nonexistent Sans Probe"})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [rect, id]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    set_visible(&mut s, id, false);
+    for format in ["pdf", "png"] {
+        assert!(warns_of_missing_font(&mut s, json!({"format": format})), "{format}");
+    }
+    // A clip group with an effect of its own still clips with it.
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null, "params": {}})).unwrap();
+    assert!(warns_of_missing_font(&mut s, json!({"format": "pdf"})), "with a drop shadow");
+}
+
+/// A hidden repeat used as a clipping path clips with the glyph outlines of its repeated type.
+#[test]
+fn a_hidden_live_clipping_path_warns_about_its_font() {
+    use vectorcraft_doc::{Node, NodeId, NodeKind};
+
+    let mut s = session(60.0, 40.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    let rect = s.doc().unwrap().selection.objects[0];
+    let text = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+    let repeat = s.execute("object.repeat.grid", &json!({"ids": [text], "rows": 1, "cols": 2})).unwrap()["id"].as_u64().unwrap();
+    // Make Clipping Mask only accepts paths, type, and eligible groups.
+    s.edit("Make Live Clipping Path", |d, _| {
+        let id = d.alloc_id();
+        d.wrap(&[NodeId(repeat), rect], |children| Node::new(id, NodeKind::Group { children, clip: true }))?;
+        Ok(())
+    })
+    .unwrap();
+    set_visible(&mut s, repeat, false);
+    assert!(warns_of_missing_font(&mut s, json!({"format": "pdf"})));
+}
+
+/// A type path's own pattern fill draws the pattern's type, so that type's missing font warns
+/// although nothing else uses the pattern.
+#[test]
+fn a_pattern_a_type_path_paints_warns_about_its_font() {
+    let mut s = session(200.0, 200.0, 1);
+    let t = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [t], "name": "Lettered", "edit": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let frame =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Body", "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "png"})), "nothing draws the pattern yet");
+    s.edit("Frame fill", |d, _| {
+        let fill = vectorcraft_color::Paint::Pattern { pattern: "Lettered".into(), xf: kurbo::Affine::IDENTITY };
+        let vectorcraft_doc::NodeKind::Text(t) = &mut d.node_mut(vectorcraft_doc::NodeId(frame)).unwrap().kind else { panic!("type") };
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(fill, vectorcraft_color::Paint::None, 0.0)));
+        Ok(())
+    })
+    .unwrap();
+    assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
+}
+
+/// A PDF with page knockout writes no PDF layers, so the type of a hidden layer isn't written
+/// although createLayers is on.
+#[test]
+fn a_knockout_pdf_leaves_out_hidden_layers_with_create_layers() {
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    missing_font_text(&mut s);
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    s.edit("Knockout", |d, _| {
+        d.page_knockout = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf", "createLayers": true})));
+}
+
+/// An instance whose override fills its art with a pattern draws that pattern's type, so the type's
+/// missing font warns although nothing else uses the pattern.
+#[test]
+fn a_pattern_a_symbol_override_paints_warns_about_its_font() {
+    let mut s = session(60.0, 40.0, 1);
+    let t = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [t], "name": "Lettered", "edit": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    let rect = s.doc().unwrap().selection.objects[0].0;
+    s.execute("symbol.new", &json!({"name": "Box", "ids": [rect]})).unwrap();
+    let instance = s.doc().unwrap().selection.objects[0];
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf"})), "nothing draws the pattern yet");
+    s.edit("Override", |d, _| {
+        let fill = vectorcraft_color::Paint::Pattern { pattern: "Lettered".into(), xf: kurbo::Affine::IDENTITY };
+        d.node_mut(instance).unwrap().extras_mut().symbol_overrides =
+            vec![vectorcraft_doc::SymbolOverride { path: vec![], fill: Some(fill), ..Default::default() }];
+        Ok(())
+    })
+    .unwrap();
+    assert!(warns_of_missing_font(&mut s, json!({"format": "pdf"})));
+}
+
+/// A symbol drawn on a 3D face warns about the missing font of its type while the effect shows,
+/// and not once the effect is turned off.
+#[test]
+fn a_symbol_a_3d_effect_draws_warns_about_its_font_while_the_effect_shows() {
+    let mut s = session(200.0, 200.0, 1);
+    let t = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("symbol.new", &json!({"name": "Label", "ids": [t]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let id = s.execute("path.create", &json!({"d": "M50 50L150 50L150 150L50 150Z"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#338ad6"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null, "params": {"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}}))
+        .unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "png"})), "nothing draws the symbol yet");
+    s.execute("threeD.mapGraphic", &json!({"symbol": "Label"})).unwrap();
+    assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
+    s.edit("Turn off", |d, _| {
+        d.node_mut(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].visible = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "png"})));
+}
+
+/// A symbol mapped to a 3D effect on an area text frame warns about its font while the effect shows.
+#[test]
+fn a_symbol_a_type_path_3d_effect_draws_warns_about_its_font() {
+    let mut s = session(200.0, 200.0, 1);
+    let t = missing_font_text(&mut s);
+    s.execute("symbol.new", &json!({"name": "Label", "ids": [t]})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let frame =
+        s.execute("text.create", &json!({"x": 50, "y": 50, "text": "Body", "area": {"width": 100, "height": 100}})).unwrap()["id"].as_u64().unwrap();
+    for (fill_visible, effect_visible) in [(None, false), (None, true), (Some(false), true), (Some(true), true)] {
+        s.edit("Frame effect", |d, _| {
+            let vectorcraft_doc::NodeKind::Text(t) = &mut d.node_mut(vectorcraft_doc::NodeId(frame)).unwrap().kind else { panic!("type") };
+            let mut a = vectorcraft_doc::Appearance::default_art();
+            let effect = vectorcraft_doc::Effect {
+                id: "threeD.extrude".into(),
+                params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "graphics": [{"symbol": "Label"}]}),
+                visible: effect_visible,
+            };
+            if let Some(visible) = fill_visible {
+                let fill = a.fill_mut().unwrap();
+                fill.visible = visible;
+                fill.effects.push(effect);
+            } else {
+                a.effects.push(effect);
+            }
+            t.type_path_paint = Some(Box::new(a));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warns_of_missing_font(&mut s, json!({"format": "png"})), effect_visible && fill_visible.unwrap_or(true));
+    }
+}
+
 /// A session with one artboard and a selected rectangle on it.
 fn with_art() -> Session {
     let mut s = session(60.0, 40.0, 1);

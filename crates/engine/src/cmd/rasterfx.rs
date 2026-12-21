@@ -237,7 +237,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, region: Rect, draw: impl FnOn
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
-    warnings.extend(super::fonts::substitution_warning(&full));
+    warnings.extend(super::fonts::substitution_warning(&full, &full.layers, super::fileio::HiddenArtwork::Omitted));
     warnings.extend(linked);
     (drawn, warnings)
 }
