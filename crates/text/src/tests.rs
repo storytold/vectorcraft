@@ -442,6 +442,44 @@ fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
         "the l's step is centred {} past the path's end",
         l.origin.x + l.advance / 2.0 - w - 50.0
     );
+    // A step that goes back leaves an earlier glyph's middle farthest along: the line moves no
+    // further than keeps it on the path, and every glyph follows on from the one before.
+    let (plain, back, on) = (style(20.0), CharStyle { tracking: -1500.0, ..style(20.0) }, CharStyle { tracking: 1500.0, ..style(20.0) });
+    let mut o = point("Wiii", plain.clone());
+    o.runs = vec![TextRun::new("Wi", plain.clone()), TextRun::new("i", back), TextRun::new("i", on)];
+    o.para.justify = Justify::Right;
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(300.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(!lay.overflow && lay.glyphs.len() == 4, "the path holds the line");
+    let second = lay.glyphs[1].origin.x + lay.glyphs[1].advance / 2.0;
+    assert!(second > lay.glyphs[3].origin.x + lay.glyphs[3].advance / 2.0, "the second glyph's middle is farther along than the last's");
+    assert!(near(second, 300.0), "the line moves until the second glyph's middle is at the path's end, not {second}");
+    for (a, b) in lay.glyphs.iter().zip(&lay.glyphs[1..]) {
+        assert!(near(b.origin.x, a.origin.x + a.advance), "a glyph starts {} from where the one before ends", b.origin.x - a.origin.x - a.advance);
+    }
+    // With Spacing on an open path that bends near its end, the glyphs are spaced from where the
+    // line starts: right aligned, they sit as left-aligned type started there sits.
+    let mut bent = straight_path(300.0);
+    bent.quad_to((340.0, 50.0), (340.0, 90.0));
+    let bent = PathData::from_bezpath(&bent);
+    let len = craft_geom::ArcPath::new(&bent).len();
+    let mut o = point("Wavelengths", plain.clone());
+    o.runs = vec![TextRun::new("Wavelength", plain.clone()), TextRun::new("s", CharStyle { tracking: 2000.0, ..plain })];
+    o.para.justify = Justify::Right;
+    o.path_spacing = 10.0;
+    o.kind = TextKind::OnPath { path: bent.clone(), start: 0.0, end: None };
+    let right = layout(db(), &o);
+    let s0 = right.glyphs[0].origin.x;
+    assert!((right.glyphs[0].origin.y - 50.0).abs() < 1e-6 && s0 + right.glyphs[0].advance < 300.0, "the line starts on the straight part, at {s0}");
+    assert!(right.glyphs.last().unwrap().origin.y > 50.0 + 1e-3, "the line ends on the bend");
+    o.para.justify = Justify::Left;
+    o.kind = TextKind::OnPath { path: bent, start: s0 / len, end: None };
+    // (Left aligned, the tracking after the "s" runs past the path's end: it doesn't fit there.)
+    let left = layout(db(), &o);
+    assert_eq!(left.glyphs.len(), right.glyphs.len() - 1);
+    for (r, l) in right.glyphs.iter().zip(&left.glyphs) {
+        assert!((r.origin - l.origin).hypot() < 1e-6, "byte {}: right aligned at {:?}, left aligned from there at {:?}", r.byte, r.origin, l.origin);
+    }
 }
 
 /// Justification… Desired Glyph Scaling scales each glyph's advance with the tracking in it: an

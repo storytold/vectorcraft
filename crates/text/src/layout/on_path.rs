@@ -586,8 +586,8 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     // page of users' `.ai` files centres tracked type on a path so. The tracking stays in the last
     // glyph's step, and what fits is judged where the line would start with it counted, so the
     // same text fits as before (with Spacing on a curved path, the steps are measured where the
-    // line now starts, so text at the edge of fitting may fit or not). A line that ends in a space or whose last character hangs, and vertical
-    // and right-to-left lines, keep it.
+    // line now starts, so text at the edge of fitting may fit or not). A line that ends in a space
+    // or whose last character hangs, and vertical and right-to-left lines, keep it.
     let vertical = cx.vertical;
     let trailing = |sg: &[SGlyph], steps: &[f64], (_, _, hung_r): (f64, f64, usize)| match (sg.last(), steps.last()) {
         (Some(g), Some(&step))
@@ -598,16 +598,37 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         }
         _ => 0.0,
     };
+    // Where a line of glyphs `sg` that take `steps` starts with the tracking counted, where it
+    // starts without it, and how far past the first it may start. A glyph is set where the middle of its step falls, so on an open path the
+    // line moves no further than keeps the middle of every step on the path (the farthest one, not
+    // always the last's when a step goes back), even where the last character's tracking is wider
+    // than its glyph.
+    let place = |sg: &[SGlyph], steps: &[f64], hung: (f64, f64, usize)| {
+        let total: f64 = steps.iter().sum();
+        let before = align(total, hung);
+        let room = if ap.is_closed() {
+            f64::INFINITY
+        } else {
+            let mut x = 0.0;
+            let farthest = steps
+                .iter()
+                .map(|&step| {
+                    x += step;
+                    x - step * 0.5
+                })
+                .fold(f64::NEG_INFINITY, f64::max);
+            (ap.len() - before - farthest).max(0.0)
+        };
+        (before, before + (align(total - trailing(sg, steps, hung), hung) - before).min(room), room)
+    };
     // The glyphs `sg` arranged on the path: their steps, where the first starts, the hangs, and how
     // far the tracking after the last character moves that start along the path.
     let arrange = |sg: &[SGlyph]| {
         #[cfg(test)]
         ARRANGEMENTS.set(ARRANGEMENTS.get() + 1);
         let mut steps = path_steps(&ap, sg, s_start, spacing);
-        // Where the line starts when its glyphs take `steps`.
-        let place = |steps: &[f64], hung| align(steps.iter().sum::<f64>() - trailing(sg, steps, hung), hung);
         let mut hung = hangs(sg, &steps);
-        let mut s0 = place(&steps, hung);
+        let mut s0 = place(sg, &steps, hung).1;
         if spacing != 0.0 && s0 != s_start {
             // Spaced from where the alignment puts them, the curve under them is another. That
             // changes the glyphs' steps, so what the line takes and what hangs, and the line is
@@ -615,7 +636,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
             steps = path_steps(&ap, sg, s0, spacing);
             for _ in 0..8 {
                 hung = hangs(sg, &steps);
-                let moved = place(&steps, hung);
+                let moved = place(sg, &steps, hung).1;
                 if (moved - s0).abs() < 1e-9 {
                     break;
                 }
@@ -623,13 +644,11 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
                 steps = path_steps(&ap, sg, s0, spacing);
             }
         }
-        let total: f64 = steps.iter().sum();
-        let before = align(total, hung);
-        // On an open path the last glyph is set where the middle of its step falls: it stays on
-        // the path, even where that tracking is wider than the glyph.
-        let room = if ap.is_closed() { f64::INFINITY } else { (ap.len() - before - total + steps.last().map_or(0.0, |s| s * 0.5)).max(0.0) };
-        let back = (s0 - before).min(room);
-        (steps, before + back, hung, back)
+        // If the loop never settled, the last steps were measured from `s0`: it keeps the cap
+        // for them.
+        let (before, _, room) = place(sg, &steps, hung);
+        let s0 = before + (s0 - before).min(room);
+        (steps, s0, hung, s0 - before)
     };
     // How many of the arranged glyphs fit before one runs past the end bracket (with the hang).
     let fitting = |steps: &[f64], s0: f64, (hang_l, hang_r, hung_r): (f64, f64, usize)| {
