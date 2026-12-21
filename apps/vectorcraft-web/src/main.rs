@@ -30,6 +30,8 @@ mod file_drops;
 #[cfg(target_arch = "wasm32")]
 mod fonts;
 #[cfg(any(target_arch = "wasm32", test))]
+mod font_manifest;
+#[cfg(any(target_arch = "wasm32", test))]
 mod host;
 #[cfg(any(target_arch = "wasm32", test))]
 mod keys;

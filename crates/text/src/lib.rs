@@ -43,6 +43,8 @@ pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
 pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
+/// The shared craft-fonts manifest reader, also used by the web font loader.
+pub use craft_fonts_build::parse_manifest as parse_font_manifest;
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 pub use features::{
