@@ -655,6 +655,8 @@ struct Style {
     leading: Option<f64>,
     tracking: f64,
     baseline_shift: f64,
+    /// Key 10, Character Rotation in degrees, counter-clockwise as [`CharStyle::rotation`].
+    rotation: f64,
     h_scale: f64,
     v_scale: f64,
     fill: Option<Color>,
@@ -1301,6 +1303,8 @@ impl Texts {
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
             tracking: num("8").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
             baseline_shift: num("9").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
+            // A turn of a whole number of revolutions more is the same turn.
+            rotation: num("10").filter(|v| v.is_finite()).map_or(0.0, |v| v % 360.0),
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
@@ -2541,6 +2545,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         leading: s.leading.map(|l| l * scale),
         tracking: s.tracking,
         baseline_shift: s.baseline_shift * scale,
+        rotation: s.rotation,
         h_scale: s.h_scale * 100.0,
         v_scale: s.v_scale * 100.0,
         fill: paint(s.fill, &s.fill_paint),
@@ -4206,6 +4211,7 @@ mod tests {
                     leading: None,
                     tracking: 0.0,
                     baseline_shift: 0.0,
+                    rotation: 0.0,
                     h_scale: 1.0,
                     v_scale: 1.0,
                     fill: Some(Color::BLACK),
