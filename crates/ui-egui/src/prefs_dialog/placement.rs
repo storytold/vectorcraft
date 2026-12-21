@@ -236,6 +236,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "uiToolIcons",
                     "__taskBar",
                     "taskBarPaintPopover",
+                    "swatchGroupFolders",
                 ],
             ),
             section("Document Tabs", &["openDocumentsAsTabs", "largeTabs", "regularWidthTabTitles"]),
