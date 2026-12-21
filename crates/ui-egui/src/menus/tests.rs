@@ -3083,7 +3083,7 @@ fn checkmark_preference_keeps_show_and_hide_labels_fixed() {
     menu.frame();
     assert!(menu.shows("Show Grid"));
     assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(true)));
-    menu.click_menu_item("Show Grid");
+    menu.click("Show Grid");
     assert!(!menu.app().ui.view.grid);
     menu.click("View");
     assert_eq!(menu.toggled("Show Grid"), Some(Mixed::Same(false)));
