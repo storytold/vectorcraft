@@ -69,6 +69,12 @@ impl Write for ClipboardWriter {
         if buf.len() > self.max_bytes.saturating_sub(self.bytes.len()) {
             return Err(io::Error::other("private clipboard data exceeds the byte limit"));
         }
+        // The buffer doubles as usual, but never past the limit.
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.bytes.capacity() {
+            let target = needed.max(self.bytes.capacity().saturating_mul(2)).min(self.max_bytes);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -252,6 +258,7 @@ mod tests {
         let clip = copy();
         let full = clip.to_private();
         let bounded = clip.to_private_bounded(full.len()).expect("the complete copy fits");
+        assert!(bounded.capacity() <= full.len(), "the buffer grew to {} bytes past the {}-byte limit", bounded.capacity(), full.len());
         assert!(Clipboard::from_private(&bounded).is_ok());
         assert!(clip.to_private_bounded(full.len() - 1).is_none());
     }
