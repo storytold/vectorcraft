@@ -394,11 +394,26 @@ the panel, with the app's own controls:
 | `button` | a button: a `click` event | `id`, `label`, `enabled`? (default true) |
 | `file` | a button that opens a file dialog: a `file` event | `id`, `label`, `extensions`? (lower-case, without the dot; default: any file), `enabled`? |
 | `string` | a text field | `id`, `label`?, `value`?, `multiline`? |
-| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
+| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change), or a native slider beside it with `widget: "slider"` | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`?, `widget`? |
 | `bool` | a checkbox | `id`, `label`, `value`? |
 | `choice` | a dropdown | `id`, `label`?, `options` (strings), `value`? |
 | `row` | its `items` side by side | `items` |
 | `group` | its `items` under a heading that folds | `label`, `items`, `open`? (default true) |
+
+Numeric panel sliders were added at API level 6. A panel that requires them declares `"api": 6`, so older hosts
+refuse it rather than silently showing a number field alone. They use the shared native slider and number field,
+with the same name and unit. Typing keeps up to 12 decimal places independently of the slider's step; integers stay
+whole. A held slider does not run the plug-in's action: its committed value sends one `change` event through the
+existing panel transaction path. A change of the document, the selection or the active artboard discards a held
+value. Number-only rows keep their previous behavior.
+
+An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
+UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
+slider's bounds stay within −2^53 to 2^53 and must contain at least two whole numbers; its step is rounded to at
+least one. A supplied `step` must be finite and positive, and the span divided by it must be finite. The host validates the slider descriptions among the same
+500 items and 6 nesting levels it takes, folded groups included, before accepting the answer's commands or state.
+Malformed slider output fails the event and leaves the previous valid view in place. This adds no permissions or
+command authority. The host-drawn layout follows [1425sd's design proposal in #8278](https://github.com/storytold/vectorcraft/pull/8278).
 
 A control without a `label` is named by its `id`. A field takes the `value` the answer gives it, else keeps the one it
 had. The `id` that a `click`, `change` or `file` event names is 1 to 64 bytes of UTF-8: a control with a longer one is
