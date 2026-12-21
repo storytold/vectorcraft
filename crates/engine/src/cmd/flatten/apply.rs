@@ -4015,6 +4015,48 @@ mod tests {
     }
 
     #[test]
+    fn flatten_overlapping_repeat_sources_across_parents_and_preview() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let text = s.execute("text.create", &json!({"x": 40, "y": 90, "text": "Hi", "size": 48})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Translucent type", |d, _| {
+                d.node_mut(NodeId(text)).unwrap().opacity = 0.5;
+                Ok(())
+            }).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+            let repeat = s.execute("object.repeat.grid", &json!({"rows": 1, "cols": 2, "hSpacing": -24})).unwrap()["id"].as_u64().unwrap();
+            (s, repeat, text)
+        };
+        let (mut reference, repeat, _) = fixture();
+        reference.execute("object.repeat.expand", &json!({"ids": [repeat]})).unwrap();
+        let mut copies = vec![];
+        reference.doc().unwrap().doc.node(NodeId(repeat)).unwrap().walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                copies.push(n.id.0);
+            }
+        });
+        assert_eq!(copies.len(), 2);
+        let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
+        let expected_preview = reference.execute("flattener.preview", &params).unwrap();
+        reference.execute("object.flattenTransparency", &params).unwrap();
+        let (mut actual, _, text) = fixture();
+        let before = actual.doc().unwrap().doc.clone();
+        let params = json!({"ids": [text], "textToOutlines": true, "highlight": "outlinedText"});
+        let preview = actual.execute("flattener.preview", &params).unwrap();
+        assert_eq!(preview["counts"], expected_preview["counts"]);
+        assert_eq!(preview["regions"], expected_preview["regions"]);
+        assert_eq!(actual.doc().unwrap().doc, before);
+        actual.execute("object.flattenTransparency", &params).unwrap();
+        let region = Rect::new(0., 0., 300., 200.);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
+        let got = renderer.render_region(&actual.doc().unwrap().doc, region, 1., false);
+        assert_eq!(got.pixels, expected.pixels);
+    }
+
+    #[test]
     fn flatten_repeat_source_does_not_detach_an_unselected_thread() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
