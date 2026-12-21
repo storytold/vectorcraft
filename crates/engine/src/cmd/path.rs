@@ -2266,7 +2266,9 @@ fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<[End; 2]>
             [(id, si, sp)] => [(id, si, 0), (id, si, last(sp))],
             [(ia, sa, x), (ib, sb, y)] => {
                 let m = into_frame(doc, ia, ib);
-                let y_there = SubPath { anchors: y.anchors.iter().map(|a| a.transform(m)).collect(), closed: y.closed };
+                // `nearest_ends` compares only the ends, so only they are taken into the frame of `x`.
+                let ends_of_y = [y.anchors.first(), y.anchors.last()].into_iter().flatten().map(|a| a.transform(m)).collect();
+                let y_there = SubPath { anchors: ends_of_y, closed: y.closed };
                 let Some((rx, ry)) = nearest_ends(x, &y_there) else { return Ok(None) };
                 [(ia, sa, if rx { 0 } else { last(x) }), (ib, sb, if ry { last(y) } else { 0 })]
             }
