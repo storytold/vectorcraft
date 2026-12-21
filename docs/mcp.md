@@ -2748,12 +2748,17 @@ amount that is not a whole number from 0 to 100, is refused; other formats do no
 them. GIF and PNG-8 Options show both as Transparency Dither and its amount, disabled while Transparency is off.
 
 `shape.ellipse` (and `draw_shape` with `shape: "ellipse"`) takes `anchors`, the number of smooth anchors (default 4).
-Without it, or at 4, it draws a live ellipse. Any other count from 2 to 1000 draws a closed plain path with that many
-anchors spaced evenly by angle, clockwise from the left one and fitted to `width` × `height`. The Ellipse dialog (a
-click with the Ellipse tool) has an Anchors field that sends it, as the nearest whole number from 2 to 1000 (an
-empty field, or text that is not a number, sends 4). The count confirmed last is kept as the Ellipse tool's `anchors`
-option (`tool.setOption`), and the next Ellipse dialog opens on it. A drag with the Ellipse tool still draws a live
-ellipse.
+Any other count from 2 to 1000 draws a closed outline with that many anchors spaced evenly by angle, clockwise from the
+left one and fitted to `width` × `height`. `live` (true or false) says whether the ellipse is a live shape, whose pie
+angles and pie widgets work, or a plain path. Left out, 4 anchors are live and any other count follows the
+`keepEllipseAnchorsLive` preference (off by default: a plain path); a saved step with another count and no `live` draws
+a plain path. A pie of a live ellipse with another count than 4 has that many anchors on its arc, evenly spaced from its
+start angle to its end, besides the one at the center; an arc too wide for the curves of 2 or 3 anchors has one more.
+On a whole live ellipse with 2 or 3 anchors, the pie widgets sit just outside its drawn curve.
+The Ellipse dialog (a click with the Ellipse tool) has an Anchors field that sends `anchors`, as the nearest whole
+number from 2 to 1000 (an empty field, or text that is not a number, sends 4). The count confirmed last is kept as the
+Ellipse tool's `anchors` option (`tool.setOption`): the next Ellipse dialog opens on it, and a drag with the Ellipse
+tool draws with it.
 
 ```json
 {"name":"run_command","arguments":{"command":"shape.ellipse","params":{"x":100,"y":100,"width":120,"height":80,"anchors":6}}}
@@ -13531,6 +13536,7 @@ count or ratio the star already has adds no undo step. A change to the point cou
 counterclockwise from 3 o'clock; 0 to 360 is the whole ellipse) and `invertPie: true`, which swaps them. A
 change to a partial pie's effective angles, or between a partial pie and a whole ellipse, drops its key anchor,
 selected anchors and segments. Equivalent wrapped angles keep those selections only when the generated anchor layout stays the same.
+Pies with two or three anchors keep their curves inside the original ellipse's bounds in its own frame.
 `constrainPie: true` with one of `pieStart` and `pieEnd` (the panels' Constrain Pie Angle link) moves the other angle
 by as much, so each selected ellipse keeps its own span, counterclockwise from its start to its end; a whole ellipse
 stays whole. `constrainPie: true` with both angles, with neither, or with `invertPie: true` is a parameter error. A
@@ -14371,6 +14377,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   for a negative slope) blended with the straight chord between its ends, so a narrow or shallow arc turns less sharply at
   its ends and a thick stroke shows less of a hook there. A closed arc, and a slope of ±100 or 0, draw the same arc either
   way. Off, each end leaves along its base axis.
+- `keepEllipseAnchorsLive` (General › Keep Ellipses with Other Anchor Counts Live, off by default): the default of the
+  `live` param of `shape.ellipse` for an anchor count other than 4, so an Ellipse tool drag and the Ellipse dialog follow
+  it. On, such an ellipse is live and can be cut into a pie with its widgets or `object.setLiveShape`. Off, it is a plain
+  path. Ellipses already drawn do not change.
 - `paintbrushClickDrawsDot` (General › Paintbrush Click Draws a Dot, off by default): on, a Paintbrush click that does
   not drag draws a dot at the press (`path.freehand` with `dot: true`) with the current stroke, as one undo step, while
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
@@ -23365,7 +23375,7 @@ Commands:
   or `all` (default). With `centerline: true` it also adds the line joining the two centers: an ellipse's center, or
   a path's center of area. Each tangent of paths that do not touch runs from where it touches the lower path to
   where it touches the upper one; where a straight side of a path lies along the line, the line covers the whole
-  side. An ellipse drawn with the Ellipse tool, then moved, turned or scaled, is measured as an exact ellipse. Any
+  side. A whole live ellipse with 4 anchors, moved, turned or scaled, is measured as an exact ellipse. Any
   other path must be closed, have one outline, bend the same way all around and have at most 10,000 segments; an open
   path, a path that bends inward, a path without area (other than a point, described below), a group, a compound
   path or type is refused, and so are two paths whose outlines are the same to within the touching tolerance given

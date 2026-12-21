@@ -78,6 +78,11 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
+    /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
+    /// plain path.
+    pub keep_ellipse_anchors_live: bool,
     /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
@@ -801,6 +806,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeat_preview_radial_mirror: false,
