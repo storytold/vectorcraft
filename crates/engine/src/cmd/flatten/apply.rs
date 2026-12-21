@@ -4042,6 +4042,17 @@ mod tests {
             }
         });
         assert_eq!(copies.len(), 2);
+        let mut independent = reference.doc().unwrap().doc.clone();
+        let root_ids: Vec<_> = copies.iter().copied().map(NodeId).collect();
+        let parents: Vec<_> = root_ids.iter().map(|id| {
+            let ancestors = independent.ancestry(*id).unwrap();
+            ancestors[ancestors.len() - 2]
+        }).collect();
+        assert_ne!(parents[0], parents[1]);
+        for parent in parents {
+            independent.node_mut(parent).unwrap().opacity = 0.5;
+        }
+        assert_eq!(split_placed_source_groups(&independent, &root_ids, vec![vec![0, 1]]), vec![vec![0], vec![1]]);
         let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
         let expected_preview = reference.execute("flattener.preview", &params).unwrap();
         reference.execute("object.flattenTransparency", &params).unwrap();
