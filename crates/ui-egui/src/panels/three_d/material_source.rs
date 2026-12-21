@@ -116,7 +116,11 @@ impl Model {
         let Some(job) = &self.job else { return };
         let cancelled = job.cancel.load(Ordering::Relaxed);
         // A completed material belongs in its own edit, after the user's current gesture.
-        if job.installs_material && !cancelled && self.consent && app.session.in_interaction() {
+        if job.installs_material
+            && !cancelled
+            && self.consent
+            && (app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()))
+        {
             return;
         }
         let result = match job.result.try_recv() {
@@ -392,6 +396,32 @@ mod tests {
         assert!(model.job.is_some());
         assert!(app.session.in_interaction());
         app.session.cancel_interaction().unwrap();
+        model.poll(&mut app);
+        assert!(model.job.is_none());
+    }
+
+    #[test]
+    fn material_install_completion_waits_for_a_marquee_press() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width":800,"height":600})).unwrap();
+        app.select_tool("selection");
+        let view = app.view_info();
+        for (kind, x, y) in [(PointerKind::Down, 350.0, 250.0), (PointerKind::Drag, 380.0, 270.0)] {
+            crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, x, y), view);
+        }
+        assert!(!app.session.in_interaction());
+        assert!(app.session.tool_busy() && app.session.pointer_held());
+        let (tx, result) = channel();
+        tx.send(Err("Download failed".into())).unwrap();
+        let mut model = Model {
+            consent: true,
+            job: Some(Job { cancel: Arc::new(AtomicBool::new(false)), result, installs_material: true }),
+            ..Default::default()
+        };
+        model.poll(&mut app);
+        assert!(model.job.is_some());
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 380.0, 270.0), view);
         model.poll(&mut app);
         assert!(model.job.is_none());
     }
