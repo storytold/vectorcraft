@@ -159,6 +159,36 @@ mod tests {
         let texts: Vec<String> = parts.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None }).collect();
         assert_eq!(texts, ["Hello", "abcd"]);
     }
+
+    #[test]
+    fn joined_page_text_keeps_the_fonts_of_its_fragments() {
+        use vectorcraft_doc::text::{FileFont, FileFonts};
+
+        let fragment = |text: &str, x, family: &str, key: &str| {
+            let mut node = piece(text, x, 0.0);
+            let NodeKind::Text(t) = &mut Arc::make_mut(&mut node).kind else { unreachable!() };
+            t.runs[0].style.font_family = family.into();
+            let font = FileFont { family: family.into(), style: t.runs[0].style.font_style.clone(), key: key.into() };
+            t.file_fonts = Some(Box::new(FileFonts::new(vec![font], text)));
+            node
+        };
+        let lines = [("Hello world".to_owned(), Point::new(0.0, 0.0))];
+        let first = fragment("Hello", 0.0, "First", "first-font");
+        let second = fragment("world", 30.0, "Second", "second-font");
+        let mut parts = vec![first.clone(), second];
+        join_pieces(&mut parts, &lines);
+        assert_eq!(parts.len(), 1);
+        let NodeKind::Text(t) = &parts[0].kind else { unreachable!() };
+        assert_eq!(t.plain_text(), "Hello world");
+        assert_eq!(t.file_fonts_in_use().iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["first-font", "second-font"]);
+        let mut edited = (**t).clone();
+        edited.runs[0].text.push('!');
+        assert!(edited.file_fonts_in_use().is_empty(), "a later user edit still drops the file's font association");
+
+        let mut conflicting = vec![first, fragment("world", 30.0, "First", "different-font")];
+        join_pieces(&mut conflicting, &lines);
+        assert_eq!(conflicting.len(), 2, "distinct subsets of the same named font cannot share one mapping");
+    }
     /// A flattened page samples a fine stripe pattern once per comparison pixel; that
     /// aliases to white although vector coverage is gray. Shared minification avoids the
     /// false fallback, while genuinely missing art must still be rejected.
