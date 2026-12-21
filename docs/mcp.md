@@ -480,6 +480,21 @@ A face with a null format cannot be imported. Pass the chosen
 zero-based `faceIndex` to `document.importFontOutlines` and optionally
 `collectionSha256` from the listing to reject a changed collection.
 Standalone fonts accept only index zero or an omitted index.
+`document.fontFileCoverage` accepts the same file input and `faceIndex`
+and returns `faceIndex`, a string of nominally mapped `characters` in
+code-point order, and `coveragePartial`. Choose a physical face index for
+collections. The query leaves all drawings and installed fonts alone.
+It lists up to 131,072 mappings, and `coveragePartial` reports when the
+mapping list is incomplete. A mapped character may have no visible outline.
+In Create Font, **Browse font characters** opens the selected font before
+any drawing is made. Choose its physical face for a collection, search or
+page through the mappings, and select up to 256 distinct characters.
+Import checks the actual outlines. Browser imports use the captured font
+contents, and native collection imports check that the selected collection
+has not changed. For a native standalone font, **Choose font for import**
+enters the selected characters and opens the existing font picker again.
+The user chooses which file to import. Cancel leaves the current drawing
+untouched. The existing typed-character import remains available.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
 and the most bytes the rebuilt font can take, which is checked before the
@@ -505,6 +520,26 @@ An import stores `features.trueTypeBearings` so the other export formats
 can preserve the same horizontal placement. TrueType measures from the stored
 points of the glyph. CFF measures from the left bound of the rounded outline,
 rounded outward to a whole font unit.
+
+### Unicode variation sequences
+
+For an alternate glyph without a nominal Unicode character, name its artboard
+`glyph:A.alt` and draw the alternate outline. Use artboard-name mapping with an
+empty character sequence. In Font Studio, expand **OpenType features** and then
+**Unicode variation sequences**. Enter the base character or its U+ code, the
+variation selector's U+ code, and the alternate glyph name. Leave the name empty
+to select the nominal glyph for a default variation sequence. Select **Set
+variation sequence**, then **Save Settings** to persist the mappings.
+
+The `features.variationSequences` array uses `base`, `selector` and optional
+`glyph` fields, for example `[{"base":"A","selector":"\uFE00"},{"base":"A","selector":"\uFE01","glyph":"A.alt"}]`.
+Named glyphs retain their separate outlines and advances and may be used by more
+than one sequence. Export TTF, OTF, WOFF or WOFF2 to preserve the Unicode variation
+mappings. The nominal character map remains separate; a named alternate is
+accessible through the declared sequence.
+**Check Outlines** also lists issues on named artboards and variation rules. The
+`document.auditFontOutlines` result includes `namedIssues` and `variationError`
+when applicable.
 
 ### Family styles and named weights
 
@@ -6941,6 +6976,12 @@ overrides selected anchors or guides. Every explicit id is validated before any 
 or unknown id leaves the document unchanged. An empty `ids` array does nothing. Layers themselves
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
+Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove. Such an
+envelope keeps its other anchors and stays selected, while the rest of the selection is deleted in the same undo step.
+Another subpath than the outline's largest is removed too when one anchor is left of it, and at least 3 anchors must be
+left in the largest one. By default the anchors are those picked with the active tool on a selected envelope. A selected
+envelope with none or all of its anchors picked is deleted whole, and so is each one in a saved step without `points`.
+`points` together with `ids` is an error, and so is an envelope in `points` that is inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -8355,20 +8396,22 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 7, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 8, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
-  an absent or false flag includes the step. Files with an action whose `automaticAlignTo` is true, or with an
+  an absent or false flag includes the step. Files with an `edit.clear` step whose `points` is a nonempty array
+  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 8 so older builds refuse
+  them instead of deleting the whole envelope. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
   version 7. Other files with View menu steps use version 6, files with Select Path steps and no View menu step use
   version 5, files with Select Object steps and neither use version 4, files with stops and none
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
-  step; other files use version 1, and version 1 to 6 files still load. A file with another `format` or a `version` other than
-  1 to 7, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
+  1 to 8, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -11134,7 +11177,7 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.locate {id?, layersOnly?}` (highlights the selected object's row, or with several selected the row of the
   one frontmost in the stacking order, whatever order they were selected in; an `id` locates that object instead;
   Locate Object in the panel menu and in the menu of a layer, object, ruler guide or blend spine row sends no `id`,
-  so it finds the selection whichever row was right-clicked, and is off with nothing selected;
+  so it finds the selection whichever row was right-clicked, and is off with nothing selected, as is the footer button;
   the panel opens the rows around it;
   it scrolls to the row on every call when the row is in the list, also when the row was already highlighted;
   Show Layers Only, a search, the filter, or editing an opacity mask on another layer can leave the row out, and then
@@ -11142,7 +11185,8 @@ and `layerRows`, the rows highlighted in the panel.
   `layersOnly: true`, which the panel sends while Show Layers Only is on, as Locate Layer, highlights the innermost
   layer or sublayer holding the object instead, or a layer `id` itself, and returns `{id, objectId, ancestry}`; with a
   group or object isolated, the panel's Locate Layer is off)
-  and `layer.clippingMask.toggle`.
+  and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
+  and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
   stacking order), `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted,
   templates stay), `layer.collectInNew {ids?}`, `layer.releaseToLayers {id?, build?}` and
@@ -11923,12 +11967,12 @@ the same canvas offset. `path.join` takes no `drawn`: it always joins the ends w
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
 nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
-the path where it is drawn. A path or compound path that is itself a key of a blend, with or without Align to Path,
-stays one key when a command cuts it into pieces: the pieces become subpaths of the key, or a group in its place when
-they look different (the fill and the dashes from Expand Dashes into Paths, or the run that takes its own paint with
-`splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no steps between the pieces.
-`object.mesh.addLine` takes its point in stored coordinates, and it and
-`object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
+the path or of a top object envelope's outline where it is drawn. A path or compound path that is itself a key of a
+blend, with or without Align to Path, stays one key when a command cuts it into pieces: the pieces become subpaths of
+the key, or a group in its place when they look different (the fill and the dashes from Expand Dashes into Paths, or the
+run that takes its own paint with `splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no
+steps between the pieces. `object.mesh.addLine` takes its point in stored coordinates, and it and
+`object.mesh.deletePoint` leave the rest of the mesh or outline where it is drawn. These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
 `path.removeAnchor` also take the `id` of type on a path outside perspective and edit its path in document space, so
@@ -22467,13 +22511,31 @@ editing it fails with "this warp's points can't be edited: use Reset with Mesh f
 page on reshaping envelopes:
 https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-objects-with-envelopes.html
 
+A top object envelope is edited by the anchors of its outline with the same commands, and the content follows the new
+outline. `index` numbers the anchors from 0, through the outline's subpaths in order, and `handle` is 0 (to the next
+anchor) or 1 (to the one before), except on the straight closing segment of an open outline; 2 and 3 are errors.
+A smooth anchor's other handle stays in line if present, unless `independent: true`, which makes the anchor a corner.
+`object.mesh.deletePoint` removes an anchor and joins its neighbors, and `object.mesh.addLine` refuses the envelope.
+On the canvas Direct Selection and the Mesh tool drag the anchors and the clicked anchor's handles (Alt frees a handle
+from the other one), the Mesh tool's Alt-click removes an anchor, and Delete (`edit.clear`) removes the picked anchors
+and leaves the envelope selected. The help page above describes dragging an envelope's anchor points with either tool
+and deleting them. These are VectorCraft's own rules: the envelope stays a top object envelope; the content's corners
+stay on their anchors when they lie on anchors, unless one of those anchors is removed or the edit makes another
+subpath of the outline the largest one; otherwise the corners are found from the outline again. A deletion must leave
+at least 3 anchors in the outline's largest subpath, and another subpath left with one anchor is removed too. Delete
+with every anchor picked deletes the envelope. Each edit is one undo step, and an edit that moves nothing records none.
+While the contents are edited, the outline shows no anchors.
+In a blend key that the blend turns along its spine, both tools show and drag the anchors and handles where the canvas
+draws them, and `object.mesh.movePoint` and `object.mesh.movePoints` with `drawn: true` take those coordinates.
+Outline edits are refused while the contents are edited or the object is hidden or locked.
+
 The Control bar shows Edit Envelope / Edit Contents, the warp's
 style, orientation, bend and distortions (or the mesh's rows and columns), Reset (an unbent warp, a flat mesh) and
 Envelope Options.
 
 ```json
-{"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":true}}}
 {"name":"run_command","arguments":{"command":"object.mesh.movePoint","params":{"id":12,"index":4,"x":220,"y":140,"handle":0}}}
+{"name":"run_command","arguments":{"command":"object.envelope.editContents","params":{"editing":true}}}
 ```
 
 ## Picking several mesh points
@@ -22481,7 +22543,7 @@ Envelope Options.
 Hold Shift before pressing a single gradient mesh point with the Mesh tool to slide it along a mesh line.
 The first drag chooses the nearer row or column and keeps that choice until release. A Shift-click still adds
 or removes a point; a Shift-drag with several points picked is refused. Direct Selection keeps its existing
-point-selection behavior. Mesh and warp envelopes are not supported by this slide gesture.
+point-selection behavior. Envelopes are not supported by this slide gesture.
 
 `object.mesh.slidePoint {id, index, x, y, line: row|column, tolerance?: pt, drawn?: bool}` exposes the same operation.
 It refits the two adjacent curves of the chosen line without adding mesh points, keeping their shape within
@@ -22494,7 +22556,8 @@ command run during the slide is its own undo step and the slide goes on from the
 that adds or removes rows or columns of that mesh ends the slide without an edit of its own. The same holds for a
 drag of mesh points or handles. `command.batch` keeps a drag in progress as its own undo step before it runs.
 
-The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes. A click picks one point
+The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
+object envelope's outline. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two

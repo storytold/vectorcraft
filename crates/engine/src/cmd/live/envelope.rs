@@ -1,7 +1,10 @@
 use super::super::object::choice;
 use super::super::pathops::with_trim_param;
 use super::common::{fix_ids, ids_json, is_envelope, keep_own_look, roots_param, selected_of, wrap};
-use super::mesh::{envelope_edit_grid, handle_param, index_param, mesh_envelope, warp_point_stays, whole};
+use super::mesh::{
+    check_edited_mesh_bounds, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point, warp_point_stays,
+    whole,
+};
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
     PathData, Point, PreserveShape, Result, Session, Value, bad, check_numbers, f64_or, f64_req, json, live, object_param, ok, switch_or, text_param,
@@ -450,6 +453,12 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
     let index = index_param(p, "index", C)?;
     let q = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let handle = handle_param(p, C)?;
+    if s.doc()?.doc.node(id).is_some_and(is_top_object) {
+        place_outline_point(s, id, (index, handle), q, p, C)?;
+        return ok();
+    }
+    // A mesh's handles are always independent.
+    switch_or(p, "independent", false, C)?;
     // A warp whose point or handle stays where it is stays a warp.
     if warp_point_stays(&s.doc()?.doc, id, index, handle, q, C)? {
         return ok();
@@ -484,7 +493,7 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        Ok(())
+        check_edited_mesh_bounds(d, &[id], C)
     })?;
     ok()
 }
