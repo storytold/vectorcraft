@@ -1361,9 +1361,16 @@ fn the_presets_manager_exports_to_a_file_named_after_the_preset() {
     app.run("perspective.presets.save", json!({"name": "Street"})).unwrap();
     app.run("ui.perspectivePresetsDialog", json!({"selected": "Street"})).unwrap();
     frame(&mut app);
-    for (preset, file) in [("Street", "Street.vcperspective"), ("[2P-High View]", "2P-High View.vcperspective")] {
+    for (preset, stem) in [("Street", "Street"), ("[2P-High View]", "2P-High View")] {
         perspective_presets::run(&mut app, Action::Export, preset).unwrap();
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some(file), "{preset}");
+        assert!(
+            picker.requests().last().and_then(|r| r.file_name.as_deref()).is_some_and(|name| crate::io::has_dated_settings_filename(
+                name,
+                stem,
+                "vcperspective"
+            )),
+            "{preset}"
+        );
         picker.cancel();
         frame(&mut app);
     }

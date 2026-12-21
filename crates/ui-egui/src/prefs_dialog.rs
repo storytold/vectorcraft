@@ -522,14 +522,12 @@ pub(crate) fn options_method(app: &mut VectorcraftApp, ctx: &egui::Context, meth
     result
 }
 
-/// The file name Export Preferences… suggests.
-const PREFS_FILE_NAME: &str = "VectorCraft Preferences.json";
-
 /// Export Preferences…: the applied preferences (`prefs.export`) go to a file picked in a save
 /// dialog (the web downloads it). Changes in the window not yet applied with OK are not in it.
 fn export_preferences(app: &mut VectorcraftApp) {
     // PLAN: assumed fl.A21 `save_command_output_named(app, id, name, params, then)` returning `Result<Value, String>`.
-    let r = crate::io::save_command_output_named(app, "prefs.export", PREFS_FILE_NAME, json!({}), |_, _| Ok(Value::Null));
+    let name = crate::io::dated_settings_filename("VectorCraft Preferences", "json");
+    let r = crate::io::save_command_output_named(app, "prefs.export", &name, json!({}), |_, _| Ok(Value::Null));
     if let Err(e) = r
         && e != "cancelled"
     {
