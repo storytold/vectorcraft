@@ -12,7 +12,9 @@
 //!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. A fill with a color or
 //!   gradient against no fill keeps its paint at every step. A front key's stroke against a back
 //!   key's stroke with no paint is drawn at every step as it is, its weight growing from 0; a back
-//!   key's stroke against a front key's stroke with no paint is not drawn. Between two paths or
+//!   key's stroke against a front key's stroke with no paint is not drawn. With [`BlendSpec::rings`],
+//!   a closed key with only a fill against a closed key with only a stroke steps as inside strokes
+//!   that go from filling the step to the stroke key's stroke ([`Lerp::with_rings`]). Between two paths or
 //!   compound paths of which one is a single point, the point takes the other key's fills and
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //!   Gradients move with the steps: a placed one keeps its place relative to the step, and its
@@ -51,7 +53,7 @@ use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPa
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 
 use crate::appearance::{
-    AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile,
+    AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
     stroke_paint_bounds,
 };
 use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
@@ -1124,6 +1126,134 @@ fn grow_stroke(o: &mut StrokeLayer, y: &StrokeLayer, t: f64, closure: StrokeClos
     if closure == StrokeClosure::Open {
         o.profile_start = 0.0;
     }
+}
+
+/// Whether appearance row `item` draws in the composite: it is visible, above 0% opacity and has
+/// a source paint, and a stroke has a weight.
+fn row_draws(item: &AppearanceItem) -> bool {
+    item.visible()
+        && item.opacity() > 0.0
+        && match item {
+            AppearanceItem::Fill(f) => !fill_source(f).is_none(),
+            AppearanceItem::Stroke(s) => !source_paint(s).is_none() && s.width > 0.0,
+        }
+}
+
+/// The index of the one row of `ap` that draws, if exactly one does.
+fn only_drawn_row(ap: &Appearance) -> Option<usize> {
+    let mut drawn = ap.items.iter().enumerate().filter(|(_, item)| row_draws(item)).map(|(i, _)| i);
+    let first = drawn.next()?;
+    drawn.next().is_none().then_some(first)
+}
+
+/// The side of the key whose only drawn row is a fill when the other key's only drawn row is a
+/// stroke, as [`Lerp::with_rings`] takes them: solid or non-contour gradient source paints, no row
+/// or object-level effects on either key, and a stroke with no brush, dashes, or width profile.
+/// A stroke gradient laid along or across the path is refused.
+fn ring_fill_side(a: &Appearance, b: &Appearance) -> Option<Side> {
+    if !a.effects.is_empty() || !b.effects.is_empty() {
+        return None;
+    }
+    let paints = |p: &Paint| match p {
+        Paint::Solid { .. } => true,
+        Paint::Gradient(g) => g.gradient.kind != GradientKind::Contour,
+        _ => false,
+    };
+    let fill = |ap: &Appearance| match only_drawn_row(ap).and_then(|i| ap.items.get(i)) {
+        Some(AppearanceItem::Fill(f)) => paints(fill_source(f)) && f.effects.is_empty(),
+        _ => false,
+    };
+    let stroke = |ap: &Appearance| match only_drawn_row(ap).and_then(|i| ap.items.get(i)) {
+        Some(AppearanceItem::Stroke(s)) => {
+            paints(source_paint(s))
+                && s.effects.is_empty()
+                && s.brush.is_none()
+                && s.width > 0.0
+                && !lays_gradient_on_path(s)
+                && s.profile.is_none()
+                && !s.dash.as_ref().is_some_and(Dash::is_dashed)
+        }
+        _ => false,
+    };
+    if fill(a) && stroke(b) {
+        Some(Side::A)
+    } else if fill(b) && stroke(a) {
+        Some(Side::B)
+    } else {
+        None
+    }
+}
+
+/// The fill side of a ring pair, with both keys closed paths or compound paths and neither a point.
+fn ring_key_fill_side(a: &Node, b: &Node, closure: (StrokeClosure, StrokeClosure)) -> Option<Side> {
+    if closure != (StrokeClosure::Closed, StrokeClosure::Closed) || !supplies_point_paint(a) || !supplies_point_paint(b) {
+        return None;
+    }
+    ring_fill_side(&a.appearance, &b.appearance).filter(|_| !is_point_key(a) && !is_point_key(b))
+}
+
+/// The fills and strokes of a ring step at color position `tc` (strictly between the keys) whose
+/// shape has the geometric box `step`, between keys `a` and `b` of which `fill_side` has only a
+/// fill and the other only a stroke ([`ring_fill_side`]): the stroke key's rows, with its drawn
+/// stroke aligned inside, its weight going from half the smaller side of `step` (which covers the
+/// whole step) to the part of its stroke inside its path (half its weight when centered, all of it
+/// inside, none outside), and its paint and opacity going from the fill's to its own. The blend
+/// mode and overprint come from the nearer row in the color transition, with key `b` used at
+/// halfway. The ring's gradient is placed like a fill's, on the step's box, so it is not fitted to
+/// the ring's weight.
+fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, tc: f64, step: Rect, boxes: Option<&StepBoxes>) -> Appearance {
+    let (filled, stroked) = if fill_side == Side::A { (a, b) } else { (b, a) };
+    let mut out = stroked.clone();
+    let fill = only_drawn_row(filled).and_then(|i| match filled.items.get(i) {
+        Some(AppearanceItem::Fill(f)) => Some(f),
+        _ => None,
+    });
+    let row = only_drawn_row(&out);
+    if let (Some(fill), Some(i)) = (fill, row)
+        && let Some(AppearanceItem::Stroke(o)) = out.items.get_mut(i)
+    {
+        let own = o.clone();
+        let full = step.width().min(step.height()).max(0.0) / 2.0;
+        // The ring ends at the part of the key's stroke inside its path, so its hole meets the key's.
+        let inward = match own.body(true) {
+            (_, Some(false)) => 0.0,
+            (_, Some(true)) => own.width,
+            (half, None) => half,
+        };
+        let tf = tc as f32;
+        // A gradient's placement goes from the fill's box to the stroke's paint box with the
+        // colors, apart from the ring's own weight.
+        let (width, opacity, placed) = if fill_side == Side::A {
+            (lerp_f64(full, inward, tc), lerp_f32(fill.opacity, own.opacity, tf), own.width * tc)
+        } else {
+            (lerp_f64(inward, full, tc), lerp_f32(own.opacity, fill.opacity, tf), own.width * (1.0 - tc))
+        };
+        let paint_on_ring = |fill: &Paint, stroke: &Paint| {
+            let mut paint = if fill_side == Side::A {
+                lerp_stroke_paint(fill, stroke, tf, boxes, (0.0, own.width), placed)
+            } else {
+                lerp_stroke_paint(stroke, fill, tf, boxes, (own.width, 0.0), placed)
+            };
+            // An unplaced gradient would be fitted to the ring's weight when drawn.
+            if let Paint::Gradient(g) = &mut paint {
+                g.pin(stroke_paint_bounds(step, placed));
+            }
+            paint
+        };
+        o.width = width;
+        o.paint = paint_on_ring(&fill.paint, &own.paint);
+        o.plate_source =
+            (fill.plate_source.is_some() || own.plate_source.is_some()).then(|| Box::new(paint_on_ring(fill_source(fill), source_paint(&own))));
+        o.opacity = opacity;
+        o.align = StrokeAlign::Inside;
+        o.gradient_mode = StrokeGradientMode::Within;
+        let near = if tc < 0.5 { Side::A } else { Side::B };
+        if near == fill_side {
+            o.blend = fill.blend;
+            o.overprint = fill.overprint;
+        }
+    }
+    out
 }
 
 /// Clear the paint of a step's stroke `o` whose front key's stroke has no paint: the back key's
@@ -2998,6 +3128,9 @@ pub struct Lerp {
     profiles: Vec<Option<PreparedProfile>>,
     /// The keys' boxes, when either has a gradient ([`needs_boxes`]).
     boxes: Option<(Rect, Rect)>,
+    /// The key with only a fill, when the steps draw the fill as an inside stroke that ends at
+    /// the other key's stroke ([`Self::with_rings`]).
+    rings: Option<Side>,
 }
 
 /// A live rectangle's size, transform, corner kinds and corner radii in document units.
@@ -4084,13 +4217,42 @@ impl Lerp {
             };
         }
         let profiles = prepare_appearance_profiles(&a.appearance, &b.appearance, closure);
-        Self { a, b, closure, shape, heads_from, profiles, boxes }
+        Self { a, b, closure, shape, heads_from, profiles, boxes, rings: None }
+    }
+
+    /// With `on`, the steps between a closed key whose only drawn row is a solid or gradient fill
+    /// and a closed key whose only drawn row is a solid or gradient stroke ([`ring_fill_side`]
+    /// lists what else it needs) draw no fill and the stroke key's stroke aligned inside. Its
+    /// weight goes from half the smaller side of the step's box, which fills the step, to the part
+    /// of the stroke key's stroke inside its path, and its paint and opacity go from the fill's to
+    /// the stroke's. Members of groups follow the same rule pair by pair. Other pairs, and every
+    /// pair with `on` false, keep [`lerp_appearance`]'s rule.
+    pub fn with_rings(mut self, on: bool) -> Self {
+        self.set_rings(on);
+        self
+    }
+
+    fn set_rings(&mut self, on: bool) {
+        if let Shape::Group { children, .. } = &mut self.shape {
+            for child in children {
+                child.set_rings(on);
+            }
+        }
+        let shaped = matches!(self.shape, Shape::Path { .. } | Shape::LiveRect(_));
+        self.rings = if on && shaped && self.heads_from.is_none() { ring_key_fill_side(&self.a, &self.b, self.closure) } else { None };
     }
 
     /// The fills and strokes of the step whose shape is at `t` and whose colors are at `tc`, its
     /// gradients placed on the box `step` gives (asked for only when a key has a gradient).
     fn appearance_on(&self, t: f64, tc: f64, step: impl FnOnce() -> Option<Rect>) -> Appearance {
-        let boxes = self.boxes.and_then(|(a, b)| Some(StepBoxes { a, b, step: step()?, t, in_box: (true, true) }));
+        let step = if self.boxes.is_some() || self.rings.is_some() { step() } else { None };
+        let boxes = self.boxes.zip(step).map(|((a, b), step)| StepBoxes { a, b, step, t, in_box: (true, true) });
+        if let (Some(fill_side), Some(step)) = (self.rings, step)
+            && tc > 0.0
+            && tc < 1.0
+        {
+            return ring_appearance(&self.a.appearance, &self.b.appearance, fill_side, tc, step, boxes.as_ref());
+        }
         lerp_appearance_prepared(&self.a.appearance, &self.b.appearance, tc, self.closure, &self.profiles, boxes.as_ref())
     }
 
@@ -4623,20 +4785,38 @@ fn paints_difference(pairs: &[(&Paint, &Paint)]) -> Option<f64> {
     Some(d)
 }
 
+/// [`color_distance`] of a ring pair ([`ring_key_fill_side`]) whose fill key is on `side`: the
+/// drawn fill's color against the drawn stroke's. Compare their plate source paints when both
+/// rows have one, and their current paints otherwise. `None` when either compared paint is a gradient.
+fn ring_color_distance(a: &Node, b: &Node, side: Side) -> Option<f64> {
+    let (filled, stroked) = if side == Side::A { (&a.appearance, &b.appearance) } else { (&b.appearance, &a.appearance) };
+    let fill = filled.items.get(only_drawn_row(filled)?)?;
+    let stroke = stroked.items.get(only_drawn_row(stroked)?)?;
+    match (fill, stroke) {
+        (AppearanceItem::Fill(f), AppearanceItem::Stroke(s)) => {
+            let pair = f.plate_source.as_deref().zip(s.plate_source.as_deref()).unwrap_or((&f.paint, &s.paint));
+            paints_difference(&[pair])
+        }
+        _ => None,
+    }
+}
+
 /// Largest channel difference (0..1, see [`paint_difference`]) between the solid colors of two
 /// keys: their top fill and stroke, the runs of two text objects paired as [`lerp_text`] pairs
 /// them, and the members of keys that blend member by member as [`member_pairing`] pairs them (a
-/// path that stands in for a group of one has no group paint of its own). When a point is paired
-/// with a shape, compare the rows the point's own fills and strokes replace via [`paint_like`].
+/// path that stands in for a group of one has no group paint of its own). With `rings`, a pair
+/// that steps as rings ([`ring_key_fill_side`]) compares its drawn fill with its drawn stroke
+/// ([`ring_color_distance`]). When a point is paired with a shape, compare the rows the point's
+/// own fills and strokes replace via [`paint_like`].
 /// `None` when any compared paint is a gradient or pattern, so Smooth Color counts steps by distance.
-fn color_distance(a: &Node, b: &Node) -> Option<f64> {
+fn color_distance(a: &Node, b: &Node, rings: bool) -> Option<f64> {
     if let Some((_, pairs)) = member_pairing(a, b) {
         // The steps' groups take the groups' own paint, and their members pair one by one.
         let (ga, gb) = (group_appearance(a), group_appearance(b));
         let mut d = paints_difference(&[(&ga.fill_paint(), &gb.fill_paint()), (&ga.stroke_paint(), &gb.stroke_paint())])?;
         for (i, j) in pairs {
             if let (Some(x), Some(y)) = (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
-                d = d.max(color_distance(x, y)?);
+                d = d.max(color_distance(x, y, rings)?);
             }
         }
         return d.is_finite().then_some(d);
@@ -4646,7 +4826,10 @@ fn color_distance(a: &Node, b: &Node) -> Option<f64> {
         (false, true) if supplies_point_paint(a) => Some((b, a)),
         _ => None,
     };
-    let mut d = if let Some((point, shape)) = point_pair {
+    let ring = if rings { ring_key_fill_side(a, b, (StrokeClosure::of(a), StrokeClosure::of(b))) } else { None };
+    let mut d = if let Some(side) = ring {
+        ring_color_distance(a, b, side)?
+    } else if let Some((point, shape)) = point_pair {
         let pairs: Vec<_> = point_paint_pairs(&point.appearance, &shape.appearance)
             .map(|(slot, index)| (point.appearance.items[index].paint(), shape.appearance.items[slot].paint()))
             .collect();
@@ -4715,6 +4898,10 @@ fn color_steps(d: f64, ba: Rect, bb: Rect) -> usize {
 /// spine: keys whose colors differ make [`color_steps`] ([`level_steps`] when either key has no
 /// bounds), and others make [`spatial_steps`] (1 when either key has no bounds).
 pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> usize {
+    blend_step_count_with_rings(a, b, spacing, len, false)
+}
+
+fn blend_step_count_with_rings(a: &Node, b: &Node, spacing: BlendSpacing, len: f64, rings: bool) -> usize {
     match spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
         BlendSpacing::Distance(d) => {
@@ -4723,7 +4910,7 @@ pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> 
         }
         BlendSpacing::SmoothColor => {
             let bounds = a.visual_bounds().zip(b.visual_bounds());
-            match (color_distance(a, b), bounds) {
+            match (color_distance(a, b, rings), bounds) {
                 // Colors that differ by less than a thousandth of a step count as the same.
                 (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
                 (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
@@ -5571,7 +5758,10 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
-            [a, b] => blend_step_count(a, b, spec.spacing, rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i))),
+            [a, b] => {
+                let len = rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i));
+                blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings)
+            }
             _ => 0,
         })
         .collect()
@@ -5582,11 +5772,11 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
 /// ([`Shape::Other`]), so Smooth Color between colors that differ makes no more than their color
 /// change asks for, whatever the copy's scale or rotation. By distance, a copy turned by Align to
 /// Path can measure its edges differently, so it counts as up to 1000.
-fn most_steps(a: &Node, b: &Node, spacing: BlendSpacing) -> usize {
-    match spacing {
+fn most_steps(a: &Node, b: &Node, spec: &BlendSpec) -> usize {
+    match spec.spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
         BlendSpacing::Distance(_) => 1000,
-        BlendSpacing::SmoothColor => match color_distance(a, b) {
+        BlendSpacing::SmoothColor => match color_distance(a, b, spec.rings) {
             Some(d) if d * 255.0 > 1e-3 => level_steps(d) as usize,
             _ => 1000,
         },
@@ -6005,7 +6195,7 @@ impl StepCount {
         let pairs = keys.windows(2).enumerate().map(|(i, w)| match w {
             [a, b] => {
                 let cut = can_start_elsewhere(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
-                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(most_steps(a, b, spec.spacing))
+                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(most_steps(a, b, spec))
             }
             _ => 0,
         });
@@ -6077,7 +6267,7 @@ pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, co
                 let count = |len: f64| blend_step_count(a, b, BlendSpacing::Distance(d), len);
                 count(len - length) == count(len + length)
             }
-            BlendSpacing::SmoothColor => smooth_color_settled(a, b, length, color),
+            BlendSpacing::SmoothColor => smooth_color_settled(a, b, length, color, spec.rings),
         }
     })
 }
@@ -6086,10 +6276,10 @@ pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, co
 /// takes grows with what it counts from (the color difference, the keys' reach, the distance
 /// between their edges in key sizes), so the pair is settled when the least and the most of
 /// these ask for the same count.
-fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64) -> bool {
+fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64, rings: bool) -> bool {
     let bounds = a.visual_bounds().zip(b.visual_bounds());
     let by_level = |d: f64| level_steps(d.max(0.0)) as usize;
-    match (color_distance(a, b), bounds) {
+    match (color_distance(a, b, rings), bounds) {
         // Colors that differ, but by too little to count, or by little more: moving them may cross
         // where they stop counting as the same. (The same colors stay the same.)
         (Some(d), _) if d > 0.0 && d * 255.0 <= 1e-3 + color * 255.0 => false,
@@ -6267,7 +6457,7 @@ pub(crate) fn blend_expand_with(
             continue;
         }
         let prepared = pairs.remove(&i);
-        let lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
+        let lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0).with_rings(spec.rings);
         let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
         for j in 1..=n {
             // Even position of the step, then where the easing puts its shape and its colours.
@@ -7022,6 +7212,205 @@ mod tests {
         assert_eq!(swapped.fill_paint(), red);
         assert!(swapped.stroke_paint().is_none(), "a back key's lone stroke is not drawn");
         assert!(lerp_appearance(&stroked, &filled, 0.75).stroke_paint().is_none());
+    }
+
+    /// With rings, a 40 pt filled square against a 20 by 40 pt square with only a 4 pt stroke
+    /// steps as inside strokes with no fill: the weight goes from half the step's smaller side
+    /// to 4 pt and the color from the fill's to the stroke's, whichever key is in front. The keys
+    /// themselves keep their own rows, and without rings the steps keep the fill.
+    #[test]
+    fn rings_thin_a_fill_into_an_inside_stroke() {
+        use vectorcraft_color::BlendMode;
+
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let mut filled = smooth_key((0.0, 0.0), (40.0, 40.0), red.clone(), Paint::None, 1.0);
+        let fill = filled.appearance.fill_mut().expect("the filled key has a fill");
+        fill.blend = BlendMode::Multiply;
+        fill.overprint = true;
+        let stroked = smooth_key((200.0, 0.0), (20.0, 40.0), Paint::None, blue.clone(), 4.0);
+        let ring = |a: &Node, b: &Node, t: f64| Lerp::new(a, b, (None, None)).with_rings(true).at(t);
+        for t in [0.25, 0.75] {
+            let settings = if t < 0.5 { (BlendMode::Multiply, true) } else { (BlendMode::Normal, false) };
+            let forward = (ring(&filled, &stroked, t), t, lerp_paint(&red, &blue, t as f32));
+            let back = (ring(&stroked, &filled, 1.0 - t), 1.0 - t, lerp_paint(&blue, &red, (1.0 - t) as f32));
+            for (step, fill_t, color) in [forward, back] {
+                let half = step.flat_geometric_bounds().map(|b| b.width().min(b.height()) / 2.0).expect("the step has bounds");
+                assert!(step.appearance.fill_paint().is_none(), "no fill at {fill_t}");
+                let s = step.appearance.stroke().expect("the step has a stroke");
+                assert_eq!((s.blend, s.overprint), settings, "blend mode and overprint at {t} from the fill");
+                assert_eq!(s.align, StrokeAlign::Inside, "inside at {fill_t}");
+                // The centered 4 pt stroke reaches 2 pt inside its key.
+                let want = half + (2.0 - half) * t;
+                assert!((s.width - want).abs() < 1e-9, "weight at {t}: {} against {want}", s.width);
+                assert_eq!(s.paint, color, "color at {t}");
+                assert!(s.paint != red && s.paint != blue, "the color at {t} lies between the keys'");
+            }
+        }
+        let first = ring(&filled, &stroked, 0.25).appearance.stroke().map(|s| s.width).unwrap_or_default();
+        let last = ring(&filled, &stroked, 0.75).appearance.stroke().map(|s| s.width).unwrap_or_default();
+        assert!(first > last && last > 2.0, "the ring thins toward the stroke key: {first} then {last}");
+        assert_eq!(ring(&filled, &stroked, 0.0).appearance.fill_paint(), red, "the fill key keeps its fill");
+        assert_eq!(ring(&filled, &stroked, 1.0).appearance.stroke().map(|s| (s.width, s.align)), Some((4.0, StrokeAlign::Center)));
+        let plain = Lerp::new(&filled, &stroked, (None, None)).with_rings(false).at(0.5);
+        assert_eq!(plain.appearance.fill_paint(), red, "without rings the fill stays");
+        // A painted stroke at 0% opacity draws nothing, so the filled key still has only a fill.
+        let mut faint = filled.clone();
+        if let Some(s) = faint.appearance.stroke_mut() {
+            s.paint = blue.clone();
+            s.opacity = 0.0;
+        }
+        assert!(ring(&faint, &stroked, 0.5).appearance.fill_paint().is_none(), "a row that draws nothing does not stop the rings");
+    }
+
+    #[test]
+    fn rings_keep_their_width_and_alignment_on_a_plate() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let mut filled = smooth_key((0.0, 0.0), (40.0, 40.0), red.clone(), Paint::None, 1.0);
+        let mut stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, blue.clone(), 4.0);
+        let step = |a: &Node, b: &Node| Lerp::new(a, b, (None, None)).with_rings(true).at(0.75);
+        let composite = step(&filled, &stroked);
+        let fill = filled.appearance.fill_mut().expect("the filled key has a fill");
+        fill.plate_source = Some(Box::new(std::mem::replace(&mut fill.paint, Paint::None)));
+        let stroke = stroked.appearance.stroke_mut().expect("the stroked key has a stroke");
+        stroke.plate_source = Some(Box::new(stroke.paint.clone()));
+        let plate = step(&filled, &stroked);
+        let composite = composite.appearance.stroke().expect("the composite has a ring");
+        let plate = plate.appearance.stroke().expect("the plate has a ring");
+        assert_eq!((plate.width, plate.align), (composite.width, composite.align));
+        assert_eq!(plate.align, StrokeAlign::Inside);
+        assert_eq!(plate.paint, blue);
+        assert_eq!(plate.plate_source.as_deref(), Some(&composite.paint));
+        assert!(composite.paint != red && composite.paint != blue);
+    }
+
+    #[test]
+    fn smooth_color_counts_the_change_from_fill_to_ring_stroke() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let filled = smooth_key((0.0, 0.0), (40.0, 40.0), red, Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, blue, 4.0);
+        let keys = [Arc::new(filled), Arc::new(stroked)];
+        let mut spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..Default::default() };
+        let plain = blend_steps(&keys, &spec);
+        spec.rings = true;
+        let rings = blend_steps(&keys, &spec);
+        assert!(rings[0] > plain[0], "Smooth Color makes {} ring steps and {} plain steps", rings[0], plain[0]);
+    }
+
+    #[test]
+    fn smooth_color_for_rings_uses_plate_sources_only_in_pairs() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let mut filled = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::gray(0.2)), Paint::None, 1.0);
+        let mut stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::gray(0.4)), 4.0);
+        let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, rings: true, ..Default::default() };
+        let steps = |a: &Node, b: &Node| blend_steps(&[Arc::new(a.clone()), Arc::new(b.clone())], &spec);
+        let gray_steps = steps(&filled, &stroked);
+        stroked.appearance.stroke_mut().expect("the stroked key has a stroke").plate_source = Some(Box::new(blue.clone()));
+        assert_eq!(steps(&filled, &stroked), gray_steps);
+
+        let fill = filled.appearance.fill_mut().expect("the filled key has a fill");
+        fill.paint = Paint::None;
+        fill.plate_source = Some(Box::new(red.clone()));
+        let plate_steps = steps(&filled, &stroked);
+        let fill = filled.appearance.fill_mut().expect("the filled key has a fill");
+        fill.paint = red;
+        fill.plate_source = None;
+        let stroke = stroked.appearance.stroke_mut().expect("the stroked key has a stroke");
+        stroke.paint = blue;
+        stroke.plate_source = None;
+        assert_eq!(plate_steps, steps(&filled, &stroked));
+    }
+
+    /// Rings need a closed key with only a fill and a closed key with only a stroke: a filled key
+    /// that also strokes, an open stroke key, and a stroke with a brush, dashes, a width profile,
+    /// effects, or a gradient along its path keep the plain rule, as do object-level effects or
+    /// a contour gradient on either key.
+    #[test]
+    fn rings_leave_other_pairs_to_the_plain_rule() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, blue.clone(), 4.0);
+        let both = smooth_key((0.0, 0.0), (40.0, 40.0), red.clone(), blue.clone(), 1.0);
+        let open = Node::path(NodeId(2), PathData::new(lines(180.0, 220.0, &[0.0])), Appearance::basic(Paint::None, blue.clone(), 4.0));
+        let filled = smooth_key((0.0, 0.0), (40.0, 40.0), red.clone(), Paint::None, 1.0);
+        let styled = |edit: fn(&mut StrokeLayer)| {
+            let mut n = stroked.clone();
+            if let Some(s) = n.appearance.stroke_mut() {
+                edit(s);
+            }
+            n
+        };
+        let brushed = styled(|s| s.brush = Some("Pen".into()));
+        let dashed = styled(|s| s.dash = Some(Dash { pattern: vec![6.0, 30.0], ..Default::default() }));
+        let profiled = styled(|s| s.profile = Some(WidthProfile::lens()));
+        let offset = styled(|s| {
+            s.effects.push(crate::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3.0}), visible: true });
+        });
+        let mut filled_offset = filled.clone();
+        filled_offset.appearance.effects.push(crate::Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": 3.0}),
+            visible: true,
+        });
+        let along = styled(|s| {
+            s.paint = gradient_fill(red_to_blue(GradientKind::Linear));
+            s.gradient_mode = StrokeGradientMode::Along;
+        });
+        let pairs = [
+            (&both, &stroked, "a filled key that strokes"),
+            (&filled, &open, "an open key"),
+            (&filled, &brushed, "a brush"),
+            (&filled, &dashed, "dashes"),
+            (&filled, &profiled, "a width profile"),
+            (&filled, &offset, "a stroke effect"),
+            (&filled_offset, &stroked, "an object-level effect"),
+            (&filled, &along, "a gradient along the path"),
+        ];
+        for (a, b, what) in pairs {
+            let step = Lerp::new(a, b, (None, None)).with_rings(true).at(0.5);
+            assert_eq!(step.appearance.fill_paint(), red, "{what} keeps the fill");
+            assert!(step.appearance.stroke().is_none_or(|s| s.align == StrokeAlign::Center), "{what} keeps the stroke's alignment");
+        }
+        let contour = smooth_key((0.0, 0.0), (40.0, 40.0), gradient_fill(red_to_blue(GradientKind::Contour)), Paint::None, 1.0);
+        let step = Lerp::new(&contour, &stroked, (None, None)).with_rings(true).at(0.5);
+        assert_eq!(step_gradient(&step).gradient.kind, GradientKind::Contour, "a contour gradient keeps the fill");
+    }
+
+    #[test]
+    fn rings_place_a_gradient_within_a_stroke_with_dormant_along_mode() {
+        let fill = gradient_fill(red_to_blue(GradientKind::Linear));
+        let filled = smooth_key((0.0, 0.0), (40.0, 40.0), fill, Paint::None, 1.0);
+        let mut stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 4.0);
+        stroked.appearance.stroke_mut().expect("the stroked key has a stroke").gradient_mode = StrokeGradientMode::Along;
+
+        let step = Lerp::new(&filled, &stroked, (None, None)).with_rings(true).at(0.5);
+        assert!(step.appearance.fill_paint().is_none());
+        let stroke = step.appearance.stroke().expect("the step has a ring");
+        assert_eq!(stroke.align, StrokeAlign::Inside);
+        assert!(matches!(&stroke.paint, Paint::Gradient(_)));
+        assert_eq!(stroke.gradient_mode, StrokeGradientMode::Within);
+    }
+
+    /// A blend with `rings` set draws its expanded steps as rings, members of groups included.
+    #[test]
+    fn a_blend_with_rings_expands_to_rings() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let filled = smooth_key((0.0, 0.0), (40.0, 40.0), red.clone(), Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (40.0, 40.0), Paint::None, blue, 4.0);
+        let grouped = |n: &Node| Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(n.clone())], clip: false });
+        for (a, b) in [(filled.clone(), stroked.clone()), (grouped(&filled), grouped(&stroked))] {
+            let keys = [Arc::new(a), Arc::new(b)];
+            let mut spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+            let plain = blend_expand(&keys, &spec);
+            spec.rings = true;
+            let ringed = blend_expand(&keys, &spec);
+            let leaf = |n: &Node| n.children().and_then(|c| c.first().map(|c| (**c).clone())).unwrap_or_else(|| n.clone());
+            assert_eq!(ringed.len(), 5);
+            for (p, r) in plain[1..4].iter().zip(&ringed[1..4]) {
+                let (p, r) = (leaf(p), leaf(r));
+                assert_eq!(p.appearance.fill_paint(), red, "the plain step keeps the fill");
+                assert!(r.appearance.fill_paint().is_none(), "the ring step has no fill");
+                assert_eq!(r.appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
+            }
+        }
     }
 
     /// A front key's stroke copied whole against a back key's stroke with no paint is charged to
@@ -12494,7 +12883,7 @@ mod tests {
         appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 2.0)));
         let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::ZERO], false)), appearance);
         for (a, b) in [(&square, &point), (&point, &square)] {
-            assert_eq!(color_distance(a, b), None);
+            assert_eq!(color_distance(a, b, false), None);
         }
     }
 

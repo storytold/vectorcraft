@@ -1,19 +1,20 @@
-//! Blend panel (Window → Blend): Make, Create Spine (whether new blends get a spine), the Spacing
-//! and Orientation of the selected blend (with no blend selected, the options new blends start
-//! with), Reverse Front to Back, Reverse Spine, Replace Spine, Expand and Release. Each control
-//! runs its Object → Blend command (`object.blend.make`, `object.blend.createSpine`,
-//! `object.blend.options` and the others), so a change of the selected blend's spacing or
-//! orientation shows on the canvas at once as one undo step. Make is dimmed until two or more
-//! objects are selected. Create Spine is always available. Spacing and Orientation are dimmed until
-//! a blend or two or more objects are selected, and the other buttons are dimmed until a blend is
-//! selected. Easing and Reverse Spine are dimmed for a blend made without a spine.
+//! Blend panel (Window → Blend): Make, Create Spine (whether new blends get a spine), the Spacing,
+//! Orientation and Fill to Stroke as Rings of the selected blend (with no blend selected, the
+//! options new blends start with), Reverse Front to Back, Reverse Spine, Replace Spine, Expand and
+//! Release. Each control runs its Object → Blend command (`object.blend.make`,
+//! `object.blend.createSpine`, `object.blend.options` and the others), so a change of the selected
+//! blend's spacing or orientation shows on the canvas at once as one undo step. Make is dimmed until
+//! two or more objects are selected. Create Spine is always available. Spacing, Orientation and Fill
+//! to Stroke as Rings are dimmed until a blend or two or more objects are selected, and the other
+//! buttons are dimmed until a blend is selected. Easing and Reverse Spine are dimmed for a blend
+//! made without a spine.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::ui::buttons::Button;
-use craft::ui::choice::Segmented;
+use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, clicked};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
@@ -179,8 +180,8 @@ fn apply_count(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selec
     });
 }
 
-/// Spacing and Orientation, as `object.blend.info` reports them; a change runs
-/// `object.blend.options`.
+/// Spacing, Orientation, easing, Shift and Fill to Stroke as Rings, as `object.blend.info` reports
+/// them; a change runs `object.blend.options`.
 fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
     let target = &edit_target(app, ui.ctx());
@@ -255,6 +256,11 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
         info["colorShift"].as_f64(),
         selected,
     );
+    let rings = info["rings"].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(rings)).label(tl!("Fill to Stroke as Rings")).show(ui).events.landed().cloned();
+    if let Some(next) = picked.filter(|next| *next != rings) {
+        change = Some(json!({ "rings": next }));
+    }
     if let Some(p) = change {
         app.run("object.blend.options", p).ok();
     }

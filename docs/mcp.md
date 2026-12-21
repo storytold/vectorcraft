@@ -22372,7 +22372,18 @@ keys without bounds make 1 step. A fill with a color or gradient against a key w
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
 gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or
-removes it. When the keys' fills and strokes do not line up row by row, only each key's top fill and top stroke follow
+removes it. With Fill to Stroke as Rings (`rings: true` in `object.blend.make` or `object.blend.options`, off by
+default), the steps between two closed paths or compound paths, neither of them a single point, draw no fill when one
+key's only drawn fill or stroke is a fill and the other key's only drawn one is a stroke, whichever key is in front.
+Both paints are solid colors or gradients other than contour gradients, the stroke has no brush, dashes or width
+profile and its gradient is placed like a fill's rather than along or across the path, and neither key has effects on
+the object, its fill or its stroke. Each step draws the stroke key's stroke aligned inside, its weight going from half
+the smaller side of the step's bounding box, which covers the step, to the part of the stroke key's stroke inside its
+path (half its weight for a centered stroke, all of it for an inside one, none for an outside one), and its color and
+opacity going from the fill's to the stroke's, so the fill opens into rings that end at the stroke key's stroke.
+Smooth Color compares the fill's color with the stroke's when counting ring steps. This rule is VectorCraft's own;
+other pairs of keys, and members of groups that do not meet it, keep the rules above. When the keys' fills and strokes
+do not line up row by row, only each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from
 the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
 steps. A pattern fill or stroke against no paint switches halfway through the color transition too. Gradients of
@@ -22457,7 +22468,7 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 {"name":"run_command","arguments":{"command":"object.blend.spine.moveAnchor","params":{"id":40,"anchor":1,"x":150,"y":20}}}
 ```
 
-`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, starts?, defaults?}`
+`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, rings?, starts?, defaults?}`
 sets the options of every selected blend, or of the blend `id` alone. Each blend takes only the options given and
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `starts` needs `id`: per key object of that blend, in order, it gives the anchor the blend
@@ -22470,11 +22481,12 @@ anchors; a click on a key's anchor and then on another object adds that object t
 `value`, `steps` or `distance` keeps the count of a blend already in that mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id`, an `id` that is not a blend, a
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
-nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
-spacing and orientation new blends start with; `defaults: true` sets them while blends are selected too, and leaves
+nothing, and so is a `rings` that is not a boolean. A call that changes no blend records no undo step. With no blend
+selected and no `id`, the call sets the spacing, orientation and `rings` new blends start with; `defaults: true` sets them while blends are selected too, and leaves
 those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). OK in Object ›
 Blend › Make… runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
-a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
+a drag previews and its release records one undo step. Its Fill to Stroke as Rings check box runs it with `rings`,
+and `object.blend.info` reports `rings`. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
 Justification, Proof Setup, Swatch Options, Effect Gallery, Bullets and Numbering, add-on and

@@ -79,7 +79,7 @@ impl Writer<'_> {
         if !self.unbaked_blends.contains(&n.id) {
             return None;
         }
-        if !spec.ease.is_default() || spec.color_shift != 0.0 || !spec.starts.is_empty() {
+        if !spec.ease.is_default() || spec.color_shift != 0.0 || !spec.starts.is_empty() || spec.rings {
             return None;
         }
         let own = &n.appearance;
