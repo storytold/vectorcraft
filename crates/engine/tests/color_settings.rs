@@ -2373,6 +2373,30 @@ fn a_dimension_pasted_from_rgb_keeps_its_separated_inks() -> Result<(), &'static
     Ok(())
 }
 
+#[test]
+fn a_dimension_keeps_its_inks_when_opened_as_cmyk() -> Result<(), &'static str> {
+    let _g = restored_settings();
+    let mut s = session();
+    let red = [255, 0, 0];
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
+    exec(&mut s, "file.new", json!({"width": 600, "height": 500, "colorMode": "rgb"}));
+    let dim = id_of(&exec(&mut s, "dimension.create", json!({"a": [100, 100], "b": [172, 100], "options": dimension_options(2, red)})));
+    let dir = fresh_dir("dimension-converted-on-open");
+    let path = dir.join("dimension.vectorcraft");
+    let doc = s.doc().map_err(|_| "the test session has no active document")?;
+    std::fs::write(&path, vectorcraft_format::save(&doc.doc, false)).unwrap();
+
+    exec(&mut s, "document.open", json!({"path": path, "colorMode": "cmyk"}));
+    let drawn = dimension_inks(&s, dim)?;
+    let separated = separated_in(&s, red)?;
+    assert!(drawn.contains(&separated));
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert_ne!(separated_in(&s, red)?, separated);
+    exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(4, red)}));
+    assert_eq!(dimension_inks(&s, dim)?, drawn);
+    Ok(())
+}
+
 /// Dimension edits retain unchanged inks and separate changed colors through the active settings,
 /// including extension colors changed while the lines are hidden.
 #[test]

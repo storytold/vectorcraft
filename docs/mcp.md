@@ -11642,7 +11642,8 @@ edit the art it measures, or apply a style with those same colors. If you supply
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
 CMYK values. A changed color is converted through the active color settings, including an extension color changed
 while its lines are hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
-the converted inks for colors other than black. Linked placements keep the source file's colors.
+the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
+from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.
 An explicit profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
 time it is drawn, using the active color settings to convert its colors on that redraw. Dimensions drawn in RGB in
 a CMYK document are drawn again in CMYK through the opened document's profiles when it opens. A dimension whose

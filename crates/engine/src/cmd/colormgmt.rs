@@ -653,12 +653,13 @@ fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, Color>, c
 /// swatch becomes the converted swatch's color at its tint. Document Color Mode and
 /// `document.open {colorMode}` both convert this way.
 pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode, convert: bool, intent: Option<Intent>, grays: Grays) -> usize {
+    let initialize_dimension_inks = d.color_mode == ColorMode::Rgb && mode == ColorMode::Cmyk;
     d.color_mode = mode;
     if !convert {
         return 0;
     }
     let conv = mode_converter(mode, intent, grays);
-    let changed = convert_colors(d, &conv, false);
+    let changed = convert_colors(d, &conv, initialize_dimension_inks);
     convert_style_colors(d, &conv);
     changed
 }
