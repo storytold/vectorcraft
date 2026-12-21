@@ -284,6 +284,7 @@ mod tests {
         let found = paths_under(&cx(&d, &sel, &p), Point::new(100.0, 100.0), 10.0);
         let chosen: Vec<_> = found.iter().map(|&(_, id)| id).collect();
         assert_eq!(chosen, [ids[6], ids[4], ids[1], ids[3], ids[5], ids[9]]);
+        assert_eq!(found.len(), MAX_PATHS);
         assert!(found[2..].windows(2).all(|w| w[0].0 < w[1].0));
     }
 
