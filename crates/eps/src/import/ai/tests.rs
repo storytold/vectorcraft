@@ -3696,15 +3696,17 @@ fn an_image_mask_ending_with_n_is_black() {
     assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "an image a fill color can colorize");
     // A linked image mask too.
     let xf = raster7("(a.tif) 0 XG\n", "[ 1 0 0 1 0 0 ]", (2, 2), "XF", "").replace(" 8 3 0 0 0 0 XF", " 1 1 0 0 0 1 XF");
-    for (paint, black) in [("F", false), ("N", true)] {
+    let linked = |paint: &str| {
         let r = read(stream7(&layer7("L", &format!("0 0 1 0 (Ink) 0.5 0 Xx\n{xf}{paint}\n"))).as_bytes()).unwrap();
-        let colorize = image_colorize(&r.doc);
-        assert_eq!(
-            matches!(&colorize, Some(Paint::Solid { swatch: None, color, .. }) if color.to_rgba8(1.0) == Color::BLACK.to_rgba8(1.0)),
-            black,
-            "{paint}: {colorize:?}"
-        );
-    }
+        image_colorize(&r.doc)
+    };
+    let colorize = linked("F");
+    assert!(matches!(&colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == "Ink"), "F: {colorize:?}");
+    let colorize = linked("N");
+    assert!(
+        matches!(&colorize, Some(Paint::Solid { swatch: None, color, .. }) if color.to_rgba8(1.0) == Color::BLACK.to_rgba8(1.0)),
+        "N: {colorize:?}"
+    );
 }
 
 /// ImageMask 1 on a 1-bit gray image: the image is colorized with the fill color, so its black
