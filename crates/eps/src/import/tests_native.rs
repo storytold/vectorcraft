@@ -10221,6 +10221,64 @@ fn type_with_a_stacked_art_style_comes_in_as_type_with_that_appearance() {
     check(&r.document, &r.warnings);
 }
 
+#[test]
+fn type_whose_art_style_has_a_pattern_stroke_keeps_its_whole_appearance() {
+    // GUARDS: a stroke painting with a pattern swatch (`P`) made the whole style unread, and type
+    // whose look is only copies of itself came in with no appearance and no note (#13175).
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::AppearanceItem;
+    let basic = |name: &str, body: &str| {
+        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
+    };
+    let compound = |name: &str, kids: &[String]| format!("/CompoundFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n", kids.concat());
+    let style = |second: &str| {
+        let fill = basic(
+            "Fill Style Filter",
+            "/FillStyle : 0 O\n0 0 0 0 1 1 1 Xa\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d0 XR\n0 1 Xd\n/Def ;\n (FillStyle) ,\n",
+        );
+        let stroke = |paint: &str, w: f64| {
+            basic(
+                "Stroke Style Filter",
+                &format!(
+                    "2 /FillOrStroke ,\n/StrokeStyle : 0 R\n{paint}\n0 1 0 0 0 Xy\n0 J 0 j {w} w 4 M []0 d0 XR\n1 0 Xd\n/Def ;\n (StrokeStyle) ,\n"
+                ),
+            )
+        };
+        let stack = compound("Stack Style Filter", &[fill, stroke("0 0 0 1 0 0 0 XA", 3.0), stroke(second, 8.0), basic("Conduit Filter", "")]);
+        format!("%AI9_BeginArtStyles\n/KnownStyle :\n(Rim) /Name ,\n/ActiveStyle :\n{}%AI9_EndArtStyles\n", compound("Chain Style Filter", &[stack]))
+    };
+    let dots = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    // The look: copies of the type, one for each fill and stroke, which the object's own type stands for.
+    let copy = |s: u32| format!("/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n{s} /StoryIndex ,\n2 /TextAntialiasing ,\n;\n9 () XW\n");
+    let look = format!("u\n{}{}{}U\n", copy(1), copy(2), copy(3));
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let read = |second: &str| {
+        let body = format!("{look}0 0 Xd\n6 () XW\n{own}1 (Rim) XW\n");
+        let art = native_with_text(&(dots.to_string() + &style(second) + &layer("Art", true, &body)), &doc);
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        let mut found = vec![];
+        d.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.push((t.plain_text(), n.appearance.items.clone()));
+            }
+        });
+        let [(text, items)] = found.as_slice() else { panic!("{found:?} {notes:?}") };
+        assert_eq!(text, "Bang");
+        assert!(notes.is_empty(), "{second}: {notes:?}");
+        items.clone()
+    };
+    let solid = read("0 0 1 0 0 0 0 XA");
+    let patterned = read("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P");
+    // As many fills and strokes as with a solid stroke in its place, the wide stroke in the pattern.
+    assert_eq!(patterned.len(), solid.len(), "{patterned:?}");
+    let strokes: Vec<_> = patterned.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None }).collect();
+    let [narrow, wide] = strokes.as_slice() else { panic!("{patterned:?}") };
+    let (narrow, wide) = if narrow.width < wide.width { (narrow, wide) } else { (wide, narrow) };
+    assert!(matches!(&wide.paint, Paint::Pattern { pattern, .. } if pattern == "Dots"), "{wide:?}");
+    assert!(matches!(narrow.paint, Paint::Solid { .. }), "{narrow:?}");
+}
+
 /// Where [`warped_style`] puts its Warp.
 #[derive(Clone, Copy)]
 enum WarpOn {
