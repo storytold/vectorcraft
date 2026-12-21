@@ -162,10 +162,11 @@ async fn fetch_limited(url: &str, integrity: &str, timeout_ms: i32, limit: Optio
     let abort = web_sys::AbortController::new().map_err(js)?;
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
-    init.set_integrity(integrity);
     init.set_signal(Some(&abort.signal()));
     if limit.is_some() {
         init.set_redirect(web_sys::RequestRedirect::Error);
+    } else {
+        init.set_integrity(integrity);
     }
     let on_timeout = {
         let abort = abort.clone();
@@ -178,7 +179,18 @@ async fn fetch_limited(url: &str, integrity: &str, timeout_ms: i32, limit: Optio
             return Err(format!("HTTP {} for {url}", response.status()));
         }
         if let Some((limit, received)) = limit {
-            return read_limited(response, limit, received).await;
+            let bytes = read_limited(response, limit, received).await?;
+            // Browser fetch-level integrity waits for the complete response, so verify
+            // supplied hashes after the bounded stream has been read.
+            if !integrity.is_empty() {
+                let digest = window.crypto().map_err(js)?.subtle().digest_with_str_and_u8_array("SHA-256", &bytes).map_err(js)?;
+                let digest = JsFuture::from(digest).await.map_err(js)?;
+                let actual = format!("sha256-{}", vectorcraft_format::base64_encode(&js_sys::Uint8Array::new(&digest).to_vec()));
+                if actual != integrity {
+                    return Err("host font SHA-256 mismatch".into());
+                }
+            }
+            return Ok(bytes);
         }
         let buffer = JsFuture::from(response.array_buffer().map_err(js)?).await.map_err(js)?;
         Ok(js_sys::Uint8Array::new(&buffer).to_vec())
