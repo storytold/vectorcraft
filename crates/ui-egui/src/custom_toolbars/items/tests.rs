@@ -125,6 +125,24 @@ fn a_button_shows_its_commands_icon() {
     assert_eq!(panel.painted("Grp").len(), 1, "a label of its own shows");
 }
 
+#[test]
+fn the_recent_files_button_shows_home_and_keeps_the_document_open() {
+    let mut panel = shown(&["file.recentFiles"], draw);
+    let recent = std::env::temp_dir().join("vectorcraft-toolbar-recent").join("Drawing.svg").to_string_lossy().into_owned();
+    let uid = {
+        let mut app = panel.app();
+        app.ui.recent_files = vec![recent.clone()];
+        assert_eq!(app.run("file.recentFiles", json!({})).unwrap(), json!([recent]));
+        assert!(!menus::home_showing(&app));
+        app.session.active().unwrap().uid
+    };
+
+    panel.click("Recent Files");
+    let app = panel.app();
+    assert!(menus::home_showing(&app));
+    assert_eq!(app.session.active().unwrap().uid, uid);
+}
+
 /// Saved selection slots share one icon, so each button paints its slot number under it, on a line
 /// of its own, and a click on one recalls that slot's selection.
 #[test]

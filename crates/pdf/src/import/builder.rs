@@ -15,7 +15,7 @@ use super::{
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use vectorcraft_text::{FileFontInfo, FileGlyph};
+use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
 /// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
@@ -809,8 +809,7 @@ impl<'p> Builder<'p> {
             if let Some((line, glyphs)) = target
                 && line.stroke_filled_at(index, h.stroke, h.overprint)
             {
-                // Upright glyphs aren't kept as outlines (nor are those filled only): a vertical
-                // line that came in as its outlines would lose the ones filled only.
+                // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
             }
         }
@@ -831,8 +830,11 @@ impl<'p> Builder<'p> {
         let checked = can_outline && line.mapped();
         let mut outlined = false;
         // A line with a glyph the file's font can't keep (another glyph for the same character)
-        // is kept as outlines too, so each glyph draws as the file does.
-        let conflict = line_conflict && !line_type3 && (can_outline || line.horizontal());
+        // is kept as outlines too, so each glyph draws as the file does. That holds for a line
+        // whose painted glyphs are all blank too (a space under ActualText naming a letter): its
+        // outlines draw nothing, as the file does, where its type would draw the letter.
+        let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
+        let conflict = line_conflict && (can_outline || blank);
         if let Some((t, opacity, facts)) = line.finish() {
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
@@ -851,7 +853,7 @@ impl<'p> Builder<'p> {
             }
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
-            // earlier line, which came in as outlines (#13142). Its glyphs come in so too.
+            // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             outlined = true;
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
         }
@@ -1659,6 +1661,8 @@ impl<'p> Builder<'p> {
         let top = vx.map(|vx| m * kurbo::Point::new(vx, 880.0));
         // A horizontal line is gathered in visual order and put back in logical order as a whole:
         // a ligature's characters (lam-alef, lam-lam-heh) go in visual order too (#6072).
+        // A font kept with the document shapes them in logical order.
+        let logical = text.clone();
         let text = if top.is_none() { visual_glyph_text(text) } else { text };
         let place = |line: &mut TextLine| match top {
             Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
@@ -1670,7 +1674,7 @@ impl<'p> Builder<'p> {
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = if top.is_none() { glyph_run(o, m, drawn.clone(), opacity, scale, overprint) } else { None };
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
@@ -1682,11 +1686,9 @@ impl<'p> Builder<'p> {
             && stroking
             && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
-            // Upright glyphs aren't kept as outlines (nor, below, are those filled only): a
-            // vertical line that came in as its outlines would lose the ones filled only.
-            if top.is_none() {
-                self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-            }
+            // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
+            // line with a glyph its kept font can't hold comes in as all its outlines.
+            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
             return true;
         }
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -1703,35 +1705,30 @@ impl<'p> Builder<'p> {
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
         if let Some(font) = self.file_font(key, o, &look) {
+            // A glyph set vertically has no horizontal width: its column's, twice its center.
+            let advance = match vx {
+                Some(vx) => 2.0 * vx,
+                None => width.map_or(500.0, f64::from),
+            };
+            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
                 line.file_font = true;
-            }
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                // A glyph set vertically has no horizontal width: its column's, twice its centre.
-                let advance = match vx {
-                    Some(vx) => 2.0 * vx,
-                    None => width.map_or(500.0, f64::from),
-                };
-                if self.file_glyphs.wants(font, ch) {
-                    self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                } else if self.file_glyphs.conflicts(font, ch, &outline, advance)
-                    && let Some(line) = &mut self.text
-                {
-                    line.file_conflict = true;
+                line.file_conflict |= !kept;
+                if kept && top.is_none() {
+                    line.remember_file_glyph_text(logical);
                 }
             }
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
-        if top.is_none() {
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-        }
+        let painted = drawn.is_some();
+        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
             line.ink.push(ink.bounding_box());
+            line.has_painted_ink |= painted;
         }
         true
     }

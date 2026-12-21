@@ -1,5 +1,5 @@
 use super::attributes::ObjectAttributes;
-use super::extras::{Extras, NO_EXTRAS, NodeExtras};
+use super::extras::{ClipPaintBounds, Extras, NO_EXTRAS, NodeExtras};
 use super::ids::NodeId;
 use super::kind::NodeKind;
 use super::opacity::{Knockout, OpacityMask};
@@ -72,6 +72,7 @@ impl Serialize for Node {
             is_default(&e.clip_pieces),
             is_default(&e.clip_intersect),
             is_default(&e.clip_wrapper),
+            e.clip_paint_bounds.is_none(),
             e.image_quad.is_none(),
             is_default(&e.embedded_profile),
             generated.is_none(),
@@ -145,6 +146,7 @@ impl Serialize for Node {
         field!("clip_pieces", &e.clip_pieces);
         field!("clip_intersect", &e.clip_intersect);
         field!("clip_wrapper", &e.clip_wrapper);
+        field!("clip_paint_bounds", &e.clip_paint_bounds);
         field!("image_quad", &e.image_quad);
         field!("embedded_profile", &e.embedded_profile);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
@@ -330,6 +332,8 @@ pub(super) struct NodeWire {
     clip_intersect: bool,
     #[serde(default)]
     clip_wrapper: bool,
+    #[serde(default)]
+    clip_paint_bounds: Option<Box<ClipPaintBounds>>,
     #[serde(default, deserialize_with = "image_corners")]
     image_quad: Option<Box<[craft_geom::Point; 4]>>,
     /// Kept for images only.
@@ -594,6 +598,7 @@ impl From<NodeWire> for Node {
             // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
             clip_intersect: w.clip_intersect,
             clip_wrapper: w.clip_wrapper,
+            clip_paint_bounds: w.clip_paint_bounds,
             image_quad,
             embedded_profile: w.embedded_profile,
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
