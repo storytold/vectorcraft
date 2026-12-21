@@ -667,7 +667,11 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
             browser.document(("swatch-rows", document, reverts, folder)).show(ui)
         })
         .inner;
-    let shown = if folders { navigation_keys(&data, folder) } else { shown_keys(&data) };
+    let shown = if out.as_ref().is_some_and(|out| !out.events.is_empty()) {
+        if folders { navigation_keys(&data, folder) } else { shown_keys(&data) }
+    } else {
+        Vec::new()
+    };
     if took_focus && let Some(folder) = &mut model.navigation.open {
         folder.take_focus = false;
     }
