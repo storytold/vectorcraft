@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector",
             ["Object"],
             None,
-            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|orthogonal, arrow?: bool, select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. An orthogonal route has right-angle legs that leave each port squarely and pass around the two connected objects → {id}",
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow|orthogonal|rounded, arrow?: bool, select?: bool = true (false keeps the prior selection)} draws a connector between free points or ports (top, right, bottom, left, center, auto) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed. An auto port attaches to the whole object and uses the side facing the other end, changing side as the objects move. An orthogonal route has right-angle legs that leave each port squarely and pass around the two connected objects, and a rounded route is the same with rounded corners → {id}",
             has_doc,
             create
         ),
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector Options",
             [],
             None,
-            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|orthogonal, start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto). An end that is not named keeps its attachment → {ids}",
+            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|orthogonal|rounded, start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto). An end that is not named keeps its attachment → {ids}",
             has_doc,
             set
         ),
@@ -76,7 +76,7 @@ fn endpoint(doc: &Document, scope: Option<NodeId>, p: &Value, key: &str, cmd: &s
 
 fn route_param(p: &Value, cmd: &str) -> Result<Option<Route>> {
     p.get("route")
-        .map(|route| serde_json::from_value(route.clone()).map_err(|_| bad(cmd, "Route must be straight, curved, elbow or orthogonal")))
+        .map(|route| serde_json::from_value(route.clone()).map_err(|_| bad(cmd, "Route must be straight, curved, elbow, orthogonal or rounded")))
         .transpose()
 }
 

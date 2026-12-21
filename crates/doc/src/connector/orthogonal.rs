@@ -8,6 +8,8 @@ use super::Attachment;
 /// Space kept between a route and the objects it connects, in document units. Objects closer
 /// together than twice this share the gap between them.
 pub(super) const CLEARANCE: f64 = 12.0;
+/// Radius of a rounded route's corners, in document units, where the legs are long enough for it.
+pub(super) const CORNER_RADIUS: f64 = 8.0;
 /// Length a route may grow to save one corner.
 pub(super) const BEND_COST: f64 = 24.0;
 /// A corner on the line midway between the two objects costs this much less, so that a route with

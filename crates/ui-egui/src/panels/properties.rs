@@ -275,6 +275,9 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     if crate::dialogs::dimension::selected(app).is_some() {
         crate::dialogs::dimension::properties_section(app, ui);
     }
+    if crate::toolbar::connector_selected(app) {
+        crate::toolbar::connector_section(app, ui);
+    }
     appearance_section::appearance_section(app, ui);
     selection_sections::align(app, ui);
     if n_sel > 1 {

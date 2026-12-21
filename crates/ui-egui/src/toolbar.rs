@@ -1029,10 +1029,134 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Smart Connector tool's options in a strip over the canvas `area`, so they can be reached in workspaces
+/// with the Control bar hidden or too narrow for them. It does not take the focus from the canvas.
+pub fn connector_floating(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
+    use craft::ui::contract::overlay::{Dismiss, Outside};
+    use craft::ui::contract::{LeastWidth, Overlay};
+    use craft::ui::display::Text;
+    use craft::ui::layout_components::Stack;
+    use craft::ui::popover::Popover;
+    const OFFSET: Vec2 = egui::vec2(24.0, 24.0);
+    if app.session.tool_id() != vectorcraft_tools::connector::ID || app.any_dialog_open() {
+        return;
+    }
+    let across = (area.width() - OFFSET.x).floor().clamp(0.0, f32::from(u16::MAX)) as u16;
+    Popover::new(tl!("Smart Connector Tool"), Bind::given(true))
+        .overlay(|_| Overlay::floating().modeless().bounds(area).placed_at(area.min + OFFSET))
+        .max_width(LeastWidth::Points(across))
+        .dismiss(Dismiss::new().outside(Outside::Keep))
+        .escape(false)
+        .show(ui, |ui, _| {
+            Text::new(tl!("Smart Connector Tool")).show(ui);
+            Stack::new().show(ui, |ui, _| connector_options(app, ui));
+        });
+}
+
+/// The routes a connector can take: the `connector.create` and `connector.set` value, and its name.
+const CONNECTOR_ROUTES: [(&str, &str); 5] = [
+    ("straight", "Straight"),
+    ("curved", "Curved"),
+    ("elbow", "Elbow"),
+    ("orthogonal", "Elbow Around Shapes"),
+    ("rounded", "Rounded Elbow Around Shapes"),
+];
+
+/// Whether the selection holds a smart connector, which the Properties panel then shows a section for.
+pub fn connector_selected(app: &VectorcraftApp) -> bool {
+    app.session
+        .active()
+        .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(|node| node.extras().connector.is_some())))
+}
+
+/// The Properties panel's Smart Connector section: the route of the selected connectors and, with one connector
+/// selected, the port each end holds on to. Every change runs `connector.set`.
+pub fn connector_section(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use vectorcraft_doc::connector::Port;
+    const PORTS: [(&str, &str); 6] =
+        [("auto", "Automatic Side"), ("top", "Top"), ("right", "Right"), ("bottom", "Bottom"), ("left", "Left"), ("center", "Center")];
+    const DETACH: &str = "free";
+    let Some(st) = app.session.active() else { return };
+    let connectors: Vec<_> = st
+        .selection
+        .objects
+        .iter()
+        .filter_map(|id| {
+            let node = st.doc.node(*id)?;
+            let anchors = &node.path_data()?.subpaths.first()?.anchors;
+            Some((node.id, node.extras().connector?, [anchors.first()?.p, anchors.last()?.p]))
+        })
+        .collect();
+    let Some(&(first, connector, points)) = connectors.first() else { return };
+    // The line's own look is its stroke. The switches change it only while nothing but connectors is selected.
+    let only_connectors = connectors.len() == st.selection.objects.len();
+    let stroke = st.doc.node(first).and_then(|node| node.appearance.painted_strokes().next());
+    let look = [
+        ("startArrow", tl!("Start Arrowhead"), stroke.is_some_and(|s| s.start_arrow.is_some()), json!("Triangle")),
+        ("endArrow", tl!("End Arrowhead"), stroke.is_some_and(|s| s.end_arrow.is_some()), json!("Triangle")),
+        ("dash", tl!("Dashed"), stroke.is_some_and(|s| s.dash.is_some()), json!([6, 4])),
+    ];
+    let mut restyle = None;
+    let route_key = |route| serde_json::to_value(route).ok().and_then(|v| CONNECTOR_ROUTES.iter().map(|&(key, _)| key).find(|key| v == *key));
+    let route = match route_key(connector.route) {
+        Some(key) if connectors.iter().all(|(_, other, _)| other.route == connector.route) => Mixed::Same(key),
+        _ => Mixed::Mixed,
+    };
+    let port_key = |port: Port| serde_json::to_value(port).ok().and_then(|v| PORTS.iter().map(|&(key, _)| key).find(|key| v == *key));
+    let single =
+        (connectors.len() == 1).then_some([("start", tl!("Start:"), connector.start, points[0]), ("end", tl!("End:"), connector.end, points[1])]);
+    let mut set = None;
+    crate::panels::section(tl!("Smart Connector")).show(ui, |ui, _| {
+        let entries: Vec<_> = CONNECTOR_ROUTES.iter().map(|&(key, name)| Entry::new(key, tl!(name))).collect();
+        let picked = Field::new(tl!("Route:"))
+            .show(ui, |ui, _| Select::new(tl!("Route:"), Bind::given(route), &entries).show(ui).events.committed().copied())
+            .inner
+            .flatten();
+        if let Some(value) = picked.filter(|value| route != Mixed::Same(*value)) {
+            set = Some(json!({"route": value}));
+        }
+        for (key, label, binding, at) in single.into_iter().flatten() {
+            let Some((binding, current)) = binding.and_then(|binding| Some((binding, port_key(binding.port)?))) else {
+                Field::new(label).show(ui, |ui, _| craft::ui::display::Text::new(tl!("Not attached")).show(ui));
+                continue;
+            };
+            let mut entries: Vec<_> = PORTS.iter().map(|&(port, name)| Entry::new(port, tl!(name))).collect();
+            entries.push(Entry::new(DETACH, tl!("Detach")));
+            let picked = Field::new(label)
+                .show(ui, |ui, _| Select::new(label, Bind::given(Mixed::Same(current)), &entries).id_salt(key).show(ui).events.committed().copied())
+                .inner
+                .flatten();
+            match picked {
+                Some(DETACH) => set = Some(json!({"id": first, key: [at.x, at.y]})),
+                Some(port) if port != current => set = Some(json!({"id": first, key: {"object": binding.object, "port": port}})),
+                _ => {}
+            }
+        }
+        if only_connectors {
+            for (key, label, on, value) in &look {
+                let picked = Checkbox::new(Bind::given(*on)).label(*label).id_salt(*key).show(ui).value().copied();
+                if let Some(now) = picked.filter(|now| now != on) {
+                    restyle = Some(json!({ *key: if now { value.clone() } else { Value::Null } }));
+                }
+            }
+        }
+    });
+    if let Some(params) = restyle
+        && let Err(e) = app.run("stroke.set", params)
+    {
+        app.ui.status = e;
+    }
+    if let Some(params) = set
+        && let Err(e) = app.run("connector.set", params)
+    {
+        app.ui.status = e;
+    }
+}
+
 /// Connector routing and arrowhead options, set through `tool.setOption`.
 fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let opts = app.session.tool_options();
-    let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow")), ("orthogonal", tl!("Around Shapes"))];
+    let choices = CONNECTOR_ROUTES.map(|(key, name)| (key, tl!(name)));
     let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
     let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
     if let Some(value) = Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied() {

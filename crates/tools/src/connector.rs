@@ -223,8 +223,8 @@ impl Tool for ConnectorTool {
 
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         match (key, value) {
-            ("route", Value::String(s)) if matches!(s.as_str(), "straight" | "curved" | "elbow" | "orthogonal") => Ok(()),
-            ("route", _) => Err("Route must be straight, curved, elbow, or orthogonal".into()),
+            ("route", Value::String(s)) if matches!(s.as_str(), "straight" | "curved" | "elbow" | "orthogonal" | "rounded") => Ok(()),
+            ("route", _) => Err("Route must be straight, curved, elbow, orthogonal, or rounded".into()),
             ("arrow", Value::Bool(_)) => Ok(()),
             ("arrow", _) => Err("Arrow must be on or off".into()),
             ("float", Value::Bool(_)) => Ok(()),

@@ -285,6 +285,8 @@ pub enum Route {
     Elbow,
     /// Right-angle legs that leave each port squarely and pass around the two connected objects.
     Orthogonal,
+    /// An [`Route::Orthogonal`] route with its corners rounded.
+    Rounded,
 }
 
 impl Route {
@@ -327,6 +329,27 @@ impl Route {
             Self::Orthogonal => {
                 for corner in orthogonal::route(from, to).into_iter().skip(1) {
                     path.line_to(corner);
+                }
+            }
+            Self::Rounded => {
+                let corners = orthogonal::route(from, to);
+                for (i, &corner) in corners.iter().enumerate().skip(1) {
+                    let Some(&next) = corners.get(i + 1) else {
+                        path.line_to(corner);
+                        break;
+                    };
+                    // Each corner takes at most half of the legs it joins, so neighbouring arcs never overlap.
+                    let (before, after) = (corner - corners[i - 1], next - corner);
+                    let radius = orthogonal::CORNER_RADIUS.min(before.hypot() / 2.0).min(after.hypot() / 2.0);
+                    if radius <= 0.0 || !radius.is_finite() {
+                        path.line_to(corner);
+                        continue;
+                    }
+                    let (into, out) = (before / before.hypot() * radius, after / after.hypot() * radius);
+                    // The control points of a quarter circle.
+                    let reach = 1.0 - 0.552_284_749_830_793_4;
+                    path.line_to(corner - into);
+                    path.curve_to(corner - into * reach, corner + out * reach, corner + out);
                 }
             }
         }
@@ -607,6 +630,11 @@ mod tests {
                 assert!(!(mid.x > r.x0 && mid.x < r.x1 && mid.y > r.y0 && mid.y < r.y1), "{mid:?} is inside {r:?}");
             }
         }
+        let rounded = Route::Rounded.path_between(from, to);
+        let round: Vec<_> = rounded.subpaths[0].anchors.iter().map(|anchor| anchor.p).collect();
+        assert_eq!((round[0], round[round.len() - 1]), (anchors[0], anchors[anchors.len() - 1]), "rounding keeps both ends");
+        assert_eq!(round.len(), 2 * (anchors.len() - 2) + 2, "each corner becomes an arc between two points");
+        assert!(anchors[1..anchors.len() - 1].iter().all(|corner| round.iter().all(|p| p.distance(*corner) > 1.0)), "no sharp corner is left");
         let saved = serde_json::to_string(&Connector { route: Route::Orthogonal, start: ends[0].0, end: None, keep_copied_route: false }).unwrap();
         assert_eq!(serde_json::from_str::<Connector>(&saved).unwrap().route, Route::Orthogonal);
     }
