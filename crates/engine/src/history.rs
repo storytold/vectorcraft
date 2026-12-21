@@ -768,10 +768,10 @@ impl crate::cmd::symboledit::Return {
 /// The returns of `top`'s chain whose redo steps leaving symbol editing can give back, innermost
 /// first: each one while the step that entered it is within reach (`in_reach`) or among the redo
 /// steps of the return within reach that holds it.
-fn reachable_returns<'r>(
-    top: &'r crate::cmd::symboledit::Return,
+fn reachable_returns(
+    top: &crate::cmd::symboledit::Return,
     in_reach: impl Fn(&crate::cmd::symboledit::Return) -> bool,
-) -> Vec<&'r crate::cmd::symboledit::Return> {
+) -> Vec<&crate::cmd::symboledit::Return> {
     let mut out: Vec<&crate::cmd::symboledit::Return> = vec![];
     for back in top.chain() {
         let held = out.last().is_some_and(|inner| inner.redo.iter().any(|e| back.entered_by(e)));
