@@ -102,8 +102,9 @@ const result = vectorcraft.addFont("MyFamily-Regular.ttf", fontBytes);
 console.log(result.added);
 ```
 
-`fontBytes` is a Uint8Array. The method returns the number of new faces and
-throws an Error for an invalid file, a duplicate, or a file over the byte limit.
+`fontBytes` is a Uint8Array. The method returns an object with an `added`
+field containing the number of new faces. It throws an Error for an invalid
+file, a duplicate, or a file over the byte limit.
 Each font file is limited to 64 MiB, and fonts added through the picker and this
 method share a 256 MiB session budget. The app does not install them into the
 operating system.
