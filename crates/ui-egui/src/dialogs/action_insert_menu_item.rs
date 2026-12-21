@@ -142,7 +142,7 @@ fn picked(fields: &InsertMenuItemFields, row: &Row) -> bool {
 }
 
 /// The texts of the list's rows as a collection source.
-struct Listed<'a>(&'a [String]);
+struct Listed<'a>(&'a [&'a Row]);
 
 impl DisplayOrder<usize> for Listed<'_> {
     fn len(&self) -> usize {
@@ -158,7 +158,7 @@ impl DisplayOrder<usize> for Listed<'_> {
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.0.get(at).map(|text| Cow::Borrowed(text.as_str()))
+        self.0.get(at).map(|row| Cow::Borrowed(row.shown.as_str()))
     }
 }
 
@@ -285,7 +285,6 @@ impl StackDialog for InsertMenuItemDialog {
                     Text::new(label(note)).shade(Shade::Muted).show(ui);
                 }
                 let listed: Vec<&Row> = matches(rows, &fields.find).take(MAX_LISTED).collect();
-                let texts: Vec<String> = listed.iter().map(|row| row.shown.clone()).collect();
                 let selected = listed.iter().position(|row| picked(fields, row));
                 let mut selection = selected.map_or_else(Selection::default, Selection::single);
                 List::<usize>::new(label("Menu Items"))
@@ -294,7 +293,7 @@ impl StackDialog for InsertMenuItemDialog {
                     .selection(Bind::bound(&mut selection))
                     .sizing(Sizing::FillWidth)
                     .max_rows(8)
-                    .show_items(ui, &Listed(&texts), &mut |key, _| ListRow::new(texts.get(*key).cloned().unwrap_or_default()));
+                    .show_items(ui, &Listed(&listed), &mut |key, _| ListRow::new(listed.get(*key).map_or("", |row| row.shown.as_str())));
                 let chosen = selection.items.first().copied();
                 if chosen != selected
                     && let Some(row) = chosen.and_then(|at| listed.get(at))
