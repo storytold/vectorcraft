@@ -11916,8 +11916,10 @@ edit, which can move its other points when a segment becomes horizontal or verti
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
-nearest pair. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
-`path.deleteAnchors` and deleting selected anchors with `edit.clear` take no `drawn` either, and leave the rest of
+nearest pair. `path.average` and `path.averageJoin` take no `drawn` either: they average the places where the canvas
+shows the anchors. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
+`path.deleteAnchors`, deleting selected anchors with `edit.clear`, `path.convertAnchors`, `path.editSegment`,
+`object.path.simplify` and `object.path.smooth` take no `drawn` either, and leave the rest of
 the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
 its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
