@@ -161,6 +161,19 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     let Paint::Gradient(reused) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
     assert_eq!(reused.gradient.stops[0].color, mixed_at_new_tint);
     assert_eq!(reused.gradient.stops[1].color, mixed_at_new_tint);
+    // Two imported stops can share their display color at different tints. Keep the old
+    // occurrence at its own offset and recompute the stop that changes to its tint.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Paint::Gradient(g) = &mut d.swatch_mut("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    g.gradient.stops[0].tint = 0.4;
+    g.gradient.stops[0].color = mixed;
+    g.gradient.stops[1].color = mixed;
+    let mut same_color = g.as_ref().clone();
+    same_color.gradient.stops[0].tint = 0.6;
+    run(&mut s, "swatch.edit", json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&same_color), "keepModel": true}}));
+    let Paint::Gradient(reused) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!(reused.gradient.stops[0].color, mixed_at_new_tint);
+    assert_eq!(reused.gradient.stops[1].color, mixed);
     let mut changed = reused.as_ref().clone();
     // A different explicit color with the same ink metadata is not one of the preserved imported colors.
     changed.gradient.stops[0].color = Color::cmyk(0.8, 0.4, 0.0, 0.0);

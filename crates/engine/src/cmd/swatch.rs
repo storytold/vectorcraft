@@ -1026,15 +1026,46 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
         return;
     }
     input.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let profiles = vectorcraft_color::cms::active();
-    for (stop, (offset, provided)) in new.stops.iter_mut().zip(input) {
+    // Reserve unchanged stops at their old offsets first, then match relocated stops by their
+    // remaining occurrences. A replacement must not reuse one imported color multiple times.
+    let mut occurrences = HashMap::new();
+    let mut positions = HashMap::new();
+    for stop in &old.stops {
+        if let Some(key) = mixed_stop_key(stop, &stop.color, stop.tint * 100.0) {
+            *occurrences.entry(key).or_insert(0usize) += 1;
+            *positions.entry((key, stop.offset.to_bits())).or_insert(0usize) += 1;
+        }
+    }
+    let supplied = new.stops.iter().zip(input).map(|(stop, (offset, provided))| {
         // The app serializes a stop's tint as f32 percent (stops_json). Reading and reserializing
         // that percent during link resolution can move the stored fraction by one ULP. Match the
         // supplied percent against the original serialization, not the newly rounded fraction.
         let tint_percent = provided.get("tint").and_then(Value::as_f64).map_or(stop.tint * 100.0, |tint| tint.clamp(0.0, 100.0) as f32);
-        let Some(color) = provided.get("color").and_then(color_value) else { continue };
-        let Some(key) = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset) else { continue };
-        if previous.contains(&key) {
+        let color = provided.get("color").and_then(color_value)?;
+        let key = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset)?;
+        Some((key, color))
+    }).collect::<Vec<_>>();
+    let mut preserved = vec![false; supplied.len()];
+    for (i, (stop, value)) in new.stops.iter().zip(&supplied).enumerate() {
+        if let Some((key, _)) = value
+            && let Some(count) = positions.get_mut(&(*key, stop.offset.to_bits()))
+            && *count > 0
+            && let Some(remaining) = occurrences.get_mut(key)
+        {
+            *count -= 1;
+            *remaining -= 1;
+            preserved[i] = true;
+        }
+    }
+    let profiles = vectorcraft_color::cms::active();
+    for (i, (stop, value)) in new.stops.iter_mut().zip(supplied).enumerate() {
+        let Some((key, color)) = value else { continue };
+        let relocated = !preserved[i] && occurrences.get_mut(&key).is_some_and(|count| {
+            if *count == 0 { return false; }
+            *count -= 1;
+            true
+        });
+        if preserved[i] || relocated {
             stop.color = color;
         } else if old_inks.contains(&key.0)
             && let Some(plates) = stop.plates
