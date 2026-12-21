@@ -692,7 +692,7 @@ available JPG/PNG texture archive resolutions within the import size limit. Sear
 run in the background. Cancel stops an outstanding request, and an archive is applied only to the drawing that
 started the download. Choose Download and Add to keep an editable document material. Select Also save to User Library
 before downloading to keep the package for other drawings. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
-when saved or exported. No provider account is needed. Disconnect stops further requests.
+when saved in the drawing or exported as a ZIP material package. No provider account is needed. Disconnect stops further requests.
 
 ## Graphics
 

@@ -36,6 +36,7 @@ pub(super) struct Model {
 struct Job {
     cancel: Arc<AtomicBool>,
     result: Receiver<Result<Finished, String>>,
+    installs_material: bool,
 }
 
 impl Drop for Job {
@@ -64,7 +65,12 @@ enum Finished {
 }
 
 impl Model {
-    fn launch(&mut self, ui: &Ui, work: impl FnOnce(&AtomicBool) -> Result<Finished, String> + Send + 'static) -> Result<(), String> {
+    fn launch(
+        &mut self,
+        ui: &Ui,
+        installs_material: bool,
+        work: impl FnOnce(&AtomicBool) -> Result<Finished, String> + Send + 'static,
+    ) -> Result<(), String> {
         if self.job.is_some() || !self.consent {
             return Err(tl!("Material search is unavailable while another request is running.").into());
         }
@@ -80,19 +86,19 @@ impl Model {
                 ctx.request_repaint();
             })
             .map_err(|e| e.to_string())?;
-        self.job = Some(Job { cancel, result });
+        self.job = Some(Job { cancel, result, installs_material });
         Ok(())
     }
 
     fn search(&mut self, ui: &Ui, query: String, offset: usize) -> Result<(), String> {
-        self.launch(ui, move |cancel| {
+        self.launch(ui, false, move |cancel| {
             let page = Client::new(Https::default()).search(&query, offset, cancel).map_err(|e| e.to_string())?;
             Ok(Finished::Search { query, page })
         })
     }
 
     fn request_preview(&mut self, ui: &Ui, material: Material) -> Result<(), String> {
-        self.launch(ui, move |cancel| {
+        self.launch(ui, false, move |cancel| {
             let image = Client::new(Https::default()).preview(&material, cancel).map_err(|e| e.to_string())?;
             Ok(Finished::Preview { id: material.id().into(), image })
         })
@@ -100,7 +106,7 @@ impl Model {
 
     fn download(&mut self, ui: &Ui, material: Material, download: Download, drawing: Drawing) -> Result<(), String> {
         let keep = self.keep;
-        self.launch(ui, move |cancel| {
+        self.launch(ui, true, move |cancel| {
             let prepared = prepare_download(&material, &download, cancel)?;
             Ok(Finished::Download { drawing, id: material.id().into(), variant: variant(&download), prepared: Box::new(prepared), keep })
         })
@@ -109,6 +115,10 @@ impl Model {
     fn poll(&mut self, app: &mut VectorcraftApp) {
         let Some(job) = &self.job else { return };
         let cancelled = job.cancel.load(Ordering::Relaxed);
+        // A completed material belongs in its own edit, after the user's current gesture.
+        if job.installs_material && !cancelled && self.consent && app.session.in_interaction() {
+            return;
+        }
         let result = match job.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
@@ -325,7 +335,11 @@ mod tests {
         for (consent, cancelled) in [(true, true), (false, false)] {
             let (tx, result) = channel();
             tx.send(Ok(Finished::Search { query: "clay".into(), page: Page { materials: vec![], next_offset: Some(1) } })).unwrap();
-            let mut model = Model { consent, job: Some(Job { cancel: Arc::new(AtomicBool::new(cancelled)), result }), ..Default::default() };
+            let mut model = Model {
+                consent,
+                job: Some(Job { cancel: Arc::new(AtomicBool::new(cancelled)), result, installs_material: false }),
+                ..Default::default()
+            };
             model.poll(&mut app);
             assert!(model.job.is_none());
             assert!(model.next.is_none());
@@ -338,8 +352,11 @@ mod tests {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
         let (tx, result) = channel();
         tx.send(Ok(Finished::Search { query: "clay".into(), page: Page { materials: vec![], next_offset: Some(1) } })).unwrap();
-        app.three_d.library.source =
-            Model { consent: true, job: Some(Job { cancel: Arc::new(AtomicBool::new(false)), result }), ..Default::default() };
+        app.three_d.library.source = Model {
+            consent: true,
+            job: Some(Job { cancel: Arc::new(AtomicBool::new(false)), result, installs_material: false }),
+            ..Default::default()
+        };
         app.poll_finished_work();
         let source = &app.three_d.library.source;
         assert!(source.job.is_none());
@@ -357,5 +374,25 @@ mod tests {
         assert!(!first.matches(&app));
         assert!(app.session.set_active(0));
         assert!(first.matches(&app));
+    }
+
+    #[test]
+    fn material_install_completion_waits_for_an_unrelated_interaction() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        app.session.begin_interaction("Opacity").unwrap();
+        let (tx, result) = channel();
+        tx.send(Err("Download failed".into())).unwrap();
+        let mut model = Model {
+            consent: true,
+            job: Some(Job { cancel: Arc::new(AtomicBool::new(false)), result, installs_material: true }),
+            ..Default::default()
+        };
+        model.poll(&mut app);
+        assert!(model.job.is_some());
+        assert!(app.session.in_interaction());
+        app.session.cancel_interaction().unwrap();
+        model.poll(&mut app);
+        assert!(model.job.is_none());
     }
 }
