@@ -32,7 +32,8 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// by the bounds they are drawn in. Geometry effects and the perspective that type is drawn in are
 /// applied. The 3D effects of paths, type and groups, and every raster effect, are left out.
 /// `symbols` measures the symbol instances of `n`'s document. Hidden objects contribute no area,
-/// nor do objects, fills, or strokes at 0% opacity. `None` when `n` paints nothing.
+/// nor do objects, fills, or strokes at 0% opacity. Opacity masks and inline graphics in type do
+/// not change the areas. `None` when `n` paints nothing.
 pub fn painted_area(symbols: &SymbolBoxes, n: &Node) -> Option<PathData> {
     let has_opacity = |opacity: f32| opacity > 0.0;
     if !n.visible || !has_opacity(n.opacity) {
@@ -78,15 +79,18 @@ fn members_area(symbols: &SymbolBoxes, art: &Node) -> Option<PathData> {
     if !art.clips() {
         return unite(children.iter().filter_map(|c| painted_area(symbols, c)).collect());
     }
-    let first = children.first()?;
-    let (clip, rule) = effects::clip_outline(first)?;
-    // The clipping path's fills paint inside the region, its strokes and type background over it, unclipped.
+    let (first, rest) = children.split_first()?;
+    // As the renderer draws it: a type background always, unclipped; with a region to clip by, the
+    // clipping path's fill inside it with the clipped art, and its stroke over it, unclipped.
     let paint = first.clip_paint();
     let own = |part: Option<Node>| part.and_then(|p| painted_area(symbols, &unclipped(p)));
-    let inside: Vec<PathData> = children.iter().skip(1).filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect();
-    let clipped = unite(inside)
+    let background = own(paint.background);
+    let Some((clip, rule)) = effects::clip_outline(first) else {
+        return background;
+    };
+    let clipped = unite(rest.iter().filter_map(|c| painted_area(symbols, c)).chain(own(paint.fill)).collect())
         .and_then(|inside| nonempty(po::boolean(&inside, FillRule::NonZero, &PathData::from_bezpath(&clip), rule, po::BoolOp::Intersect)));
-    unite(clipped.into_iter().chain(own(paint.stroke)).chain(own(paint.background)).collect())
+    unite(clipped.into_iter().chain(own(paint.stroke)).chain(background).collect())
 }
 
 /// `n`, a part of a clipping path's paint ([`Node::clip_paint`]), measured as an ordinary path.
@@ -656,6 +660,51 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_at_no_opacity_paints_no_overlap_area_even_when_trimmed() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::LineCap;
+        use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+        let d = Document::new(200.0, 200.0);
+        let black = Paint::solid(Color::BLACK);
+        let below =
+            Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(black.clone(), Paint::None, 0.0)));
+        let mut line = BezPath::new();
+        line.move_to((20.0, 20.0));
+        line.line_to((40.0, 20.0));
+        let mut straight = Node::path(NodeId(2), PathData::from_bezpath(&line), Appearance::basic(Paint::None, black.clone(), 4.0));
+        assert!(!faces(&d, &[below.clone(), Arc::new(straight.clone())]).is_empty());
+        straight.appearance.stroke_mut().unwrap().opacity = 0.0;
+        let f = faces(&d, &[below.clone(), Arc::new(straight)]);
+        assert!(f.is_empty(), "{f:?}");
+
+        let center = Point::new(100.0, 100.0);
+        let mut path = BezPath::new();
+        path.move_to(center + (30.0, 0.0));
+        let arc = kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let mut curve = Node::path(NodeId(3), PathData::from_bezpath(&path), Appearance::basic(Paint::None, black, 150.0));
+        curve.appearance.stroke_mut().unwrap().cap = LineCap::Butt;
+        with_trim_inner_lobes(true, || {
+            assert!(effects::preview::drawn_own_art(&d.symbol_boxes(), &curve).is_some(), "the stroke is trimmed");
+            assert!(!faces(&d, &[below.clone(), Arc::new(curve.clone())]).is_empty());
+            curve.appearance.stroke_mut().unwrap().opacity = 0.0;
+            let f = faces(&d, &[below, Arc::new(curve)]);
+            assert!(f.is_empty(), "{f:?}");
+        });
+    }
+
+    #[test]
+    fn a_visible_stroke_overlaps_with_a_fill_at_no_opacity() {
+        let d = Document::new(100.0, 100.0);
+        let mut stroked = (*square(1, 0.0)).clone();
+        stroked.appearance.fill_mut().unwrap().opacity = 0.0;
+        let f = faces(&d, &[Arc::new(stroked), Arc::new(bar(2, 5.0, 15.0))]);
+        assert_eq!(face_at(&f, Point::new(10.25, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        assert!(face_at(&f, Point::new(7.0, 5.0)).is_none());
+    }
+
+    #[test]
     fn what_a_clipping_path_paints_is_part_of_its_clip_group() {
         let d = Document::new(100.0, 100.0);
         let clip_group = |mut clip: Node| {
@@ -674,6 +723,34 @@ mod tests {
         let stroked = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), outline);
         let f = faces(&d, &[clip_group(stroked), Arc::new(bar(3, 11.0, 20.0))]);
         assert_eq!(face_at(&f, Point::new(11.5, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn a_clipping_path_with_a_clear_fill_still_clips_its_children() {
+        let d = Document::new(100.0, 100.0);
+        let mut clip = bar(1, 0.0, 10.0);
+        clip.set_clipping_path(true);
+        clip.appearance.fill_mut().unwrap().opacity = 0.0;
+        let children = vec![Arc::new(clip), Arc::new(bar(2, 5.0, 15.0))];
+        let group = Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true }));
+        let f = faces(&d, &[group, Arc::new(bar(3, 0.0, 20.0))]);
+        assert_eq!(face_at(&f, Point::new(7.0, 5.0)).map(|f| f.members), Some(vec![0, 1]));
+        assert!(face_at(&f, Point::new(2.0, 5.0)).is_none(), "the clipping path's fill adds no area");
+        assert!(face_at(&f, Point::new(12.0, 5.0)).is_none(), "the child is clipped");
+    }
+
+    #[test]
+    fn a_clip_group_without_a_region_paints_nothing() {
+        let d = Document::new(100.0, 100.0);
+        let mut clip = Node::group(NodeId(4), vec![square(1, 0.0), square(2, 20.0)]);
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        assert!(effects::clip_outline(&clip).is_none());
+        let children = vec![Arc::new(clip), Arc::new(bar(3, 0.0, 40.0))];
+        let group = Arc::new(Node::new(NodeId(9), NodeKind::Group { children, clip: true }));
+        // As the renderer draws it, nothing to clip by hides the clipped art and the clipping path's paint.
+        let f = faces(&d, &[group, Arc::new(bar(5, 5.0, 15.0))]);
+        assert!(f.is_empty(), "{f:?}");
     }
 
     #[test]
