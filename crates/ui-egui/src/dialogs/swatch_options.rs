@@ -423,6 +423,10 @@ fn set_gradient_draft(fields: &mut DialogFields, key: &str, value: Value) -> Res
     if !value.is_null() && serde_json::from_value::<GradientPaint>(value.clone()).is_err() {
         return Err(FieldRefusal::Rejects(&value).message(key));
     }
+    let mut value = value;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("openingStops");
+    }
     fields.set(key, FieldValue::Json(value));
     Ok(())
 }
@@ -515,6 +519,16 @@ fn edit_gradient(
 ) -> egui::Response {
     let mut draft = gradient_draft(fields).ok().flatten().unwrap_or_else(|| opening.clone());
     let before = draft.clone();
+    let mut origins =
+        match fields.get("gradient") {
+            Some(FieldValue::Json(value)) => value.get("openingStops").and_then(|v| serde_json::from_value::<Vec<Option<usize>>>(v.clone()).ok()),
+            _ => None,
+        }
+        .filter(|sources| sources.len() == draft.gradient.stops.len())
+        .unwrap_or_else(|| {
+            if draft == *opening { (0..draft.gradient.stops.len()).map(Some).collect() } else { vec![None; draft.gradient.stops.len()] }
+        });
+    let old_origins = origins.clone();
     // A custom field is laid out as a single horizontal row by the dialog host. Keep all
     // editor controls in one column so the ramp cannot push the swatch/tint fields off the dialog.
     let mut response = ui
@@ -523,12 +537,18 @@ fn edit_gradient(
             if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
                 edit_freeform_swatch(ui, &mut draft, owner.coord_limit(), state, response)
             } else {
-                edit_ramp_swatch(ui, &mut draft, owner, colors, state, response)
+                edit_ramp_swatch(ui, &mut draft, owner, colors, state, &mut origins, response)
             }
         })
         .inner;
-    if draft != before {
-        let value = if draft == *opening { Value::Null } else { json!(draft) };
+    if draft != before || origins != old_origins {
+        let value = if draft == *opening {
+            Value::Null
+        } else {
+            let mut value = json!(draft);
+            value["openingStops"] = json!(origins);
+            value
+        };
         fields.set("gradient", FieldValue::Json(value));
         response.mark_changed();
     }
@@ -602,6 +622,7 @@ fn edit_ramp_swatch(
     owner: &vectorcraft_doc::Document,
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
+    origins: &mut Vec<Option<usize>>,
     mut response: egui::Response,
 ) -> egui::Response {
     let original_stops = editor_stops(&draft.gradient.stops);
@@ -619,6 +640,13 @@ fn edit_ramp_swatch(
         .sampler(&sampler)
         .show(ui);
     if let Some(stops) = editor.edit.events.committed() {
+        // Tags follow their source through moves and swaps, and repeat when a stop is copied.
+        // Carry the opening index across multiple edits of the local draft.
+        *origins = stops
+            .color
+            .iter()
+            .map(|stop| usize::try_from(stop.tag).ok().and_then(|tag| tag.checked_sub(1)).and_then(|i| origins.get(i).copied().flatten()))
+            .collect();
         draft.gradient.stops = app_stops(&draft.gradient, &draft.gradient.stops, stops);
         state.color = None;
     }
@@ -798,6 +826,17 @@ fn edit_params(swatch: &str, fields: &DialogFields) -> Value {
     let mut p = if fields.contains("color") { colour_params(fields) } else { json!({}) };
     if let Ok(Some(draft)) = gradient_draft(fields) {
         p["paint"] = crate::panels::swatch_paint_params(&Paint::Gradient(Box::new(draft)));
+        if let Some(FieldValue::Json(value)) = fields.get("gradient")
+            && let Some(origins) = value.get("openingStops").and_then(Value::as_array)
+            && let Some(stops) = p.pointer_mut("/paint/gradient/stops").and_then(Value::as_array_mut)
+            && stops.len() == origins.len()
+        {
+            for (stop, origin) in stops.iter_mut().zip(origins) {
+                if origin.is_u64() {
+                    stop["sourceStop"] = origin.clone();
+                }
+            }
+        }
     }
     p["name"] = json!(swatch);
     p["newName"] = json!(fields.text("name").unwrap_or_default());
