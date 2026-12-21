@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, BrushLookup, Variation};
 use vectorcraft_doc::{NodeId, NodeKind};
 
-use crate::draw2::{FEEDBACK, GestureTool, points_json};
+use crate::draw2::{FEEDBACK, GestureTool};
 use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
 
 /// Create a symbolism tool or the brush-aware Paintbrush (None = not one of ours).
@@ -149,7 +149,7 @@ impl SymbolismTool {
     pub fn command(&self, cx: &ToolContext) -> (String, Value) {
         let radius = self.diameter / 2.0;
         if self.id == "symbolSprayer" {
-            let pts = points_json(&self.points.iter().map(|(p, _)| *p).collect::<Vec<_>>());
+            let pts = Value::Array(self.points.iter().map(|(p, _)| json!([p.x, p.y])).collect());
             let attributes: serde_json::Map<String, Value> =
                 SPRAY_ATTRIBUTES.iter().zip(self.spray).map(|((_, key), mode)| (key.to_string(), json!(mode))).collect();
             let mut v = json!({"points": pts, "radius": radius, "density": self.density, "alt": self.alt, "attributes": attributes});

@@ -490,8 +490,10 @@ impl SmartPenTool {
 
     /// The next segment as a click at `h` would add it.
     fn rubber_band(&self, sp: &SubPath, h: Point) -> Option<BezPath> {
-        let mut sp = sp.clone();
-        sp.anchors.push(Anchor::corner(h));
+        // Leaving a handle uses the anchor and its immediate neighbours only.
+        let mut tail = sp.anchors.get_range(sp.anchors.len().saturating_sub(2)..)?;
+        tail.push(Anchor::corner(h));
+        let mut sp = SubPath::new(tail, sp.closed);
         let prev = sp.anchors.len().checked_sub(2)?;
         if self.curved {
             leave_handle(&mut sp, prev, true, SMOOTH_RATIO);

@@ -311,7 +311,7 @@ pub struct CanvasCache {
     /// The Repeater panel's information for document identity, revision, and full selection.
     pub(crate) repeater_info: Option<((u64, u64, vectorcraft_doc::Selection), Option<serde_json::Value>)>,
     /// The Attributes panel's values and whether they apply, for the panel's key.
-    pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (vectorcraft_engine::cmd::AttributesInfo, bool))>,
+    pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (Arc<vectorcraft_engine::cmd::AttributesInfo>, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.
     pub(crate) svg_info: Option<(crate::panels::svg_interactivity::SelKey, crate::panels::svg_interactivity::Info)>,
     /// The CSS Properties panel's code, for the panel's key.
