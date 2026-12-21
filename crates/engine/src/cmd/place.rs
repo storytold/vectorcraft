@@ -1468,6 +1468,7 @@ pub struct QueueJob {
 pub struct QueueRead {
     /// The document the files were read for (`DocState::uid`).
     doc: u64,
+    limit: f64,
     params: Value,
     entries: Vec<Value>,
     files: Vec<Value>,
@@ -1541,7 +1542,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>, limit: f64) -> Result<Queu
         }
     }
     crate::cancel::check()?;
-    Ok(QueueRead { doc, params: p, entries, files, skipped })
+    Ok(QueueRead { doc, limit, params: p, entries, files, skipped })
 }
 
 /// The format id of the file `q` names when it is a PDF, `.ai` or `.ait` file (a path with one of
@@ -1580,8 +1581,12 @@ impl Session {
     /// with the files `read` holds instead of reading them again → `file.place.queue`'s reply. The
     /// document the files were read for must be the active one.
     pub fn place_queue_read(&mut self, read: QueueRead) -> Result<Value> {
-        if self.doc()?.uid != read.doc {
+        let active = self.doc()?;
+        if active.uid != read.doc {
             return Err(bad(QUEUE, NOT_ACTIVE));
+        }
+        if active.doc.coord_limit() != read.limit {
+            return Err(bad(QUEUE, "the destination canvas changed; prepare the place queue again"));
         }
         let params = read.params.clone();
         self.queue_hand_off = Some(read);
@@ -1646,16 +1651,21 @@ fn thumbnail_png(l: Loaded, px: f64) -> Result<String> {
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
-    read_info(p)
+    read_info_with_limit(p, s.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()))
 }
 
-/// `file.place.info` with `p`, without the session (on the desktop the Place dialog reads its
-/// files' lines this way off the UI thread).
+/// `file.place.info` with `p`, without a destination document (the standard canvas limit).
 pub fn read_info(p: &Value) -> Result<Value> {
+    read_info_with_limit(p, crate::MAX_COORD)
+}
+
+/// `file.place.info` for the destination canvas, without borrowing the session (the desktop
+/// Place dialog reads its files' lines this way off the UI thread).
+pub fn read_info_with_limit(p: &Value, limit: f64) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None, s.active().map_or(crate::MAX_COORD, |st| st.doc.coord_limit()))?;
+    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None, limit)?;
     let natural = l.natural;
     let mut out = json!({
         "name": l.name,

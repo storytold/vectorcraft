@@ -540,6 +540,7 @@ fn source(app: &VectorcraftApp, file: &Value) -> Option<Value> {
 fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit) -> Vec<String> {
     if crate::placing::available(app) {
         let sources: Vec<Option<Value>> = files.iter().map(|f| source(app, f)).collect();
+        let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
         let (tx, read) = std::sync::mpsc::channel();
         // The automation roots in force here are in force there.
         let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
@@ -550,8 +551,10 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
                     .map(|p| match p {
                         None => "not found".to_string(),
                         Some(p) => line(
-                            vectorcraft_engine::guard::catch_panic(|| vectorcraft_engine::cmd::place::read_info(p).map_err(|e| e.to_string()))
-                                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)"))),
+                            vectorcraft_engine::guard::catch_panic(|| {
+                                vectorcraft_engine::cmd::place::read_info_with_limit(p, limit).map_err(|e| e.to_string())
+                            })
+                            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)"))),
                             units,
                         ),
                     })
