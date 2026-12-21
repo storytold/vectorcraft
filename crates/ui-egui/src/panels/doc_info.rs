@@ -3,6 +3,7 @@
 //! linked and embedded images, repeat objects), for the whole document or the selection only. The flyout picks one category (or all)
 //! and saves the text report (`docInfo.save`, the report File → Package writes too).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft::keymap::CommandRef;
@@ -192,9 +193,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 Text::new(title).role(TypeRole::Heading).show(ui);
                 if rows.is_empty() {
                     Text::new(tl!("None").to_string()).shade(Shade::Muted).show(ui);
+                    return;
                 }
                 let id = s["id"].as_str().unwrap_or_default();
                 let named = named_rows(id, rows);
+                let images = image_rows(&i, id);
                 for (k, r) in rows.iter().enumerate() {
                     let (label, value) = (r[0].as_str().unwrap_or_default(), r[1].as_str().unwrap_or_default());
                     if value.is_empty() {
@@ -206,9 +209,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                             Text::new(super::label_or_name(label, !named.contains(&k)).to_string()).shade(Shade::Muted).show(ui);
                         }
                     } else {
-                        let shown = shown_value(&i, id, k, (label, value), named.contains(&k)).unwrap_or_else(|| value.to_string());
+                        let shown = shown_value(&i, id, k, (label, value), named.contains(&k), &images).map_or(Cow::Borrowed(value), Cow::Owned);
                         if row(ui, super::label_or_name(label, !named.contains(&k)), &shown) {
-                            copy = Some(shown);
+                            copy = Some(shown.into_owned());
                         }
                     }
                 }
@@ -243,7 +246,7 @@ fn brush_value(value: &str) -> &str {
 /// kinds of the gradients no swatch names. Names (fonts, files, faces, swatches) stay as they are.
 /// None when the row's value is shown as `document.info` gives it, or the values do not match the
 /// row.
-fn shown_value(info: &Value, id: &str, k: usize, (label, value): (&str, &str), named: bool) -> Option<String> {
+fn shown_value(info: &Value, id: &str, k: usize, (label, value): (&str, &str), named: bool, images: &[&Value]) -> Option<String> {
     let entry = |list: &str| info[list].get(k).filter(|e| e["name"] == label || e["font"] == label);
     match id {
         "document" if !named => match label {
@@ -264,14 +267,23 @@ fn shown_value(info: &Value, id: &str, k: usize, (label, value): (&str, &str), n
         "fonts" => font_use_value(entry("fontUses")?),
         "fontDetails" => font_detail_value(entry("fontDetails")?),
         "linkedImages" | "embeddedImages" => {
-            let linked = id == "linkedImages";
-            let image = info["imageObjects"].as_array()?.iter().filter(|o| o["linked"] == linked).nth(k).filter(|o| o["name"] == label)?;
+            let image = images.get(k).filter(|o| o["name"] == label)?;
             image_value(image)
         }
         "repeats" => repeat_value(entry("repeatObjects")?),
         "gradients" => gradient_value(entry("gradientObjects")?),
         _ => None,
     }
+}
+
+/// The image entries in a section's row order, so each displayed row can look up its entry by position.
+fn image_rows<'a>(info: &'a Value, id: &str) -> Vec<&'a Value> {
+    let linked = match id {
+        "linkedImages" => true,
+        "embeddedImages" => false,
+        _ => return Vec::new(),
+    };
+    info["imageObjects"].as_array().into_iter().flatten().filter(|o| o["linked"] == linked).collect()
 }
 
 /// A transparency row of Document (`label`) in the interface language, from `document.info`'s
@@ -654,11 +666,12 @@ mod tests {
         let section = info["sections"].as_array().unwrap().iter().find(|s| s["id"] == id).unwrap_or_else(|| panic!("no {id}"));
         let rows = section["rows"].as_array().unwrap();
         let named = named_rows(id, rows);
+        let images = image_rows(info, id);
         rows.iter()
             .enumerate()
             .map(|(k, r)| {
                 let (label, value) = (r[0].as_str().unwrap(), r[1].as_str().unwrap());
-                (label.to_string(), shown_value(info, id, k, (label, value), named.contains(&k)).unwrap_or_else(|| value.to_string()))
+                (label.to_string(), shown_value(info, id, k, (label, value), named.contains(&k), &images).unwrap_or_else(|| value.to_string()))
             })
             .collect()
     }
