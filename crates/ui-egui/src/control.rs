@@ -259,6 +259,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "nativeMenuBar": app.services.native_menu.is_some(),
         // Saves and exports still being written in the background (Background Save / Export).
         "background": app.background.jobs.iter().filter(|j| !j.label.is_empty()).map(|j| j.label.as_str()).collect::<Vec<_>>(),
+        // Current plug-in filter runs, separate from background saves and exports. Reading them
+        // does not poll a worker or apply its output.
+        "pluginRuns": crate::plugin_runs::inspect(app),
         // Documents still being read off the UI thread (File › Open, Open Recent): their paths, without
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
