@@ -44,6 +44,7 @@ impl Document {
             rulers,
             artboard_ruler_origins,
             color_mode,
+            normal_char_default_color,
             canvas,
             artboards,
             layers: _,
@@ -122,6 +123,7 @@ impl Document {
             && *rulers == other.rulers
             && *artboard_ruler_origins == other.artboard_ruler_origins
             && *color_mode == other.color_mode
+            && *normal_char_default_color == other.normal_char_default_color
             && *canvas == other.canvas
             && *artboards == other.artboards
             && *swatches == other.swatches
@@ -276,7 +278,7 @@ impl Document {
             rulers: RulerMode::Artboard,
             artboard_ruler_origins: BTreeMap::new(),
             color_mode: mode,
-            normal_char_black_in_document_mode: false,
+            normal_char_default_color: None,
             canvas: CanvasKind::Standard,
             artboards: vec![Artboard {
                 id: 1,

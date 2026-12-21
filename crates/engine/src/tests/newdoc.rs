@@ -1127,6 +1127,50 @@ fn legacy_print_documents_keep_their_original_normal_character_baseline() {
 }
 
 #[test]
+fn normal_style_baseline_follows_mode_conversion_only_when_art_is_converted() {
+    use vectorcraft_color::{Color, Paint};
+    for convert in [false, true] {
+        let mut s = new_doc(json!({"colorMode": "rgb"}));
+        let id = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": convert})).unwrap();
+        let original = first_run(&s, &id).fill;
+        if !convert {
+            assert_eq!(original, Paint::solid(Color::BLACK));
+        }
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+        assert_eq!(first_run(&s, &id).fill, cyan);
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
+        assert_eq!(first_run(&s, &id).fill, original);
+    }
+}
+
+#[test]
+fn a_legacy_profile_keeps_the_normal_baseline_of_its_symbol_text() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = Session::new();
+    let legacy = vectorcraft_doc::Document::new_with_mode(200.0, 200.0, ColorMode::Cmyk);
+    s.add_document(legacy, None);
+    s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Symbol"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Text Symbol"})).unwrap();
+    let profile = (*s.doc().unwrap().doc).clone();
+    let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
+    let new = settings.document_from_profile(profile);
+    s.add_document(new, None);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+    let symbol = s.doc().unwrap().doc.symbols.iter().find(|symbol| symbol.name == "Text Symbol").unwrap();
+    let mut fills = Vec::new();
+    symbol.art.walk(&mut |node| {
+        if let vectorcraft_doc::NodeKind::Text(text) = &node.kind {
+            fills.extend(text.runs.iter().map(|run| run.style.fill.clone()));
+        }
+    });
+    assert!(!fills.is_empty());
+    assert!(fills.iter().all(|fill| fill == &cyan));
+}
+
+#[test]
 fn normal_style_redefinition_and_clear_overrides_share_the_document_default_color() {
     use vectorcraft_color::{Color, Paint};
     for (mode, black) in [("cmyk", Color::cmyk(0.0, 0.0, 0.0, 1.0)), ("rgb", Color::BLACK)] {

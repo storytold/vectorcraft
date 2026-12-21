@@ -469,6 +469,11 @@ fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, u
     n
 }
 
+/// Whether any stored character runs rely on the document's style baselines.
+pub(crate) fn has_character_style_users(d: &Document) -> bool {
+    !uses(d, Kind::Char).is_empty()
+}
+
 /// How many runs (char) or paragraphs (para) use `name` (see [`uses`]).
 fn uses_of(uses: &std::collections::HashMap<Option<String>, usize>, kind: Kind, name: &str) -> usize {
     uses.get(&(name != kind.normal()).then(|| name.to_string())).copied().unwrap_or(0)
@@ -611,11 +616,10 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
 
 /// The implicit Normal character defaults, preserving the RGB baseline of older documents.
 fn default_char_style(d: &Document) -> CharStyle {
-    let mut style = CharStyle::default();
-    if d.normal_char_black_in_document_mode {
-        style.fill = vectorcraft_color::Paint::solid(super::newart::default_black(d.color_mode));
+    CharStyle {
+        fill: vectorcraft_color::Paint::solid(d.normal_char_default_color.unwrap_or(vectorcraft_color::Color::BLACK)),
+        ..CharStyle::default()
     }
-    style
 }
 
 /// `attrs` in the form `charStyle.new` (`para`: `paraStyle.new`) stores them in `d`, or `None`

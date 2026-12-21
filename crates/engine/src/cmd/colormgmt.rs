@@ -1330,6 +1330,8 @@ fn convert_setting_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Colo
 
 /// The fill and stroke colors of `d`'s character and paragraph styles, converted with `conv`.
 fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color) {
+    let normal = conv(&d.normal_char_default_color.unwrap_or(Color::BLACK));
+    d.normal_char_default_color = (normal != Color::BLACK).then_some(normal);
     // A tint of a global swatch is the converted swatch's color at its tint, which
     // [`convert_colors`] already gave it.
     let bases = global_bases(d);

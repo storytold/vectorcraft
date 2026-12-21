@@ -466,7 +466,9 @@ impl DocSettings {
     /// document of the Film & Video profile and hidden in the others.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
-        d.normal_char_black_in_document_mode = true;
+        if self.color_mode == ColorMode::Cmyk {
+            d.normal_char_default_color = Some(super::newart::default_black(self.color_mode));
+        }
         d.units = self.units;
         d.raster_effects_ppi = self.raster_effects_ppi;
         d.setup.bleed = self.bleed;
@@ -507,6 +509,7 @@ impl DocSettings {
             super::colormgmt::set_color_mode(&mut profile, self.color_mode, true, None, super::colormgmt::Grays::Profile);
         }
         let profile_next_id = profile.peek_next_id();
+        let profile_normal_color = profile.normal_char_default_color;
         let mut d = self.document();
         d.swatches = profile.swatches;
         d.swatch_groups = profile.swatch_groups;
@@ -558,6 +561,11 @@ impl DocSettings {
         d.fix_next_id();
         let layer = d.alloc_id();
         d.layers = vec![Arc::new(Node::layer(layer, "Layer 1", LayerColor::Preset(0)))];
+        // Retained character runs must keep the baseline against which their overrides were made.
+        // With no retained type, start with the new document's own implicit black.
+        if super::textstyles::has_character_style_users(&d) {
+            d.normal_char_default_color = profile_normal_color;
+        }
         // Images only the profile's art used stay behind: an image is kept when an object of the new
         // document names it in its `key`, as a native save keeps only the images its objects name.
         let images = std::mem::take(&mut d.images);
