@@ -9,10 +9,8 @@
 //! the same gradient in grey (how stop opacity is written) gets its opacity stops back, and a shape
 //! clipping a gradient that fills it becomes one path with the gradient.
 
-use std::cell::OnceCell;
 use std::sync::Arc;
 
-use craft::pdf::interpret::StitchingLimits;
 use craft::pdf::interpret::pattern::ShadingPattern;
 use craft::pdf::interpret::shading::{ShadingFunction, ShadingType};
 use craft_geom::PathData;
@@ -38,7 +36,7 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
     let m = sp.matrix;
     let cs = &sp.shading.color_space;
     let [start, end] = *domain;
-    let input = |t: f32| start + (end - start) * t;
+    let input = |t: f32| if t == 1.0 { end } else { start + (end - start) * t };
     let at = |t: f32| function.eval(&smallvec::smallvec![input(t)]);
     let outputs = at(0.0)?.len();
     let space = colors.shading_space(cs, outputs, inks);
@@ -61,24 +59,7 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         pts.push(s);
     }
     let pieces = [pts];
-    // Read the function bounds on the first attempt to correct an end.
-    let cached_insets = OnceCell::new();
-    let insets = || {
-        cached_insets.get_or_init(|| {
-            let distance = END_INSET / (end - start).abs().max(END_INSET);
-            // The shading's declared ends: `input(1.0)` can round to just inside `end`.
-            match function {
-                ShadingFunction::Single(f) => {
-                    let bounds = f.stitching_limits();
-                    [start, end].map(|x| (0..outputs).map(|k| end_inset(bounds?, x, k, distance)).collect())
-                }
-                ShadingFunction::Multiple(all) => {
-                    [start, end].map(|x| all.iter().map(|f| end_inset(f.stitching_limits()?, x, 0, distance)).collect())
-                }
-            }
-        })
-    };
-    let (kept, exact) = stop_samples(&pieces, &sample, &insets, &|tints| colors.fits_one_stop(space, tints));
+    let (kept, exact) = stop_samples(&pieces, &sample, &|tints| colors.fits_one_stop(space, tints));
     colors.lost_tints |= !exact;
     // An ink that paints only at samples dropped is still a spot swatch.
     for s in pieces.iter().flatten() {
@@ -255,6 +236,23 @@ fn tints_follow(pts: &[Sample], stops: &[Sample]) -> bool {
     })
 }
 
+/// Checks for a color change between stops that have the same alternate color.
+fn keeps_visible_changes(samples: &[Sample], stops: &[Sample]) -> bool {
+    let mut samples = samples.iter().peekable();
+    for pair in stops.windows(2) {
+        let [a, b] = pair else { continue };
+        while let Some(sample) = samples.next_if(|sample| sample.offset < b.offset) {
+            if sample.offset > a.offset && a.same_color(b) {
+                let t = (sample.offset - a.offset) / (b.offset - a.offset);
+                if a.rgb.into_iter().zip(b.rgb).zip(sample.rgb).any(|((a, b), value)| (a + (b - a) * t - value).abs() > LEVELS) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// How far (in tint) a span may stray from a straight line in [`corner`].
 const STRAIGHT: f32 = 1e-4;
 
@@ -289,65 +287,11 @@ fn corner(sample: &dyn Fn(f32) -> Option<Sample>, mut lo: Sample, mut hi: Sample
     [mid, lo, hi].iter().find(|s| fits(&s.tints)).cloned()
 }
 
-/// How far past each domain end the interpreter lays out a stitching function, in units of its
-/// input, with a little room for rounding. An end correction can extrapolate a tint this far.
-const END_INSET: f32 = 1.1e-4;
-
-type EndInsets = [Vec<Option<EndInset>>; 2];
-
-struct EndInset {
-    distance: f32,
-    range: (f32, f32),
-}
-
-fn end_inset(bounds: StitchingLimits<'_>, x: f32, output: usize, distance: f32) -> Option<EndInset> {
-    let (lo, hi) = bounds.domain;
-    if !lo.is_finite() || !hi.is_finite() || lo > hi || (x != lo && x != hi) {
-        return None;
-    }
-    let (lo, hi) = match bounds.ranges {
-        Some(ranges) => *ranges.get(output)?,
-        None => (0.0, 1.0),
-    };
-    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some(EndInset { distance, range: (lo, hi) })
-}
-
-/// The end `s` of a piece of an axis when its tints `fit` one stop. A steep ramp between two inks
-/// may still have some of the other ink at an axis end. If it doesn't fit, ask for `insets`
-/// and try taking each tint within [`TINT_SLACK`] of 0 or 1 as that when the line from `inner`
-/// gets there within its inset. A tint with no inset is read exactly.
-fn settled<'a>(s: &Sample, inner: Option<&Sample>, insets: &dyn Fn() -> &'a EndInsets, fits: &dyn Fn(&[f32]) -> bool) -> Option<Sample> {
-    let mut s = s.clone();
-    if !fits(&s.tints) {
-        // A hard change within the axis is not an end of the function's domain.
-        let inner = inner.filter(|_| s.offset <= 0.0 || s.offset >= 1.0)?;
-        let run = (s.offset - inner.offset).abs().max(1e-9);
-        let [start, end] = insets();
-        let insets = if s.offset <= 0.0 { start } else { end };
-        for ((t, from), inset) in s.tints.iter_mut().zip(&inner.tints).zip(insets) {
-            let Some(inset) = inset else { continue };
-            let (lo, hi) = inset.range;
-            let reached = *t + (*t - from) * inset.distance / run;
-            if lo <= 0.0 && *t <= TINT_SLACK && reached <= 0.0 {
-                *t = 0.0;
-            } else if hi >= 1.0 && *t >= 1.0 - TINT_SLACK && reached >= 1.0 {
-                *t = 1.0;
-            }
-        }
-    }
-    fits(&s.tints).then_some(s)
-}
-
 /// The stops of one piece of an axis for its ink tints: the samples of `pts` its tints bend at,
-/// each end [`settled`], and each other one that doesn't `fit` one stop replaced by the
+/// with each interior sample that doesn't `fit` one stop replaced by the
 /// [`corner`] beside it. Two neighboring samples can stand for one turn. `None` when an end
 /// doesn't fit, there is no such corner, or the tints stray from the lines between these stops.
-fn ink_stops<'a>(
-    pts: &[Sample],
-    sample: &dyn Fn(f32) -> Option<Sample>,
-    insets: &dyn Fn() -> &'a EndInsets,
-    fits: &dyn Fn(&[f32]) -> bool,
-) -> Option<Vec<Sample>> {
+fn ink_stops(pts: &[Sample], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> Option<Vec<Sample>> {
     let kept: Vec<&Sample> = linear_keep(pts, |s| &s.tints).into_iter().filter_map(|k| pts.get(k)).collect();
     let mut out: Vec<Sample> = Vec::with_capacity(kept.len());
     let mut i = 0usize;
@@ -355,10 +299,8 @@ fn ink_stops<'a>(
     let mut previous_lo = None;
     while let Some(&s) = kept.get(i) {
         // An end has no turn beside it to search for.
-        let end = i == 0 || i + 1 == kept.len();
-        if end || fits(&s.tints) {
-            let inner = if i == 0 { pts.get(1) } else { pts.iter().nth_back(1) };
-            out.push(settled(s, inner, insets, fits)?);
+        if fits(&s.tints) {
+            out.push(s.clone());
             previous_lo = i.checked_sub(1).and_then(|j| kept.get(j)).map(|before| (before.offset + s.offset) / 2.0);
             i += 1;
             continue;
@@ -411,14 +353,8 @@ fn ink_stops<'a>(
 /// ink tints run straight between them too. Otherwise keep those its ink tints bend at, when
 /// possible ([`ink_stops`]). When neither holds, keep the samples its color bends at: one that
 /// doesn't fit becomes an RGB stop, and when each fits, the tints between them are lost
-/// (the returned flag is false). `insets` supplies the distance inside each axis end for each
-/// tint, only if [`settled`] needs it.
-fn stop_samples<'a>(
-    pieces: &[Vec<Sample>],
-    sample: &dyn Fn(f32) -> Option<Sample>,
-    insets: &dyn Fn() -> &'a EndInsets,
-    fits: &dyn Fn(&[f32]) -> bool,
-) -> (Vec<Sample>, bool) {
+/// (the returned flag is false).
+fn stop_samples(pieces: &[Vec<Sample>], sample: &dyn Fn(f32) -> Option<Sample>, fits: &dyn Fn(&[f32]) -> bool) -> (Vec<Sample>, bool) {
     let mut out = vec![];
     let mut exact = true;
     for piece in pieces {
@@ -426,7 +362,9 @@ fn stop_samples<'a>(
         let all_fit = look.iter().all(|s| fits(&s.tints));
         if all_fit && tints_follow(piece, &look) {
             out.extend(look);
-        } else if let Some(inks) = ink_stops(piece, sample, insets, fits) {
+        } else if let Some(inks) = ink_stops(piece, sample, fits)
+            && keeps_visible_changes(piece, &inks)
+        {
             out.extend(inks);
         } else {
             out.extend(look);
@@ -452,6 +390,8 @@ const FUNCTION_ACROSS: usize = 256;
 /// The function evaluations function-based shadings may take in one import, together: a file
 /// can fill any number of paths with them, each a function of any length.
 pub(crate) const MAX_FUNCTION_EVALUATIONS: usize = 200_000;
+/// Optional tint searches can refine up to one gradient's worth of hard changes per import.
+const MAX_TINT_SEARCH_EVALUATIONS: usize = MAX_FUNCTION_STOPS / 2 * HALVINGS;
 /// What averaging a function-based shading takes ([`function_average`]).
 const AVERAGE_EVALUATIONS: usize = (FUNCTION_GRID + 1) * (FUNCTION_GRID + 1);
 
@@ -469,6 +409,7 @@ pub fn function_evaluation_limit() -> usize {
 /// What is left of one import's function evaluations ([`MAX_FUNCTION_EVALUATIONS`]).
 pub(crate) struct FunctionBudget {
     left: std::cell::Cell<usize>,
+    tint_search_left: std::cell::Cell<usize>,
     /// The evaluations taken (tests).
     #[cfg(any(test, feature = "read-count"))]
     taken: std::cell::Cell<usize>,
@@ -478,9 +419,19 @@ impl FunctionBudget {
     pub(crate) fn new() -> Self {
         Self {
             left: std::cell::Cell::new(MAX_FUNCTION_EVALUATIONS),
+            tint_search_left: std::cell::Cell::new(MAX_TINT_SEARCH_EVALUATIONS),
             #[cfg(any(test, feature = "read-count"))]
             taken: std::cell::Cell::new(0),
         }
+    }
+
+    fn reserve_tint_search(&self, evaluations: usize, reserve: usize) -> bool {
+        let Some(left) = self.tint_search_left.get().checked_sub(evaluations) else { return false };
+        if self.left.get() <= reserve + evaluations {
+            return false;
+        }
+        self.tint_search_left.set(left);
+        true
     }
 
     /// Take one evaluation, leaving at least `reserve`: `false` when there isn't one.
@@ -932,16 +883,12 @@ fn function_stops(
         }
         Some(Sample { offset: s, read: s, rgb: [r, g, b], tints })
     };
-    // Changes of the tints are looked for (twice an interval at most) while twice the samples
-    // still to take are left.
-    let spare = |samples: usize| budget.left.get() > AVERAGE_EVALUATIONS + 2 * (samples + HALVINGS);
-    let (pieces, mut lost_tints) = function_pieces(&sample, &spare, by_color)?;
+    let (pieces, mut lost_tints) = function_pieces(&sample, budget, by_color)?;
     let mut kept = vec![];
     if !lost_tints {
         let exact;
-        // A function of two inputs is not a stitching one: its ends are read exactly.
-        let insets = [Vec::new(), Vec::new()];
-        (kept, exact) = stop_samples(&pieces, &sample, &|| &insets, &|tints| colors.fits_one_stop(space, tints));
+        let tint_sample = |s| budget.reserve_tint_search(1, AVERAGE_EVALUATIONS).then(|| sample(s)).flatten();
+        (kept, exact) = stop_samples(&pieces, &tint_sample, &|tints| colors.fits_one_stop(space, tints));
         lost_tints = !exact;
         if readable_inks && (kept.len() > MAX_FUNCTION_STOPS || budget.left.get() <= AVERAGE_EVALUATIONS) {
             (kept, lost_tints) = (vec![], true);
@@ -992,24 +939,31 @@ fn halve(sample: &dyn Fn(f32) -> Option<Sample>, lo: &Sample, hi: &Sample, by_co
 
 /// Read the pieces of an axis between hard changes of its color and, unless `by_color`, of its ink
 /// tints. Those of the tints alone are left out from where they are past the stop limit, or from
-/// where no evaluations are to `spare` for them with the samples still to take; the flag says
+/// where the budget cannot cover them alongside the remaining color samples; the flag says
 /// whether any may be. It stops early where the color alone passes the limit.
-fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>, spare: &dyn Fn(usize) -> bool, mut by_color: bool) -> Option<(Vec<Vec<Sample>>, bool)> {
+fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>, budget: &FunctionBudget, mut by_color: bool) -> Option<(Vec<Vec<Sample>>, bool)> {
     let mut last = sample(0.0)?;
     let mut pieces: Vec<Vec<Sample>> = vec![vec![last.clone()]];
     // The stops at hard changes of color, and at those of the tints alone.
     let (mut stops, mut tint_stops) = (1, 0);
     for k in 1..=FUNCTION_SAMPLES {
         let s = sample(k as f32 / FUNCTION_SAMPLES as f32)?;
-        if !same_tints(&last.tints, &s.tints) {
-            by_color |= stops + tint_stops > MAX_FUNCTION_STOPS || !spare(FUNCTION_SAMPLES - k);
+        let color_changes = !last.same_color(&s);
+        let tint_changes = !same_tints(&last.tints, &s.tints);
+        let reserve = AVERAGE_EVALUATIONS + 2 * (FUNCTION_SAMPLES - k);
+        let spare = || stops + tint_stops <= MAX_FUNCTION_STOPS && budget.reserve_tint_search(HALVINGS, reserve + HALVINGS);
+        let mixed_near_limit = color_changes && !last.tints.is_empty() && budget.left.get() <= reserve + 2 * HALVINGS;
+        if mixed_near_limit || tint_changes && !by_color && !color_changes && !spare() {
+            by_color = true;
         }
-        if !last.same_color(&s) || !by_color && !last.same(&s) {
+        if color_changes || !by_color && tint_changes {
             let (mut lo, mut hi) = halve(sample, &last, &s, by_color)?;
-            if !by_color && lo.same_color(&hi) && !last.same_color(&s) {
-                // A change of the tints alone beside one of the color: a hard one of those first.
+            if color_changes && !by_color && lo.same_color(&hi) {
+                // A tint change can precede a visible edge. Keep the color search even if the
+                // allowance for separate tint searches runs out.
+                by_color = !spare();
                 let (a, b) = halve(sample, &last, &s, true)?;
-                if !a.same_color(&b) && a.jumps_to(&b) {
+                if by_color || !a.same_color(&b) && a.jumps_to(&b) {
                     (lo, hi) = (a, b);
                 }
             }
@@ -1028,6 +982,42 @@ fn function_pieces(sample: &dyn Fn(f32) -> Option<Sample>, spare: &dyn Fn(usize)
         }
     }
     Some((pieces, by_color || stops + tint_stops > MAX_FUNCTION_STOPS))
+}
+
+#[cfg(test)]
+#[test]
+fn visible_color_edges_do_not_use_the_tint_search_allowance() {
+    let sample = |offset: f32| {
+        let t = if offset >= 0.5 { 1.0 } else { 0.0 };
+        Some(Sample { offset, read: offset, rgb: [t; 3], tints: smallvec::smallvec![t, 1.0 - t] })
+    };
+    let budget = FunctionBudget::new();
+    budget.tint_search_left.set(0);
+    let (pieces, lost_tints) = function_pieces(&sample, &budget, false).unwrap();
+    assert_eq!(pieces.len(), 2);
+    assert!(!lost_tints);
+}
+
+#[cfg(test)]
+#[test]
+fn a_tight_budget_prioritizes_the_visible_edge_of_a_mixed_span() {
+    let tint_edge = 1.0 - 0.75 / FUNCTION_SAMPLES as f32;
+    let color_edge = 1.0 - 0.25 / FUNCTION_SAMPLES as f32;
+    for tint_returns in [false, true] {
+        let budget = FunctionBudget::new();
+        budget.left.set(AVERAGE_EVALUATIONS + FUNCTION_SAMPLES + HALVINGS + 2);
+        let sample = |offset: f32| {
+            if !budget.take(AVERAGE_EVALUATIONS) {
+                return None;
+            }
+            let tint = if offset >= tint_edge && (!tint_returns || offset < color_edge) { 1.0 } else { 0.0 };
+            let color = if offset >= color_edge { 1.0 } else { 0.0 };
+            Some(Sample { offset, read: offset, rgb: [color; 3], tints: smallvec::smallvec![tint, 1.0 - tint] })
+        };
+        let (pieces, lost_tints) = function_pieces(&sample, &budget, false).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert!(lost_tints);
+    }
 }
 
 /// The colour a function-based shading averages to over its domain, for one that has no gradient

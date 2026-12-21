@@ -405,15 +405,13 @@ fn a_little_of_a_second_spot_ink_at_the_ends_of_a_gradient_is_not_dropped_withou
         "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0.00390625] /N 1 >>",
         "<< /FunctionType 2 /Domain [0 1] /C0 [0.00390625] /C1 [0.00390625] /N 1 >>"
     );
-    // Harbor clamps about 0.000122 before the axis end, leaving about 0.004 tint.
-    // A constant alternate color leaves only the tints to drive refinement. The final span's
-    // midpoint is about 0.0024 off the line between the samples, below the refinement threshold.
-    // The old rule would extrapolate 0.004 + (0.004 - 0.625) * 0.00011 / (1/64) below zero.
+    // Harbor clamps about 0.000122 before the axis end and keeps a tint of 0.004.
+    // The alternate color is constant throughout the gradient.
     let clamped = format!(
         "<< /FunctionType 3 /Domain [0 0.9998779296875] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
-        "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.625] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0] /N 1 >>"
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.625] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.004] /N 1 >>"
     );
-    let floored = clamped.replace("/Domain [0 0.9998779296875]", "/Domain [0 1] /Range [0.004 1]");
+    let floored = clamped.replace("/Domain [0 0.9998779296875]", "/Domain [0 1] /Range [0.004 1]").replace("/C1 [0.004]", "/C1 [0]");
     for (harbor, tint) in [(inside, CYAN_MAGENTA), (plateau, CYAN_MAGENTA), (clamped, "{ pop pop 0 0 0 1 }"), (floored, "{ pop pop 0 0 0 1 }")] {
         let r = harbor_berry(&format!("{AXIAL} /Function [{harbor} {rising}]"), tint);
         let stops = gradient_stops(&r.document);
@@ -432,6 +430,7 @@ fn sampled_stitching_functions_keep_spot_colors_only_at_their_domain_ends() {
     let falling = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
     let harbor = format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{sampled_ref} 0 R {falling}] >>");
     let inside = harbor.replace("/FunctionType 3 /Domain [0 1]", "/FunctionType 3 /Domain [0 2]").replace("/C1 [0]", "/C1 [-63.75]");
+    let residual = harbor.replace("/C1 [0]", "/C1 [0.001]");
     // Berry is 0 up to 0.984375, then rises to 1: an exponential function, or a stitching one.
     let berry = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>".to_owned();
     let stitched_berry = format!(
@@ -447,6 +446,7 @@ fn sampled_stitching_functions_keep_spot_colors_only_at_their_domain_ends() {
         (&harbor, &stitched_berry, 2, Some("Berry")),
         (&harbor, &stitched_berry, 16_384, Some("Berry")),
         (&inside, &stitched_berry, 16_384, None),
+        (&residual, &stitched_berry, 2, None),
     ];
     for (harbor, berry, size, swatch) in cases {
         let resources = format!("/Shading << /Sh0 << {AXIAL} /Function [{harbor} {berry}] /ColorSpace {space} >> >>");
@@ -576,6 +576,16 @@ fn a_gradient_through_several_spot_inks_has_a_stop_where_its_tints_turn() {
 }
 
 #[test]
+fn an_alternate_color_visible_only_where_spot_inks_overlap_is_preserved() {
+    let ramp = "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >>";
+    let r = harbor_berry(&format!("{AXIAL} {ramp}"), "{ mul 0 exch 0 0 }");
+    let stops = gradient_stops(&r.document);
+    let first = stops.first().unwrap().color.to_rgb();
+    assert!(stops.iter().any(|s| s.swatch.is_none() && s.color.to_rgb()[1] < first[1] - 0.1), "{stops:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+}
+
+#[test]
 fn a_sharp_change_between_spot_inks_of_one_color_keeps_both_inks() {
     // The color never changes, only the ink: Harbor up to the middle, then Berry.
     let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -650,13 +660,13 @@ fn a_function_based_shading_with_too_many_invisible_ink_changes_keeps_its_color_
 fn reading_ink_tints_leaves_enough_evaluations_to_read_the_color() {
     let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
-    // Berry changes 2000 times, unseen: of seven such shadings the last has too few evaluations left
-    // for the tints, and enough for its color.
+    // Berry changes 2000 times per shading without changing the color.
+    let copies = 10;
     let program = "{ pop dup 1000 mul dup truncate sub 0.5 lt { 0 } { 1 } ifelse }";
-    let r = harbor_berry_by_function_drawn(7, &entries, program, "{ pop 0 0 0 }");
+    let r = harbor_berry_by_function_drawn(copies, &entries, program, "{ pop 0 0 0 }");
     let mut gradients = 0;
     r.document.walk(|n: &Node| gradients += n.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
-    assert_eq!(gradients, 7, "{:?}", r.warnings);
+    assert_eq!(gradients, copies, "{:?}", r.warnings);
 }
 
 #[test]
