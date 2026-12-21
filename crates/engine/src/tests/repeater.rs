@@ -960,6 +960,24 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(cells_and_copies(&mut s), (w, h, copies));
 
+    // Transform Each takes the choice too, and Transform Again with the param false scales whole.
+    s.execute("object.transformEach", &json!({"scaleH": 200, "scaleV": 100})).unwrap();
+    let (each_w, _, each) = cells_and_copies(&mut s);
+    assert!(each_w == w && each > copies, "{each} copies of {each_w}");
+    assert_eq!(s.journal.last().unwrap().1["repeaterExtent"], json!(true));
+    s.execute("object.transformAgain", &json!({"repeaterExtent": false})).unwrap();
+    assert_eq!(cells_and_copies(&mut s).0, 2.0 * w);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let err = s.execute("object.transformEach", &json!({"scaleH": 200, "repeaterExtent": "yes"})).unwrap_err().to_string();
+    assert!(err.contains("repeaterExtent"), "{err}");
+
+    // A replayed step without the param scales the whole Repeater.
+    s.replay("object.scale", &json!({"sx": 200, "sy": 100})).unwrap();
+    assert_eq!(cells_and_copies(&mut s), (2.0 * w, h, copies));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(cells_and_copies(&mut s), (w, h, copies));
+
     // Smaller through the Transform panel's width: fewer copies of the same size.
     s.execute("object.setBounds", &json!({"width": 50})).unwrap();
     let (narrow_w, _, narrow) = cells_and_copies(&mut s);

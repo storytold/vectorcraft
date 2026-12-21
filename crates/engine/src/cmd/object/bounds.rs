@@ -919,7 +919,8 @@ pub(crate) fn refit_drawn(
 
 /// The search of [`refit_drawn`], returning the box measured for the scales it picks in place of a
 /// point of that box. With `probe_smaller`, a side that is too large and does not change at the
-/// current scale is also sampled once at half that scale.
+/// current scale is also sampled once at half that scale, and that sample is kept when it comes
+/// nearer.
 fn refit_drawn_box(
     measure: &impl Fn(f64, f64) -> Option<Rect>,
     size: [f64; 2],
@@ -942,14 +943,21 @@ fn refit_drawn_box(
         }
         let f = [b.width() - w, b.height() - h];
         // How the width and the height change with the x scale (`a`) and the y scale (`c`).
-        let change = |axis: usize| -> Option<[f64; 2]> {
+        let change = |axis: usize| -> Option<([f64; 2], Option<Sample>)> {
             if !free[axis] {
-                return Some([0.0, 0.0]);
+                return Some(([0.0, 0.0], None));
             }
             let along_axis = |k| if axis == 0 { measure(k, sy) } else { measure(sx, k) };
             size_slope(along_axis, b, axis, [sx, sy][axis], f[axis] < -tolerances[axis], probe_smaller && f[axis] > tolerances[axis])
         };
-        let (Some(a), Some(c)) = (change(0), change(1)) else { break };
+        let (x, y) = (change(0), change(1));
+        // The step from a half-scale sample can land where nothing is drawn.
+        let probes = [x.and_then(|(_, p)| p).map(|(k, p)| (k, sy, p)), y.and_then(|(_, p)| p).map(|(k, p)| (sx, k, p))];
+        best = nearer_sample(best, probes, &met, &miss);
+        let (Some((a, _)), Some((c, _))) = (x, y) else { break };
+        if met(best.2) {
+            break;
+        }
         let dot = |u: [f64; 2], v: [f64; 2]| u[0] * v[0] + u[1] * v[1];
         let (aa, ac, cc, af, cf) = (dot(a, a), dot(a, c), dot(c, c), dot(a, f), dot(c, f));
         let det = aa * cc - ac * ac;
@@ -974,6 +982,17 @@ fn refit_drawn_box(
         }
     }
     Some(best)
+}
+
+/// `best`, or, while `best` misses a tolerance (`met`), a sample of `probes` that meets both
+/// tolerances or misses by less (`miss`).
+fn nearer_sample(
+    best: (f64, f64, Rect),
+    probes: [Option<(f64, f64, Rect)>; 2],
+    met: impl Fn(Rect) -> bool,
+    miss: impl Fn(Rect) -> f64,
+) -> (f64, f64, Rect) {
+    probes.into_iter().flatten().fold(best, |best, probe| if !met(best.2) && (met(probe.2) || miss(probe.2) < miss(best.2)) { probe } else { best })
 }
 
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
@@ -1041,19 +1060,31 @@ fn fit_uniform(size: f64, geo: f64, scaling: f64, kept: f64, strokes: bool) -> f
     if size < 0.0 { (size - stays.max(0.0)) / span } else { ((size - stays) / span).max(0.0) }
 }
 
+/// A scale along one axis and the box measured at it.
+type Sample = (f64, Rect);
+
 /// Estimate how the measured box changes with scale. When the requested side needs to grow but
 /// is locally flat, sample farther out. A fixed stroke can set both edges until other art grows
 /// wide enough to extend past it. With `probe_smaller`, sample once at half the current positive
-/// scale on a locally flat side that needs to shrink.
-fn size_slope(measure: impl Fn(f64) -> Option<Rect>, b: Rect, axis: usize, scale: f64, needs_growth: bool, probe_smaller: bool) -> Option<[f64; 2]> {
-    let sample = |step| measure(scale + step).map(|next| [(next.width() - b.width()) / step, (next.height() - b.height()) / step]);
+/// scale on a locally flat side that needs to shrink; when that sample changes the side, it comes
+/// back with the slopes.
+fn size_slope(
+    measure: impl Fn(f64) -> Option<Rect>,
+    b: Rect,
+    axis: usize,
+    scale: f64,
+    needs_growth: bool,
+    probe_smaller: bool,
+) -> Option<([f64; 2], Option<Sample>)> {
+    let slopes = |next: Rect, step: f64| [(next.width() - b.width()) / step, (next.height() - b.height()) / step];
+    let sample = |step| measure(scale + step).map(|next| slopes(next, step));
     let local = sample((scale * 1e-4).max(1e-6))?;
     if needs_growth && local[axis].abs() < 1e-12 {
         let mut step = scale.max(1.0);
         for _ in 0..16 {
             let Some(slope) = sample(step) else { break };
             if slope[axis] > 1e-12 {
-                return Some(slope);
+                return Some((slope, None));
             }
             step *= 2.0;
         }
@@ -1061,19 +1092,20 @@ fn size_slope(measure: impl Fn(f64) -> Option<Rect>, b: Rect, axis: usize, scale
     if probe_smaller
         && local[axis].abs() < 1e-12
         && scale > 0.0
-        && let Some(slope) = sample(-scale / 2.0)
-        && slope[axis] > 1e-12
+        && let Some(half) = measure(scale / 2.0)
+        && slopes(half, -scale / 2.0)[axis] > 1e-12
     {
-        return Some(slope);
+        return Some((slopes(half, -scale / 2.0), Some((scale / 2.0, half))));
     }
-    Some(local)
+    Some((local, None))
 }
 
 /// The scale `k`, at least 0, whose measured box has length `size` on `axis`, with that box.
 /// The search returns the nearest sample when its miss is within 1e-9 of the larger of 1 and
 /// `size`, the scale stops moving, a measurement fails, or 16 steps have run. Returns `None`
 /// when the starting scale has no box. With `probe_smaller`, also sample once at half the current
-/// scale when the measured side is too large and the local slope is flat.
+/// scale when the measured side is too large and the local slope is flat, and keep that sample
+/// when it comes nearer.
 fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, start: f64, probe_smaller: bool) -> Option<(f64, Rect)> {
     let tolerance = 1e-9 * size.max(1.0);
     let side = |b: Rect| [b.width(), b.height()][axis];
@@ -1086,8 +1118,16 @@ fn refit_uniform(measure: impl Fn(f64) -> Option<Rect>, axis: usize, size: f64, 
             break;
         }
         let got = side(b);
-        let Some(slope) = size_slope(&measure, b, axis, k, got < size, probe_smaller && got > size).map(|slopes| slopes[axis]) else { break };
-        if slope.abs() < 1e-12 {
+        let Some((slopes, probe)) = size_slope(&measure, b, axis, k, got < size, probe_smaller && got > size) else { break };
+        // The step from a half-scale sample can land where nothing is drawn.
+        if let Some((at, probed)) = probe
+            && (side(probed) - size).abs() < best_miss
+        {
+            best = (at, probed);
+            best_miss = (side(probed) - size).abs();
+        }
+        let slope = slopes[axis];
+        if best_miss <= tolerance || slope.abs() < 1e-12 {
             break;
         }
         let next = (k - (got - size) / slope).max(0.0);
@@ -1136,7 +1176,7 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use super::{DRAWN_SIZE_SAMPLES, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, json, refit_drawn, refit_uniform};
+    use super::{DRAWN_SIZE_SAMPLES, Point, Rect, Session, drawn_size, fit_drawn_size, fit_uniform, json, nearer_sample, refit_drawn, refit_uniform};
 
     #[test]
     fn linked_page_previews_fit_fixed_strokes_without_trial_transforms() {
@@ -1231,6 +1271,15 @@ mod tests {
     }
 
     #[test]
+    fn refit_uniform_keeps_a_nearer_half_scale_sample_when_its_step_finds_no_box() {
+        // 100 wide from a scale of 1, 50 wide from 0.4 and nothing below: from the half-scale
+        // sample, the step toward 30 lands at 0.3.
+        let measure = |k: f64| (k >= 0.4).then_some(Rect::new(0.0, 0.0, if k >= 1.0 { 100.0 } else { 50.0 }, 10.0));
+        let Some((k, b)) = refit_uniform(measure, 0, 30.0, 1.0, true) else { panic!("no box") };
+        assert_eq!((k, b.width()), (0.5, 50.0));
+    }
+
+    #[test]
     fn fit_uniform_clamps_a_small_size_and_keeps_a_negative_one() {
         // 100 long with 10 of margins that stay: 50 needs a scale of 0.4, 5 gives 0, -50 gives -0.6.
         assert!((fit_uniform(50.0, 100.0, 10.0, 0.0, false) - 0.4).abs() < 1e-12);
@@ -1265,6 +1314,37 @@ mod tests {
         let seed = measure(start.0, start.1).unwrap();
         let (sx, sy, _) = fit_drawn_size(measure, 4, [85.0, 10.0], seed, [true, false], None, start).unwrap();
         assert_eq!(measure(sx, sy).unwrap().width(), 85.0);
+    }
+
+    #[test]
+    fn a_sample_that_meets_both_tolerances_stays_ahead_of_a_nearer_sum() {
+        let t = 1e-3;
+        let miss = |b: Rect| (b.width() - 10.0).abs() + (b.height() - 10.0).abs();
+        let met = |b: Rect| (b.width() - 10.0).abs() <= t && (b.height() - 10.0).abs() <= t;
+        let start = (1.0, 1.0, Rect::new(0.0, 0.0, 20.0, 20.0));
+        let meets = (0.5, 1.0, Rect::new(0.0, 0.0, 10.0 + 0.9 * t, 10.0 + 0.9 * t));
+        let nearer_sum = (1.0, 0.5, Rect::new(0.0, 0.0, 10.0 + 1.1 * t, 10.0));
+        assert_eq!(nearer_sample(start, [Some(meets), Some(nearer_sum)], met, miss), meets);
+        assert_eq!(nearer_sample(start, [None, Some(nearer_sum)], met, miss), nearer_sum);
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_keeps_a_nearer_half_scale_sample_when_its_step_finds_no_box() {
+        let measure = |x: f64, y: f64| (x >= 0.4).then_some(Rect::new(0.0, 0.0, if x >= 1.0 { 100.0 } else { 50.0 }, 10.0 * y));
+        let start = (1.0, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, sy, _) = fit_drawn_size(measure, 4, [30.0, 10.0], seed, [true, false], None, start).unwrap();
+        assert_eq!((sx, sy), (0.5, 1.0));
+    }
+
+    #[test]
+    fn unlinked_drawn_fit_keeps_a_half_scale_sample_when_the_other_scale_has_no_box() {
+        // No box for a y scale above 1, so the slope along y cannot be measured.
+        let measure = |x: f64, y: f64| (x >= 0.4 && y <= 1.0).then_some(Rect::new(0.0, 0.0, if x >= 1.0 { 100.0 } else { 50.0 }, 10.0 * y));
+        let start = (1.0, 1.0, Point::ORIGIN);
+        let seed = measure(start.0, start.1).unwrap();
+        let (sx, sy, _) = fit_drawn_size(measure, 4, [30.0, 10.0], seed, [true, true], None, start).unwrap();
+        assert_eq!((sx, sy), (0.5, 1.0));
     }
 
     #[test]

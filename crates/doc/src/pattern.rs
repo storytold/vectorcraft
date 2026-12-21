@@ -2654,13 +2654,15 @@ impl RepeatSpec {
         count.layouts.borrow_mut().insert(key, layout.clone());
         layout
     }
-    /// Returns whether this is a Grid Repeater with no template and a boundary after its shapes.
+    /// Whether this is a Repeater with Grid geometry, no template and a boundary after its shapes.
     pub fn is_extent_grid(&self) -> bool {
         self.source.len() >= 2
             && matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Grid && grid.template.is_none())
     }
 
-    /// Returns whether this grid can resize its boundary alone under `a`.
+    /// Whether `a` resizes only the boundary of this Repeater under
+    /// [`crate::node::Scaling::repeater_extent`]: a stretch ([`is_stretch`]) of a Repeater
+    /// [`Self::is_extent_grid`] accepts.
     pub fn resizes_boundary_alone(&self, a: Affine) -> bool {
         self.is_extent_grid() && is_stretch(a)
     }
@@ -4437,6 +4439,17 @@ mod tests {
             kept.transform(a, extent);
             assert_eq!(kept, plain, "{a:?} {geometry:?}");
         }
+
+        // So does a stretch of a Template Repeater.
+        let area = crate::repeater_template::TemplateArea { name: "a".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+        let mut plain = repeater(false);
+        let RepeatKind::Repeater(grid) = &mut plain.kind else { panic!("a Repeater") };
+        grid.template = crate::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+        assert!(grid.template.is_some());
+        let mut kept = plain.clone();
+        plain.transform(Affine::scale_non_uniform(2.0, 1.0), crate::node::Scaling::default());
+        kept.transform(Affine::scale_non_uniform(2.0, 1.0), extent);
+        assert_eq!(kept, plain, "a Template Repeater");
     }
 
     #[test]
