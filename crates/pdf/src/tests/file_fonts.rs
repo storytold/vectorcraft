@@ -393,7 +393,9 @@ fn characters_the_file_drew_apart_stay_apart_in_a_font_with_their_ligature() {
     let t = texts(&report.document);
     for (_, parts) in lines {
         let text = text_of(&t, &parts.concat());
-        assert!(vectorcraft_text::layout(db, text).glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{}: the kept font", parts.concat());
+        let laid = vectorcraft_text::layout(db, text);
+        assert!(!laid.glyphs.is_empty(), "{} has glyphs", parts.concat());
+        assert!(laid.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{}: the kept font", parts.concat());
         same_glyphs(&glyphs_along(db, text), &file_glyphs_along(parts, 0.0));
     }
 }
@@ -410,6 +412,7 @@ fn wide_tracking_keeps_the_files_ligature() {
     let text = text_of(&t, &parts.concat());
     same_glyphs(&glyphs_along(db, text), &file_glyphs_along(&parts, spacing));
     let laid = vectorcraft_text::layout(db, text);
+    assert!(!laid.glyphs.is_empty(), "the line has glyphs");
     assert!(
         laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()),
         "every glyph has ink from the font kept with the document"
