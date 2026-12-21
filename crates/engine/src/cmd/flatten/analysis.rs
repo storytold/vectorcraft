@@ -660,16 +660,18 @@ pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn F
 /// Put type `id` of `d`, when it is the clipping path of a group or layer that is in no other
 /// clipping path and it paints, in pieces ([`effects::separate_type_clip`]): a path of the region it
 /// clips to, and its frame and its fills and strokes as art of that group or layer. The characters
-/// of that art stay type, for the caller to outline, except that art with a random Transform effect,
-/// which the type's id seeds, has its geometry effects applied. `None` for other type.
-pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId) -> Option<OutlinedInPlace> {
+/// of that art stay type for the caller to outline. Off the plane, art with a random Transform
+/// effect is baked here while it still has the source id that seeds the effect. `None` for other type.
+pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> Option<OutlinedInPlace> {
     let Clips::Holder(holder) = clips_by(d, id) else { return None };
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
     let paint = Node { visible: true, ..text.clone() }.clip_paint();
     if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return None;
     }
-    let seeded = |d: &mut Document, n: &Node| if crate::cmd::expand::has_seeded(n) { effects::bake_art(d, n) } else { None };
+    let seeded = |d: &mut Document, n: &Node| {
+        if !(on_plane && matches!(n.kind, NodeKind::Text(_))) && crate::cmd::expand::has_seeded(n) { effects::bake_art(d, n) } else { None }
+    };
     separate_in_place(d, holder, &text, &seeded, &|_| {})
 }
 

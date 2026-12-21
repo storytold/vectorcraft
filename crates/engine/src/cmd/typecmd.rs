@@ -935,11 +935,11 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         // The pieces of type that clips, which stay hidden or locked as it is.
         let mut pieces: HashSet<NodeId> = HashSet::new();
-        let mut queue = VecDeque::from(texts);
-        while let Some(tid) = queue.pop_front() {
+        let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id)).collect();
+        while let Some((tid, seed)) = queue.pop_front() {
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
-            let n = n.clone();
+            let mut n = n.clone();
             let NodeKind::Text(t) = &n.kind else { continue };
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             require_complete_ruby_layout(&lay)?;
@@ -961,7 +961,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
             // What clipping type paints is no part of the region it clips to: it becomes art of the
             // group or layer, and the type goes on clipping without it.
-            if let Some(parts) = super::flatten::separate_clipping_type(d, tid) {
+            if let Some(parts) = super::flatten::separate_clipping_type(d, tid, on_plane) {
                 if !reshaped {
                     *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
                 }
@@ -972,7 +972,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                     pieces.insert(id);
                     let piece = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
                     if matches!(piece.kind, NodeKind::Text(_)) {
-                        queue.push_front(id);
+                        queue.push_front((id, seed));
                     } else {
                         // Already outlined, where the plane shows it.
                         piece.extras_mut().perspective = plane_attachment(&n);
@@ -1123,6 +1123,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             let mut g = if region {
                 region_path(&n, g.id)
             } else if on_plane {
+                // The separated paint still uses the original type's id for random effects.
+                n.id = seed;
                 outlines_on_plane(d, &n, &g)?
             } else {
                 super::flatten::carry(&n, g)
