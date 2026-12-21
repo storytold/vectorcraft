@@ -809,8 +809,7 @@ impl<'p> Builder<'p> {
             if let Some((line, glyphs)) = target
                 && line.stroke_filled_at(index, h.stroke, h.overprint)
             {
-                // Upright glyphs aren't kept as outlines (nor are those filled only): a vertical
-                // line that came in as its outlines would lose the ones filled only.
+                // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
             }
         }
@@ -831,8 +830,11 @@ impl<'p> Builder<'p> {
         let checked = can_outline && line.mapped();
         let mut outlined = false;
         // A line with a glyph the file's font can't keep (another glyph for the same character)
-        // is kept as outlines too, so each glyph draws as the file does.
-        let conflict = line_conflict && can_outline;
+        // is kept as outlines too, so each glyph draws as the file does. That holds for a line
+        // whose painted glyphs are all blank too (a space under ActualText naming a letter): its
+        // outlines draw nothing, as the file does, where its type would draw the letter.
+        let blank = line.ink.is_empty() && glyphs.is_empty() && !line_type3;
+        let conflict = line_conflict && (can_outline || blank);
         if let Some((t, opacity, facts)) = line.finish() {
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
@@ -851,7 +853,7 @@ impl<'p> Builder<'p> {
             }
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
-            // earlier line, which came in as outlines (#13142). Its glyphs come in so too.
+            // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
             outlined = true;
             self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
         }
@@ -1670,7 +1672,7 @@ impl<'p> Builder<'p> {
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = if top.is_none() { glyph_run(o, m, drawn.clone(), opacity, scale, overprint) } else { None };
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
@@ -1682,11 +1684,9 @@ impl<'p> Builder<'p> {
             && stroking
             && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
-            // Upright glyphs aren't kept as outlines (nor, below, are those filled only): a
-            // vertical line that came in as its outlines would lose the ones filled only.
-            if top.is_none() {
-                self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-            }
+            // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
+            // line with a glyph its kept font can't hold comes in as all its outlines.
+            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
             return true;
         }
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -1724,9 +1724,7 @@ impl<'p> Builder<'p> {
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
-        if top.is_none() {
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-        }
+        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {

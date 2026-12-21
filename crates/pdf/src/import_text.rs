@@ -234,6 +234,9 @@ pub(crate) struct TextLine {
     /// glyph has its glyph's [`Slot`]; a space read from a gap and the other characters of a
     /// glyph of several have none.
     slots: Vec<Option<Slot>>,
+    /// Where the last ActualText replacement added to the line starts in [`slots`](Self::slots)
+    /// ([`place_actual`](Self::place_actual)).
+    actual_slot: Option<usize>,
     /// Per character: authored logical order must survive visual-to-logical reconstruction.
     authored: Vec<bool>,
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
@@ -399,6 +402,7 @@ impl TextLine {
             last_start: 0,
             text_bytes: 0,
             slots: vec![],
+            actual_slot: None,
             authored: vec![],
             filled: vec![],
             stroked: 0,
@@ -415,6 +419,20 @@ impl TextLine {
             file_font: false,
             has_type3: false,
             file_conflict: false,
+        }
+    }
+
+    /// The glyph just added draws the character at `index` (counted in characters) of the last
+    /// ActualText replacement added to the line: that character is placed where the file put the
+    /// glyph, as a mapped glyph's is, so spacing within the span (a `TJ` adjustment) is kept. Only
+    /// horizontal type places its characters one by one: on a vertical line, which records no
+    /// replacement start, this does nothing. A character that already has a place (the
+    /// replacement's first, at its first glyph), or that the replacement doesn't have, is left as
+    /// it is.
+    pub fn place_actual(&mut self, index: usize) {
+        let (Some(start), Some(glyph)) = (self.actual_slot, self.baseline.len().checked_sub(1)) else { return };
+        if let Some(slot @ None) = start.checked_add(index).and_then(|i| self.slots.get_mut(i)) {
+            *slot = Some(Slot { glyph, advance: None });
         }
     }
 
@@ -596,6 +614,9 @@ impl TextLine {
         self.record_filled(look, at, content);
         self.text_bytes = self.text_bytes.saturating_add(text.len());
         if !pen {
+            if matches!(content, TextContent::Actual(_)) {
+                self.actual_slot = Some(self.slots.len());
+            }
             let one = text.chars().count() == 1 && !content.authored();
             self.slots.push(Some(Slot { glyph, advance: one.then_some(advance) }));
             self.slots.extend(text.chars().skip(1).map(|_| None));
