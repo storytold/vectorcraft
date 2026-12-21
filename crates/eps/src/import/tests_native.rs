@@ -5405,6 +5405,11 @@ fn a_paragraph_keeps_its_justification_spacing() {
     let expected = [([80.0, 120.0, 133.0], [-5.0, 25.0, 50.0], [90.0, 100.0, 110.0])];
     assert_eq!(spacing(numbered), expected);
     assert_eq!(spacing(named), expected);
+    // A list that isn't three numbers keeps the default, and the other keys still read.
+    let long = format!("[ {} ]", vec!["1.2"; 10_000].join(" "));
+    let odd = text_document(&stories).replacen("/5 << /0 0 >>", &format!("/5 << /0 0 /17 {long} /18 [ -0.05 0.25 0.5 ] /19 [ 0.9 /nil 1.1 ] >>"), 1);
+    let d = vectorcraft_doc::JustificationOptions::default();
+    assert_eq!(spacing(odd), [(d.word_spacing, [-5.0, 25.0, 50.0], d.glyph_scaling)]);
 }
 
 #[test]

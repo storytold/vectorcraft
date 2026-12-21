@@ -1235,7 +1235,12 @@ impl Texts {
             space_after: num("5"),
             hyphenate: !matches!(pick("9"), Some(Val::Bool(false))),
             auto_leading: pick("7").and_then(Val::num).filter(|v| v.is_finite() && *v > 0.0 && *v <= 5.0),
-            spacing: ["17", "18", "19"].map(|k| pick(k).and_then(Val::nums).and_then(|v| <[f64; 3]>::try_from(v).ok())),
+            // The length first: a run that leaves the key out inherits its style's list, so a long
+            // one isn't walked again for every run.
+            spacing: ["17", "18", "19"].map(|k| match pick(k).map(Val::list) {
+                Some([a, b, c]) => Some([a.num()?, b.num()?, c.num()?]),
+                _ => None,
+            }),
             hyphenation: {
                 let d = HyphenationOptions::default();
                 let count = |k: &str, lo: f64, hi: f64, or: u32| {
