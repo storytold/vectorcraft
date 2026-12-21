@@ -2545,6 +2545,13 @@ fn take_out(nodes: &mut Vec<Arc<Node>>, id: NodeId, hide: bool) -> bool {
 /// A line of text object `t`, spelled ([`spelling`]), with the box it is laid out in (in the
 /// coordinates of `t`'s document), for each line with a letter or digit.
 fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
+    laid_out_lines_with_ink(t, false).into_iter().map(|(line, spelled, _)| (line, spelled)).collect()
+}
+
+/// [`laid_out_lines`], each line with points of its glyphs' outlines (`ink`; none without it):
+/// the points the outlines' segments start and end at, at most [`INK_POINTS`] of them, spread over
+/// the line.
+fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(Rect, String, Vec<craft_geom::Point>)> {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let text = t.plain_text();
     let to_doc = t.xf * lay.line_xf;
@@ -2553,17 +2560,31 @@ fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
         .filter_map(|l| {
             let spelled = spelling(text.get(l.start..l.end)?);
             let line = Rect::new(l.x0.min(l.x1), l.baseline - l.ascent, l.x0.max(l.x1), l.baseline + l.descent);
-            (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled))
+            let points: Vec<craft_geom::Point> = if ink {
+                let all: Vec<craft_geom::Point> = lay
+                    .glyphs
+                    .get(l.glyph_start..l.glyph_end)
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|g| g.outline.elements().iter().filter_map(|e| e.end_point()).map(|p| t.xf * p))
+                    .collect();
+                let step = all.len().div_ceil(INK_POINTS).max(1);
+                all.into_iter().step_by(step).collect()
+            } else {
+                vec![]
+            };
+            (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled, points))
         })
         .collect()
 }
+
+/// The most points of a line's glyphs [`page_lines`] tests against the clipping paths around it.
+const INK_POINTS: usize = 256;
 
 /// The lines of the page's type that draw near any of `near` (boxes in the layers' document), each
 /// with where it lies there ([`laid_out_lines`]): type that is shown, not fully transparent and
 /// filled or stroked, the part of each line inside every clipping group's path around it.
 fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
-    /// Points along the middle of a line where a clipping path around it may let it show.
-    const PROBES: usize = 8;
     struct Walk<'a> {
         frame: &'a Frame<'a>,
         pages: Vec<Rect>,
@@ -2586,15 +2607,12 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         {
             let shift = *shift;
             if w.near.iter().any(|b| shift.transform_rect_bbox(bounds).intersect(*b).area() > 0.0) {
-                // The clipping paths' boxes rule out most of what they hide; their shapes decide.
+                // The clipping paths' boxes rule out most of what they hide; whether any point of
+                // its glyphs' outlines lies inside every one of them decides.
                 let clips = (!w.clips.is_empty()).then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(lineage, Default::default()));
-                for (line, spelled) in laid_out_lines(t) {
+                for (line, spelled, ink) in laid_out_lines_with_ink(t, clips.is_some()) {
                     let shown = w.clips.iter().fold(line, |r, clip| r.intersect(*clip));
-                    let y = shown.center().y;
-                    let drawn = shown.area() > 0.0
-                        && clips.as_ref().is_none_or(|c| {
-                            (0..PROBES).any(|k| c.contains(craft_geom::Point::new(shown.x0 + shown.width() * (k as f64 + 0.5) / PROBES as f64, y)))
-                        });
+                    let drawn = shown.area() > 0.0 && clips.as_ref().is_none_or(|c| ink.iter().any(|p| c.contains(*p)));
                     if drawn {
                         w.out.push((shift.transform_rect_bbox(shown), spelled));
                     }
@@ -2643,8 +2661,9 @@ fn spelled_by_page(n: &Node, page: &[(Rect, String)], used: &mut [bool]) -> bool
         else {
             return false;
         };
+        // Taken out in place, so the next line looks at the page's lines in the same order.
         if let Some(c) = candidates {
-            c.swap_remove(k);
+            c.remove(k);
         }
         taken.push(i);
     }
