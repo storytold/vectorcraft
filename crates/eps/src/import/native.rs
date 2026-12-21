@@ -155,8 +155,8 @@ mod tests {
 
     /// The page's lines spare made type only where they lie and once each, and only lines that draw
     /// (#13055): made type that repeats a line of the page between its lines, a second made copy of
-    /// a line the page draws once, and made type under a page line nothing paints are taken out as
-    /// unseen.
+    /// a line the page draws once, and made type under a page line nothing paints or a clipping path
+    /// hides are taken out as unseen.
     #[test]
     fn made_type_the_page_has_no_drawn_line_for_is_taken_for_unseen() {
         let figures = |at: Point, text: &str| {
@@ -169,11 +169,28 @@ mod tests {
         };
         // How many of the made objects at `made` (text and baseline) stay, over a page that draws
         // `drawn` at (100, 100) with opacity `opacity`.
-        let kept = |drawn: &str, opacity: f32, made: &[(&str, f64)]| {
+        // `clip`: a clipping path the page's text is in, if any.
+        let kept_in = |drawn: &str, opacity: f32, clip: Option<&[(f64, f64)]>, made: &[(&str, f64)]| {
             let mut page = Document::new(2000.0, 2000.0);
             let (id, layer) = (page.alloc_id(), page.layers[0].id);
             let mut n = Node::new(id, NodeKind::Text(Box::new(figures(Point::new(100.0, 100.0), drawn))));
             n.opacity = opacity;
+            if let Some(corners) = clip {
+                let mut outline = kurbo::BezPath::new();
+                for (k, &(x, y)) in corners.iter().enumerate() {
+                    if k == 0 { outline.move_to((x, y)) } else { outline.line_to((x, y)) }
+                }
+                outline.close_path();
+                let path = NodeKind::Path {
+                    path: PathData::from_bezpath(&outline),
+                    rule: craft_geom::FillRule::NonZero,
+                    live: None,
+                    clipping: true,
+                    guide: false,
+                };
+                let children = vec![Arc::new(Node::new(page.alloc_id(), path)), Arc::new(n)];
+                n = Node::new(page.alloc_id(), NodeKind::Group { children, clip: true });
+            }
             page.insert(Some(layer), 0, n).unwrap();
             let mut layers = Document::new(2000.0, 2000.0);
             for (text, y) in made {
@@ -187,6 +204,7 @@ mod tests {
             let mut view = PageView::new(&frame);
             made.len() - prune_unseen(&frame, &mut view, &mut layers, false)
         };
+        let kept = |drawn: &str, opacity: f32, made: &[(&str, f64)]| kept_in(drawn, opacity, None, made);
         // Drawn where they lie, the page's lines keep the made ones.
         assert_eq!(kept("12 mm\n34 mm", 1.0, &[("12 mm", 100.0), ("34 mm", 140.0)]), 2);
         // A line the page draws doesn't keep a made copy between its lines.
@@ -195,6 +213,12 @@ mod tests {
         assert_eq!(kept("12 mm", 1.0, &[("12 mm", 100.0), ("12 mm", 100.0)]), 1);
         // A line nothing paints keeps none.
         assert_eq!(kept("12 mm", 0.0, &[("12 mm", 100.0)]), 0);
+        // Inside a clipping path's box but outside its shape, a line isn't drawn and keeps none;
+        // inside the shape, it keeps its copy.
+        let wedge = [(90.0, 40.0), (300.0, 40.0), (300.0, 130.0)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&wedge), &[("12 mm", 100.0)]), 0);
+        let square = [(90.0, 40.0), (300.0, 40.0), (300.0, 130.0), (90.0, 130.0)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&square), &[("12 mm", 100.0)]), 1);
     }
 
     /// The share of a rectangle's pixels in the areas, however many areas there are: none for one

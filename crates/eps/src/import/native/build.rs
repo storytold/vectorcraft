@@ -2562,6 +2562,8 @@ fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
 /// with where it lies there ([`laid_out_lines`]): type that is shown, not fully transparent and
 /// filled or stroked, the part of each line inside every clipping group's path around it.
 fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
+    /// Points along the middle of a line where a clipping path around it may let it show.
+    const PROBES: usize = 8;
     struct Walk<'a> {
         frame: &'a Frame<'a>,
         pages: Vec<Rect>,
@@ -2569,10 +2571,12 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         clips: Vec<Rect>,
         out: Vec<(Rect, String)>,
     }
-    fn walk(n: &Node, w: &mut Walk<'_>) {
+    // `lineage`: the layer and the containers down to `n`, which is last.
+    fn walk<'n>(n: &'n Node, lineage: &mut Vec<&'n Node>, w: &mut Walk<'_>) {
         if !n.visible || n.opacity <= 0.0 {
             return;
         }
+        lineage.push(n);
         if let NodeKind::Text(t) = &n.kind
             && t.runs
                 .iter()
@@ -2582,9 +2586,16 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         {
             let shift = *shift;
             if w.near.iter().any(|b| shift.transform_rect_bbox(bounds).intersect(*b).area() > 0.0) {
+                // The clipping paths' boxes rule out most of what they hide; their shapes decide.
+                let clips = (!w.clips.is_empty()).then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(lineage, Default::default()));
                 for (line, spelled) in laid_out_lines(t) {
                     let shown = w.clips.iter().fold(line, |r, clip| r.intersect(*clip));
-                    if shown.area() > 0.0 {
+                    let y = shown.center().y;
+                    let drawn = shown.area() > 0.0
+                        && clips.as_ref().is_none_or(|c| {
+                            (0..PROBES).any(|k| c.contains(craft_geom::Point::new(shown.x0 + shown.width() * (k as f64 + 0.5) / PROBES as f64, y)))
+                        });
+                    if drawn {
                         w.out.push((shift.transform_rect_bbox(shown), spelled));
                     }
                 }
@@ -2597,15 +2608,16 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         let clipped = clip.is_some();
         w.clips.extend(clip);
         for c in n.children().into_iter().flatten() {
-            walk(c, w);
+            walk(c, lineage, w);
         }
         if clipped {
             w.clips.pop();
         }
+        lineage.pop();
     }
     let mut w = Walk { frame, pages: frame.pages.iter().map(|(page, _)| *page).collect(), near, clips: vec![], out: vec![] };
     for l in &frame.page.layers {
-        walk(l, &mut w);
+        walk(l, &mut vec![], &mut w);
     }
     w.out
 }
@@ -2618,12 +2630,22 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
 fn spelled_by_page(n: &Node, page: &[(Rect, String)], used: &mut [bool]) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
     let lines = laid_out_lines(t);
+    let mut by_spelling: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, (_, spelled)) in page.iter().enumerate() {
+        if !used.get(i).copied().unwrap_or(true) {
+            by_spelling.entry(spelled.as_str()).or_default().push(i);
+        }
+    }
     let mut taken: Vec<usize> = Vec::with_capacity(lines.len());
     for (at, spelled) in &lines {
-        let free = |i: &usize| !used.get(*i).copied().unwrap_or(true) && !taken.contains(i);
-        let Some(i) = (0..page.len()).filter(free).find(|&i| page[i].1 == *spelled && page[i].0.intersect(*at).area() > 0.0) else {
+        let candidates = by_spelling.get_mut(spelled.as_str());
+        let Some((k, i)) = candidates.as_ref().and_then(|c| c.iter().copied().enumerate().find(|&(_, i)| page[i].0.intersect(*at).area() > 0.0))
+        else {
             return false;
         };
+        if let Some(c) = candidates {
+            c.swap_remove(k);
+        }
         taken.push(i);
     }
     for &i in &taken {
