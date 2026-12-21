@@ -4,7 +4,7 @@ use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_render::effects::stroke::trim_key;
-use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
+use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::meshedit::MeshPointSelection;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
@@ -47,6 +47,7 @@ pub(crate) struct HoverKey {
 pub(crate) struct BorrowedHandleHover {
     key: HoverKey,
     view: ViewInfo,
+    widget: WidgetOptions,
     pointer: Point,
     point: Point,
 }
@@ -386,6 +387,7 @@ impl Session {
         if hold_is_current && !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
             self.lent_selection_override = Some(if current == "selection" { "directSelection" } else { "selection" });
             self.hover_lent = None;
+            self.borrowed_handle_hover = None;
         }
         Some(drawing)
     }
@@ -399,6 +401,7 @@ impl Session {
     pub fn clear_lent_selection_override(&mut self) {
         if self.lent_selection_override.take().is_some() {
             self.hover_lent = None;
+            self.borrowed_handle_hover = None;
         }
     }
 
@@ -1118,7 +1121,13 @@ impl Session {
         let point = self.with_tool_cx(view, |_, cx| {
             vectorcraft_tools::direct::DirectSelectionTool::new(false).hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods })
         });
-        self.borrowed_handle_hover = point.map(|point| BorrowedHandleHover { key: self.hover_key(&ev.mods), view, pointer: ev.pos, point });
+        self.borrowed_handle_hover = point.map(|point| BorrowedHandleHover {
+            key: self.hover_key(&ev.mods),
+            view,
+            widget: self.prefs.perspective_widget,
+            pointer: ev.pos,
+            point,
+        });
     }
 
     /// The active document (its uid) and [`Session::history_steps`] while a press is held, until
@@ -1903,6 +1912,7 @@ impl Session {
         if let Some(hover) = self.borrowed_handle_hover
             && hover.key == self.hover_key(&hover.key.mods)
             && hover.view == view
+            && hover.widget == self.prefs.perspective_widget
             && self.prefs.anchor_path_labels
             && !self.pointer_held
             && !self.tool_editing()
@@ -1946,7 +1956,9 @@ impl Session {
     /// The pointer the active tool shows at `p`. With Cmd held, the pointer of the selection tool a
     /// press would borrow ([`Self::lend_selection_tool`]).
     pub fn cursor(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Cursor {
-        if self.borrowed_handle_hover.is_some_and(|hover| hover.key != self.hover_key(&mods) || hover.pointer != p || hover.view != view) {
+        if self.borrowed_handle_hover.is_some_and(|hover| {
+            hover.key != self.hover_key(&mods) || hover.pointer != p || hover.view != view || hover.widget != self.prefs.perspective_widget
+        }) {
             self.borrowed_handle_hover = None;
         }
         self.note_cmd_held(&mods);

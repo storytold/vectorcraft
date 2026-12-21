@@ -6372,6 +6372,7 @@ fn borrowed_direct_selection_labels_a_pen_direction_handle_on_hover() {
     gesture(&mut s, &[(200.0, 300.0), (250.0, 300.0)], none);
     let v = ViewInfo { smart_guides: true, ..v };
     s.prefs.anchor_path_labels = true;
+    s.prefs.keep_drawing_tool_during_selection_hold = true;
     let move_at = PointerEvent::new(PointerKind::Move, 250.0, 300.0);
     let label = |s: &mut Session| {
         s.overlays(v).iter().any(|o| {
@@ -6384,6 +6385,17 @@ fn borrowed_direct_selection_labels_a_pen_direction_handle_on_hover() {
     assert!(!label(&mut s));
     s.pointer(&move_at.with_mods(cmd), v).unwrap();
     assert_eq!(s.tool_id(), "pen", "hover does not lend the press");
+    assert!(label(&mut s));
+    assert_eq!(s.switch_lent_selection_tool(&cmd, true), Some("pen"));
+    assert!(!label(&mut s), "switching to Selection clears the cached handle");
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    assert!(!label(&mut s));
+    assert_eq!(s.switch_lent_selection_tool(&cmd, true), Some("pen"));
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    assert!(label(&mut s), "switching back and hovering picks the handle again");
+    s.prefs.perspective_widget.show = !s.prefs.perspective_widget.show;
+    assert!(!label(&mut s), "the old label expires when the widget changes");
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
     assert!(label(&mut s));
     s.pointer(&move_at, v).unwrap();
     assert!(!label(&mut s));
