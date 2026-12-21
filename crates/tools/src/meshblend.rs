@@ -311,10 +311,15 @@ impl Tool for BlendTool {
     }
 }
 
-#[derive(Default)]
 pub struct MeshTool {
     edit: MeshEdit,
     slide: Option<SlidePress>,
+}
+
+impl Default for MeshTool {
+    fn default() -> Self {
+        Self { edit: MeshEdit::for_mesh_tool(), slide: None }
+    }
 }
 
 /// Shift is captured at the press. A click still toggles selection; a real drag locks one of
@@ -473,8 +478,6 @@ impl Tool for MeshTool {
                     let mut out = vec![];
                     if ev.mods.shift && !cx.selection.contains(g.id) {
                         out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
-                    } else if !ev.mods.shift && cx.selection.objects != [g.id] {
-                        out.push(Action::Exec("select.set".into(), json!({"ids": [g.id.0]})));
                     }
                     if ev.mods.shift {
                         self.slide = SlidePress::new(cx, g, p);
@@ -482,7 +485,18 @@ impl Tool for MeshTool {
                             return out;
                         }
                     }
-                    out.extend(self.edit.press(cx, &meshes, g, p, ev.mods.shift));
+                    let press = self.edit.press(cx, &meshes, g, p, ev.mods.shift);
+                    if !ev.mods.shift {
+                        let mut dragged = self.edit.dragged_meshes();
+                        if dragged.is_empty() {
+                            dragged.push(g.id);
+                        }
+                        if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
+                            out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
+                        }
+                    }
+                    out.extend(press);
                     return out;
                 }
                 self.edit.unfocus();

@@ -2380,11 +2380,12 @@ impl Session {
     /// action of a drag the same gesture then starts over, or a cancel of a gesture that began no
     /// interaction (a marquee). A commit or a cancel also ends the gesture's drag.
     fn skips_for_ended_drag(&mut self, a: &Action) -> bool {
-        let closes = matches!(a, Action::Commit | Action::Cancel);
+        let closes = matches!(a, Action::Commit | Action::CommitMeshClick { .. } | Action::Cancel);
         let ended = self.tool_drag_ended() || (self.ended_gesture && self.open_interaction().is_some());
         let skips = match a {
             Action::Begin(_) => self.ended_gesture && self.open_interaction().is_some(),
             Action::Preview(..) | Action::Commit => ended,
+            Action::CommitMeshClick { .. } => self.tool_drag.is_none() || self.tool_drag != self.open_interaction(),
             Action::Cancel => ended || (self.tool_drag.is_none() && self.open_interaction().is_some() && !self.interaction_joined_by_tool()),
             _ => false,
         };
@@ -2496,7 +2497,11 @@ impl Session {
                     self.sampled_preview = None;
                     failed |= !self.run_preview(&cmd, &p, &mut ui);
                 }
-                Action::Commit => {
+                Action::Commit | Action::CommitMeshClick { .. } => {
+                    let select = match a {
+                        Action::CommitMeshClick { id, points } => Some((id, points)),
+                        _ => None,
+                    };
                     let mut drawn = None;
                     if let Some((cmd, p)) = self.interaction_preview_for_commit() {
                         match self.preview(&cmd, &p) {
@@ -2517,6 +2522,12 @@ impl Session {
                         }
                     }
                     self.commit_interaction()?;
+                    if let Some((id, points)) = select
+                        && self.with_tool_cx(self.last_view, |_, cx| (cx.editable_in_isolation())(id))
+                    {
+                        self.execute("select.set", &serde_json::json!({"ids": [id.0]}))?;
+                        self.tool.keep_mesh_points(std::sync::Arc::new(points.into_iter().map(|i| (id, i)).collect()));
+                    }
                     if let Some(id) = drawn {
                         self.with_tool_cx(self.last_view, |t, cx| t.drew(cx, id));
                     }

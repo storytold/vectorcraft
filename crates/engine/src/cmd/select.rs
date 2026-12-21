@@ -533,7 +533,7 @@ fn all(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Select the objects `ids` whole, for a command that finds them. Mesh points picked before are
 /// unpicked: Delete then removes the meshes and envelopes, not their mesh lines or anchors.
-fn select_whole(s: &mut Session, ids: Vec<NodeId>) -> Result<()> {
+pub(super) fn select_whole(s: &mut Session, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
     s.select(|_, sel| sel.set(ids))?;
     s.unpick_mesh_points();
     Ok(())

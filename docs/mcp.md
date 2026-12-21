@@ -7243,8 +7243,8 @@ Edit](https://helpx.adobe.com/ph_fil/illustrator/how-to/global-editing-sensei.ht
 Select → Save Selection… keeps the selected objects under a name, in the document: `select.save {name?}` (default
 the first free "Selection N"; an existing name is replaced with the current selection; at most 25 per document,
 names up to 255 characters) → `{name}`, one undo step. `select.savedList` lists the names in menu order, and
-`select.recall {name}` selects those objects again, except the ones deleted since and the ones hidden, locked or
-outside the isolated group or layer (see Object selection) → `{count}`. Update Selection: `select.update {}`
+`select.recall {name}` selects those objects again and clears picked mesh points. It leaves out the objects deleted since
+and the ones hidden, locked, or outside the isolated group or layer (see Object selection) → `{count}`. Update Selection: `select.update {}`
 replaces the objects of the saved selection last recalled in the document with the selected objects → `{name}`,
 one undo step. The command is enabled while objects are selected and the document holds that saved selection,
 under its own name or a name `select.editSaved` gave it; Undo and Redo do not change which saved selection is
@@ -22560,7 +22560,8 @@ drag of mesh points or handles. `command.batch` keeps a drag in progress as its 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
 object envelope's outline. A click picks one point
 (its handles show); Shift-click adds a point or takes a picked one away. A Mesh tool click on a point of a mesh or
-envelope that is not selected selects it (Shift adds it to the selection). Direct Selection's marquee picks the points
+envelope that is not selected selects it (Shift adds it to the selection). Dragging picked points across multiple meshes or
+envelopes keeps their objects selected. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them

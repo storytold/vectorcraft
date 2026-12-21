@@ -180,6 +180,39 @@ fn mesh_drags_end_when_outside_commands_renumber_the_points() {
         assert!(s.doc().unwrap().interaction.is_none(), "{at}: no interaction stays open");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo + steps, "{at}: only the commands are steps");
     }
+
+    let (mut s, id) = mesh_session();
+    let other = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let unrelated = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [other.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other.0, unrelated]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 4}, {"id": other.0, "index": 0}]));
+    s.pointer(&PointerEvent::new(PointerKind::Down, 35.0, 35.0), v).unwrap();
+    let selected = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(selected, [id, other]);
+    s.execute("object.mesh.addLine", &json!({"id": other.0, "x": 200, "y": 220})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 35.0, 35.0), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, selected, "the interrupted press preserves the selected meshes");
+
+    let before = [sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p];
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 4}, {"id": other.0, "index": 0}]));
+    s.pointer(&PointerEvent::new(PointerKind::Down, before[0].x, before[0].y), v).unwrap();
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, before[0].x + 1.0, before[0].y), v).unwrap();
+    }
+    assert!(sliding_mesh(&s, id).points[4].p.x > before[0].x);
+    assert!(sliding_mesh(&s, other).points[0].p.x > before[1].x);
+    assert_eq!(s.doc().unwrap().selection.objects, selected, "a short drag keeps both moved meshes selected");
+
+    let still = [sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p];
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, still[0].x, still[0].y), v).unwrap();
+    }
+    assert_eq!([sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p], still);
+    assert_eq!(s.doc().unwrap().selection.objects, [id], "the stationary gesture selects only the clicked mesh");
 }
 
 /// One `command.batch` that adds a row and removes another leaves the grid the size it was. The

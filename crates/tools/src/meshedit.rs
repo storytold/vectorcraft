@@ -226,11 +226,18 @@ struct ActiveDrag {
     origin: Point,
     /// The current drag position (preview target); set on the first `drag_to`.
     at: Option<Point>,
+    moved: bool,
     /// The picked points, when the drag moves several of them by its offset; empty when it moves
     /// `grab` alone to the pointer.
     many: MeshPoints,
     /// A handle of a top object envelope's outline is dragged: Alt frees it from the other one.
     outline_handle: bool,
+}
+
+impl ActiveDrag {
+    fn is_click(&self, cx: &ToolContext, select_group_objects: bool) -> bool {
+        if select_group_objects { !self.moved } else { self.at.is_none_or(|at| at.distance(self.start) < cx.tol(3.0)) }
+    }
 }
 
 /// The params of `object.mesh.movePoints` moving `items` by `d` on the canvas.
@@ -260,9 +267,14 @@ pub struct MeshEdit {
     click: Option<(NodeId, Vec<usize>)>,
     /// A pending click dropped by a change to the picks.
     lost_click: Option<(NodeId, Vec<usize>)>,
+    select_group_objects: bool,
 }
 
 impl MeshEdit {
+    pub(super) fn for_mesh_tool() -> Self {
+        Self { select_group_objects: true, ..Self::default() }
+    }
+
     /// Can a single-point slide start without silently dropping other picked points?
     pub fn alone_for_slide(&self, id: NodeId, index: usize) -> bool {
         self.picked.iter().all(|p| *p == (id, index))
@@ -314,7 +326,7 @@ impl MeshEdit {
         let Some(offset) = handles.get(h).filter(|h| h.hypot() > 1e-6) else { return vec![] };
         let origin = q + *offset;
         let outline_handle = matches!(points, EditPoints::Outline(_));
-        self.start(ActiveDrag { grab, start: p, origin, at: None, many: vec![], outline_handle })
+        self.start(ActiveDrag { grab, start: p, origin, at: None, moved: false, many: vec![], outline_handle })
     }
 
     /// A press at `p` on the points `points` of mesh `id` (one point, a mesh line's ends or a
@@ -350,13 +362,13 @@ impl MeshEdit {
             self.click = Some((id, points.to_vec()));
         }
         let grab = MeshGrab { id, index: points.first().copied().unwrap_or_default(), handle: None };
-        // One point goes where the pointer takes it; a line or a patch moves by the drag's offset.
+        // The Mesh tool moves groups across objects by the pointer's offset, as do line and patch drags.
         let origin = match points {
-            [i] => EditPoints::drawn(cx.doc, id).and_then(|q| q.get(*i)).map_or(p, |(q, _)| q),
+            [i] if !self.select_group_objects || many.len() <= 1 => EditPoints::drawn(cx.doc, id).and_then(|q| q.get(*i)).map_or(p, |(q, _)| q),
             _ => p,
         };
         let many = if count == 1 && keys.len() == 1 { vec![] } else { many };
-        self.start(ActiveDrag { grab, start: p, origin, at: None, many, outline_handle: false })
+        self.start(ActiveDrag { grab, start: p, origin, at: None, moved: false, many, outline_handle: false })
     }
 
     fn start(&mut self, d: ActiveDrag) -> Vec<Action> {
@@ -370,6 +382,7 @@ impl MeshEdit {
     pub fn drag_to(&mut self, cx: &ToolContext, p: Point, alt: bool) -> Option<Vec<Action>> {
         let d = self.drag.as_mut()?;
         d.at = Some(p);
+        d.moved |= p != d.start;
         if !d.many.is_empty() {
             return Some(vec![Action::Preview("object.mesh.movePoints".into(), move_params(cx, &d.many, p - d.origin))]);
         }
@@ -389,9 +402,13 @@ impl MeshEdit {
     pub fn release(&mut self, cx: &ToolContext) -> Option<Vec<Action>> {
         self.lost_click = None;
         let d = self.drag.take()?;
+        let select_group_objects = self.select_group_objects && d.many.len() > 1;
         if let Some((id, points)) = self.click.take()
-            && d.at.is_none_or(|a| a.distance(d.start) < cx.tol(3.0))
+            && d.is_click(cx, select_group_objects)
         {
+            if select_group_objects {
+                return Some(vec![Action::CommitMeshClick { id, points }]);
+            }
             self.picked = Arc::new(points.into_iter().map(|i| (id, i)).collect());
         }
         Some(vec![Action::Commit])
