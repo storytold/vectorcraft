@@ -61,6 +61,14 @@ pub(crate) fn dated_settings_filename(stem: &str, extension: &str) -> String {
     format!("{stem} {date}.{extension}")
 }
 
+/// Test the exact suggested stem, date shape and extension without a second clock read.
+#[cfg(test)]
+pub(crate) fn has_dated_settings_filename(name: &str, stem: &str, extension: &str) -> bool {
+    name.strip_prefix(stem).and_then(|tail| tail.strip_prefix(' ')).and_then(|tail| tail.strip_suffix(&format!(".{extension}"))).is_some_and(|date| {
+        date.len() == 10 && date.bytes().enumerate().all(|(i, byte)| if i == 4 || i == 7 { byte == b'-' } else { byte.is_ascii_digit() })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;

@@ -215,7 +215,7 @@ mod tests {
         press(&mut app, ManagerAction::Export);
         // The save panel suggests the preset's name.
         let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();
-        assert!(suggested.starts_with("Mine ") && suggested.ends_with(".vcflattener"), "{suggested}");
+        assert!(crate::io::has_dated_settings_filename(&suggested, "Mine", "vcflattener"), "{suggested}");
         // The answered save panel writes the file in the next frame.
         picker.answer_saved(&file, None);
         frame(&mut app);
