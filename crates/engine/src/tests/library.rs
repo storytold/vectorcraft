@@ -3,6 +3,7 @@
 //! in files across sessions.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::{CanvasKind, MAX_COORD_INFINITE};
 
 use crate::*;
 
@@ -71,7 +72,9 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     let g = &got["graphics"][0];
     // Its size as it draws: the 1 pt stroke included.
     assert!((g["width"].as_f64().unwrap() - 41.0).abs() < 1e-6 && (g["height"].as_f64().unwrap() - 31.0).abs() < 1e-6, "{g}");
-    assert!(!g["thumbnail"].as_str().unwrap().is_empty(), "a thumbnail of the art");
+    let thumbnail = vectorcraft_format::base64_decode(g["thumbnail"].as_str().unwrap()).unwrap();
+    let (w, h) = craft_image_codecs::decode(&thumbnail).unwrap().dimensions();
+    assert_eq!(w.max(h), vectorcraft_format::PREVIEW_MAX, "a thumbnail of the art, smaller than a file's preview");
     // The same art again is the item already there.
     assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic"}))["existing"], true);
     // Placed in another document, centred where asked, selected, one undo step.
@@ -89,6 +92,78 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     // A graphic is removed by id.
     run(&mut s, "library.removeItem", json!({"library": lib, "kind": "graphic", "item": item}));
     assert!(s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item})).is_err());
+}
+
+#[test]
+fn far_art_and_its_artboard_survive_a_library_round_trip() {
+    let mut s = session();
+    run(&mut s, "document.setup", json!({"canvas": "infinite"}));
+    let far = 3.0 * MAX_COORD;
+    let id = run(&mut s, "shape.ellipse", json!({"x": 10, "y": 10, "width": 40, "height": 30}))["id"].clone();
+    run(&mut s, "object.move", json!({"ids": [id], "dx": far, "dy": 0}));
+    let added = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}));
+    let lib = added["library"].as_str().unwrap();
+    let item = added["id"].as_str().unwrap();
+    let graphic = &s.libraries.get(lib).unwrap().graphics[0];
+    let bytes = vectorcraft_format::base64_decode(&graphic.data).unwrap();
+    let stored = vectorcraft_format::load(&bytes).unwrap();
+    let children = stored.layers[0].children().unwrap();
+    assert_eq!(children.len(), 1);
+    let bounds = children[0].geometric_bounds().unwrap();
+    assert!(bounds.x0 > MAX_COORD);
+    assert_eq!(stored.artboards.len(), 1);
+    let board = stored.artboards[0].rect;
+    assert!(board.x0 < bounds.x0 && board.x1 > bounds.x1 && board.y0 < bounds.y0 && board.y1 > bounds.y1);
+    run(&mut s, "file.new", json!({"canvas": "infinite"}));
+    let placed = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [far, 100]}));
+    assert_eq!(objects(&s), 1);
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert!(bounds.x0 > MAX_COORD && bounds.width() > 0.0 && bounds.height() > 0.0);
+}
+
+/// Art that ends right at a canvas's edge is added: the 1 pt margin of its artboard stops at the
+/// canvas, and the stored document has the canvas the art needs.
+#[test]
+fn art_at_the_edge_of_the_canvas_goes_into_a_library() {
+    for (kind, limit) in [(CanvasKind::Standard, MAX_COORD), (CanvasKind::Infinite, MAX_COORD_INFINITE)] {
+        let mut s = session();
+        run(&mut s, "document.setup", json!({"canvas": kind.key()}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": limit - 40.0, "y": 10, "width": 40, "height": 30}))["id"].clone();
+        let added = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}));
+        let graphic = &s.libraries.get(added["library"].as_str().unwrap()).unwrap().graphics[0];
+        let stored = vectorcraft_format::load(&vectorcraft_format::base64_decode(&graphic.data).unwrap()).unwrap();
+        assert_eq!(stored.canvas, kind);
+        assert_eq!(stored.layers[0].children().unwrap().len(), 1, "{kind:?}");
+        let board = stored.artboards[0].rect;
+        assert!(board.x1 == limit && board.x0 < limit - 40.0, "{kind:?}: {board:?}");
+    }
+}
+
+/// A color without a swatch is named by its values in its own model (hex only for RGB), and a
+/// process swatch dropped on the panel keeps its name, as a spot swatch does (#11410).
+#[test]
+fn a_cmyk_color_is_named_by_its_values_and_a_process_swatch_keeps_its_name() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let cmyk = json!({"c": 10, "m": 20, "y": 30, "k": 0});
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": cmyk}));
+    assert_eq!(r["name"], "C=10 M=20 Y=30 K=0");
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": {"gray": 40}}));
+    assert_eq!(r["name"], "Gray K=40");
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": {"l": 52, "a": 70, "b": -30}}));
+    assert_eq!(r["name"], "L=52 a=70 b=-30");
+    let teal = json!({"c": 80, "m": 0, "y": 40, "k": 10});
+    run(&mut s, "swatch.new", json!({"name": "Brand Teal", "color": teal, "keepModel": true}));
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor", "color": teal, "swatch": "Brand Teal"}));
+    assert_eq!(r["name"], "Brand Teal");
+    let got = run(&mut s, "library.get", json!({"library": lib}));
+    assert_eq!(got["colors"][3]["spot"], Value::Null, "a process swatch stays a process colour");
+    // The selection's color is named the same way.
+    let a = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 60, "y": 90, "k": 5}, "ids": [a]}));
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    assert_eq!(run(&mut s, "library.add", json!({"library": lib, "kind": "fillColor"}))["name"], "C=0 M=60 Y=90 K=5");
 }
 
 #[test]

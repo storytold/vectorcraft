@@ -22,7 +22,9 @@
 //!
 //! A path is checked, then opened: a process that can change the folders in between (swapping in
 //! a link) can still win that race. The roots keep an agent to the files it was given; they don't
-//! guard against other programs on the computer.
+//! guard against other programs on the computer. Plug-in files are also checked once open, by the
+//! real path the system gives the open file on Linux, Android and Apple platforms
+//! ([`check_read_real`]).
 //!
 //! [`ScriptScope`] holds the folders a running script's own files (its includes and `$.evalFile`)
 //! are read from, and the places its `File` and `Folder` objects read and write, inside the roots.
@@ -554,6 +556,17 @@ pub fn check_read(path: &str) -> Result<(), String> {
     check_gate(path, Access::Read)
 }
 
+/// [`check_read`] for `real`, the real path of a file opened already, as the system names the open
+/// file: it is compared as it is, and not looked up again.
+#[cfg(unix)]
+pub(crate) fn check_read_real(real: &Path) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_real(real, Access::Read))?;
+    if GATE_READS_EXEMPT.with(std::cell::Cell::get) {
+        return Ok(());
+    }
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Read))
+}
+
 /// Is `path`, under a read root, written as an absolute path of another platform: outside Windows, one
 /// that starts with a drive (`C:`) or a `\`? [`check_read`] reads it as a name in the working folder.
 pub fn written_elsewhere(path: &str) -> bool {
@@ -603,8 +616,12 @@ impl Drop for RestoreWriteGuard {
 
 /// Runs `f` with `guard` checked on every write it makes on this thread, again at the moment each
 /// checked write commits, so a destination that is changed after an earlier check is checked as it
-/// is then.
+/// is then. A guard already in force is checked too, after `guard`, so a write must pass both.
 pub(crate) fn with_write_guard<T>(guard: WriteGuard, f: impl FnOnce() -> T) -> T {
+    let guard = match WRITE_GUARD.with(|g| g.borrow().clone()) {
+        Some(outer) => std::rc::Rc::new(move |path: &Path| guard(path).and_then(|()| outer(path))) as WriteGuard,
+        None => guard,
+    };
     let _restore = RestoreWriteGuard(WRITE_GUARD.with(|g| g.replace(Some(guard))));
     f()
 }
@@ -613,12 +630,68 @@ fn check_write_guard(path: &Path) -> Result<(), String> {
     WRITE_GUARD.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g(path))
 }
 
+/// Given the path of each file the engine's file writers put in place on this thread
+/// ([`with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type WriteRecord = std::rc::Rc<dyn Fn(&Path)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static WRITE_RECORD: RefCell<Option<WriteRecord>> = const { RefCell::new(None) };
+}
+
+/// Puts the write record it replaced back when dropped (also when `f` panics).
+#[cfg(not(target_arch = "wasm32"))]
+struct RestoreWriteRecord(Option<WriteRecord>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RestoreWriteRecord {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        WRITE_RECORD.with(|r| *r.borrow_mut() = previous);
+    }
+}
+
+/// Runs `f` with `record` given the path of every file that the engine's file writers
+/// (`write_file`, `write_new_file` and the writers built on them) put in place on this thread,
+/// as each write completes. A write that fails, or a path that is only checked, is not given. A
+/// record already in force is given each path too, after `record`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -> T {
+    let outer = WRITE_RECORD.with(|r| r.borrow().clone());
+    let record: WriteRecord = match outer {
+        Some(outer) => std::rc::Rc::new(move |path: &Path| {
+            record(path);
+            outer(path);
+        }),
+        None => record,
+    };
+    let _restore = RestoreWriteRecord(WRITE_RECORD.with(|r| r.replace(Some(record))));
+    f()
+}
+
+/// Gives `path`, where a file writer has just put a file, to this thread's write record
+/// ([`with_write_record`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn note_written(path: &Path) {
+    let record = WRITE_RECORD.with(|r| r.borrow().clone());
+    if let Some(record) = record {
+        record(path);
+    }
+}
+
 /// [`check_write`] without adding `path` to the files a script run reports as written, for a
 /// check made before anything is written.
 pub(crate) fn check_write_unrecorded(path: &str) -> Result<(), String> {
-    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)?;
+    check_write_unguarded(path)?;
     check_write_guard(Path::new(path))
+}
+
+/// [`check_write_unrecorded`] without the write guard in force ([`with_write_guard`]), for finding
+/// which names are taken. The write itself is still checked by the guard.
+pub(crate) fn check_write_unguarded(path: &str) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
+    check_gate(path, Access::Write)
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been
@@ -1725,6 +1798,35 @@ mod tests {
         let chained = gate("out").followed_by(Arc::new(gate("outside")));
         assert_eq!(chained.check_real(&inside, Access::Write), denied(&inside), "the chained gate refuses it");
         assert_eq!(chained.check_real(&outside, Access::Write), denied(&outside), "the first gate refuses it");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A read of an opened file's real path passes only inside the read roots and the running
+    /// command's script gate; a read the gate exempts still needs the roots.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_of_a_real_path_passes_the_roots_and_the_gate() {
+        let (base, roots) = folders("read-real");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (inside, sub, outside) = (base.join("in/a.svg"), base.join("in/sub/b.svg"), base.join("outside/secret.svg"));
+        assert_eq!(check_read_real(&outside), Ok(()), "nothing is checked without roots or a gate");
+        let confined = |f: &dyn Fn() -> Result<(), String>| confine(Some(&roots), f);
+        assert_eq!(confined(&|| check_read_real(&inside)), Ok(()));
+        assert!(confined(&|| check_read_real(&outside)).is_err(), "outside the read root");
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in/sub")),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let gated = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || check_read_real(path)));
+        assert_eq!(gated(&sub), Ok(()));
+        assert_eq!(gated(&inside), Err(format!("Script file access denied: {}", inside.display())), "outside the gate's folder");
+        let exempt = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || app_folder_read(|| check_read_real(path))));
+        assert_eq!(exempt(&inside), Ok(()), "an app-folder read skips the gate");
+        assert!(exempt(&outside).is_err(), "but not the roots");
         let _ = std::fs::remove_dir_all(base);
     }
 }

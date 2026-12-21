@@ -10,6 +10,36 @@ pub struct WidthProfile {
     pub points: Vec<(f64, f64, f64)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StepCluster {
+    lo: f64,
+    hi: f64,
+    before: (f64, f64),
+    after: (f64, f64),
+}
+
+/// Pre-indexed step clusters for `O(log C)` lookup across dense profiles.
+#[derive(Clone, Debug, Default)]
+pub struct StepClusters {
+    clusters: Vec<StepCluster>,
+}
+
+impl StepClusters {
+    /// Return the outer `(before, after)` limits of the step cluster covering `u` (within `1e-12`).
+    pub fn at(&self, u: f64) -> Option<((f64, f64), (f64, f64))> {
+        let i = self.clusters.partition_point(|c| c.hi < u - 1e-12);
+        let c = self.clusters.get(i).filter(|c| c.lo <= u + 1e-12 && c.hi >= u - 1e-12)?;
+        if let Some(next) = self.clusters.get(i + 1).filter(|n| n.lo <= u + 1e-12 && n.hi >= u - 1e-12) {
+            let d_cur = (u - 0.5 * (c.lo + c.hi)).abs();
+            let d_next = (u - 0.5 * (next.lo + next.hi)).abs();
+            if d_next < d_cur {
+                return Some((next.before, next.after));
+            }
+        }
+        Some((c.before, c.after))
+    }
+}
+
 /// A built-in width profile (the Stroke panel's Profile list).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProfilePreset {
@@ -35,32 +65,26 @@ impl WidthProfile {
     /// neighbours (their slopes depend on it). The ends of a run take the span's own slope, so a
     /// two-point profile stays a straight taper. Two points at one `t` are still a step: each run
     /// either side ends independently at it.
+    ///
+    /// A profile with a smooth seam ([`Self::smooth_seam`]) is read as one closed loop instead:
+    /// the run wraps from its last point before the seam pair to its first point after it, and
+    /// the seam pair only records the loop's widths at the start.
     pub fn at_points(p: &[(f64, f64, f64)], t: f64) -> (f64, f64) {
         if p.is_empty() {
             return (1.0, 1.0);
+        }
+        if let Some(ends) = smooth_seam_of(p) {
+            return loop_at(p, ends, t.clamp(0.0, 1.0));
         }
         if t <= p[0].0 {
             return (p[0].1, p[0].2);
         }
         // (Positions go forward; found in log time, so a long profile read from a file is cheap to ask.)
         let i = p.partition_point(|q| q.0 < t);
-        if let (Some(j), Some(b)) = (i.checked_sub(1), p.get(i))
-            && let Some(a) = p.get(j)
-        {
-            let h = b.0 - a.0;
-            let u = (t - a.0) / h.max(1e-9);
-            let linear = (a.1 + (b.1 - a.1) * u, a.2 + (b.2 - a.2) * u);
-            if h <= STEP {
-                return linear;
-            }
-            let side = |v: fn(&(f64, f64, f64)) -> f64, straight: f64| {
-                let y = hermite(v(a), v(b), tangent(p, j, v) * h, tangent(p, i, v) * h, u);
-                // Widths read from a file may be huge: where the curve overflows, the straight line.
-                if y.is_finite() { y } else { straight }
-            };
-            return (side(|q| q.1, linear.0), side(|q| q.2, linear.1));
+        match i.checked_sub(1) {
+            Some(j) if i < p.len() => span_at(p, j, t),
+            _ => p.last().map_or((1.0, 1.0), |l| (l.1, l.2)),
         }
-        p.last().map_or((1.0, 1.0), |l| (l.1, l.2))
     }
     /// The built-in profiles, in menu order. "uniform" is the plain stroke (no profile).
     pub const PRESETS: [ProfilePreset; 7] = [
@@ -88,6 +112,36 @@ impl WidthProfile {
         let spans = p.windows(2).map(|w| total(w[0].1.max(w[1].1), w[0].2.max(w[1].2)));
         p.iter().map(|&(_, l, r)| total(l, r)).chain(spans).fold(0.0, f64::max)
     }
+
+    /// Positions `t` in `[lo, hi]` where the derivative `dw/dt` of the `left` (or right) side of
+    /// this profile equals `target_slope`, plus every interior span boundary in `[lo, hi]`.
+    pub(crate) fn slope_roots(&self, left: bool, lo: f64, hi: f64, target_slope: f64) -> Vec<f64> {
+        let p = &self.points;
+        let mut out = vec![lo, hi];
+        if p.len() < 2 || !target_slope.is_finite() {
+            return out;
+        }
+        let v: fn(&(f64, f64, f64)) -> f64 = if left { |q| q.1 } else { |q| q.2 };
+        // A smooth seam: the spans of the loop, the one across the start read on both sides of it.
+        if let Some((a, b)) = smooth_seam_of(p) {
+            let inner = &p[a + 1..b];
+            let count = |at: usize| isize::try_from(at).unwrap_or(0);
+            // From the span `lo` is in (-1: the one across the start) to the one `hi` is in.
+            for k in count(inner.partition_point(|q| q.0 < lo)) - 1..count(inner.partition_point(|q| q.0 <= hi)) {
+                let window = [k - 1, k, k + 1, k + 2].map(|i| looped(p, (a, b), i));
+                span_slope_roots(&window, 1, v, (lo, hi, target_slope), &mut out);
+            }
+            return out;
+        }
+        let start = p.partition_point(|q| q.0 < lo).saturating_sub(1);
+        for j in start..p.len().saturating_sub(1) {
+            if p[j].0 > hi {
+                break;
+            }
+            span_slope_roots(p, j, v, (lo, hi, target_slope), &mut out);
+        }
+        out
+    }
     /// The built-in profile with this id.
     pub fn preset(id: &str) -> Option<Self> {
         Self::PRESETS.iter().find(|p| p.id == id).map(|p| Self { points: p.points.to_vec() })
@@ -109,6 +163,208 @@ impl WidthProfile {
     }
     pub fn taper_start() -> Self {
         Self::preset("taperStart").unwrap_or_default()
+    }
+    /// The two points at the seam of a closed path: the first point, at 0, and the last, at 1, each
+    /// the only point within `1e-6` of its place. On a closed path both sit where it starts and
+    /// ends. None when the profile has no such pair.
+    pub fn seam(&self) -> Option<(usize, usize)> {
+        seam_of(&self.points)
+    }
+    /// [`Self::seam`] of a profile's points, when it matches: the two points have the same widths,
+    /// so on a closed path they make no step. → those (left, right) factors.
+    pub fn matched_seam(points: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
+        let (a, b) = seam_of(points)?;
+        let (p, q) = (points[a], points[b]);
+        (p.1 == q.1 && p.2 == q.2).then_some((p.1, p.2))
+    }
+    /// Whether the seam pair ([`Self::seam`]) has the stroke's own weight on both sides of both
+    /// points, as on a path whose seam is not smooth when its first width point is added.
+    pub fn seam_is_weight(&self) -> bool {
+        self.seam().is_some_and(|(a, b)| [self.points[a], self.points[b]].iter().all(|q| q.1 == 1.0 && q.2 == 1.0))
+    }
+    /// Whether the profile runs round a closed path as one loop: its seam pair (the first point,
+    /// at 0, and the last, at 1) has the same widths, and those are the widths the closed curve
+    /// through the other points has at the start ([`Self::snap_seam`]). [`Self::at`] then reads
+    /// that closed curve everywhere, so the width and its slope run on across the start. That is
+    /// the seam the Width tool keeps on a closed path whose start is smooth.
+    pub fn smooth_seam(&self) -> bool {
+        Self::has_smooth_seam(&self.points)
+    }
+    /// [`Self::smooth_seam`] of a profile's points.
+    pub fn has_smooth_seam(points: &[(f64, f64, f64)]) -> bool {
+        smooth_seam_of(points).is_some()
+    }
+    /// Whether every point has the same widths.
+    pub fn is_even(&self) -> bool {
+        self.points.windows(2).all(|q| q[0].1 == q[1].1 && q[0].2 == q[1].2)
+    }
+    /// Give both points of the seam pair ([`Self::seam`]) the widths the closed curve through the
+    /// other points has at the start, so [`Self::smooth_seam`] holds. With one other point that
+    /// curve is flat at its widths. Without a seam pair or another point, the points stay as they
+    /// are.
+    pub fn snap_seam(points: &mut [(f64, f64, f64)]) {
+        let Some((a, b)) = seam_of(points).filter(|(a, b)| a + 1 < *b) else { return };
+        let (l, r) = loop_at(points, (a, b), 0.0);
+        if !(l.is_finite() && r.is_finite()) {
+            return;
+        }
+        for i in [a, b] {
+            (points[i].1, points[i].2) = (l, r);
+        }
+    }
+    /// How far inside the start of a closed path a width point at the start itself sits on a
+    /// profile with a smooth seam ([`Self::off_seam`]).
+    pub const SEAM_INSET: f64 = 1e-4;
+    /// Where a width point at `t` goes on a profile with a smooth seam: at least
+    /// [`Self::SEAM_INSET`] from 0 and 1 (from 1 itself, to just past the start), so it is a point
+    /// of the loop and the seam pair only follows the curve past it.
+    pub fn off_seam(t: f64) -> f64 {
+        if t >= 1.0 - NEAR { Self::SEAM_INSET } else { t.clamp(Self::SEAM_INSET, 1.0 - Self::SEAM_INSET) }
+    }
+    /// [`Self::off_seam`] for a width point put on this profile at `t`. Where another point already
+    /// is there (within `1e-6`, the seam pair aside), that point's own place, however near the start.
+    pub fn place_off_seam(&self, t: f64) -> f64 {
+        let inner = self.seam().and_then(|(a, b)| self.points.get(a + 1..b)).unwrap_or_default();
+        inner.iter().map(|q| q.0).find(|at| (at - t).abs() <= NEAR).unwrap_or_else(|| Self::off_seam(t))
+    }
+    /// Keep a matched seam pair on a closed path at the same width. A direct assignment sets both
+    /// entries to the given factors. Otherwise, combine the adjoining adjustments to both entries
+    /// relative to `before`, the shared factors before the edit. Leave non-finite factors for the
+    /// caller to reject.
+    pub fn rejoin_seam(points: &mut [(f64, f64, f64)], before: (f64, f64), assigned: Option<(f64, f64)>) {
+        let Some((a, b)) = seam_of(points) else { return };
+        let (p, q) = (points[a], points[b]);
+        let both = |x: f64, y: f64, old: f64| {
+            if y == old {
+                return x;
+            }
+            if x == old {
+                return y;
+            }
+            let v = if old > 1e-9 { x * (y / old) } else { x + y - old };
+            if v.is_finite() { v.max(0.0) } else { v }
+        };
+        let joined = assigned.unwrap_or_else(|| (both(p.1, q.1, before.0), both(p.2, q.2, before.1)));
+        for i in [a, b] {
+            (points[i].1, points[i].2) = joined;
+        }
+    }
+    /// The (left, right) limits at a closed path's seam: `(incoming_to_1, outgoing_from_0)`.
+    /// Unlike [`Self::around`], an interior step near `0` or `1` (within `1e-7`) is not treated
+    /// as a seam step: only knots actually at the boundary (`<= 1e-12` or `>= 1.0 - 1e-12`) can
+    /// step at the seam.
+    pub fn seam_limits(&self) -> ((f64, f64), (f64, f64)) {
+        let p = &self.points;
+        let Some(first) = p.first() else { return ((1.0, 1.0), (1.0, 1.0)) };
+        let i1 = p.partition_point(|q| q.0 < 1.0 - 1e-12).min(p.len() - 1);
+        let k0 = p.partition_point(|q| q.0 <= 1e-12);
+        let o0 = if k0 > 0 { p[k0 - 1] } else { *first };
+        ((p[i1].1, p[i1].2), (o0.1, o0.2))
+    }
+    /// Rotate this profile into path coordinates for a closed subpath whose profile starts at
+    /// `start` (`0..1`): path `0` and `1` sit at profile coordinate `1 - start` with matched knots,
+    /// and the profile's own `0`/`1` seam (`seam_limits`) lands at path `start`. A profile with a
+    /// smooth seam ([`Self::smooth_seam`]) has no step or knot to land there and stays a loop.
+    pub fn shifted_by(&self, start: f64) -> Self {
+        let ps = super::normalize_profile_start(start);
+        if ps == 0.0 || self.points.is_empty() {
+            return self.clone();
+        }
+        // A loop has no ends to keep: its points turn round it and the seam pair follows the curve
+        // at the new start, so every width stays as it was.
+        if let Some((a, b)) = smooth_seam_of(&self.points) {
+            let inner = &self.points[a + 1..b];
+            let mut cut = inner.partition_point(|q| q.0 < 1.0 - ps - NEAR);
+            // Both halves of a step stay together, after the new start.
+            while cut > 0 && inner.get(cut).is_some_and(|q| q.0 - inner[cut - 1].0 <= STEP) {
+                cut -= 1;
+            }
+            let after = inner[cut..].iter().map(|&(t, l, r)| (t - (1.0 - ps), l, r));
+            let before = inner[..cut].iter().map(|&(t, l, r)| (t + ps, l, r));
+            let mut points = vec![(0.0, 1.0, 1.0)];
+            points.extend(after.chain(before));
+            points.push((1.0, 1.0, 1.0));
+            clear_start(&mut points);
+            Self::snap_seam(&mut points);
+            return Self { points };
+        }
+        const CUT_SAMPLES: usize = 32;
+        let seam = 1.0 - ps;
+        let other_spans = self.points.windows(2).filter(|w| w[1].0 - w[0].0 > 1e-9 && !(w[0].0 < seam - 1e-12 && w[1].0 > seam + 1e-12)).count();
+        let other_budget = 256_usize.saturating_sub(self.points.len());
+        let other_samples = 1 + other_budget.checked_div(other_spans).unwrap_or(0).min(7);
+        let mut pts: Vec<(f64, (f64, f64))> = Vec::with_capacity(self.points.len() + CUT_SAMPLES + other_budget);
+        for (idx, &(t, l, r)) in self.points.iter().enumerate() {
+            pts.push((t, (l, r)));
+            if let Some(&(next_t, _, _)) = self.points.get(idx + 1)
+                && next_t - t > 1e-9
+            {
+                let is_cut = t < seam - 1e-12 && next_t > seam + 1e-12;
+                let samples = if is_cut { CUT_SAMPLES } else { other_samples };
+                for k in 1..samples {
+                    let f = t + (next_t - t) * k as f64 / samples as f64;
+                    pts.push((f, self.at(f)));
+                }
+            }
+        }
+        let i = pts.partition_point(|q| q.0 < seam - 1e-12);
+        let j = pts.partition_point(|q| q.0 <= seam + 1e-12).max(i);
+        let (before_s, after_s) = match pts.get(i..j) {
+            Some([p, .., q]) => (p.1, q.1),
+            Some([p]) => (p.1, p.1),
+            _ => (self.at(seam), self.at(seam)),
+        };
+        let (before_seam, after_seam) = self.seam_limits();
+        let mut out = Vec::with_capacity(pts.len() + 4);
+        out.push((0.0, after_s.0, after_s.1));
+        for &(t, (l, r)) in pts.get(j..).unwrap_or_default() {
+            if t < 1.0 - 1e-12 {
+                out.push(((t - seam).clamp(0.0, 1.0), l, r));
+            }
+        }
+        out.push((ps, before_seam.0, before_seam.1));
+        out.push((ps, after_seam.0, after_seam.1));
+        for &(t, (l, r)) in pts.get(..i).unwrap_or_default() {
+            if t > 1e-12 {
+                out.push(((t + ps).clamp(0.0, 1.0), l, r));
+            }
+        }
+        out.push((1.0, before_s.0, before_s.1));
+        Self { points: out }
+    }
+    /// Pre-index all step clusters (`<= 1e-9` consecutive knot spacing) once in `O(N)` so repeated
+    /// lookups over dense profiles run in `O(log C)` without rescanning clusters.
+    pub fn step_clusters(&self) -> StepClusters {
+        let pts = &self.points;
+        let mut clusters = Vec::new();
+        let mut i = 0;
+        while i < pts.len() {
+            let mut end = i;
+            while end + 1 < pts.len() && (pts[end + 1].0 - pts[end].0).abs() <= 1e-9 {
+                end += 1;
+            }
+            if end > i {
+                let mut exact = false;
+                let mut k = i;
+                while k <= end {
+                    let t = pts[k].0;
+                    let mut m = k + 1;
+                    while m <= end && (pts[m].0 - t).abs() <= 1e-12 {
+                        m += 1;
+                    }
+                    if m - k > 1 {
+                        exact = true;
+                        clusters.push(StepCluster { lo: t, hi: t, before: (pts[k].1, pts[k].2), after: (pts[m - 1].1, pts[m - 1].2) });
+                    }
+                    k = m;
+                }
+                if !exact {
+                    clusters.push(StepCluster { lo: pts[i].0, hi: pts[end].0, before: (pts[i].1, pts[i].2), after: (pts[end].1, pts[end].2) });
+                }
+            }
+            i = end + 1;
+        }
+        StepClusters { clusters }
     }
     /// The (left, right) factors just before and just after `t`: they differ only at a
     /// discontinuous point (two points at `t`, within `1e-7`).
@@ -259,8 +515,143 @@ impl AngleProfile {
     }
 }
 
+/// How close a width point is to 0 or 1 to share that place ([`WidthProfile::seam`]).
+const NEAR: f64 = 1e-6;
+
+/// [`WidthProfile::seam`] of a profile's points.
+fn seam_of(p: &[(f64, f64, f64)]) -> Option<(usize, usize)> {
+    let last = p.len().checked_sub(1).filter(|l| *l > 0)?;
+    let alone_at = |i: usize, t: f64| (p[i].0 - t).abs() <= NEAR && !p.iter().enumerate().any(|(j, q)| j != i && (q.0 - p[i].0).abs() <= NEAR);
+    (alone_at(0, 0.0) && alone_at(last, 1.0)).then_some((0, last))
+}
+
 /// How close two width points' positions are to make a step ([`WidthProfile::around`]).
 const STEP: f64 = 1e-7;
+
+/// Move the points after the first one that lie within [`NEAR`] of the start just inside it, half
+/// way to the next point or [`WidthProfile::SEAM_INSET`] if that is nearer. Points keep their
+/// order. Two points of a step stay one, and points farther apart than a step stay so, which may
+/// move the points after them on a little.
+fn clear_start(points: &mut [(f64, f64, f64)]) {
+    let Some((_, rest)) = points.split_first_mut() else { return };
+    let Some(first) = rest.first().map(|q| q.0).filter(|t| *t <= NEAR) else { return };
+    let next = rest.iter().map(|q| q.0).find(|t| *t > NEAR).unwrap_or(1.0);
+    // Never as near the start as `NEAR`, where the point would share the seam pair's place.
+    let inset = WidthProfile::SEAM_INSET.min(next / 2.0).max(1.5 * NEAR);
+    let (mut from, mut to) = (first, inset);
+    for q in rest {
+        let gap = q.0 - from;
+        from = q.0;
+        to = q.0.max(to + gap.min(2.0 * STEP));
+        q.0 = to;
+    }
+}
+
+/// [`WidthProfile::at_points`] at `t` on the span of `p` from point `j` to point `j + 1`.
+fn span_at(p: &[(f64, f64, f64)], j: usize, t: f64) -> (f64, f64) {
+    let (Some(a), Some(b)) = (p.get(j), p.get(j + 1)) else { return (1.0, 1.0) };
+    let h = b.0 - a.0;
+    let u = (t - a.0) / h.max(1e-9);
+    let linear = (a.1 + (b.1 - a.1) * u, a.2 + (b.2 - a.2) * u);
+    if h <= STEP {
+        return linear;
+    }
+    let side = |v: fn(&(f64, f64, f64)) -> f64, straight: f64| {
+        let y = hermite(v(a), v(b), tangent(p, j, v) * h, tangent(p, j + 1, v) * h, u);
+        // Widths read from a file may be huge: where the curve overflows, the straight line.
+        if y.is_finite() { y } else { straight }
+    };
+    (side(|q| q.1, linear.0), side(|q| q.2, linear.1))
+}
+
+/// [`WidthProfile::slope_roots`] on the span of `p` from point `j` to point `j + 1`: pushes onto
+/// `out` the span's ends inside `(lo, hi)` and the positions in `[lo, hi]` where side `v`'s slope
+/// is `target_slope`.
+fn span_slope_roots(p: &[(f64, f64, f64)], j: usize, v: fn(&(f64, f64, f64)) -> f64, (lo, hi, target_slope): (f64, f64, f64), out: &mut Vec<f64>) {
+    let (Some(&a), Some(&b)) = (p.get(j), p.get(j + 1)) else { return };
+    if a.0 > hi || b.0 < lo {
+        return;
+    }
+    if a.0 > lo && a.0 < hi {
+        out.push(a.0);
+    }
+    if b.0 > lo && b.0 < hi {
+        out.push(b.0);
+    }
+    let h = b.0 - a.0;
+    if h <= STEP {
+        return;
+    }
+    let (y0, y1) = (v(&a), v(&b));
+    let (m0, m1) = (tangent(p, j, v) * h, tangent(p, j + 1, v) * h);
+    let qa = 6.0 * (y0 - y1) + 3.0 * (m0 + m1);
+    let qb = -6.0 * (y0 - y1) - 4.0 * m0 - 2.0 * m1;
+    let qc = m0 - target_slope * h;
+    let push_u = |u: f64, out: &mut Vec<f64>| {
+        if u.is_finite() && (0.0..=1.0).contains(&u) {
+            let t = a.0 + u * h;
+            if t >= lo - 1e-12 && t <= hi + 1e-12 {
+                out.push(t.clamp(lo, hi));
+            }
+        }
+    };
+    if qa.abs() <= 1e-12 {
+        if qb.abs() > 1e-12 {
+            push_u(-qc / qb, out);
+        }
+    } else {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc >= 0.0 {
+            let s = disc.sqrt();
+            push_u((-qb - s) / (2.0 * qa), out);
+            push_u((-qb + s) / (2.0 * qa), out);
+        }
+    }
+}
+
+/// The seam pair of `p` ([`seam_of`]) when the profile has a smooth seam
+/// ([`WidthProfile::smooth_seam`]): matched, with the widths of the loop through the other points
+/// at the start (within `1e-9` of the larger width, or of 1). Takes constant time, since
+/// [`WidthProfile::at_points`] asks it on every read.
+fn smooth_seam_of(p: &[(f64, f64, f64)]) -> Option<(usize, usize)> {
+    let last = p.len().checked_sub(1).filter(|l| *l >= 2)?;
+    // The points are in order, so the seam pair is alone at its place when its neighbors are not near it.
+    let (s, e) = (p[0], p[last]);
+    let alone = s.0.abs() <= NEAR && (e.0 - 1.0).abs() <= NEAR && p[1].0 - s.0 > NEAR && e.0 - p[last - 1].0 > NEAR;
+    if !alone || s.1 != e.1 || s.2 != e.2 {
+        return None;
+    }
+    let k = isize::try_from(last - 1).unwrap_or(isize::MAX) - 1;
+    let (l, r) = loop_span_at(p, (0, last), k, 1.0);
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0);
+    (near(s.1, l) && near(s.2, r)).then_some((0, last))
+}
+
+/// Point `k` of the loop through the points of `p` between seam pair `ends` (`a + 1..b`, at
+/// least one), counted on round the loop either way: each turn adds 1 to the position.
+fn looped(p: &[(f64, f64, f64)], (a, b): (usize, usize), k: isize) -> (f64, f64, f64) {
+    let n = isize::try_from(b - a - 1).unwrap_or(isize::MAX).max(1);
+    let q = p[a + 1 + usize::try_from(k.rem_euclid(n)).unwrap_or(0)];
+    (q.0 + k.div_euclid(n) as f64, q.1, q.2)
+}
+
+/// [`WidthProfile::at_points`] at `t` (`0..=1`) on the closed loop through the points of `p`
+/// between seam pair `ends`, leaving the seam pair out: the curve runs from the last of those
+/// points across the start to the first, with every slope taken from its neighbors round the loop.
+fn loop_at(p: &[(f64, f64, f64)], (a, b): (usize, usize), t: f64) -> (f64, f64) {
+    let Some(inner) = p.get(a + 1..b).filter(|i| !i.is_empty()) else { return (1.0, 1.0) };
+    // Up to the first point, `t` is read a turn on, past the last one. At a step it is the width
+    // before the step, as in [`WidthProfile::at_points`].
+    let t = if t <= inner[0].0 { t + 1.0 } else { t };
+    let k = isize::try_from(inner.partition_point(|q| q.0 < t)).unwrap_or(isize::MAX) - 1;
+    loop_span_at(p, (a, b), k, t)
+}
+
+/// Read the loop at `t` on the span starting at loop point `k`.
+fn loop_span_at(p: &[(f64, f64, f64)], ends: (usize, usize), k: isize, t: f64) -> (f64, f64) {
+    let window = [k - 1, k, k + 1, k + 2].map(|i| looped(p, ends, i));
+    span_at(&window, 1, t)
+}
 
 /// The slope of one side (`v` reads it from a point) of width profile `p` at its point `j`, in
 /// width per unit of position: Fritsch–Carlson's choice for a monotone cubic curve. It is 0 where
@@ -409,6 +800,17 @@ pub struct SavedProfile {
 mod tests {
     use super::*;
 
+    /// A step near either end prevents a seam even if only one half is within tolerance of the end.
+    #[test]
+    fn a_step_near_an_endpoint_is_not_a_seam() {
+        let near_start = 0.00000099;
+        let step = 0.00000101;
+        let mut profile = WidthProfile { points: vec![(near_start, 1.0, 1.0), (step, 2.0, 2.0), (1.0, 1.0, 1.0)] };
+        assert_eq!(profile.seam(), None);
+        profile.points = vec![(0.0, 1.0, 1.0), (1.0 - step, 2.0, 2.0), (1.0 - near_start, 1.0, 1.0)];
+        assert_eq!(profile.seam(), None);
+    }
+
     /// Widths and steps are found by search, at the ends, between points and at a step.
     #[test]
     fn width_profile_lookups_by_search() {
@@ -515,5 +917,43 @@ mod tests {
             let (l, r) = p.at(k as f64 / 10.0);
             assert!(!l.is_nan() && r.is_finite(), "{l} {r}");
         }
+    }
+
+    #[test]
+    fn seam_limits_ignore_nearby_interior_steps_and_step_clusters_match_straddling_pairs() {
+        let interior_start = WidthProfile { points: vec![(5e-8, 1.0, 1.0), (5e-8, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(interior_start.seam_limits(), ((0.0, 0.0), (1.0, 1.0)));
+
+        let interior_end = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0 - 5e-8, 1.0, 1.0), (1.0 - 5e-8, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(interior_end.seam_limits(), ((0.0, 0.0), (0.0, 0.0)));
+
+        let straddle = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5 - 4e-10, 1.0, 1.0), (0.5 + 4e-10, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(straddle.step_clusters().at(0.5), Some(((1.0, 1.0), (0.0, 0.0))));
+        assert_eq!(straddle.step_clusters().at(0.25), None);
+
+        let triple =
+            WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5000000008, 0.5, 0.5), (0.5000000016, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        assert_eq!(triple.step_clusters().at(0.5000000016), Some(((1.0, 1.0), (0.0, 0.0))));
+
+        let separate = WidthProfile {
+            points: vec![
+                (0.0, 1.0, 1.0),
+                (0.125, 1.0, 1.0),
+                (0.125, 0.5, 0.5),
+                (0.125 + 5e-10, 0.5, 0.5),
+                (0.125 + 5e-10, 0.0, 0.0),
+                (1.0, 0.0, 0.0),
+            ],
+        };
+        assert_eq!(separate.step_clusters().at(0.125), Some(((1.0, 1.0), (0.5, 0.5))));
+        assert_eq!(separate.step_clusters().at(0.125 + 5e-10), Some(((0.5, 0.5), (0.0, 0.0))));
+        assert_eq!(separate.step_clusters().at(0.125 + 2e-10), None);
+
+        // shifted_by rotates a closed profile into path coordinates with matched 0/1 knots and seam_limits at `start`.
+        let shifted = WidthProfile::taper_start().shifted_by(0.25);
+        assert_eq!(shifted.points.first().map(|p| p.0), Some(0.0));
+        assert_eq!(shifted.points.last().map(|p| p.0), Some(1.0));
+        assert_eq!(shifted.seam_limits(), ((0.75, 0.75), (0.75, 0.75)));
+        assert_eq!(shifted.step_clusters().at(0.25), Some(((1.0, 1.0), (0.0, 0.0))));
     }
 }

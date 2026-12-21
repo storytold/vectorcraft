@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use kurbo::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::Color;
 use crate::freeform::Freeform;
+use crate::{Color, ContourGradient};
 
 mod spread;
 pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
@@ -26,13 +26,15 @@ pub enum GradientKind {
     /// half-diagonal is the vector (a diamond when the vector is level), stretched across the
     /// vector by `aspect` (see [`GradientGeom::diamond_frame`]).
     Diamond,
+    /// Stops run a fixed distance in or out from the outline of the painted geometry.
+    Contour,
 }
 
 impl GradientKind {
     /// Every kind, in the order the Gradient panel lists them.
-    pub const ALL: [GradientKind; 5] =
-        [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform];
-    /// Parse a kind name (`linear`, `radial`, `conic`, `diamond`, `freeform`; any case). `angle`
+    pub const ALL: [GradientKind; 6] =
+        [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond, GradientKind::Freeform, GradientKind::Contour];
+    /// Parse a kind name (`linear`, `radial`, `conic`, `diamond`, `freeform`, `contour`; any case). `angle`
     /// and `conical` also mean conic.
     pub fn parse(s: &str) -> Option<Self> {
         if s.eq_ignore_ascii_case("angle") || s.eq_ignore_ascii_case("conical") {
@@ -47,6 +49,7 @@ impl GradientKind {
             GradientKind::Freeform => "Freeform",
             GradientKind::Conic => "Conic",
             GradientKind::Diamond => "Diamond",
+            GradientKind::Contour => "Contour",
         }
     }
     /// Is it placed by a center (`start`) and an extent around it (radial, conic and diamond),
@@ -120,21 +123,35 @@ impl GradientMethod {
         }
     }
     /// `a` and `b` mixed at `t` (0..1): in display RGB (Classic), in OKLab (Perceptual: an
-    /// RGB colour between the two), or around the hue wheel ([`hue_mix`]: an RGB colour).
+    /// RGB colour between the two), or around the hue wheel ([`hue_mix`]: an RGB colour). The
+    /// result is in the working RGB space, so it shows as the mix ([`Color::from_display_rgb`]);
+    /// between two RGB colors, the ends and a mix of two equal colors are the colors as they are.
     pub fn mix(self, a: &Color, b: &Color, t: f32) -> Color {
         match self {
             Self::Classic => Color::lerp(a, b, t),
             Self::Perceptual => {
-                use crate::libraries::{oklab_to_srgb, srgb_to_oklab};
-                let (p, q, t) = (srgb_to_oklab(a.to_rgb()), srgb_to_oklab(b.to_rgb()), f64::from(t));
-                let [r, g, bl] = oklab_to_srgb(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t);
-                let c = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 };
-                Color::rgb(c(r), c(g), c(bl))
+                if let Some(c) = a.unmixed(b, t) {
+                    return c;
+                }
+                Color::from_display_rgb(perceptual_mix_display(a, b, t))
             }
             Self::HueClockwise => hue_mix(a, b, t, false),
             Self::HueCounterclockwise => hue_mix(a, b, t, true),
         }
     }
+}
+
+/// A stop of [`Gradient::expanded_with_stops`]: offset, color, opacity, the midpoint it stands
+/// for, the index of the gradient's own stop it is, and, between two stops of a Perceptual or hue
+/// curve, the index of the first of them and the mix position.
+type CurveStop = (f32, Color, f32, Option<f32>, Option<usize>, Option<(usize, f32)>);
+
+/// The OKLab mix of `a` and `b` at `t` in display RGB, before conversion to the working RGB space.
+fn perceptual_mix_display(a: &Color, b: &Color, t: f32) -> [f32; 3] {
+    use crate::libraries::{oklab_to_srgb, srgb_to_oklab};
+    let (p, q, t) = (srgb_to_oklab(a.to_rgb()), srgb_to_oklab(b.to_rgb()), f64::from(t));
+    let mixed = oklab_to_srgb(p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t);
+    mixed.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 })
 }
 
 /// The brightness (0..1) at or below which a color is black for [`hue_mix`], and the spread
@@ -147,8 +164,9 @@ const NO_HUE: f32 = 0.4 / 255.0;
 /// proportionally more degrees. [`hue_mix`] counts two hues closer than this as one hue.
 const SAME_HUE: f32 = 60.0 * 0.5 / 255.0;
 
-/// `a` and `b` mixed at `t` (0..1) around the hue wheel, as display RGB: hue (degrees),
-/// saturation and brightness each change evenly from `a`'s to `b`'s. The hue angle only rises
+/// `a` and `b` mixed at `t` (0..1) around the hue wheel of their display colors, as the RGB color
+/// that shows as the mix ([`Color::from_display_rgb`]): hue (degrees), saturation and brightness
+/// each change evenly from `a`'s to `b`'s. The hue angle only rises
 /// (`rising`) or only falls, by the fixed-direction rules of
 /// <https://www.w3.org/TR/css-color-4/#hue-interpolation>, and two equal hues stay where they are.
 /// Two hues that differ by less than half a color level ([`SAME_HUE`]) count as equal and take the
@@ -156,9 +174,13 @@ const SAME_HUE: f32 = 60.0 * 0.5 / 255.0;
 /// not turn the whole wheel. A color whose RGB numbers are less than half a color level apart
 /// ([`NO_HUE`]) has no hue and takes the other color's; black has no saturation either and takes
 /// the other color's too. Two colors without a hue mix as grays. A `t` that is not a number
-/// gives `a`.
+/// counts as 0. Between two RGB colors, the ends and a mix of two equal colors are the colors as
+/// they are.
 pub fn hue_mix(a: &Color, b: &Color, t: f32, rising: bool) -> Color {
     let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+    if let Some(c) = a.unmixed(b, t) {
+        return c;
+    }
     let ([mut h0, mut s0, v0], [mut h1, mut s1, v1]) = (a.to_hsb(), b.to_hsb());
     let (black0, black1) = (v0 <= NO_HUE, v1 <= NO_HUE);
     // The spread between each color's own largest and smallest RGB numbers.
@@ -188,9 +210,9 @@ pub fn hue_mix(a: &Color, b: &Color, t: f32, rising: bool) -> Color {
     let at = |p: f32, q: f32| p + (q - p) * t;
     let (h, s, v) = (at(h0, h1), at(s0, s1), at(v0, v1));
     if !(h.is_finite() && s.is_finite() && v.is_finite()) {
-        return Color::rgb(0.0, 0.0, 0.0);
+        return Color::BLACK;
     }
-    Color::from_hsb(h.rem_euclid(360.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+    Color::from_display_rgb(crate::hsb_to_rgb([h, s.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]))
 }
 
 /// What a linear, radial, conic or diamond gradient paints past the ends of its stops (the
@@ -290,15 +312,23 @@ const INK_MIX_STEPS: u32 = 64;
 /// The mix positions (0..1, after `v0`, before `v1`) between which display RGB mixed linearly
 /// stays within [`PERCEPTUAL_TOLERANCE`] of `method`'s mix of `a` and `b` (Perceptual, or around
 /// the hue wheel): the span halved where a straight line strays, at most [`PERCEPTUAL_DEPTH`]
-/// times, in order.
+/// times, in order. A Perceptual mix is followed both as it shows and before conversion to the
+/// working RGB space, which the ink curves ([`Gradient::ink_tints`], [`Gradient::ink_mixes`]) take.
 fn perceptual_steps(method: GradientMethod, a: &Color, b: &Color, (v0, v1): (f32, f32), depth: u32, out: &mut Vec<f32>) {
-    let at = |v: f32| method.mix(a, b, v).to_rgb();
+    let converted = method == GradientMethod::Perceptual && !crate::cms::rgb_is_srgb();
+    let at = |v: f32| {
+        let shown = method.mix(a, b, v).to_rgb();
+        [shown, if converted { perceptual_mix_display(a, b, v) } else { shown }]
+    };
     let (c0, c1) = (at(v0), at(v1));
     let stray = [0.25, 0.5, 0.75]
         .into_iter()
         .flat_map(|u: f32| {
             let c = at(v0 + (v1 - v0) * u);
-            (0..3).map(move |k| (c0[k] + (c1[k] - c0[k]) * u - c[k]).abs())
+            (0..6).map(move |i| {
+                let (curve, k) = (i / 3, i % 3);
+                (c0[curve][k] + (c1[curve][k] - c0[curve][k]) * u - c[curve][k]).abs()
+            })
         })
         .fold(0.0, f32::max);
     if depth < PERCEPTUAL_DEPTH && stray > PERCEPTUAL_TOLERANCE {
@@ -377,7 +407,8 @@ impl GradientStop {
 /// The colour and opacity at `t` between stops `a` and `b`, through `a`'s midpoint (`u` = midpoint
 /// maps to `v` = ½), mixed by `mix`.
 fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
-    let span = (b.offset - a.offset).max(1e-6);
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
     let m = a.midpoint.clamp(0.01, 0.99);
     let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
@@ -467,7 +498,7 @@ impl Gradient {
     /// stops more than once: a linear, radial, conic or diamond gradient with stops that repeats or
     /// reflects? One without stops paints as one that pads.
     pub fn is_spread(&self) -> bool {
-        !self.spread.is_pad() && self.kind != GradientKind::Freeform && !self.stops.is_empty()
+        !self.spread.is_pad() && !matches!(self.kind, GradientKind::Freeform | GradientKind::Contour) && !self.stops.is_empty()
     }
     /// The spread and count as the gradient paints them: Pad and 1 for one that pads (whatever
     /// count it keeps) and for a freeform one, else its spread and [`Self::repeat_count`]. Equal
@@ -525,6 +556,17 @@ impl Gradient {
         match self.method {
             GradientMethod::Classic => self.sample_with(t, Color::lerp_keep_model),
             m => self.sample_with(t, |a, b, v| m.mix(a, b, v)),
+        }
+    }
+    /// [`Self::sample_keep_model`] for many points in no order, as [`Self::sampler`] prepares the
+    /// stops once.
+    fn sampler_keep_model(&self) -> impl Fn(f32) -> (Color, f32) + '_ {
+        let reach = StopReach::new(&self.stops);
+        move |t| {
+            reach.sample_with(&self.stops, t, &|a, b, v| match self.method {
+                GradientMethod::Classic => a.lerp_keep_model(b, v),
+                m => m.mix(a, b, v),
+            })
         }
     }
     /// [`Gradient::sample`] with neighbouring stop colours mixed by `mix` (e.g. in their own colour
@@ -627,14 +669,38 @@ impl Gradient {
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
+    /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
+    /// linearly in their inks: a Classic gradient whose expanded stops (including generated
+    /// midpoint colors) are all CMYK or all gray, and a gradient without stops.
+    pub fn mixes_as_inks(&self) -> bool {
+        use crate::cms::Model;
+        let Some(first) = self.stops.first() else { return true };
+        let model = first.color.model();
+        self.method.is_classic() && matches!(model, Model::Cmyk | Model::Gray) && self.expanded().all(|(_, color, _, _)| color.model() == model)
+    }
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`] with each stop separated
+    /// into CMYK inks by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between
+    /// them. `None` when its stops already mix that way ([`Self::mixes_as_inks`]).
+    pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
+        if self.mixes_as_inks() {
+            return None;
+        }
+        let mut g = self.as_classic_curve();
+        for s in &mut g.stops {
+            let [c, m, y, k] = inks(&s.color);
+            s.color = Color::cmyk(c, m, y, k);
+        }
+        Some(g)
+    }
     /// [`Self::expanded_stops`], each stop that stands for a midpoint with that midpoint (`None`
     /// on the gradient's own stops and a Perceptual gradient's other in-between stops).
     pub fn expanded(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>)> + '_ {
-        self.expanded_with_stops().map(|(t, c, o, mid, _)| (t, c, o, mid))
+        self.expanded_with_stops().map(|(t, c, o, mid, _, _)| (t, c, o, mid))
     }
     /// [`Self::expanded`], each of the gradient's own stops with its index in [`Self::stops`]
-    /// (`None` on the stops in between).
-    fn expanded_with_stops(&self) -> impl Iterator<Item = (f32, Color, f32, Option<f32>, Option<usize>)> + '_ {
+    /// (`None` on the stops in between), and each stop of a Perceptual or hue curve in between
+    /// with the index of the stop before it and its mix position.
+    fn expanded_with_stops(&self) -> impl Iterator<Item = CurveStop> + '_ {
         // Direct interpolation matches `sample` only for strictly increasing offsets.
         let increasing = self.stops.windows(2).all(|w| w[0].offset < w[1].offset);
         // Otherwise (repeated or unsorted offsets) each midpoint is looked up as `sample` would
@@ -655,7 +721,7 @@ impl Gradient {
                     Some(reach) => reach.sample_with(&self.stops, t, &mix),
                     None => between(s, n, t, &mix),
                 };
-                (t, c, o, Some(s.midpoint), None)
+                (t, c, o, Some(s.midpoint), None, None)
             });
             // Perceptual and the hue methods: stops along the mix (`v`) where a straight line would
             // stray from it, the midpoint (v = ½) among them, placed through the midpoint as
@@ -665,15 +731,16 @@ impl Gradient {
                     let mid = v == 0.5;
                     let t = curve_offset(s, n, v);
                     let o = s.opacity + (n.opacity - s.opacity) * v;
-                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None)
+                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
                 })
             });
-            std::iter::once((s.offset, s.color, s.opacity, None, Some(i))).chain(classic).chain(perceptual.into_iter().flatten())
+            std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(perceptual.into_iter().flatten())
         })
     }
     /// A gradient of tints of one ink `ink` (its color at 100%; paper white is 0% of it) as
     /// (offset, tint, opacity) at each of [`Self::expanded_stops`]: the tint (0..1) whose OKLab
-    /// lightness is the lightness of the color there, found to [`TINT_STEPS`] halvings, except at
+    /// lightness is the lightness of the color there (for a Perceptual mix, before conversion to
+    /// the working RGB space), found to [`TINT_STEPS`] halvings, except at
     /// the gradient's own stops, which take their tints from `stop_tints` (one per stop, in
     /// order) where it has one. Mixed linearly between them, the tints follow a Perceptual
     /// gradient's curve. `None` when the ink's lightness is within [`MIN_INK_LIGHTNESS_SPAN`] of
@@ -689,8 +756,7 @@ impl Gradient {
         if curve.len() > MAX_INK_TINTS {
             return None;
         }
-        let tint = |c: &Color| {
-            let want = lightness(c);
+        let tint = |want| {
             let (mut lo, mut hi) = (0.0f32, 1.0f32);
             for _ in 0..TINT_STEPS {
                 let mid = (lo + hi) / 2.0;
@@ -702,7 +768,23 @@ impl Gradient {
             }
             (lo + hi) / 2.0
         };
-        Some(curve.into_iter().map(|(t, c, o, _, i)| (t, i.and_then(|i| stop_tints.get(i).copied()).unwrap_or_else(|| tint(&c)), o)).collect())
+        Some(
+            curve
+                .into_iter()
+                .map(|(t, c, o, _, i, mix)| {
+                    let tint = i.and_then(|i| stop_tints.get(i).copied()).unwrap_or_else(|| {
+                        let want = match mix {
+                            Some((i, v)) if self.method == GradientMethod::Perceptual && self.stops[i].color != self.stops[i + 1].color => {
+                                srgb_to_oklab(perceptual_mix_display(&self.stops[i].color, &self.stops[i + 1].color, v))[0]
+                            }
+                            _ => lightness(&c),
+                        };
+                        tint(want)
+                    });
+                    (t, tint, o)
+                })
+                .collect(),
+        )
     }
     /// Does the gradient's curve ([`Self::expanded`]) have at most [`MAX_INK_TINTS`] stops, so
     /// [`Self::ink_tints`] finds tints for it?
@@ -713,11 +795,11 @@ impl Gradient {
     /// (offset, `i`, weight, opacity) at each stop on it, where the inks there are those of stop
     /// `i` and stop `i + 1` mixed linearly at the weight (0..1; 0 on the gradient's own stops).
     /// The weight is the one at which the two stops' colors mixed in display RGB have the OKLab
-    /// lightness of the color on the curve there, found to [`TINT_STEPS`] halvings, or the mix
-    /// position itself when the two colors' lightness differs by less than
-    /// [`MIN_INK_LIGHTNESS_SPAN`], or when the display RGB mix's lightness turns back somewhere
-    /// on the way from one color's lightness to the other's (checked at [`INK_MIX_STEPS`] even
-    /// steps), as from red to blue. `None` for a Classic gradient, for one mixed around the hue
+    /// lightness of the OKLab mix before conversion to the working RGB space, found to
+    /// [`TINT_STEPS`] halvings, or the mix position itself when the two colors' lightness differs
+    /// by less than [`MIN_INK_LIGHTNESS_SPAN`], or when the display RGB mix's lightness turns back
+    /// somewhere on the way from one color's lightness to the other's (checked at
+    /// [`INK_MIX_STEPS`] even steps), as from red to blue. `None` for a Classic gradient, for one mixed around the hue
     /// wheel (its colors between two stops are not mixes of the stops' inks), and when the curve
     /// has more than [`MAX_INK_TINTS`] stops ([`Self::fits_ink_tints`]).
     pub fn ink_mixes(&self) -> Option<Vec<(f32, usize, f32, f32)>> {
@@ -725,13 +807,13 @@ impl Gradient {
         if self.method != GradientMethod::Perceptual || !self.fits_ink_tints() {
             return None;
         }
-        let lightness = |c: &Color| srgb_to_oklab(c.to_rgb())[0];
+        let lightness = |rgb: [f32; 3]| srgb_to_oklab(rgb)[0];
         let mut out = Vec::new();
         for (i, s) in self.stops.iter().enumerate() {
             out.push((s.offset, i, 0.0, s.opacity));
             let Some(n) = self.stops.get(i + 1) else { continue };
-            let (l0, l1) = (lightness(&s.color), lightness(&n.color));
-            let mixed_lightness = |w: f32| lightness(&GradientMethod::Classic.mix(&s.color, &n.color, w));
+            let (l0, l1) = (lightness(s.color.to_rgb()), lightness(n.color.to_rgb()));
+            let mixed_lightness = |w: f32| lightness(s.color.lerp_display(&n.color, w));
             // The mix position itself when the lightness doesn't tell the mixes apart.
             let by_position = (l1 - l0).abs() < MIN_INK_LIGHTNESS_SPAN
                 || !(0..=INK_MIX_STEPS)
@@ -743,7 +825,7 @@ impl Gradient {
                 let weight = if by_position {
                     v
                 } else {
-                    let want = lightness(&self.method.mix(&s.color, &n.color, v));
+                    let want = lightness(perceptual_mix_display(&s.color, &n.color, v));
                     let (mut lo, mut hi) = (0.0f32, 1.0f32);
                     for _ in 0..TINT_STEPS {
                         let mid = (lo + hi) / 2.0;
@@ -783,7 +865,7 @@ impl Gradient {
             [c, m, y, k, o]
         };
         if !self.method.is_classic() {
-            return Some(Ramp { stops: self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect() });
+            return Some(Ramp::from_stops(self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect()));
         }
         let mut stops = Vec::with_capacity(inks.len());
         for (i, s) in self.stops.iter().enumerate() {
@@ -794,7 +876,7 @@ impl Gradient {
                 stops.push((s.offset + (n.offset - s.offset) * s.midpoint, entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
             }
         }
-        Some(Ramp { stops })
+        Some(Ramp::from_stops(stops))
     }
     /// The same ramp the other way round: the stops in reverse order at mirrored offsets, each
     /// segment's midpoint mirrored with it, and a hue method turned the other way (red to blue
@@ -831,26 +913,39 @@ impl Gradient {
             g.reverse();
             return g;
         }
+        // Expanded stops retain their source indices, so even coincident source stops with
+        // identical colors keep distinct ink identities. Derived midpoint colors have no index.
+        let copied = |offset: f32, color: Color, opacity: f32, source: Option<usize>| {
+            source.and_then(|i| self.stops.get(i)).map_or_else(
+                || GradientStop { opacity, ..GradientStop::new(offset, color) },
+                |s| GradientStop { offset, color, opacity, midpoint: 0.5, ..s.clone() },
+            )
+        };
         let stop = |offset: f32, t: f32| {
             let (color, opacity) = self.sample(t);
-            GradientStop { opacity, ..GradientStop::new(offset, color) }
+            let source = match self.stops.iter().enumerate().find(|(_, s)| t <= s.offset) {
+                Some((i, s)) if i == 0 || t == s.offset => Some(i),
+                Some(_) => None,
+                None => self.stops.len().checked_sub(1),
+            };
+            copied(offset, color, opacity, source)
         };
         let d = to - from;
-        let expanded = self.expanded_stops();
+        let expanded: Vec<_> = self.expanded_with_stops().collect();
         // Where stops share the offset `from` (a sharp step, as where the runs of a repeating
         // gradient meet), the piece starts with the color after the step; sampling gives the one
         // before it.
         let first = match expanded.iter().rev().find(|(t, ..)| *t == from) {
-            Some(&(_, color, opacity)) if d > 1e-6 => GradientStop { opacity, ..GradientStop::new(0.0, color) },
+            Some(&(_, color, opacity, _, source, _)) if d > 0.0 => copied(0.0, color, opacity, source),
             _ => stop(0.0, from),
         };
         let mut stops = vec![first];
-        if d > 1e-6 {
+        if d > 0.0 {
             stops.extend(
                 expanded
                     .into_iter()
                     .filter(|(t, ..)| *t > from && *t < to)
-                    .map(|(t, color, opacity)| GradientStop { opacity, ..GradientStop::new((t - from) / d, color) }),
+                    .map(|(t, color, opacity, _, source, _)| copied((t - from) / d, color, opacity, source)),
             );
         }
         stops.push(stop(1.0, to));
@@ -910,11 +1005,15 @@ pub fn duplicate_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<Gra
     (v, ni)
 }
 
-/// Set the midpoint between stop `i` and `i + 1` (clamped to the diamond's 13–87 %).
+/// The range a midpoint edit keeps a stop's [`GradientStop::midpoint`] in, as a fraction of the span to the next stop:
+/// [`set_midpoint`], [`midpoint_from_pos`] and the Gradient panel hold edits to it.
+pub const MIDPOINT_RANGE: std::ops::RangeInclusive<f32> = 0.13..=0.87;
+
+/// Set the midpoint between stop `i` and `i + 1` (clamped to [`MIDPOINT_RANGE`]).
 pub fn set_midpoint(stops: &[GradientStop], i: usize, m: f32) -> Vec<GradientStop> {
     let mut v = stops.to_vec();
     if let Some(s) = v.get_mut(i) {
-        s.midpoint = m.clamp(0.13, 0.87);
+        s.midpoint = m.clamp(*MIDPOINT_RANGE.start(), *MIDPOINT_RANGE.end());
     }
     v
 }
@@ -928,8 +1027,9 @@ pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {
 /// Inverse of [`midpoint_pos`]: the relative midpoint for an absolute position.
 pub fn midpoint_from_pos(stops: &[GradientStop], i: usize, pos: f32) -> Option<f32> {
     let (a, b) = (stops.get(i)?, stops.get(i + 1)?);
-    let span = (b.offset - a.offset).max(1e-6);
-    Some(((pos - a.offset) / span).clamp(0.13, 0.87))
+    let span = b.offset - a.offset;
+    let span = if span > 0.0 { span } else { 1e-6 };
+    Some(((pos - a.offset) / span).clamp(*MIDPOINT_RANGE.start(), *MIDPOINT_RANGE.end()))
 }
 
 /// Where the gradient sits on an object, in document coordinates.
@@ -1073,6 +1173,61 @@ impl GradientGeom {
         self.start = rebase_point(self.start, from, to);
         self.end = rebase_point(self.end, from, to);
         self.focal = self.focal.map(|f| rebase_point(f, from, to));
+    }
+
+    /// The middle of a `kind` gradient's placement: the start of a centered one, else the middle
+    /// of the vector.
+    fn middle(&self, kind: GradientKind) -> Point {
+        if kind.is_centered() { self.start } else { self.start.midpoint(self.end) }
+    }
+
+    /// This placement with its middle at `middle` and its vector `vector`, its aspect kept.
+    fn with_vector(&self, kind: GradientKind, middle: Point, vector: Vec2) -> Self {
+        let start = if kind.is_centered() { middle } else { middle - vector / 2.0 };
+        Self { start, end: start + vector, aspect: self.aspect, focal: None }
+    }
+
+    /// Move the placement from box `from` to box `to` as a gradient fitted to the box moves: its
+    /// middle keeps its position relative to the box (as [`Self::rebase`] moves a point), its
+    /// angle and aspect stay, and its length keeps its ratio to the length [`Self::fit`] gives at
+    /// that angle. The focal point keeps its place in the extent ellipse.
+    pub fn refit(&mut self, kind: GradientKind, from: Rect, to: Rect) {
+        let before = *self;
+        let angle = self.angle_deg();
+        let fitted = Self::fit(kind, from, angle).length();
+        let scale = if fitted > 1e-9 { Self::fit(kind, to, angle).length() / fitted } else { 1.0 };
+        *self = self.with_vector(kind, rebase_point(self.middle(kind), from, to), (self.end - self.start) * scale);
+        self.keep_focal_from(&before);
+    }
+
+    /// The placement of a `kind` gradient at `t` between this one (0) and `other` (1): the middle,
+    /// length and aspect between theirs, the vector turned the shorter way round, and the focal
+    /// point between their places in the extent ellipses. A vector without length takes the other's
+    /// direction. Between a conic and a mirrored one, the sweep turns over halfway.
+    pub fn lerp(&self, other: &Self, kind: GradientKind, t: f64) -> Self {
+        if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
+            return *self;
+        }
+        let mix = |a: f64, b: f64| a + (b - a) * t;
+        let (u, v) = (self.end - self.start, other.end - other.start);
+        let (from, to) = match (u.hypot() > 1e-9, v.hypot() > 1e-9) {
+            (true, false) => (u.atan2(), u.atan2()),
+            (false, true) => (v.atan2(), v.atan2()),
+            _ => (u.atan2(), v.atan2()),
+        };
+        let half = std::f64::consts::PI;
+        let turn = (to - from + half).rem_euclid(2.0 * half) - half;
+        let vector = Vec2::from_angle(from + turn * t) * mix(u.hypot(), v.hypot());
+        let mut out = self.with_vector(kind, self.middle(kind).lerp(other.middle(kind), t), vector);
+        out.aspect = mix(self.aspect.abs(), other.aspect.abs()).copysign(if t < 0.5 { self.aspect } else { other.aspect });
+        if self.focal.is_some() || other.focal.is_some() {
+            let place = |g: &Self| g.unit_frame().map(|m| m.inverse() * g.focal_point());
+            let (a, b) = (place(self), place(other));
+            if let (Some(a), Some(b), Some(m)) = (a.or(b), b.or(a), out.unit_frame()) {
+                out.set_focal(Some(m * a.lerp(b, t)));
+            }
+        }
+        out
     }
 
     /// The gradient parameter (0 at the start, 1 at the end) at document point `p`: the projection
@@ -1330,11 +1485,23 @@ pub struct GradientPaint {
     /// the object's box each render, coloured along the stops).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeform: Option<Freeform>,
+    /// Distance and direction for a contour gradient, independent of any gradient vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contour: Option<ContourGradient>,
 }
 
 impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
-        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None }
+        Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
+    }
+    /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
+    pub fn contour(&self) -> Option<ContourGradient> {
+        (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())
+    }
+    /// Whether configured stops are all transparent. A missing ramp is left to the caller's
+    /// missing-stop handling.
+    pub fn has_only_transparent_stops(&self) -> bool {
+        !self.gradient.stops.is_empty() && !self.gradient.stops.iter().any(|stop| stop.opacity > 0.0)
     }
     /// The freeform gradient drawn on box `bounds`: its own points, else the automatic ones
     /// (fitted to the box: [`Freeform::auto`] without a shape to keep them inside).
@@ -1371,12 +1538,17 @@ impl GradientPaint {
     /// Is the gradient placed in its paint's space (its vector, and a freeform gradient's points),
     /// rather than fitted to the object's box on each render?
     pub fn is_placed(&self) -> bool {
-        self.geom.is_some() && (self.gradient.kind != GradientKind::Freeform || self.has_freeform_points())
+        self.geom.is_some()
+            && self.gradient.kind != GradientKind::Contour
+            && (self.gradient.kind != GradientKind::Freeform || self.has_freeform_points())
     }
     /// Fix an unplaced gradient (geom None) to its fit on `bounds`, so it can follow transforms
     /// that refitting wouldn't reproduce (rotation, shear, non-uniform scale, warps).
     /// Freeform gradients get their automatic points.
     pub fn pin(&mut self, bounds: Rect) {
+        if self.gradient.kind == GradientKind::Contour {
+            return;
+        }
         if self.geom.is_none() {
             self.geom = Some(self.resolve(bounds));
         }
@@ -1390,6 +1562,33 @@ impl GradientPaint {
         if let Some(f) = &mut self.freeform {
             f.map_points(|p| rebase_point(p, from, to));
         }
+    }
+    /// Does it draw at a place of its own in its paint's space: a placed gradient, or a freeform
+    /// one with points whose vector is fitted to the box?
+    pub fn is_positioned(&self) -> bool {
+        self.is_placed() || (self.gradient.kind == GradientKind::Freeform && self.has_freeform_points())
+    }
+    /// Move a placed gradient from box `from` to box `to`, keeping its angle (see
+    /// [`GradientGeom::refit`]); freeform points keep their position relative to the box.
+    pub fn refit(&mut self, from: Rect, to: Rect) {
+        if let Some(g) = &mut self.geom {
+            g.refit(self.gradient.kind, from, to);
+        }
+        if let Some(f) = &mut self.freeform {
+            f.map_points(|p| rebase_point(p, from, to));
+        }
+    }
+    /// The color and opacity a linear, radial, conic or diamond gradient on box `bounds` paints at
+    /// each of `points`, mixed as [`Gradient::sample_keep_model`] mixes them. `None` for a freeform
+    /// or contour gradient, and for one without stops.
+    pub fn colors_at(&self, bounds: Rect, points: &[Point]) -> Option<Vec<(Color, f32)>> {
+        let g = &self.gradient;
+        if matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) || g.stops.is_empty() {
+            return None;
+        }
+        let geom = self.resolve(bounds);
+        let sample = g.sampler_keep_model();
+        Some(points.iter().map(|p| sample(g.spread_param(geom.param_at(g.kind, *p)) as f32)).collect())
     }
     /// Map a placed gradient (and freeform points) through `a` (see [`GradientGeom::transform`]).
     pub fn transform(&mut self, a: Affine) {
@@ -1406,7 +1605,9 @@ impl GradientPaint {
     /// hue wheel (its colours don't mix linearly between the stops, as SVG's and PDF's gradients
     /// do)?
     pub fn draws_as_pixels(&self, fill: bool) -> bool {
-        self.gradient.kind == GradientKind::Freeform || (fill && self.gradient.dither) || !self.gradient.method.is_classic()
+        matches!(self.gradient.kind, GradientKind::Freeform | GradientKind::Contour)
+            || (fill && self.gradient.dither)
+            || !self.gradient.method.is_classic()
     }
     /// A linear, radial, conic or diamond gradient placed on box `bounds` as a `cols` × `rows` grid of
     /// unpremultiplied RGBA8 pixels over `area`, row by row, each sampled at its centre (colours
@@ -1488,6 +1689,9 @@ impl GradientPaint {
 /// vector gradients mix them). `N` counts the channels, with opacity last.
 pub struct Ramp<const N: usize = 4> {
     stops: Vec<(f32, [f32; N])>,
+    // Record-high span ends, with their original stop indices. Binary search preserves the
+    // first matching window even for unsorted offsets; NaN never ends a matching window.
+    ends: Vec<(f32, usize)>,
 }
 
 impl Ramp {
@@ -1499,11 +1703,21 @@ impl Ramp {
                 (t, [r, gr, b, o])
             })
             .collect();
-        Self { stops }
+        Self::from_stops(stops)
     }
 }
 
 impl<const N: usize> Ramp<N> {
+    fn from_stops(stops: Vec<(f32, [f32; N])>) -> Self {
+        let mut ends: Vec<(f32, usize)> = vec![];
+        for (i, (t, _)) in stops.iter().enumerate().skip(1) {
+            if !t.is_nan() && ends.last().is_none_or(|(last, _)| t > last) {
+                ends.push((*t, i));
+            }
+        }
+        Self { stops, ends }
+    }
+
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {
@@ -1512,12 +1726,15 @@ impl<const N: usize> Ramp<N> {
         if t.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
             return first;
         }
-        for w in self.stops.windows(2) {
-            let ((a, ca), (b, cb)) = (w[0], w[1]);
-            if t <= b {
-                let u = if b - a > 1e-9 { (t - a) / (b - a) } else { 1.0 };
-                return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
-            }
+        let span = self.ends.partition_point(|(end, _)| {
+            #[cfg(test)]
+            RAMP_COMPARISONS.with(|n| n.set(n.get() + 1));
+            *end < t
+        });
+        if let Some(&(_, i)) = self.ends.get(span) {
+            let ((a, ca), (b, cb)) = (self.stops[i - 1], self.stops[i]);
+            let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+            return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
         }
         self.stops.last().map_or([0.0; N], |s| s.1)
     }
@@ -1542,6 +1759,11 @@ fn mix32(mut v: u32) -> u32 {
 pub fn dither_noise(x: u32, y: u32, channel: u32) -> f32 {
     let h = mix32(x ^ mix32(y ^ mix32(channel ^ DITHER_SEED)));
     ((h & 0xffff) as f32 + (h >> 16) as f32) / 65535.0 - 1.0
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAMP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

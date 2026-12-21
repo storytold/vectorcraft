@@ -3,7 +3,7 @@
 #
 #   $DIST/vectorcraft-<version>-freebsd-<arch>.tar.gz   a /usr/local-style tree:
 #       vectorcraft-<version>-freebsd-<arch>/{bin, share/applications, share/icons, share/mime,
-#       share/metainfo, share/doc/vectorcraft}
+#       share/metainfo, share/doc/vectorcraft, share/vectorcraft/fonts}
 #
 # Install by copying the tree's contents into /usr/local, e.g.
 #   tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
@@ -61,6 +61,11 @@ install -m 755 "$BIN/vectorcraft" "$BIN/vectorcraft-cli" "$STAGE/bin/"
 strip "$STAGE/bin/vectorcraft" "$STAGE/bin/vectorcraft-cli" 2>/dev/null || true
 # The desktop entry, MIME type and metainfo are the freedesktop files the Linux packages use.
 install -m 644 "$LINUX/$APP_ID.desktop" "$STAGE/share/applications/$APP_ID.desktop"
+# The aarch64 build has no DWG decoder (`DECODES` in crates/cad/src/dwg.rs), so its entry doesn't list DWG types.
+if [[ "$ARCH" = aarch64 ]]; then
+  sed -e 's#image/vnd.dwg;##' -e 's#image/x-dwg-standards;##' -e 's#image/x-dwg-template;##' \
+    "$LINUX/$APP_ID.desktop" >"$STAGE/share/applications/$APP_ID.desktop"
+fi
 install -m 644 "$LINUX/$APP_ID.mime.xml" "$STAGE/share/mime/packages/$APP_ID.xml"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$VECTORCRAFT_BUILD_DATE/g" \
   "$LINUX/$APP_ID.metainfo.xml.in" >"$STAGE/share/metainfo/$APP_ID.metainfo.xml"
@@ -69,6 +74,8 @@ copy_docs "$STAGE/share/doc/vectorcraft"
 for f in NOTICE ASSETS.md; do
   if [[ -f "$ROOT/$f" ]]; then cp "$ROOT/$f" "$STAGE/share/doc/vectorcraft/"; fi
 done
+# The fonts the programs read from ../share/vectorcraft/fonts beside bin.
+write_font_folder "$STAGE/share/vectorcraft/fonts" "$STAGE/bin/vectorcraft" "$STAGE/bin/vectorcraft-cli"
 
 # ---- .tar.gz -------------------------------------------------------------------------------------
 tar -C "$WORK" -czf "$DIST/$BASENAME.tar.gz" "$BASENAME"

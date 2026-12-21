@@ -3,8 +3,8 @@
 //!
 //! The mask art is stored on the masked object ([`vectorcraft_doc::OpacityMask`]), outside the
 //! layer tree, so it is never hit-tested or selected. Its luminance sets the object's opacity.
-//! Every command here (and `transparency.set`) acts on [`transparency_targets`]: explicit ids, else
-//! the object whose mask is being edited, else the selection.
+//! Mask commands keep their original targets. Whole-object transparency follows the compound that
+//! draws the selected member paths.
 
 use std::collections::HashSet;
 
@@ -130,18 +130,36 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The objects the Transparency panel's commands act on: `ids` / `id`, else the object whose
-/// opacity mask is being edited (the selection then is its mask art), else the targeted object,
-/// group or layer (`layer.target`), else the selection.
-pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// The objects that can carry the mask: explicit ids, else the object whose mask is being edited,
+/// else the targeted object, group or layer (`layer.target`), else the selection.
+fn mask_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     if p.get("ids").is_some() || p.get("id").is_some() {
         return targets(s, p);
     }
     Ok(match st.doc.mask_edit {
-        Some(me) => vec![me.object],
+        Some(edit) => vec![edit.object],
         None => st.selection.subjects().to_vec(),
     })
+}
+
+/// The objects that supply the drawn transparency. A compound represents the members it draws.
+pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let st = s.doc()?;
+    let mut ids = mask_targets(s, p)?;
+    if st.doc.mask_edit.is_some() && p.get("ids").is_none() && p.get("id").is_none() {
+        return Ok(ids);
+    }
+    for id in &mut ids {
+        if let Some(node) = st.doc.node(*id) {
+            *id = super::appearance_owner(&st.doc, node).id;
+        }
+    }
+    if ids.len() > 1 {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+    }
+    Ok(ids)
 }
 
 /// An opacity parameter, in percent (0..100) everywhere, as the model's 0..1.
@@ -159,12 +177,12 @@ pub(crate) fn refuse_symbol_part_unnamed(s: &Session, p: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The [`transparency_targets`] that have an opacity mask, refused as
+/// The [`mask_targets`] that have an opacity mask, refused as
 /// [`refuse_symbol_part_unnamed`] says.
 fn masked_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
     refuse_symbol_part_unnamed(s, p)?;
-    let ids: Vec<NodeId> = transparency_targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().mask.is_some())).collect();
+    let ids: Vec<NodeId> = mask_targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().mask.is_some())).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("no target object has an opacity mask: select one or give `id`".into()));
     }
@@ -325,7 +343,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(m) = d.node_mut(*id).and_then(|n| n.extras_mut().mask.take()) else { continue };
             out.push(*id);
             // Fresh ids: copies of a masked object share the ids inside their mask art.
-            let parts: Vec<Node> = mask_parts(&m.art).iter().map(|part| d.reid(part)).collect();
+            let parts = d.reid_connector_parts(&mask_parts(&m.art));
             out.extend(parts.iter().map(|p| p.id));
             released.put(d, *id, parts)?;
         }
@@ -344,8 +362,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 /// Set the mask flags given in `p` on the masked objects among `target`'s targets.
 fn set_flags(s: &mut Session, target: &Value, label: &str, p: &Value) -> Result<Value> {
     let get = |k: &str| -> Result<Option<bool>> {
-        match p.get(k) {
-            None | Some(Value::Null) => Ok(None),
+        match super::given(p, k) {
+            None => Ok(None),
             Some(_) => switch_or(p, k, false, "transparency.setOpacityMask").map(Some),
         }
     };
@@ -481,7 +499,8 @@ impl Session {
     }
 
     /// The Transparency panel's values for the selection or for the object whose mask is being
-    /// edited. A selected dynamic symbol part supplies its opacity and blend mode.
+    /// edited. An active type-path row supplies matched row values, with mixed values absent.
+    /// A selected dynamic symbol part supplies its opacity and blend mode.
     pub fn transparency_info(&self) -> TransparencyInfo {
         match (self.active(), transparency_targets(self, &Value::Null)) {
             (Some(st), Ok(ids)) => {
@@ -493,25 +512,43 @@ impl Session {
                     info.opacity = Some((f64::from(part.opacity) * 10_000.0).round() / 100.0);
                     info.blend = Some(part.blend);
                 }
+                if st.doc.mask_edit.is_none() && st.selection.is_type_paths() {
+                    let values: Vec<_> = self
+                        .appearance_item()
+                        .and_then(|index| super::typepath::rows(self, &st.selection.objects, index, "transparency.info").ok())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(id, index)| {
+                            let NodeKind::Text(t) = &st.doc.node(id)?.kind else { return None };
+                            let item = t.type_path_paint.as_deref()?.items.get(index)?;
+                            Some(((f64::from(item.opacity()) * 10_000.0).round() as i64, item.blend()))
+                        })
+                        .collect();
+                    info.opacity = values
+                        .first()
+                        .filter(|(opacity, _)| values.iter().all(|(other, _)| other == opacity))
+                        .map(|(opacity, _)| *opacity as f64 / 100.0);
+                    info.blend = values.first().filter(|(_, blend)| values.iter().all(|(_, other)| other == blend)).map(|(_, blend)| *blend);
+                }
                 info
             }
             _ => TransparencyInfo::default(),
         }
     }
 
-    /// The first of the objects the Transparency panel shows ([`TransparencyInfo::ids`]), without comparing their
-    /// values.
+    /// The first object shown in the Transparency panel's mask row.
     pub fn transparency_target(&self) -> Option<NodeId> {
-        transparency_targets(self, &Value::Null).ok()?.first().copied()
+        mask_targets(self, &Value::Null).ok()?.first().copied()
     }
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    // Without `ids` or `id`, the values `transparency.set` without them edits: those of the panel,
+    // Without non-null `ids` or `id`, the values `transparency.set` without them edits: those of the panel,
     // whose picked mesh points and selected dynamic symbol part take the opacity (and the part the
     // blend mode).
-    let i = if p.get("ids").is_none() && p.get("id").is_none() {
+    let named = ["ids", "id"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+    let i = if !named {
         s.transparency_info()
     } else {
         let ids = transparency_targets(s, p)?;
@@ -533,7 +570,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn mask_info(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let v: Vec<Value> = nodes_of(d, &transparency_targets(s, p)?)
+    let v: Vec<Value> = nodes_of(d, &mask_targets(s, p)?)
         .into_iter()
         .filter_map(|n| {
             let m = n.extras().mask.as_deref()?;
@@ -558,6 +595,51 @@ mod tests {
 
     fn select(s: &mut Session, ids: &[u64]) {
         s.execute("select.set", &json!({ "ids": ids })).unwrap();
+    }
+
+    /// Selecting compound members edits the opacity the compound draws, once for both selected paths.
+    #[test]
+    fn transparency_of_selected_members_lives_on_the_compound() {
+        for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+            let (mut s, a, b) = session_with_two();
+            select(&mut s, &[a, b]);
+            let compound = s.execute(make, &json!({})).unwrap()["id"].as_u64().unwrap();
+            select(&mut s, &[a, b]);
+            s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+
+            let opacity = |s: &Session, id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().opacity;
+            assert_eq!(opacity(&s, compound), 0.5, "{make}: the drawn compound takes the edit");
+            assert_eq!((opacity(&s, a), opacity(&s, b)), (1.0, 1.0), "{make}: both member paths keep their stored opacity");
+            let info = s.execute("transparency.info", &json!({})).unwrap();
+            assert_eq!(info["ids"], json!([compound]), "{make}: one target represents both selected paths");
+            assert_eq!(info["opacity"], json!(50.0), "{make}: the panel reads the drawn opacity");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(opacity(&s, compound), 1.0, "{make}: one Undo restores the compound");
+        }
+    }
+
+    /// An opacity mask created on a compound member remains accessible by selection and by ID.
+    #[test]
+    fn a_compound_members_opacity_mask_remains_editable() {
+        for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+            let (mut s, a, b) = session_with_two();
+            select(&mut s, &[a, b]);
+            s.execute(make, &json!({})).unwrap();
+            let created = s.execute("transparency.makeOpacityMask", &json!({"ids": [a]})).unwrap();
+            assert_eq!(created["id"], json!(a), "{make}: the mask belongs to the named member");
+            s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+            select(&mut s, &[a]);
+            for target in [json!({}), json!({"id": a})] {
+                let info = s.execute("transparency.opacityMaskInfo", &target).unwrap();
+                assert_eq!(info[0]["id"], json!(a), "{make}: the member's mask remains visible");
+            }
+            s.execute("transparency.disableOpacityMask", &json!({"id": a})).unwrap();
+            let info = s.execute("transparency.opacityMaskInfo", &json!({"id": a})).unwrap();
+            assert_eq!(info[0]["disabled"], json!(true));
+            s.execute("transparency.releaseOpacityMask", &json!({"id": a})).unwrap();
+            let info = s.execute("transparency.opacityMaskInfo", &json!({"id": a})).unwrap();
+            assert_eq!(info, json!([]));
+        }
     }
 
     #[test]

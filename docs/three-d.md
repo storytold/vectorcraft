@@ -20,10 +20,10 @@ another.
 
 Each solid follows its shape as it is filled. Separate and nested contours are built as drawn. Contours that cross,
 touch or run along each other or themselves, as type often draws a glyph, are first merged into one outline by
-[`vectorcraft-pathops`](../crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
+[`craft-pathops`](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
 Whether contours meet is judged on the outline as it is followed (see the curve tolerance below), so curves that
 overlap by less than that are built as drawn. All three effects share pathops'
-[limits](../crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
+[limits](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md#limits): a shape it refuses is built from its contours as drawn, where it can be.
 An open subpath is closed by a straight line either way.
 
 ## 3D and Materials panel
@@ -81,10 +81,10 @@ pages describe it.
   Background (Transparent or White), and Color: RGB, Grayscale or Bitmap (`colorModel`: `document`, the default,
   `grayscale` or `bitmap`). Both apply after the background. Grayscale gives each pixel the Rec. 709 luma of its
   color and keeps its transparency. Bitmap makes an image with two pixel values: with a White background each pixel
-  is black or white, and with a Transparent background each pixel is black or transparent, where a dark pixel at
-  least half covered is black and every other pixel is transparent. When the object draws several images over a White
-  background, each image takes the Transparent rule over the one white rectangle behind them, so a shadow pixel at
-  least half covered is black in its image where one image on white could make it white, and that image's opacity
+  is black or white. With a Transparent background, a dark pixel with at least 50% alpha becomes opaque black and
+  every other pixel becomes transparent. When the object draws several images over a White background, each image
+  uses the Transparent rule over the white rectangle behind them. A dark shadow pixel with at least 50% alpha can
+  become black in its image where one image on white could make it white, and that image's opacity
   and blending mode then apply to it. RGB is shown in every document because the image
   is made in RGB: in a CMYK document, PDF
   export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
@@ -171,8 +171,8 @@ pages describe it.
   recorded and their assets are selected again.
 - The Lighting tab also holds the Shadows switch and its settings ([Shadows](#shadows)). The Materials tab holds
   the base material's Properties, Roughness and Metallic ([Material properties](#material-properties)), and the
-  Graphics ([Graphics](#graphics)); Adobe Substance materials, adding and deleting materials, and ray-traced
-  rendering are not built (see below). The
+  Graphics ([Graphics](#graphics)), and the [material library](#material-library) for importing, editing, applying,
+  saving and exporting surfaces. Rendered draws textured surfaces with depth and shadow maps. The
   rotation and light rings on the artboard are part of the options dialog only. The panel's Lighting tab has the
   lighting widget instead ([Lighting widget](#lighting-widget)).
 
@@ -218,7 +218,7 @@ object is where the art was.
 | Twist | 0° to 360°: the back face turned against the front, the walls following in slices. |
 | Taper | 1–100 %: the back face's size against the front's. Without a twist, each wall (and each bevel band) stays flat, so it is one face, not cut into slices. |
 | Cap | **Solid** closes the front and back; **Hollow** leaves them open, showing the insides of the walls. |
-| Bevel Shape | **None**, **Classic** (a straight chamfer), **Rounded** (convex quarter round), **Cove** (concave), **Step** (two steps) or **Ogee** (an S curve). Our own cross-sections. After them come the custom bevels ([Custom bevels](#custom-bevels)). |
+| Bevel Shape | **None**, **Classic** (a straight chamfer), **Rounded** (convex quarter round), **Cove** (concave), **Step** (two steps) or **Ogee** (an S curve). Our own cross-sections. After them come the custom bevels ([Custom bevels](#custom-bevels)). Picking a bevel enables its size controls, including when dialog automation sets a shape ID from another tab. |
 | Width, Height | How far the bevel reaches across the face and along the depth (0–1,000 pt each). The height is limited to the depth (half of it on each side with Bevel both sides). |
 | Repeat, Space | The cross-section repeated 1–32 times across the width, with a share (0–90 %) of the width flat between repeats. |
 | Bevel Inside | The bevel carved into the shape (the front face shrinks) instead of added around it (the walls stand outside the art). |
@@ -440,9 +440,14 @@ back shows when it is turned past 90°. The plane has a seam ([Seams](#seams)).
 
 **Front**, **Back**, **Left**, **Right**, **Top** and **Bottom** face the art that way. **Off-Axis** tilts each 20°
 down and 25° aside, so the top and the right show. **Isometric Left/Right/Top/Bottom** lay the art on that plane
-of an isometric view (each visible axis foreshortened equally). These are our own values, from the geometry of
-each view; the dialog shows a preset's name when the angles match it and **Custom** otherwise. The new effects
-open at Off-Axis Front.
+of an isometric view (each visible axis foreshortened equally, with a tilt of atan(1/√2), about 35.264°). These are
+our own values, from the geometry of each view. The Rotation X, Y and Z rows keep an angle to a thousandth of a
+degree, and an angle within 0.005° of a preset's still shows that preset's name. The dialog and the 3D and Materials panel show a preset's name when the angles match it and **Custom**
+otherwise. Revolve has the same **Presets** menu in its **View** section, above Rotation X/Y/Z. It opens and resets
+at Front (0°, 0°, 0°); Extrude & Bevel, Inflate and Rotate open at Off-Axis Front. A preset changes only the three
+rotation angles, preserving shape, perspective, material and lighting settings.
+When selected objects have different rotations, the menu shows **Custom**. Choosing a preset applies its
+rotation to all selected 3D effects.
 
 ## Track cube
 
@@ -647,8 +652,37 @@ These rules are VectorCraft's own:
   0.0284 and 0.0118.
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). OBJ has no such factors.
-- Without Shading (`shade` false) the material has no effect. In Wireframe mode the material does not change the
+- Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
+
+## Material library
+
+Scroll the 3D and Materials panel to reach the library controls when its dock is short or narrow.
+
+The Materials page contains built-in scalar presets and the active drawing's reusable materials. Import a named
+texture set from a ZIP or folder, a single image, a supported MaterialX surface or a glTF/GLB material. File Open
+also accepts the material formats into an active drawing. It selects the imported material in the panel. ZIP
+texture names identify color, roughness or glossiness, metallic, OpenGL/DirectX normal, ambient occlusion,
+height, opacity, emission and ORM maps. A single named set is imported at a time.
+
+Apply copies the surface into the selected modern 3D effects, or adds Extrude & Bevel to a shape without one.
+Textured or explicitly colored library surfaces use Rendered mode, with their maps sampled over the solid's
+existing UV coordinates. Library entries can be renamed, edited, deleted or replaced independently of the
+art that uses them. Clear Material restores the object's default scalar material. Applied surfaces and the
+image resources needed to draw them travel with native files and copied artwork.
+
+The library can save a package in the desktop Materials folder. Add to Document imports its contents as
+a separate editable material. Remove from Library deletes that package after confirmation. Export creates a
+ZIP with original texture files, a MaterialX document and material metadata, or a self-contained glTF or GLB.
+The package preserves source credit, map conventions and the application-specific settings. Its standalone
+MaterialX document combines any base-color image transparency with the opacity map, keeping the original
+maps in the package. The standalone glTF material contains the common metallic-roughness texture channels, with height converted to a normal
+map where necessary. Import and export report unsupported source constructs and representation changes.
+The renderer's existing rendered-mode restrictions on mapped graphics, masks and non-solid painted surfaces
+also apply. Export 3D Object defaults to glTF for a newly collected object using a library surface. The embedded
+textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
+Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
+Wireframe retains the editable effect and shows its edges.
 
 ## Graphics
 
@@ -741,6 +775,10 @@ These rules are VectorCraft's own:
   guides and clipping paths in the symbol are left out, and clipping groups draw their art unclipped. Instances
   of other symbols in it are drawn. Symbols may nest in its art up to 8 levels deep, and its objects may be nested
   up to 128 levels deep; commands refuse a graphic past either limit, and a loaded file draws the object without it.
+  Reading the art of one 3D effect's graphics and maps visits, copies or measures for 9-slice guides up to 262,144
+  objects together, hidden objects included, and each symbol is read and measured once however many graphics,
+  members or exported textures use it. Commands refuse a graphic past that limit, and a loaded file draws the
+  object without that graphic and the graphics read after it.
 - Without perspective, the graphic maps exactly. With perspective, straight lines stay straight and each curve is
   cut into 8 cubic pieces before it is mapped. The part of a graphic at or behind the eye is left out.
 - An object takes up to 64 graphics. One graphic draws up to 4,096 fills and strokes, and the graphics of one 3D
@@ -773,8 +811,11 @@ Rotate (Classic) and the other 3D effects take no map. The command is `threeD.ma
   on, the surface is outlined in red on the artboard.
 - **Symbol**: None or one of the document's symbols. Each surface keeps one symbol.
 - The surface is shown laid out flat with the box of the mapped art on it. A drag inside the box moves the art, a
-  drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. X, Y,
-  Horizontal Scale, Vertical Scale and Rotation give the same values as numbers.
+  drag of a side or corner handle scales it about its center, and a drag just outside the box turns it. The box
+  follows the pointer until the button is released. Escape while the button is held ends the drag and puts the map
+  back as it was before the press, and the dialog stays open. A drag released with the box back where the press found
+  it also leaves the map as it was. X, Y, Horizontal Scale, Vertical Scale and Rotation give the same values as
+  numbers.
 - **Scale to Fit** centers the art and scales it to fill the surface. **Clear** removes the surface's map, as None
   does, and **Clear All** removes every map.
 - **Shade Artwork** gives the mapped art the tone and highlight of the face it lies on. **Invisible Geometry**

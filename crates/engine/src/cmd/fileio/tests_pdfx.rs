@@ -92,6 +92,27 @@ fn pdfx_1a_and_x3_flatten_transparency_and_x4_keeps_it() {
 }
 
 #[test]
+fn pdfx_1a_flattens_an_opacity_mask_in_a_symbol_instance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let mut p = json!({"standard": "pdfX1a", "compression": {"compressText": false}});
+    let v = s.execute("document.exportPdf", &p).unwrap_or_else(|e| panic!("the instance's mask is flattened for PDF/X-1a: {e}"));
+    let warnings = v["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("flattened")), "{warnings:?}");
+    p["standard"] = json!("pdfX3");
+    let (text, _) = pdf(&mut s, p);
+    assert!(!text.contains("/SMask"), "PDF/X-3 writes no soft mask");
+}
+
+#[test]
 fn choosing_a_pdfx_standard_sets_its_version_and_turns_off_what_it_forbids() {
     let mut s = session();
     let settings = |s: &mut Session, p: Value| s.execute("document.pdfSettings", &p).unwrap()["settings"].clone();
@@ -480,7 +501,8 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 pub(super) enum Art {
     /// A 240 × 160 image, with see-through pixels or without.
     Image { see_through: bool },
-    /// A rectangle with a gradient fill.
+    /// A rectangle with a conic gradient fill, which the flattener rasterizes where transparency
+    /// reaches it.
     Gradient,
     /// A rectangle with a drop shadow.
     Shadow,
@@ -561,7 +583,7 @@ fn cropped_by(mode: &str, width: f64, art: Art, layer: bool) -> (Session, u64) {
             run(&mut s, "paint.setStroke", json!({"none": true}));
             if matches!(art, Art::Gradient) {
                 let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
-                run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+                run(&mut s, "paint.setFill", json!({"gradient": {"kind": "conic", "stops": stops}}));
             } else {
                 run(&mut s, "paint.setFill", json!({"color": "#c04020"}));
                 run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [id]}));
@@ -730,6 +752,61 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part_with_each
     run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
     check_flat_files(&mut s, &json!({"flattener": {"balance": 0}}), "solid fill, balance 0", &mut wrong);
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A cropped rectangle with a linear gradient, in a clip group at 80%: the files without
+/// transparency print the art the file with transparency prints, the gradient as a gradient with
+/// no image, in a CMYK and an RGB document.
+#[test]
+fn flattening_a_cropped_linear_gradient_for_pdfx_keeps_it_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for mode in ["cmyk", "rgb"] {
+        let (mut s, group) = cropped(mode, 400.0, Art::Gradient);
+        let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        run(&mut s, "paint.setFill", json!({"ids": [art], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
+        let reference = drawn(&read_back(&mut s, &json!({})));
+        for flat in FLAT_FILES {
+            let p: Value = serde_json::from_str(flat).unwrap();
+            let back = read_back(&mut s, &p);
+            assert_eq!(lost(&reference, &drawn(&back)), 0, "{mode}, {flat}: art went missing");
+            assert!(shown_image_sizes(&back).is_empty(), "{mode}, {flat}: {:?}", shown_image_sizes(&back));
+            let mut gradient_path = false;
+            for layer in &back.layers {
+                layer.walk(&mut |n| {
+                    gradient_path |= matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })
+                        && n.appearance.items.iter().any(|i| i.is_fill() && matches!(i.paint(), vectorcraft_color::Paint::Gradient(_)));
+                });
+            }
+            assert!(gradient_path, "{mode}, {flat}: no gradient-filled path");
+        }
+    }
+}
+
+/// Two overlapping gradients need an image where transparency reaches them; one gradient alone
+/// stays a gradient. Only the former adds the gradient rasterization warning.
+#[test]
+fn pdfx_warns_only_when_flattening_rasterizes_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let warning = crate::cmd::flatten::GRADIENTS_RASTERIZED;
+    for overlapping in [true, false] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        if overlapping {
+            run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 60}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+        }
+        run(&mut s, "shape.rectangle", json!({"x": 40, "y": 30, "width": 60, "height": 60}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let (_, warnings) = pdf(&mut s, json!({"standard": "pdfX1a"}));
+        assert!(warnings.iter().any(|w| w.contains("flattened")), "overlapping {overlapping}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == warning), overlapping, "overlapping {overlapping}: {warnings:?}");
+    }
 }
 
 /// The hidden part of cropped art on one artboard lies over the next artboard: that page keeps

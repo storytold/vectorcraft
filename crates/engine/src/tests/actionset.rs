@@ -138,7 +138,8 @@ fn read_command_refuses_bad_params() {
     ] {
         assert!(s.execute("actionSet.read", &p).is_err(), "{p}");
     }
-    let r = s.execute("actionSet.read", &json!({ "data": text, "name": null })).unwrap();
+    assert!(s.execute("actionSet.read", &json!({ "data": text, "name": null })).is_err());
+    let r = s.execute("actionSet.read", &json!({ "data": text })).unwrap();
     assert_eq!(r["set"], "", "no set name and no file name");
     let _ = std::fs::remove_dir_all(dir);
 }

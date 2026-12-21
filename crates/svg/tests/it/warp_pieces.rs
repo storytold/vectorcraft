@@ -73,6 +73,38 @@ fn a_half_transparent_image_is_half_transparent_where_its_warp_pieces_overlap() 
     }
 }
 
+/// Warp pieces with the same preview can link to different source files.
+#[test]
+fn shared_warp_images_keep_each_linked_source() {
+    use std::sync::Arc;
+    use vectorcraft_doc::LinkInfo;
+    use vectorcraft_svg::ImageMode;
+
+    fn link_pieces(n: &mut Node, i: &mut usize, same: bool) {
+        if let NodeKind::Image(im) = &mut n.kind {
+            im.link = Some(LinkInfo::new(if same || (*i).is_multiple_of(2) { "first.png" } else { "second.png" }));
+            *i += 1;
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            link_pieces(Arc::make_mut(child), i, same);
+        }
+    }
+
+    for same in [false, true] {
+        let mut d = warped(&|p| p, false);
+        let group = d.node_mut(d.layers[0].children().unwrap()[0].id).unwrap();
+        let mut pieces = 0;
+        link_pieces(group, &mut pieces, same);
+        assert!(pieces > 1);
+        let link = ExportOptions { images: ImageMode::Link, ..Default::default() };
+        let svg = export_full(&d, &link, None).svg;
+        assert_eq!(svg.matches("xlink:href=\"first.png\"").count(), 1);
+        assert_eq!(svg.matches("xlink:href=\"second.png\"").count(), usize::from(!same));
+        let embedded = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(embedded.matches("data:image/png;base64,").count(), 1);
+    }
+}
+
 /// An image whose left half is opaque and whose right half is at half alpha, cut into 4 × 4 cells:
 /// its opaque pixels stay opaque on the pieces' antialiased edges, away from the partly
 /// transparent pixels, and the right half stays half transparent.

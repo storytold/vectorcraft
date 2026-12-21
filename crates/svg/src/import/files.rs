@@ -236,7 +236,7 @@ pub(in crate::import) struct Linked {
 }
 
 /// `s` with `%XX` escapes decoded (an href is a URL).
-fn percent_decoded(s: &str) -> String {
+pub(crate) fn percent_decoded(s: &str) -> String {
     if !s.contains('%') {
         return s.to_string();
     }
@@ -482,7 +482,7 @@ impl Files {
         match result {
             Ok(cost) => reading.measured = reading.measured.add(cost),
             Err(e) => {
-                reading.measured.tests = reading.measured.tests.saturating_add(tests);
+                reading.measured = reading.measured.add(tests);
                 reading.placed |= matches!(e, SvgError::TooDeep(_));
                 return Outcome::shown(Source::Svg(svg));
             }
@@ -803,11 +803,14 @@ impl Files {
         }
         let xml = super::parse(text).ok()?;
         // What usvg would make of it, measured as the SVG holding it is (`import`), before the
-        // style cascade of `depth::height`; its elements, copied styles and selector tests count
-        // with theirs while usvg reads it, and only when it decodes. Too deep, it is left out;
-        // past the other limits, the whole SVG is refused.
+        // style cascade of `depth::height`. Its elements and copied styles count while usvg reads
+        // it and stay counted when it decodes. An image that is too deep is left out. An image
+        // past the other limits causes the whole SVG to be refused. Selector tests count whether
+        // or not the image is shown.
         let spent = self.spent();
-        let cost = match budget::check(&xml, budget::Cost::limits().less(spent), left) {
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
+        self.set_spent(spent.add(tests));
+        let cost = match result {
             Ok(cost) => cost,
             Err(SvgError::TooDeep(_)) => return leave_out(&self.too_deep, true),
             Err(e) => {
@@ -848,8 +851,9 @@ impl Files {
         }
         self.depth.store(used, Ordering::Relaxed);
         let Ok(tree) = tree else {
-            // Left out: neither it nor the images inside it count.
-            self.set_spent(spent);
+            // Restore the element and copied-style counts and keep the selector tests of this
+            // image and the images inside it.
+            self.set_spent(budget::Cost { elements: spent.elements, bytes: spent.bytes, ..self.spent() });
             return None;
         };
         self.note_text(text);
@@ -1123,6 +1127,35 @@ mod tests {
         assert_eq!(read(1, MAX_ELEMENT_DEPTH - 2), (true, 0));
         assert_eq!(read(2, MAX_ELEMENT_DEPTH - 2), (false, 1));
         assert_eq!(read(MAX_ELEMENT_DEPTH, 0), (false, 1));
+    }
+
+    /// The selector tests made measuring an SVG image count toward the limits when the image is
+    /// left out as too deep, as they do when it is shown.
+    #[test]
+    fn selector_tests_of_svg_images_left_out_still_count() {
+        let paths = "<path class='a' d='M0 0h1'/>".repeat(20);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><use href="#u2"/><use id="u2" href="#u1"/><use id="u1" href="#p"/><style>.a{{fill:red}}</style><path id="p" d="M0 0h1"/>{paths}</svg>"##
+        );
+        let files = Files::default();
+        // Three levels left: the XML is two deep, the `<use>` copies four.
+        let resolver = files.resolver(MAX_ELEMENT_DEPTH - 3);
+        let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+        assert!(kind.is_none() && files.left_out().len() == 1, "{:?}", files.left_out());
+        assert!(files.spent().rule_tests >= 20, "{:?}", files.spent());
+    }
+
+    /// An SVG image that usvg rejects still counts its selector tests.
+    #[test]
+    fn selector_tests_of_svg_images_usvg_rejects_still_count() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="0" height="2"><style>svg > path{fill:red}</style><path d="M0 0h1"/></svg>"#;
+        let files = Files::default();
+        let resolver = files.resolver(1);
+        let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+        assert!(kind.is_none());
+        let spent = files.spent();
+        assert_eq!((spent.elements, spent.bytes), (0, 0));
+        assert!(spent.tests > 0 && spent.rule_tests > 0, "{spent:?}");
     }
 
     /// An SVG image with a `feConvolveMatrix` order usvg's multiply overflows is left out before

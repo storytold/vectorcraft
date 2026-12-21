@@ -4,8 +4,55 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
+use crate::cmd::prefscmds::{
+    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_with_tab_title_face, list_with_tab_title_face, set_with_tab_title_face, validate,
+};
 use crate::*;
+
+#[test]
+fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
+    let key = "keepDrawingToolDuringSelectionHold";
+    let legacy: Prefs = serde_json::from_value(json!({"ctrlClickSelectsBehind": false})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert_eq!(saved.to_json()[key], json!(true));
+    s.execute("prefs.reset", &json!({"category": "Selection & Anchor Display"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+}
+
+#[test]
+fn transparency_grid_appearance_preserves_document_setup_and_export() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 64, "height": 64})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 24, "height": 24})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    let setup = s.execute("document.setup", &json!({"gridSize": "large", "gridColors": ["#123456", "#abcdef"]})).unwrap();
+    let export = json!({"format": "png", "scale": 1, "background": "transparent"});
+    let before = s.execute("document.export", &export).unwrap();
+    let pixels = before["dataBase64"].as_str().unwrap();
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    let settings = json!({
+        "transparencyGridOverride": true, "transparencyGridSize": "small",
+        "transparencyGridColor1": "#1E1E1E", "transparencyGridColor2": "#1e1e1e"
+    });
+    s.execute("prefs.set", &json!({"values": settings})).unwrap();
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+    assert_eq!(s.execute("document.export", &export).unwrap()["dataBase64"], pixels);
+    let saved = s.prefs.to_json();
+    let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(read.to_json()["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(read.to_json()["transparencyGridSize"], json!("small"));
+    let invalid = json!({"values": {"transparencyGridColor1": "#abcdef", "transparencyGridColor2": "#ffffffff", "transparencyGridOverride": false}});
+    assert!(s.execute("prefs.set", &invalid).is_err());
+    assert_eq!(s.prefs.to_json(), saved, "a bad color leaves the appearance and override together");
+    s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "transparencyGridOverride"})).unwrap(), json!(false));
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+}
 
 /// The saved preference reaches the real tool; older preferences keep Touching and invalid
 /// values fail without changing the current setting.
@@ -49,6 +96,77 @@ fn every_spec_matches_a_prefs_field_and_back() {
     for c in PREF_CATEGORIES {
         assert!(PREF_SPECS.iter().any(|s| s.category == *c), "category {c} is empty");
     }
+}
+
+#[test]
+fn set_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    for value in [true, false] {
+        let params = json!({"values": {"regularWidthTabTitles": value, "showToolTips": false}});
+        let result = set_with_tab_title_face(&mut s, &params, false).unwrap();
+        let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
+        assert_eq!(warnings.len(), 1, "one warning without the face: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains(key)), "the warning names the preference: {result}");
+        assert!(warnings[0].as_str().is_some_and(|w| w.contains("does not change tab titles")), "the warning explains the effect: {result}");
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false, "warnings": warnings}));
+        assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value), "the value is stored all the same");
+
+        let result = set_with_tab_title_face(&mut s, &params, true).unwrap();
+        assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false}), "no warning with the face");
+    }
+    let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
+    assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
+    let before = s.prefs.to_json();
+    // The valid change sorts before the invalid key, so applying entries one at a time would leak it.
+    let invalid = json!({"values": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "on"}});
+    assert!(set_with_tab_title_face(&mut s, &invalid, false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
+}
+
+#[test]
+fn list_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    s.prefs.regular_width_tab_titles = true;
+    let params = json!({});
+    let reply = list_with_tab_title_face(&mut s, &params, false).unwrap();
+    let warned: Vec<_> = reply.as_array().unwrap().iter().filter(|row| row.get("warnings").is_some()).collect();
+    assert_eq!(warned.len(), 1);
+    assert_eq!(warned[0]["key"], json!("regularWidthTabTitles"));
+    assert_eq!(warned[0]["value"], json!(true));
+
+    let reply = list_with_tab_title_face(&mut s, &params, true).unwrap();
+    let rows = reply.as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), PREF_SPECS.len(), "every preference is listed with the face");
+    assert!(rows.iter().all(|row| row.get("warnings").is_none()), "no row warns with the face");
+}
+
+#[test]
+fn import_reports_when_tab_title_width_cannot_take_effect() {
+    let mut s = Session::new();
+    let key = "regularWidthTabTitles";
+    let set_params = json!({"key": key, "value": true});
+    let set_reply = set_with_tab_title_face(&mut Session::new(), &set_params, false).unwrap();
+    for value in [true, false] {
+        let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"regularWidthTabTitles": value}}).to_string();
+        let params = json!({"data": file});
+        for face_embedded in [false, true] {
+            let reply = import_with_tab_title_face(&mut s, &params, face_embedded).unwrap();
+            let expected = if value && !face_embedded { json!({"imported": 1, "warnings": set_reply["warnings"]}) } else { json!({"imported": 1}) };
+            assert_eq!(reply, expected, "value={value}, face_embedded={face_embedded}");
+            assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value));
+        }
+    }
+    set_with_tab_title_face(&mut s, &set_params, false).unwrap();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"showToolTips": false}}).to_string();
+    let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
+    assert_eq!(reply, json!({"imported": 1}));
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+
+    let before = s.prefs.to_json();
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "off"}}).to_string();
+    assert!(import_with_tab_title_face(&mut s, &json!({"data": file}), false).is_err());
+    assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
 }
 
 #[test]
@@ -139,8 +257,9 @@ fn set_normalizes_strings_labels_and_colours() {
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();
-    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": 3, "anchorSize": 99}})).is_err());
-    assert_eq!(s.prefs.keyboard_increment, 1.0);
+    let before = s.prefs.keyboard_increment;
+    assert!(s.execute("prefs.set", &json!({"values": {"keyboardIncrement": before + 1.0, "largeTabs": 99}})).is_err());
+    assert_eq!(s.prefs.keyboard_increment, before);
 }
 
 #[test]
@@ -296,6 +415,27 @@ fn lock_guides_by_default_is_off_and_older_preferences_leave_guides_unlocked() {
     assert!(!s.guides_locked());
     assert!(s.execute("prefs.set", &json!({"key": "lockGuidesByDefault", "value": "yes"})).is_err());
     assert!(!s.guides_locked() && !s.prefs.lock_guides_by_default);
+}
+
+/// On Copy: PDF is on by default and in preferences saved without it; preferences saved with it
+/// off keep it off, so a Copy in that session offers no PDF.
+#[test]
+fn copy_as_pdf_is_on_by_default_and_a_saved_off_stays_off() {
+    assert!(Prefs::default().copy_as_pdf);
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert!(older.copy_as_pdf);
+    let mut first = Session::new();
+    first.execute("prefs.set", &json!({"key": "copyAsPdf", "value": false})).unwrap();
+    let saved: Prefs = serde_json::from_value(first.prefs.to_json()).unwrap();
+    assert!(!saved.copy_as_pdf);
+    let mut s = Session::new();
+    s.apply_prefs(saved);
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    assert!(!s.clipboard_flavour_types().contains(&crate::cmd::clipboard::PDF));
+    assert!(s.execute("prefs.set", &json!({"key": "copyAsPdf", "value": "on"})).is_err());
+    assert!(!s.prefs.copy_as_pdf);
 }
 
 /// Preferences saved with the option on start a session with guides locked. A document opened in
@@ -588,6 +728,28 @@ fn low_latency_drawing_defaults_off_and_takes_only_a_boolean() {
     assert!(!s.prefs.low_latency_drawing);
 }
 
+/// File Handling › Show App Icon Instead of Artwork in File Explorer (#12974): off by default, for
+/// preference files written before it and for a malformed saved value, which leaves the other
+/// preferences as they are. It is a boolean only and is kept through a save/load round trip.
+#[test]
+fn explorer_app_icon_defaults_off_and_takes_only_a_boolean() {
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "explorerAppIcon"})).unwrap(), json!(false));
+    s.execute("prefs.set", &json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    for bad in [json!(1), json!(null), json!("on")] {
+        assert!(s.execute("prefs.set", &json!({"key": "explorerAppIcon", "value": bad})).is_err(), "{bad}");
+        assert!(s.prefs.explorer_app_icon);
+    }
+    let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(back.explorer_app_icon);
+    for saved in [json!({"keyboardIncrement": 4.0}), json!({"keyboardIncrement": 4.0, "explorerAppIcon": "yes"})] {
+        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!((read.explorer_app_icon, read.keyboard_increment), (false, 4.0), "{saved}");
+    }
+    s.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
+    assert!(!s.prefs.explorer_app_icon);
+}
+
 /// Performance › Linux Display Server (#1151): automatic by default, X11 by value or label, and
 /// anything else is an error that changes nothing.
 #[test]
@@ -795,6 +957,36 @@ fn caps_lock_gives_drawing_tools_the_crosshair() {
     assert_eq!(s.execute("view.capsLock", &json!({"on": false})).unwrap(), json!({"on": false}));
     assert!(s.execute("view.capsLock", &json!({"on": 1})).is_err());
     assert_eq!(s.execute("view.capsLock", &json!({})).unwrap(), json!({"on": false}));
+}
+
+/// A `command.batch` that fails puts back the Caps Lock state its `view.capsLock` step set, and that no call set it;
+/// a batch that finishes keeps both.
+#[test]
+fn a_failed_batch_puts_back_the_caps_lock_state() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}, {"command": "no.such", "params": {}}]});
+    assert!(s.execute("command.batch", &steps).is_err());
+    assert_eq!((s.caps_lock, s.caps_lock_set), (false, false));
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}]});
+    s.execute("command.batch", &steps).unwrap();
+    assert_eq!((s.caps_lock, s.caps_lock_set), (true, true));
+}
+
+/// A preview of `view.capsLock` leaves the set flag clear through cancellation. A later call sets the flag.
+#[test]
+fn a_caps_lock_preview_leaves_the_set_flag_clear() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+
+    s.begin_interaction("Caps Lock").unwrap();
+    s.preview("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(!s.caps_lock_set);
+    s.cancel_interaction().unwrap();
+    assert!(!s.caps_lock_set);
+
+    s.execute("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(s.caps_lock_set);
 }
 
 /// Use Precise Cursors changes the pointer of the tools that have one of their own: off, each shows its own
@@ -1166,6 +1358,23 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Angle Ticks While Rotating (off by default, #12272) reaches the tools' context,
+/// which their rotation drags read. A value other than `true` or `false` is refused.
+#[test]
+fn angle_ticks_while_rotating_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(false));
+    let ticks = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_angle_ticks);
+    assert!(!ticks(&mut s), "off by default");
+    set_pref(&mut s, "rotationAngleTicks", json!(true));
+    assert!(ticks(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationAngleTicks", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
+}
+
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
 /// Labels, Transform Tools and Snapping Tolerance change what the Selection tool shows while a
 /// square is dragged into line with another, and how far the pull reaches; a hidden guide still
@@ -1357,7 +1566,7 @@ fn transform_again_repeats_the_options_of_the_transform_it_repeats() {
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(top_left(&s, id), (120.0, 100.0), "the square moved twice");
     assert_eq!(pattern_tiles(&s, id), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "the tiles stay");
-    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false}), "the journal keeps the choice");
+    assert_eq!(s.journal.last().unwrap().1, json!({"patterns": false, "guideBox": true, "guideLines": true}), "the journal keeps the choice");
     s.execute("object.scale", &json!({"sx": 200, "strokes": true})).unwrap();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance.stroke_width(), 4.0, "the 1 pt stroke scaled twice");
@@ -1373,7 +1582,11 @@ fn a_recorded_transform_again_plays_back_with_its_transform_patterns() {
     let start = s.journal.len();
     s.execute("object.transformAgain", &json!({})).unwrap();
     let action = s.journal_for_action(start);
-    assert_eq!(action, [("object.transformAgain".to_string(), json!({"patterns": false}))], "recorded with the preference off");
+    assert_eq!(
+        action,
+        [("object.transformAgain".to_string(), json!({"patterns": false, "guideBox": true, "guideLines": true}))],
+        "recorded with the preference off"
+    );
     // With the preference on, a Move moves the tiles, and the recorded Transform Again leaves them.
     set_pref(&mut s, "transformPatternTiles", json!(true));
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
@@ -1944,6 +2157,79 @@ fn missing_glyph_protection_keeps_glyphs_a_new_font_lacks() {
     set_pref(&mut s, "missingGlyphProtection", json!(false));
     s.execute("text.setStyle", &json!({"font": to})).unwrap();
     assert_eq!(fonts(&s), [to, to, to]);
+}
+
+/// Missing Glyph Protection checks the characters drawn: in All Caps and Small Caps, a letter takes
+/// a new font that has its capital, and keeps its font when the new one has only the letter as typed.
+#[test]
+fn missing_glyph_protection_checks_the_capitals_drawn() {
+    const FROM: &str = "Source Sans 3";
+    const TO: &str = "Cased Protection Test";
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let glyphs = ['H', 'x'].map(|ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = vectorcraft_text::FileFontInfo { family: TO.into(), style: "Regular".into(), ..Default::default() };
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    for (case, fonts) in [(None, [FROM, TO]), (Some("allCaps"), [TO, FROM]), (Some("smallCaps"), [TO, FROM])] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "hx", "font": FROM})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if let Some(case) = case {
+            s.execute("text.setFormat", &json!({case: true})).unwrap();
+        }
+        s.execute("text.setStyle", &json!({"font": TO})).unwrap();
+        assert_eq!([0, 1].map(|b| style_at(&s, id, b).font_family), fonts, "{case:?}");
+    }
+    // A change of font and case keeps the old font only where it has the characters drawn after it:
+    // with All Caps off, "h" is in neither the old font nor the new one.
+    let one = |family: &str, ch| {
+        let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let glyph = vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 };
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &[glyph]).unwrap());
+    };
+    one("Cased Protection Capital", 'H');
+    one("Cased Protection Other", 'z');
+    let mut s = new_doc();
+    let made = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "h", "font": "Cased Protection Capital"})).unwrap();
+    let id = NodeId(made["id"].as_u64().unwrap());
+    s.execute("text.setFormat", &json!({"ids": [id.0], "allCaps": true})).unwrap();
+    let change = json!({"id": id.0, "start": 0, "end": 1, "font": "Cased Protection Other", "allCaps": false});
+    s.execute("text.setRangeStyle", &change).unwrap();
+    assert_eq!(style_at(&s, id, 0).font_family, "Cased Protection Other");
+}
+
+/// Missing Glyph Protection keeps a letter and its mark in one font, as layout draws them: both keep
+/// the old font when the new one has the letter but not the mark, in the case they are drawn in.
+#[test]
+fn missing_glyph_protection_keeps_a_letter_and_its_mark_together() {
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let add = |family: &str, chars: &[char]| {
+        let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+        let glyphs: Vec<_> = chars.iter().map(|&ch| vectorcraft_text::FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).collect();
+        vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    };
+    const OLD: &str = "Cluster Protection Old";
+    const NEW: &str = "Cluster Protection New";
+    // U+0345 is drawn as the capital iota U+0399 in Small Caps.
+    add(OLD, &[' ', 'e', '\u{301}', 'H', '\u{399}', 'x']);
+    add(NEW, &['e', 'H', 'x']);
+    for (text, small_caps) in [("e\u{301}x", false), ("h\u{345}", true)] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": OLD})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setFormat", &json!({"ids": [id.0], "smallCaps": small_caps})).unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "font": NEW})).unwrap();
+        assert_eq!([0, 1].map(|b| style_at(&s, id, b).font_family), [OLD, OLD], "{text:?}");
+        if text.ends_with('x') {
+            assert_eq!(style_at(&s, id, 3).font_family, NEW);
+        }
+    }
+    // A mark on a space is kept with it. When the old font lacks the mark, the letter keeps it alone.
+    for (text, fonts) in [(" \u{301}", [OLD, OLD]), ("\u{399}\u{300}", [OLD, NEW])] {
+        let mut s = new_doc();
+        let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "font": OLD})).unwrap()["id"].as_u64().unwrap());
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": text.len(), "font": NEW})).unwrap();
+        let mark = text.len() - '\u{300}'.len_utf8();
+        assert_eq!([0, mark].map(|b| style_at(&s, id, b).font_family), fonts, "{text:?}");
+    }
 }
 
 /// A character that keeps its font through Missing Glyph Protection keeps that font's Variable
@@ -2738,7 +3024,7 @@ fn settling_a_deferred_preview_keeps_its_warning() {
 
     let mut s = deferred_bloat("Bloat", false, "selection");
     let r = s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(r, json!({"undone": "Bloat"}));
+    assert_eq!(r, json!({"undone": "Bloat", "name": "Bloat"}));
 }
 
 /// Typing kept as its own step when a tool's drag begins, or when a Cmd press lends the Selection
@@ -3006,6 +3292,25 @@ fn scroll_sideways_with_cmd_wheel_is_on_by_default() {
     assert!(!s.prefs.ctrl_wheel_scrolls_sideways);
     s.execute("prefs.reset", &json!({})).unwrap();
     assert!(s.prefs.ctrl_wheel_scrolls_sideways);
+}
+
+/// General › Alt Key Selects the Menu Bar starts off: in a new session, in a preferences file saved
+/// before the option existed and after a reset. `prefs.set` turns it on, a saved file keeps it
+/// on, and a value that is not a boolean is refused without changing it.
+#[test]
+fn alt_selects_the_menu_bar_is_off_by_default_and_kept_when_saved() {
+    let mut s = Session::new();
+    assert!(!s.prefs.alt_selects_menu_bar);
+    let old: Prefs = serde_json::from_value(json!({"zoomWithMouseWheel": false})).unwrap();
+    assert!(!old.alt_selects_menu_bar, "a file saved before the option existed reads as off");
+    s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": true})).unwrap();
+    assert!(s.prefs.alt_selects_menu_bar);
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.alt_selects_menu_bar, "a saved file keeps it on");
+    assert!(s.execute("prefs.set", &json!({"key": "altSelectsMenuBar", "value": "no"})).is_err());
+    assert!(s.prefs.alt_selects_menu_bar, "a refused value leaves it as it was");
+    s.execute("prefs.reset", &json!({})).unwrap();
+    assert!(!s.prefs.alt_selects_menu_bar);
 }
 
 /// The Transform panel menu's choice starts as `default` (the panels follow General › Transform

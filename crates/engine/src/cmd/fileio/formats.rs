@@ -593,6 +593,14 @@ pub const FORMATS: &[Format] = &[
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
+    // FreeHand templates share the drawing format. Never written.
+    reader(
+        "freehand",
+        "FreeHand",
+        &["fh", "fh3", "fh4", "fh5", "fh7", "fh8", "fh9", "fh10", "fh11", "ft8", "ft9", "ft10", "ft11"],
+        "application/x-freehand",
+        false,
+    ),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
     // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
     // Exports write the DXF writer's drawing, converted by craft-dwg, as versions 2000 to 2018,
@@ -681,6 +689,19 @@ pub const OPEN_EXTS: &[&str] = &[
     "cdt",
     "cmx",
     "pcraft",
+    "fh",
+    "fh3",
+    "fh4",
+    "fh5",
+    "fh7",
+    "fh8",
+    "fh9",
+    "fh10",
+    "fh11",
+    "ft8",
+    "ft9",
+    "ft10",
+    "ft11",
     "dwg",
     "dws",
     "dwt",
@@ -692,12 +713,11 @@ pub const OPEN_EXTS: &[&str] = &[
 /// names of PNG, BMP and JPEG files, or the JFIF names `.jfif`, `.jfi` and `.jif` of JPEG files
 /// (File › Open and Place still read them all). On Linux the desktop entry's EPS and JPEG types
 /// (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers offer VectorCraft for them.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
-/// `.pcraft` documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
+/// The packaging declares no type for PICT pictures, CGM files or layered raster `.pcraft` documents
+/// either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "jfif", "jfi", "jif", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx",
-    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft",
-    "dwg", "dws", "dwt",
+    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -802,6 +822,19 @@ pub const PLACE_EXTS: &[&str] = &[
     "cdt",
     "cmx",
     "pcraft",
+    "fh",
+    "fh3",
+    "fh4",
+    "fh5",
+    "fh7",
+    "fh8",
+    "fh9",
+    "fh10",
+    "fh11",
+    "ft8",
+    "ft9",
+    "ft10",
+    "ft11",
     "dwg",
     "dws",
     "dwt",

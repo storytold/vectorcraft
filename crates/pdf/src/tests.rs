@@ -30,6 +30,7 @@ mod import_layers;
 mod import_lines;
 mod import_options;
 mod import_overprint;
+pub(crate) mod jpegimages;
 mod layers;
 mod links;
 pub(super) mod live_text;
@@ -298,6 +299,24 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
     let l = leaves(&out);
     assert_eq!(l.len(), 1, "the nib's art");
     assert!(close(l[0].geometric_bounds().unwrap(), Rect::new(-15.0, 30.0, 5.0, 70.0), 0.01), "{:?}", l[0].geometric_bounds());
+}
+
+#[test]
+fn an_instance_whose_character_strokes_reach_the_page_is_written() {
+    // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
+    // past the glyphs. The type's box ends 6 pt left of the page.
+    let mut d = doc(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;
+    let place =
+        |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::translate((x, 60.0)) * Affine::scale(10.0) });
+    for (gap, written) in [(6.0, true), (100.0, false)] {
+        let mut d = d.clone();
+        add(&mut d, place(-10.0 * right - gap));
+        assert_eq!(!leaves(&roundtrip(&d)).is_empty(), written, "{gap} pt left of the page");
+    }
 }
 
 /// A 200 × 100 pt document whose 3 pt. Round brush paints a 20 pt round nib.
@@ -1308,8 +1327,10 @@ fn stroke_alignment_and_arrowheads_export() {
         }
     });
     assert!(widths.iter().any(|w| (w - 12.0).abs() < 1e-3), "inside stroke doubled and clipped: {widths:?}");
-    // The arrowhead is an extra filled object.
-    assert!(leaves(&out).len() >= 3);
+    // The arrowed line is one filled object, its head higher than its 2 pt line.
+    let filled = |n: &&Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none()));
+    let boxes: Vec<Rect> = leaves(&out).into_iter().filter(filled).filter_map(Node::geometric_bounds).collect();
+    assert!(matches!(boxes[..], [b] if b.height() > 4.0 && b.x0 < 11.0 && b.x1 > 149.0), "{boxes:?}");
 }
 
 #[test]

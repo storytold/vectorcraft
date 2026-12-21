@@ -826,7 +826,7 @@ fn an_artboard_larger_than_the_canvas_is_written_on_a_large_canvas() {
     let mut page = Document::new(20_000.0, 20_000.0);
     add_rect(&mut page, Rect::new(1000.0, 1000.0, 3000.0, 2000.0));
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     assert_eq!(read.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 20_000.0, 20_000.0)], "{notes:?}");
     let bounds = read.layers.iter().filter_map(|l| l.visual_bounds()).reduce(|a, b| a.union(b)).unwrap();
@@ -849,7 +849,7 @@ fn an_artboard_larger_than_the_canvas_is_written_on_a_large_canvas() {
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, instance).unwrap();
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     let mut all = vec![];
     paths(read.layers[0].children().unwrap(), &mut all);
@@ -1956,6 +1956,37 @@ fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
     assert!(all.iter().any(|p| p.appearance.items.iter().any(|i| paint(i.paint()) == gray)), "{}", all.len());
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
+}
+
+/// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
+/// some .ai files come in) is written as the tiles whose art or tile reaches the shape, not as
+/// every position between the tile and the art.
+#[test]
+fn a_pattern_fill_of_art_far_from_its_tile_writes_only_the_tiles_it_shows() {
+    let program_for = |at: f64| {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        // A 3 × 2 image scaled to the tile's width.
+        let dot = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::translate((at, at)) * Affine::scale(10.0 / 3.0), None);
+        // Not a grid, so the fill is written as its tiles.
+        let def = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Far", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(def);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        export_ai_editing(&doc, &opts()).unwrap().program
+    };
+    let (near, far) = (program_for(0.0), program_for(-2000.0));
+    let images = |p: &[u8]| p.windows(16).filter(|w| *w == b"%AI5_BeginRaster").count();
+    assert!(images(&near) > 0 && images(&far) > 0, "{} images vs {}", images(&far), images(&near));
+    assert!(images(&far) <= 2 * images(&near), "{} images vs {}", images(&far), images(&near));
 }
 
 /// An artboard's center mark, cross hairs and video safe areas are written as the bits of its
@@ -3424,6 +3455,80 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
 }
 
+/// An image in a pattern's tile reads back where it was: the tile's images are written about the
+/// canvas point of art space's origin, and the header marks them so the reader takes them that way.
+#[test]
+fn an_image_in_a_pattern_tile_reads_back_in_its_tile() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    // Turned a little and skewed, so the pixels' rows running downwards count too.
+    let xf = Affine::translate((8.0, 4.0)) * Affine::rotate(0.1) * Affine::skew(0.1, 0.0) * Affine::scale(7.0);
+    let pic = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut def = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(pic)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 30.0);
+    doc.patterns.push(def);
+    let n = painted(
+        &mut doc,
+        shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 80.0)),
+        vec![AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }))],
+    );
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let tile = back.patterns.iter().find(|p| p.name == "Pic").expect("the pattern is defined");
+    let mut found = vec![];
+    let mut stack: Vec<&Node> = tile.art.iter().map(|a| a.as_ref()).collect();
+    while let Some(n) = stack.pop() {
+        match &n.kind {
+            NodeKind::Image(im) => found.push(im.xf),
+            _ => stack.extend(n.children().into_iter().flatten().map(|c| c.as_ref())),
+        }
+    }
+    let [got] = found[..] else { panic!("{:#?}", tile.art) };
+    for p in [craft_geom::Point::ZERO, craft_geom::Point::new(3.0, 0.0), craft_geom::Point::new(0.0, 2.0)] {
+        assert!((got * p - xf * p).hypot() < 1e-6, "pixel {p:?}: {:?}, want {:?}", got * p, xf * p);
+    }
+}
+
+/// @yoriswind's check from #10321: both matrices `.ai` save writes for an image in a pattern's tile
+/// (the `Xh` and the raster's own) are in the canvas's space turned y up about art space's origin,
+/// as Illustrator writes them, and the image reopens with the same place and pixels. A round trip
+/// alone would pass with the writer and the reader wrong the same way.
+#[test]
+fn a_pattern_raster_is_saved_about_the_canvas_origin() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let xf = Affine::new([2.0, 1.0, -1.0, 3.0, 5.0, 7.0]);
+    let art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), xf, None);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+    pattern.tile = Rect::new(0.0, 0.0, 16.0, 16.0);
+    doc.patterns.push(pattern);
+    let filled = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 80.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+
+    let text = program_shown(&doc);
+    // This 200 × 100 board's origin is (8091, 8141) on the canvas: pixel (u, v) at
+    // (2u - v + 5, u + 3v + 7) in the pattern's y-down space is (2u + v - 8086, u - 3v + 8148) there,
+    // applied to (u, -v).
+    assert!(text.contains("%AI3_TemplateBox: 100.5 -50.5 100.5 -50.5"), "{text}");
+    let matrix = "[2 1 1 -3 -8086 8148]";
+    let (_, tile) = text.split_once("%AI3_BeginPattern: (Pic)").unwrap();
+    let (tile, _) = tile.split_once("%AI3_EndPattern").unwrap();
+    assert!(tile.contains(&format!("{matrix} 3 2 0 Xh")), "{tile}");
+    assert!(tile.contains(&format!("{matrix} 0 0 3 2 3 2 8 3")), "{tile}");
+
+    let back = read_back(&doc);
+    let mut want = vec![];
+    pictures(&doc, &doc.pattern("Pic").unwrap().art, "", &mut want);
+    let mut got = vec![];
+    pictures(&back, &back.pattern("Pic").unwrap().art, "", &mut got);
+    assert_eq!(want.len(), 1);
+    assert_eq!(got, want);
+}
+
 /// A pattern fill in another pattern's tile is written there as its tiles cut to the shape; the
 /// outer pattern is defined and fills the shape.
 #[test]
@@ -4162,6 +4267,93 @@ fn rgb_png() -> Vec<u8> {
     png_of(image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| image::Rgb(px[(y * 3 + x) as usize]))))
 }
 
+/// A document with spot swatch "Red Ink" (RGB) and "Navy" (CMYK) and a 3 × 1 grayscale image
+/// (black, mid gray, white; its last pixel half transparent) colorized with `paint`, its color
+/// overprinting with `overprint`.
+fn colorized_image_doc(paint: Paint, overprint: bool) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
+    doc.swatches.push(Swatch { name: "Navy".into(), paint: solid(Color::cmyk(1.0, 0.8, 0.0, 0.3)), global: true, spot: true });
+    let gray = image::GrayAlphaImage::from_raw(3, 1, vec![0, 255, 128, 255, 255, 128]).unwrap();
+    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let layer = doc.layers[0].id;
+    let mut im = image_node(&mut doc, ImageBlob::png(png), (3, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(paint));
+    im.extras_mut().colorize_overprint = overprint;
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    doc
+}
+
+/// The program written from `doc`, its binary samples read as text with replacement characters.
+fn image_program(doc: &Document) -> String {
+    String::from_utf8_lossy(&export_ai_editing(doc, &opts()).unwrap().program).replace("\r\n", "\n")
+}
+
+/// The first image read back from `doc`'s data, and its pixels' gray levels and its opacity
+/// mask's (the alpha channel), when it has one.
+fn colorized_read_back(doc: &Document) -> (Node, Vec<u8>, Option<Vec<u8>>) {
+    let read = read_back(doc);
+    let n = read.layers[0].children().unwrap()[0].as_ref().clone();
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    let gray = |key: &str| read.images[key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect::<Vec<u8>>();
+    let pixels = gray(&im.key);
+    let mask = n.extras().mask.as_ref().map(|m| match &m.art.kind {
+        NodeKind::Image(a) => gray(&a.key),
+        other => panic!("{other:?}"),
+    });
+    (n, pixels, mask)
+}
+
+/// An image colorized with a spot ink keeps it: it is written in the ink's Separation space
+/// (`XC`) as the ink's tints, marked 3 as files with tints are, and reads back as the same gray
+/// levels colorized by the ink, its alpha channel as its opacity mask and its overprint kept. The
+/// ink's tint scales the tints, which read back at 100 % of the ink.
+#[test]
+fn a_colorized_image_keeps_its_spot_ink() {
+    let red = Paint::Solid { color: Color::rgb(0.835, 0.0, 0.078), swatch: Some("Red Ink".into()), tint: 1.0 };
+    let doc = colorized_image_doc(red, true);
+    let text = image_program(&doc);
+    assert!(text.contains("1 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation] XC\n"), "{text}");
+    assert!(text.contains(" 3 1 3 Xh\n"), "{text}");
+    assert!(text.contains(" 0 0 3 1 3 1 8 1 1 16 1 3 4 4 0 0\n"), "{text}");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, mask) = colorized_read_back(&doc);
+    let Some(Paint::Solid { swatch: Some(s), tint, .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((s.as_str(), *tint), ("Red Ink", 1.0));
+    assert!(n.extras().colorize_overprint);
+    assert_eq!(pixels, [0, 128, 255]);
+    assert_eq!(mask.as_deref(), Some(&[255, 255, 128][..]));
+
+    // A CMYK ink at half its tint, not overprinting.
+    let navy = Paint::Solid { color: Color::cmyk(1.0, 0.8, 0.0, 0.3).tinted(0.5), swatch: Some("Navy".into()), tint: 0.5 };
+    let doc = colorized_image_doc(navy, false);
+    let text = image_program(&doc);
+    assert!(text.contains("0 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n1 [1 0.8 0 0.3 /DeviceCMYK (Navy) /Separation] XC\n"), "{text}");
+    let (n, pixels, _) = colorized_read_back(&doc);
+    let Some(Paint::Solid { swatch: Some(s), .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!(s, "Navy");
+    assert!(!n.extras().colorize_overprint);
+    assert_eq!(pixels, [127, 191, 255]);
+
+    // Registration prints on every plate.
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let (n, pixels, _) = colorized_read_back(&colorized_image_doc(reg, false));
+    let Some(Paint::Solid { swatch: Some(s), .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
+}
+
+/// An image colorized with a process color is written in its own gray levels, as before, with a
+/// warning: the data has no form for it that the reader colorizes again.
+#[test]
+fn a_process_colorized_image_is_written_gray_with_a_warning() {
+    let doc = colorized_image_doc(solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    assert!(image_program(&doc).contains("/DeviceGray XN\n"));
+    let (n, pixels, _) = colorized_read_back(&doc);
+    assert!(n.extras().colorize.is_none());
+    assert_eq!(pixels, [0, 128, 255]);
+}
+
 /// A 200 × 100 document of images: on a layer `Pictures`, an RGB image `Photo` turned, scaled and
 /// moved, at half opacity in Multiply; a locked RGBA image whose pixels are see-through in part; a
 /// hidden gray image; a CMYK image; a clipping group of the RGB image cut by a rectangle; a square
@@ -4709,6 +4901,32 @@ fn reads_for_the_same_file(doc: &Document) -> (usize, usize) {
     assert_eq!(kept.header, last.header);
     assert_eq!(kept.warnings, last.warnings);
     (kept_reads, last_reads)
+}
+
+/// The data of a document that shows one image three times is hardly larger than one that shows it
+/// once: the samples are in it once, and all three images read back.
+#[test]
+fn an_image_placed_again_hardly_grows_the_data() {
+    let mut x = 1u32;
+    let pixels = image::RgbImage::from_fn(300, 300, |_, _| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb([(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8])
+    });
+    let blob = ImageBlob::png(png_of(pixels.into()));
+    let data = |times| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        for i in 0..times {
+            let xf = Affine::translate((60.0 * f64::from(i), 10.0)) * Affine::scale(0.1 + 0.02 * f64::from(i));
+            let image = image_node(&mut doc, blob.clone(), (300, 300), xf, None);
+            doc.insert(Some(layer), usize::MAX, image).unwrap();
+        }
+        let images = read_back(&doc).layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
+        assert_eq!(images, usize::try_from(times).unwrap());
+        private_data(&doc, &opts()).unwrap().0.data.len()
+    };
+    let (once, thrice) = (data(1), data(3));
+    assert!(thrice < once + once / 20, "{thrice} bytes, {once} for one image");
 }
 
 /// Two images placed one after the other 25 times each are each read once in a save, and the file
@@ -5523,6 +5741,30 @@ fn type_written_as_outlines_leaves_no_style_for_its_colors() {
     assert!(!text.contains("/SimpleStyle"), "{text}");
 }
 
+/// The text document holds no type path paint: area type whose type path has a fill is written
+/// as type with the warning that some of its attributes are left out; without one, nothing is
+/// reported.
+#[test]
+fn a_type_paths_fill_is_warned_as_left_out() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let mut area = TextObject::point(Point::ZERO, "Framed", CharStyle { size: 12.0, ..CharStyle::default() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)) };
+    area.xf = Affine::IDENTITY;
+    let node = text_node(&mut doc, area);
+    let id = node.id;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(solid(Color::gray(0.5)), Paint::None, 0.0)));
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::TYPE_ATTRIBUTES]);
+    assert!(String::from_utf8_lossy(&out.program).contains("%AI11_BeginTextDocument"), "still written as type");
+}
+
 #[test]
 fn type_is_written_again_as_the_same_bytes() {
     let doc = typed();
@@ -6027,7 +6269,11 @@ fn type_the_data_cant_hold_is_written_as_its_outlines() {
     let mut wrapped = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Wrapped round", style(10.0, Color::BLACK));
     wrapped.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)) };
     wrapped.xf = Affine::IDENTITY;
-    wrapped.wrap = vec![vectorcraft_doc::WrapShape { path: shapes::rectangle(Rect::new(30.0, 20.0, 50.0, 40.0)), wrap: Default::default() }];
+    wrapped.wrap = vec![vectorcraft_doc::WrapShape {
+        member_ends: Vec::new(),
+        path: shapes::rectangle(Rect::new(30.0, 20.0, 50.0, 40.0)),
+        wrap: Default::default(),
+    }];
     let wrapped = text_node(&mut doc, wrapped);
     doc.insert(Some(layer), usize::MAX, wrapped).unwrap();
     // Type on an open path whose ends meet: it would be read back on a closed path.
@@ -6207,6 +6453,66 @@ fn type_in_a_copy_its_postscript_name_alone_doesnt_give_keeps_it() {
     let (warnings, back) = fonts_saved(&[("Kept", "RvdupsaveInk", None)]);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(back.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["RvdupsaveInk"]);
+}
+
+/// Type whose family is named by another of the font's names (its Japanese family name, or its
+/// PostScript name) is written under the face's PostScript name, without a note, and comes back in
+/// the family's own name and the face's style. A style the family lacks, asked for by another of
+/// the family's names, keeps the name given, and a family that isn't installed keeps its own name.
+#[test]
+fn type_in_a_font_named_by_another_of_its_names_is_written_under_its_postscript_name() {
+    let font = vectorcraft_text::test_fonts::localized_font("Loctest Gothic", "ロクテスト角ゴ", "W3", "LoctestGothic-W3").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let saved = |family: &str, font_style: &str| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let st = vectorcraft_doc::CharStyle { font_family: family.into(), font_style: font_style.into(), ..style(18.0, Color::BLACK) };
+        let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Kept", st));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        let td = text_document(&program(&doc));
+        let back = read_back(&doc);
+        let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
+        (warnings, td, (t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()))
+    };
+    let own = ("Loctest Gothic".to_string(), "W3".to_string());
+    for (family, font_style) in [("ロクテスト角ゴ", "W3"), ("LoctestGothic-W3", "Regular")] {
+        let (warnings, td, back) = saved(family, font_style);
+        assert!(warnings.is_empty(), "{family}: {warnings:?}");
+        // The installed face's record: its PostScript name, and TrueType outlines (`/2 1`).
+        assert!(td.contains("LoctestGothic-W3) /2 1"), "{family}: {td}");
+        assert_eq!(back, own, "{family}");
+    }
+    // A style the family doesn't have, asked for by the family's Japanese name, keeps the name and
+    // style given, and comes back in them without a note.
+    let (warnings, td, back) = saved("ロクテスト角ゴ", "Bold");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(td.contains("-Bold)") && !td.contains("LoctestGothic-W3)"), "{td}");
+    assert_eq!(back, ("ロクテスト角ゴ".to_string(), "Bold".to_string()));
+    let (warnings, td, back) = saved("Loctest Missing", "W3");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(td.contains("Loctest Missing-W3)"), "{td}");
+    assert_eq!(back, ("Loctest Missing".to_string(), "W3".to_string()));
+}
+
+/// Type named by a localized family whose face shares its PostScript name and version with a face
+/// of another family is still written under that PostScript name, and the save reports that its
+/// font is lost: the reader takes the other family's face for the name.
+#[test]
+fn type_in_a_localized_family_with_an_ambiguous_postscript_name_is_reported() {
+    let db = vectorcraft_text::FontDb::global();
+    let first = vectorcraft_text::test_fonts::named_copy(true, ("Locdupsave First", "Regular", "", "LocdupsaveShared-Regular")).unwrap();
+    assert_eq!(db.add_font(first), 1);
+    let second =
+        vectorcraft_text::test_fonts::localized_font("Locdupsave Second", "ロクデュプセーブ第二", "Regular", "LocdupsaveShared-Regular").unwrap();
+    assert_eq!(db.add_font(second), 1);
+
+    let runs = [("Lost", "ロクデュプセーブ第二", None)];
+    let (warnings, back) = fonts_saved(&runs);
+    assert_eq!(warnings, [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(back.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["Locdupsave First"]);
+    let td = text_document(&program(&runs_doc(&runs)));
+    assert!(td.contains("LocdupsaveShared-Regular) /2 1"), "{td}");
 }
 
 /// A version string longer than the reader takes (256 bytes) isn't one it can pick a copy by: type
@@ -6520,8 +6826,8 @@ fn the_isolation_and_knockout_of_type_come_back() {
     }
 }
 
-/// The end marker of the text document stays on one line wherever the ASCII85 ends: the reader
-/// looks for `~>` in the lines as they are, before it joins them.
+/// The end marker of the text document stays on one line wherever the ASCII85 ends: earlier
+/// versions of the reader look for `~>` in the lines as they are, before they join them.
 #[test]
 fn the_end_marker_of_the_text_document_stays_on_one_line() {
     let mut at_the_boundary = 0;
@@ -7784,8 +8090,8 @@ fn generated_instance_matrices_come_back() {
     }
 }
 
-/// Type in a symbol's art is written as its outlines (the reader reads no type there), so the
-/// symbol and its instance come back; type on the layers stays type.
+/// Type in a symbol's art is written as its outlines, so the symbol and its instance come back;
+/// type on the layers stays type.
 #[test]
 fn type_in_a_symbols_art_is_written_as_its_outlines() {
     let mut doc = Document::new(200.0, 100.0);
@@ -8868,6 +9174,37 @@ fn read_one(make: impl FnOnce(&mut Document) -> Node) -> (Arc<Node>, Vec<String>
     (back.layers[0].children().unwrap()[0].clone(), out.warnings, shown(&out.program))
 }
 
+/// Stroke widths that run on across the start of a closed path still do when the file is reopened,
+/// with width points a short way from the start too. Ends with a width of their own keep it, as
+/// near the curve through the other points as they may be.
+#[test]
+fn a_smooth_width_across_a_closed_paths_start_is_read_back_smooth() {
+    let reopened = |profile: &vectorcraft_doc::WidthProfile, start: f64| {
+        let (n, _, _) = read_one(|doc| {
+            let mut stroke = StrokeLayer::new(black_fill(), 4.0);
+            (stroke.profile, stroke.profile_start) = (Some(profile.clone()), start);
+            let ap = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects: vec![drop_shadow()], contents_index: None };
+            Node::path(doc.alloc_id(), shapes::ellipse(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+        });
+        n.appearance.stroke().and_then(|s| s.profile.clone()).expect("reopened width profile")
+    };
+    let wide = [(0.1237, 3.3, 2.7), (0.6237, 1.0, 1.0)];
+    let steep = [(0.000149, 6.0, 6.0), (0.9999, 1.0, 1.0)];
+    for (inner, start) in [(wide, 0.0), (wide, 0.3), (steep, 0.0)] {
+        let mut points = vec![(0.0, 1.0, 1.0), inner[0], inner[1], (1.0, 1.0, 1.0)];
+        vectorcraft_doc::WidthProfile::snap_seam(&mut points);
+        let smooth = vectorcraft_doc::WidthProfile { points };
+        let back = reopened(&smooth, start);
+        assert!(back.smooth_seam(), "{start}: {back:?}");
+        assert_eq!(back, smooth.shifted_by(start), "{start}");
+    }
+    for (end, a, b) in [(3.53, 0.0001, 0.9999), (3.50004, 0.25, 0.75)] {
+        let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, end, end), (a, 6.0, 6.0), (b, 1.0, 1.0), (1.0, end, end)] };
+        assert_eq!(reopened(&own, 0.0), own);
+        assert!(!own.smooth_seam(), "{own:?}");
+    }
+}
+
 /// A filled path or compound path with live effects that fills by the even-odd rule is written as its
 /// drawn look with a warning, since a style's fill fills by the non-zero rule. A stroke-only object
 /// keeps its style and its own fill rule. A filled even-odd object linked to a graphic style isn't
@@ -9338,7 +9675,34 @@ fn every_effect_setting_written_on_an_object_is_read_back() {
     });
     assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
     assert!(p.contains("(BSVariableWidthTValuesArray)") && p.contains("(BSLeftWidthsArray)") && p.contains("(BSRightWidthsArray)"), "{p}");
-    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile));
+    assert_eq!(n.appearance.stroke().and_then(|s| s.profile.clone()), Some(profile.clone()));
+    // A closed stroke with a slid profile_start rotates into path coordinates on save and reopens matching the drawn widths.
+    let mut orig_shifted = StrokeLayer::new(black_fill(), 4.0);
+    orig_shifted.profile = Some(profile.clone());
+    orig_shifted.profile_start = 0.25;
+    let (shifted_back, shifted_warnings, shifted_p) = read_one(|doc| {
+        let ap = Appearance { items: vec![AppearanceItem::Stroke(orig_shifted.clone())], effects: vec![drop_shadow()], contents_index: None };
+        Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap)
+    });
+    assert!(!shifted_warnings.iter().any(|w| w == writer::EFFECTS || w == writer::STROKES), "{shifted_warnings:?}");
+    assert!(shifted_p.contains("(BSVariableWidthTValuesArray)"), "{shifted_p}");
+    let back_st = shifted_back.appearance.stroke().expect("reopened stroke");
+    assert_eq!(back_st.profile_start_norm(), 0.0);
+    let back_prof = back_st.profile.as_ref().expect("reopened width profile");
+    let (sb, sa) = back_prof.seam_limits();
+    let want_seam = profile.at(0.75);
+    assert!(
+        (sb.0 - want_seam.0).abs() < 1e-3
+            && (sb.1 - want_seam.1).abs() < 1e-3
+            && (sa.0 - want_seam.0).abs() < 1e-3
+            && (sa.1 - want_seam.1).abs() < 1e-3,
+        "reopened seam limits match shifted start: got ({sb:?}, {sa:?}), want {want_seam:?}"
+    );
+    for path_t in [0.05, 0.15, 0.24, 0.26, 0.5, 0.75, 0.95] {
+        let want = orig_shifted.profile_width_at(&profile, path_t, true);
+        let got = back_prof.at(path_t);
+        assert!((got.0 - want.0).abs() < 2e-2 && (got.1 - want.1).abs() < 2e-2, "t={path_t}: got={got:?} want={want:?}");
+    }
     // A CMYK document: a CMYK and a spot fill, a CMYK stroke, and an effect's CMYK color stay as they are.
     let mut doc = Document::new(200.0, 100.0);
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
@@ -12333,6 +12697,70 @@ fn variable_font_instances_name_their_design_space() {
     );
 }
 
+/// Type in a static font whose PostScript name is also an installed variable font's named
+/// instance's names that instance's design vector and the variable font's version: the app that
+/// opens the file takes the name for the instance, and without them sets the variable font's
+/// default instance (#6756). VectorCraft's reader takes that record for the variable face, so the
+/// save reports the change. A run that selects the static font's version keeps its static face,
+/// without a design vector or a loss warning.
+#[test]
+fn a_static_font_named_like_a_variable_instance_names_the_instance() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{SHADOWED_FAMILY, shadowed_fonts};
+    let db = vectorcraft_text::FontDb::global();
+    let (variable, static_font) = shadowed_fonts().unwrap();
+    // The static face first, so that its family and style resolve to it, as in the report.
+    db.add_font(static_font);
+    db.add_font(variable);
+    let regular = db.face(SHADOWED_FAMILY, "Regular").unwrap();
+    assert!(regular.axes().is_empty(), "Regular resolves to the static face");
+    assert_eq!(regular.postscript_name(), "ShadowtestSans-Regular");
+    let mut doc = Document::new(300.0, 200.0);
+    let st = CharStyle { font_family: SHADOWED_FAMILY.into(), font_style: "Regular".into(), ..style_of(12.0) };
+    let n = text_node(&mut doc, TextObject::point(craft_geom::Point::new(10.0, 20.0), "Regular", st));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.is_empty(), "reopening sets the type in the variable face");
+    let td = text_document(&program(&doc));
+    // 400 × 65536: the default instance's weight.
+    assert!(td.contains("ShadowtestSans-Regular) /2 1 /4 [ 26214400 ] /5 ("), "{td}");
+    assert!(td.contains("Version 2.000) >>"), "the variable font's version: {td}");
+    assert!(!td.contains("Version 1.500"), "{td}");
+
+    let back = read_back(&doc);
+    let styles: Vec<(String, String, Option<String>)> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => {
+                let s = &t.runs[0].style;
+                Some((s.font_family.clone(), s.font_style.clone(), s.font_version.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(styles.len(), 1);
+    assert_eq!((styles[0].0.as_str(), styles[0].1.as_str()), (SHADOWED_FAMILY, "Regular"));
+    let reopened = db.face_version(SHADOWED_FAMILY, "Regular", styles[0].2.as_deref()).unwrap();
+    assert_ne!(reopened.id(), regular.id(), "the record reads back as the variable face");
+    assert!(!reopened.axes().is_empty());
+
+    // A run that selects the static font's version keeps its static face on readback, without a
+    // design vector; one that selects the variable font's keeps that face. Only the static face
+    // is loaded first here.
+    let runs = [("Static", SHADOWED_FAMILY, Some("Version 1.500")), ("Var", SHADOWED_FAMILY, Some("Version 2.000"))];
+    assert_eq!(text_document(&program(&runs_doc(&runs))).matches("ShadowtestSans-Regular) /2 1 /4 [").count(), 1);
+    let (warnings, back) = fonts_saved(&runs);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let face = |v: Option<&str>| db.face_version(SHADOWED_FAMILY, "Regular", v).unwrap().id();
+    assert_eq!(back.len(), 2);
+    assert_eq!(face(back[0].2.as_deref()), regular.id());
+    assert_ne!(face(back[1].2.as_deref()), regular.id());
+}
+
 /// Style 12 pt black in family `family` and style `style`, with the Variable Font settings `axes`.
 fn font_style(family: &str, style: &str, axes: &[(&str, f64)]) -> vectorcraft_doc::CharStyle {
     vectorcraft_doc::CharStyle {
@@ -13558,7 +13986,7 @@ fn read_with_page(doc: &Document) -> (Vec<Arc<Node>>, Vec<String>, Vec<String>) 
             *n = vectorcraft_effects::expand_live_deep(Some(doc), n);
         }
     }
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
     assert!(layers, "{notes:?}");
     (read.layers[0].children().cloned().unwrap_or_default(), warnings, notes)
 }
@@ -13609,6 +14037,67 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
                 envelope = (**back).clone();
             }
         }
+    }
+}
+
+/// Type in an envelope's contents bound to a text variable keeps its binding: written live, with
+/// Edit Contents off and on, the envelope opens live again with the variable binding its type, and
+/// again when saved as it opened.
+#[test]
+fn type_in_an_envelope_keeps_its_text_variable() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let typed = |n: &Node| match &n.kind {
+            NodeKind::Envelope { content, .. } => content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for round in ["saved", "saved again"] {
+            let what = format!("editing {editing}, {round}");
+            let mut doc = alone(envelope.clone());
+            doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+            for id in typed(&envelope) {
+                doc.variables.bind(id, "name");
+            }
+            let (p, warnings) = private_data(&doc, &opts()).unwrap();
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::BINDINGS), "{what}: {warnings:?}");
+            let mut page = doc.clone();
+            let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
+            for id in ids {
+                if let Some(n) = page.node_mut(id) {
+                    *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
+                }
+            }
+            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
+            assert!(layers, "{what}: {notes:?}");
+            let top = read.layers[0].children().cloned().unwrap_or_default();
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let bound = typed(back);
+            assert_eq!(bound.len(), 1, "{what}: {back:#?} {notes:?}");
+            assert_eq!(read.variables.objects_of("name"), bound, "{what}: {notes:?}");
+            envelope = (**back).clone();
+        }
+    }
+}
+
+#[test]
+fn type_grouped_inside_an_envelope_warns_that_its_binding_is_omitted() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = content.pop().expect("the envelope contains a text object");
+        let text_id = text.id;
+        content.push(Arc::new(Node::group(doc.alloc_id(), vec![text])));
+        let mut doc = alone(envelope);
+        doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+        doc.variables.bind(text_id, "name");
+
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|warning| warning == writer::ENVELOPES), "editing {editing}: {warnings:?}");
+        assert!(warnings.iter().any(|warning| warning == writer::BINDINGS), "editing {editing}: {warnings:?}");
     }
 }
 
@@ -13683,6 +14172,53 @@ fn a_top_object_with_uneven_sides_is_read_back_live() {
             assert!(same_top_object_patch(&kind, twice), "{what}, saved again: {twice:?}");
         }
     }
+}
+
+/// A top object envelope whose outline was edited on the canvas, a corner dragged inside past
+/// another anchor, is written live and opens as a top object envelope with the same patch.
+#[test]
+fn an_edited_top_object_is_read_back_live() {
+    use vectorcraft_doc::live::{Coons, EnvelopeKind, EnvelopeOptions, reshape_outline};
+    let (mut path, mut corners) = (PathData::from_bezpath(&uneven_top_object(3)), None);
+    let moved: Result<(), ()> = reshape_outline(&mut path, &mut corners, |p| {
+        p.anchor_mut(0, 0).unwrap().translate(kurbo::Vec2::new(60.0, 30.0));
+        Ok(())
+    });
+    moved.unwrap();
+    let edited = EnvelopeKind::TopObject { path: path.clone(), corners };
+    let doc = envelope_doc(edited.clone(), 50.0, false, EnvelopeOptions::NEW);
+    let (back, warnings, _) = envelope_back(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
+    assert!(same_top_object_patch(&edited, kind), "{kind:?}");
+    // The content's corner went with the dragged anchor, which the outline alone wouldn't give.
+    let EnvelopeKind::TopObject { path: read, corners } = &**kind else { panic!("{kind:?}") };
+    let dragged = kurbo::Point::new(90.0, 40.0);
+    assert!(Coons::from_top_object(read, *corners).unwrap().corners()[0].distance(dragged) < 1e-3, "{kind:?}");
+    assert_ne!(Coons::from_top_object(&path, None).unwrap().corners()[0], dragged);
+}
+
+/// Stored corners that run against their outline keep their patch when written live, though the
+/// outline's area is positive: its top side crosses itself in a loop larger than the rest.
+#[test]
+fn a_top_object_with_reverse_order_corners_is_read_back_live() {
+    use vectorcraft_doc::live::{Coons, EnvelopeKind, EnvelopeOptions};
+    let mut path = kurbo::BezPath::new();
+    path.move_to((30.0, 90.0));
+    for p in [(170.0, 90.0), (170.0, 10.0), (-200.0, -300.0), (400.0, -300.0), (30.0, 10.0)] {
+        path.line_to(p);
+    }
+    path.close_path();
+    let (path, corners) = (PathData::from_bezpath(&path), Some([5, 2, 1, 0]));
+    assert!(path.subpaths[0].signed_area() > 0.0);
+    let at = [(30.0, 10.0), (170.0, 10.0), (170.0, 90.0), (30.0, 90.0)].map(kurbo::Point::from);
+    assert_eq!(Coons::from_top_object(&path, corners).unwrap().corners(), at);
+    let original = EnvelopeKind::TopObject { path, corners };
+    let doc = envelope_doc(original.clone(), 50.0, false, EnvelopeOptions::NEW);
+    let (back, warnings, _) = envelope_back(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { kind, .. } = &back.kind else { panic!("{back:#?}") };
+    assert!(same_top_object_patch(&original, kind), "{kind:?}");
 }
 
 /// An envelope of type is written live with room for every object the reader reads of it, the
@@ -14015,7 +14551,7 @@ fn text_wrap_offsets_on_a_large_canvas_come_back_at_their_size() {
     same_wraps(&wraps(&[back.symbols[0].art.clone()]), &symbol);
     // Beside a page of the artboard's size in points.
     let (p, _) = private_data(&doc, &opts()).unwrap();
-    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389);
+    let (read, notes, layers) = crate::layered_ai(&p.data, Document::new(20_000.0, 20_000.0), vec![], false, true, 1.389).unwrap();
     assert!(layers, "{notes:?}");
     same_wraps(&wraps(read.layers[0].children().unwrap()), &want);
     same_wraps(&wraps(&[read.symbols[0].art.clone()]), &symbol);
@@ -15653,8 +16189,9 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, start points, an opacity mask, an effect or a fill of
-/// its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
+/// live by one thing: easing, a color shift, start points, a kept contour start other than the one
+/// the keys match best (a kept start that is the best one comes back live), an opacity mask, an
+/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
 /// the editing copy writes otherwise); a key with Offset Path or Roughen, a group key with a fill of its own, or a
@@ -15676,8 +16213,11 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
     let with_spec = |change: fn(&mut BlendSpec)| {
         move |doc: &mut Document| {
             let mut n = live(doc);
-            if let NodeKind::Blend { spec, .. } = &mut n.kind {
+            if let NodeKind::Blend { spec, children } = &mut n.kind {
                 change(spec);
+                for (m, pair) in spec.matches.iter_mut().zip(children.windows(2)) {
+                    m.keys = [pair[0].id, pair[1].id];
+                }
             }
             n
         }
@@ -15688,12 +16228,29 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() })
         }
     };
+    // A stored start for the squares' contours; `with_spec` names the blend's keys in it.
+    fn stored_start(start: u32) -> Vec<vectorcraft_doc::BlendPairMatches> {
+        let contours = vec![vectorcraft_doc::BlendMatch {
+            contour: 0,
+            picked: [None; 2],
+            anchors: [4, 4],
+            start,
+            reversed: false,
+            winding: None,
+            fold: None,
+            parts: vec![],
+            splits: Default::default(),
+        }];
+        vec![vectorcraft_doc::BlendPairMatches { keys: [vectorcraft_doc::NodeId(0); 2], layout: vec![[4, 4]], members: vec![], contours }]
+    }
     type Make = Box<dyn Fn(&mut Document) -> Node>;
     let cases: Vec<(&str, Make)> = vec![
         ("live", Box::new(live)),
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
+        ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
+        ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
         (
             "opacity mask",
             Box::new(move |doc: &mut Document| {
@@ -16182,12 +16739,7 @@ fn grid_mesh(r: Rect, rows: u32, cols: u32, color: impl Fn(usize, usize) -> Colo
     let pts = grid_points(r, rows, cols);
     let handles = smooth_handles(rows, cols, &pts);
     let width = cols as usize + 1;
-    let points = pts
-        .iter()
-        .zip(handles)
-        .enumerate()
-        .map(|(i, (p, h))| MeshPoint { p: *p, color: color(i / width, i % width), opacity: 1.0, handles: h })
-        .collect();
+    let points = pts.iter().zip(handles).enumerate().map(|(i, (p, h))| MeshPoint::new(*p, color(i / width, i % width), 1.0, h)).collect();
     GradientMesh { rows, cols, points }
 }
 
@@ -17116,4 +17668,180 @@ fn static_symbols_write_no_dynamic_entries() {
     let kids = back.layers[0].children().unwrap();
     assert_eq!(kids.len(), 2);
     assert!(kids.iter().all(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.extras().symbol_overrides.is_empty()));
+}
+
+/// The Asset Export collection is written and reads back (#9231): each asset under its name, in
+/// the panel's order, holding the same objects, one inside a group and one of type too; an object
+/// two assets hold is in both. A document without assets writes no art ids.
+#[test]
+fn the_asset_export_collection_is_written_and_read_back() {
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut ids = vec![];
+    for x in [10.0, 60.0, 110.0] {
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 30.0, 40.0), Color::gray(0.5));
+        ids.push(n.id);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let inner = square(&mut doc, Rect::new(160.0, 10.0, 190.0, 40.0), Color::gray(0.5));
+    let inner_id = inner.id;
+    let other = square(&mut doc, Rect::new(200.0, 10.0, 230.0, 40.0), Color::gray(0.5));
+    let g = group(&mut doc, vec![inner, other], false);
+    doc.insert(Some(layer), usize::MAX, g).unwrap();
+    let title = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(250.0, 40.0), "Title", style(12.0, Color::BLACK)));
+    let title_id = title.id;
+    doc.insert(Some(layer), usize::MAX, title).unwrap();
+    for (name, nodes) in [("Logo", vec![ids[2]]), ("Asset 1", vec![ids[0], inner_id]), ("Both", vec![ids[0]]), ("Heading", vec![title_id])] {
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: name.into(), nodes, format_3d: None });
+    }
+    let lefts = |d: &Document| -> Vec<(String, Vec<f64>)> {
+        let left = |id| d.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.x0.round()).unwrap();
+        d.assets.iter().map(|a| (a.name.clone(), a.nodes.iter().map(|id| left(*id)).collect())).collect()
+    };
+    assert_eq!(lefts(&read_back(&doc)), lefts(&doc));
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    // A 3D asset isn't written, with a warning; the others still are.
+    let id = doc.alloc_id().0;
+    doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Mesh".into(), nodes: vec![ids[1]], format_3d: Some("obj".into()) });
+    let want = lefts(&doc)[..4].to_vec();
+    assert_eq!(lefts(&read_back(&doc)), want);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w.contains("3D assets")), "{warnings:?}");
+    doc.assets.clear();
+    assert!(!program(&doc).contains("(artId)"));
+}
+
+/// An object of an asset inside an envelope written as its art again keeps no id, so the
+/// collection doesn't list it and the save warns: here mirrored type sends the envelope back to
+/// its art.
+#[test]
+fn an_asset_object_in_an_envelope_written_as_its_art_is_left_out_with_a_warning() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc =
+        envelope_doc(EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] }, 50.0, false, EnvelopeOptions::NEW);
+    let envelope = doc.layers[0].children().unwrap()[0].id;
+    let member = match &doc.node(envelope).unwrap().kind {
+        NodeKind::Envelope { content, .. } => content[0].id,
+        k => panic!("{k:?}"),
+    };
+    let id = doc.alloc_id().0;
+    doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Inside".into(), nodes: vec![member], format_3d: None });
+    // Live, the envelope's object is written with its id.
+    assert!(program(&doc).contains("(artId)"));
+    assert!(program(&doc).contains("ExportableAssetsKey"), "written while the envelope keeps its look");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    if let NodeKind::Envelope { content, .. } = &mut doc.node_mut(envelope).unwrap().kind {
+        let mut t = Node::new(
+            vectorcraft_doc::NodeId(9_000),
+            NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(
+                craft_geom::Point::new(50.0, 50.0),
+                "Type",
+                vectorcraft_doc::CharStyle::default(),
+            ))),
+        );
+        if let NodeKind::Text(t) = &mut t.kind {
+            t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 50.0]);
+        }
+        content.push(Arc::new(t));
+    }
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(warnings.iter().any(|w| w == writer::ASSETS), "{warnings:?}");
+    assert!(!program(&doc).contains("ExportableAssetsKey"), "the collection is left out");
+}
+
+/// An object of an asset inside a live envelope of type is still the asset's when the file opens:
+/// the envelope's contents wait for its type while the assets are read, and go back into the
+/// envelope with it. So is the envelope itself, which takes its drawn art's place under an id of
+/// its own. Opened without the page, where the envelope stays its drawn art, the assets name no
+/// object that isn't there.
+#[test]
+fn an_asset_object_in_an_envelope_of_type_stays_the_assets_when_it_opens_live() {
+    let mut doc = Document::new(200.0, 100.0);
+    let envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let member = match &envelope.kind {
+        NodeKind::Envelope { content, .. } => content[0].id,
+        k => panic!("{k:?}"),
+    };
+    let whole = envelope.id;
+    let mut doc = alone(envelope);
+    for (name, nodes) in [("Inside", vec![member]), ("Whole", vec![whole])] {
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: name.into(), nodes, format_3d: None });
+    }
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut page = doc.clone();
+    let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
+    for id in ids {
+        if let Some(n) = page.node_mut(id) {
+            *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
+        }
+    }
+    let (read, notes, _) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
+    let [back] = read.layers[0].children().unwrap().as_slice() else { panic!("{notes:?}") };
+    let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    let [inside, outer] = read.assets.as_slice() else { panic!("{:?}", read.assets) };
+    assert_eq!((inside.name.as_str(), outer.name.as_str()), ("Inside", "Whole"));
+    assert!(!inside.nodes.is_empty() && inside.nodes.iter().all(|id| content.iter().any(|c| c.id == *id)), "{:?}", inside.nodes);
+    assert_eq!(outer.nodes, [back.id]);
+    let (drawn, _) = crate::ai_alone(&p.data).unwrap();
+    assert!(drawn.assets.iter().flat_map(|a| &a.nodes).all(|id| drawn.node(*id).is_some()), "{:?}", drawn.assets);
+}
+
+/// The collection is written within what the reader keeps, with a warning past it: assets past
+/// its count, and an asset's objects past its count, open with nothing more left out.
+#[test]
+fn the_asset_export_collection_is_written_within_the_readers_limits() {
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut ids = vec![];
+    for i in 0..=crate::import::MAX_ASSET_ARTS {
+        let x = (i % 100) as f64 * 3.0;
+        let n = square(&mut doc, Rect::new(x, 10.0, x + 2.0, 12.0), Color::gray(0.5));
+        ids.push(n.id);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let add = |doc: &mut Document, nodes: Vec<vectorcraft_doc::NodeId>| {
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Asset".into(), nodes, format_3d: None });
+    };
+    let open = |doc: &Document| {
+        let (p, warnings) = private_data(doc, &opts()).unwrap();
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        (back, warnings, notes)
+    };
+    // One asset of more objects than the reader keeps of one.
+    add(&mut doc, ids.clone());
+    let (back, warnings, notes) = open(&doc);
+    assert!(warnings.iter().any(|w| w == writer::ASSET_LIMITS), "{warnings:?}");
+    assert!(back.assets[0].nodes.len() < doc.assets[0].nodes.len());
+    assert!(!notes.iter().any(|n| n.contains("Asset Export")), "{notes:?}");
+    // More assets than the reader keeps.
+    doc.assets.clear();
+    for _ in 0..=crate::import::MAX_ASSETS {
+        add(&mut doc, vec![ids[0]]);
+    }
+    let (back, warnings, notes) = open(&doc);
+    assert!(warnings.iter().any(|w| w == writer::ASSET_LIMITS), "{warnings:?}");
+    assert!(back.assets.len() < doc.assets.len());
+    assert!(!notes.iter().any(|n| n.contains("Asset Export")), "{notes:?}");
+    // Within them, no warning.
+    doc.assets.truncate(2);
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn generated_symbol_color_is_written_as_resolved_art() {
+    for dynamic in [false, true] {
+        let mut doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![]);
+        doc.symbols[0].dynamic = dynamic;
+        let color = solid(Color::rgb(1.0, 0.0, 0.0));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.node_mut(id).unwrap().extras_mut().repeater_color = Some(Box::new(color.clone()));
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert!(!fills.is_empty());
+        assert!(fills.iter().all(|p| p == &color), "{fills:?}");
+        assert_ne!(doc.symbols[0].art.appearance.fill_paint(), color);
+    }
 }

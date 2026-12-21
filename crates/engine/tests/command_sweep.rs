@@ -130,6 +130,7 @@ fn bug_huge_transform_makes_document_unloadable() {
         ("object.scale", json!({"sx": 1e308})),
         ("object.transformEach", json!({"scaleH": 1e308})),
         ("object.distributeSpacing", json!({"spacing": 1e308})),
+        ("object.pushTogether", json!({"spacing": 1e308})),
     ] {
         let mut s = Fixture::Multi.session();
         if no_panic(s.execute(id, &p)).is_ok() {
@@ -403,7 +404,13 @@ const NOT_LOCATIONS: &[&str] = &[
     "alterPaths",
     "compoundPaths",
     "includeLinkedFiles",
+    "requireSavePath",
     "linksFolder",
+    "typePath",
+    "alongPath",
+    "offsetPath",
+    "rotateByPath",
+    "scaledPath",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -767,6 +774,14 @@ fn structured_junk() {
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 1e308, "angle": -1e308, "shape": "star", "mode": "rgb"}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 300, "invert": true, "clip": false, "fromArt": true}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": -1e308, "mode": "cmyk", "color": "#123456", "target": 3}})),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 100, "seed": 999_999, "frequency": 300, "invert": true, "clip": false, "fromArt": true}}),
+        ),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 0, "frequency": 1e308, "mode": "cmyk"}}),
+        ),
         ("effect.apply", json!({"effect": "addon.color.duotone", "params": {"tones": "x", "skipSpot": "yes"}})),
         // Effect › SVG Filters: hostile filters are refused or drawn within their bounds.
         ("effect.apply", json!({"effect": "svg.filter", "params": {"xml": "<filter id=\"a\"><feTurbulence numOctaves=\"1e308\"/></filter>"}})),
@@ -879,6 +894,9 @@ fn structured_junk() {
         ("object.distribute", json!({"vertical": "center", "bounds": "geometric"})),
         ("object.distribute", json!({"horizontal": "right", "to": "artboard", "artboard": u64::MAX, "bounds": "preview"})),
         ("object.distributeSpacing", json!({"axis": "vertical", "to": "artboard", "artboard": -1, "spacing": null})),
+        ("object.pushTogether", json!({"axis": "horizontal", "spacing": 1e308, "bounds": "preview"})),
+        ("object.pushTogether", json!({"axis": "vertical", "spacing": -1e308, "bounds": "geometric"})),
+        ("object.pushTogether", json!({"axis": 1, "spacing": null})),
         ("artboard.setProps", json!({"index": 0, "width": -1, "height": 0})),
         ("artboard.setProps", json!({"index": 0, "width": 1e300, "height": 1e-300, "scaleArt": true, "strokes": true, "corners": true})),
         ("artboard.setProps", json!({"index": 0, "x": -1e308, "width": 0, "height": 1, "scaleArt": true, "patterns": true})),

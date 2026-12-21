@@ -226,6 +226,100 @@ const CLIPPING_PATH_NAME: u16 = 2999;
 /// The saved paths' resource ids.
 const SAVED_PATHS: std::ops::RangeInclusive<u16> = 2000..=2997;
 
+/// Whether a TIFF resource tag names a clip. Borrow the tag instead of converting its byte order.
+/// Unreadable blocks leave this unknown, so recovery keeps the stored composite.
+fn tiff_named_clip(blocks: &[u8]) -> Option<bool> {
+    let mut r = Reader::new(blocks);
+    while !r.rest().is_empty() {
+        let little = match r.take(4).ok()? {
+            b"8BIM" => false,
+            b"MIB8" => true,
+            _ => return None,
+        };
+        let id = r.array().ok()?;
+        let id = if little { u16::from_le_bytes(id) } else { u16::from_be_bytes(id) };
+        let name_len = usize::from(r.u8().ok()?);
+        r.take(name_len + (name_len + 1) % 2).ok()?;
+        let size = r.array().ok()?;
+        let size = if little { u32::from_le_bytes(size) } else { u32::from_be_bytes(size) };
+        let size = usize::try_from(size).ok()?;
+        r.take(size).ok()?;
+        r.take(size % 2).ok()?;
+        if id == CLIPPING_PATH_NAME {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Recovers the straight alpha of a plain Photoshop raster layer. Use it only if the stored
+/// RGB composite exactly describes the same layer over white.
+pub(super) fn tiff_layer_transparency(
+    flat: &image::RgbImage,
+    layers: &[u8],
+    image_resources: Option<&[u8]>,
+    allowance: u64,
+) -> Option<image::RgbaImage> {
+    use craft_psd::{BlendMode, ColorMode, Compression, Header, ImageData, MaskData, tiff::ImageSourceData};
+
+    // Named clips have their own meaning. Limit the optional tag parse before allocation,
+    // including layer copies, parsed block records and layer byte-order conversion.
+    // Resource scanning borrows its tag and accepts either byte order.
+    let (width, height) = flat.dimensions();
+    let canvas_bytes = (u64::from(width) * u64::from(height)).saturating_mul(7);
+    let resources_bytes = image_resources.map_or(0, |blocks| blocks.len() as u64);
+    let used = canvas_bytes.saturating_add(resources_bytes).saturating_add((layers.len() as u64).saturating_mul(32));
+    if layers.len() > 16 << 20 || used > allowance || image_resources.is_some_and(|blocks| tiff_named_clip(blocks) != Some(false)) {
+        return None;
+    }
+    let (source, _) = ImageSourceData::from_bytes(layers).ok()?;
+    let [record] = source.layer_info.as_ref()?.layers.as_slice() else { return None };
+    let (layer_width, layer_height) = record.rect.size().ok()?;
+    // Layer::rgba8 keeps decoded color and alpha planes alongside its RGBA output.
+    let layer_bytes = layer_width.checked_mul(layer_height)?.checked_mul(9)? as u64;
+    let (blend, remainder) = record.blending_ranges.data.as_chunks::<8>();
+    if used.saturating_add(layer_bytes) > allowance
+        || !record.is_visible()
+        || record.blend_mode != BlendMode::Normal
+        || record.opacity != 255
+        || record.clipping != 0
+        || record.flags.pixel_data_irrelevant()
+        || !matches!(&record.mask, MaskData::None)
+        || !remainder.is_empty()
+        || blend.iter().any(|range| *range != [0, 0, 255, 255, 0, 0, 255, 255])
+        || record.channels.len() != 4
+        || [-1, 0, 1, 2].iter().any(|&id| record.channel(id).is_none())
+        || record.extra_trailing.iter().any(|&byte| byte != 0)
+        || record
+            .blocks
+            .iter()
+            .any(|block| !matches!(&block.key, b"luni" | b"lnsr" | b"lyid" | b"clbl" | b"infx" | b"knko" | b"lspf" | b"lclr" | b"shmd" | b"fxrp"))
+        || source.layer_info_key != *b"Layr"
+        || source.global_blocks.iter().any(|block| matches!(&block.key, b"Layr" | b"Lr16" | b"Lr32"))
+    {
+        return None;
+    }
+    let header = Header { version: source.version, reserved: [0; 6], channels: 3, height, width, depth: 8, color_mode: ColorMode::Rgb };
+    let file = source.into_psd(header, Vec::new(), ImageData::new(Compression::Raw, Vec::new()));
+    let layer = file.layer(0)?.rgba8().ok()?;
+    let pixels = image::RgbaImage::from_raw(layer.width, layer.height, layer.data)?;
+    let mut rgba = image::RgbaImage::new(width, height);
+    image::imageops::replace(&mut rgba, &pixels, i64::from(layer.left), i64::from(layer.top));
+
+    let mut transparent = false;
+    for (layer_pixel, flat_pixel) in rgba.pixels().zip(flat.pixels()) {
+        let alpha = u16::from(layer_pixel[3]);
+        transparent |= alpha < 255;
+        for channel in 0..3 {
+            let on_white = (u16::from(layer_pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255;
+            if on_white != u16::from(flat_pixel[channel]) {
+                return None;
+            }
+        }
+    }
+    transparent.then_some(rgba)
+}
+
 /// The clipping path a PSD or PSB file names, in its pixel space (x across its width, y down
 /// its height): the saved path (resources 2000 to 2997) whose name the clipping path resource
 /// (2999) gives, both `8BIM` resources. `None` when the document names none, names a path it doesn't have, or that path
@@ -417,14 +511,12 @@ pub(super) fn check_merged_packbits(bytes: &[u8], max_alloc: u64) -> Result<(), 
 /// then their second bytes, and so on, and the differences run byte by byte along the whole row (as
 /// psd-tools, MIT, reads it: <https://github.com/psd-tools/psd-tools>, `compression/__init__.py`).
 fn inflate(src: &[u8], wanted: usize, predicted: bool, depth: u16, row: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(src)
-        .take(wanted as u64)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("the PSD file's image data can't be read: {e}"))?;
-    if out.len() < wanted {
-        return Err(TRUNCATED.into());
-    }
+    // Keep each decoded plane within the byte count admitted by the caller's memory budget.
+    // Growing a Vec while reading can retain substantially more capacity than that count.
+    let mut out = vec![0; wanted];
+    flate2::read::ZlibDecoder::new(src).read_exact(&mut out).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof { TRUNCATED.into() } else { format!("the PSD file's image data can't be read: {e}") }
+    })?;
     if predicted && row > 0 {
         match depth {
             8 => out.chunks_exact_mut(row).for_each(|r| (1..r.len()).for_each(|i| r[i] = r[i].wrapping_add(r[i - 1]))),
@@ -523,6 +615,18 @@ pub(super) fn to_rgb(h: &Header<'_>, v: impl Fn(usize) -> f32, cmyk: &impl Fn([f
     }
 }
 
+/// The ICC profile (image resource 1039) of a document, when it is a profile of CMYK colors of at
+/// most 16 MiB.
+pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
+    if h.mode != Mode::Cmyk {
+        return None;
+    }
+    resources(h.resources, false)
+        .find(|(id, _, _)| *id == 1039)
+        .map(|(_, _, data)| data)
+        .filter(|data| data.len() <= vectorcraft_doc::cmyk::MAX_ICC && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
+}
+
 /// An opaque CMYK composite as its original 8- or 16-bit ink samples. Other modes,
 /// composites with transparency, and images beyond the native CMYK pixel or allocation limit return `None`.
 pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_image_codecs::Image>, String> {
@@ -562,16 +666,6 @@ pub(super) fn decode_cmyk(bytes: &[u8], max_alloc: u64) -> Result<Option<craft_i
     Ok(Some(image))
 }
 
-fn cmyk_profile<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
-    if h.mode != Mode::Cmyk {
-        return None;
-    }
-    resources(h.resources, false)
-        .find(|(id, _, _)| *id == 1039)
-        .map(|(_, _, data)| data)
-        .filter(|data| data.len() <= 16 << 20 && vectorcraft_doc::cmyk::icc_color_space(data) == Some(*b"CMYK"))
-}
-
 /// The names and display colors of the named printing channels. DisplayInfo (1077, or legacy
 /// 1007) distinguishes spot inks (kind 2) from saved selections. Names use resource 1045 (UTF-16)
 /// or 1006 (a series of Pascal strings, without the padding of the enclosing resource block).
@@ -585,7 +679,7 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
         return Ok(vec![]);
     }
     let (data, versioned) = if let Some(display) = resource(h.resources, 1077)? {
-        let body = display.strip_prefix(&1u32.to_be_bytes()).ok_or("unrecognized PSD channel display information")?;
+        let body = display.strip_prefix(&1u32.to_be_bytes()).ok_or(UNKNOWN_DISPLAY_INFO)?;
         // Some writers include the legacy padding in the versioned records.
         let documented_counts = [extras, extras.saturating_sub(usize::from(merged_alpha(h.layers, h.psb)))];
         if documented_counts.iter().any(|&n| body.len() == n * 14) && !documented_counts.iter().any(|&n| body.len() == n * 13) {
@@ -685,6 +779,16 @@ pub(super) struct SpotImage<'a> {
     pub rejected_icc: bool,
 }
 
+pub(super) fn has_spots(bytes: &[u8]) -> Result<bool, String> {
+    let mut reader = Reader::new(bytes);
+    Ok(!spot_channels(&header(&mut reader)?)?.is_empty())
+}
+
+pub(crate) fn uses_cmyk_context(bytes: &[u8]) -> bool {
+    let mut reader = Reader::new(bytes);
+    header(&mut reader).is_ok_and(|h| h.mode == Mode::Cmyk)
+}
+
 #[derive(Debug)]
 pub(crate) enum SpotError {
     Unavailable(String),
@@ -692,12 +796,16 @@ pub(crate) enum SpotError {
 }
 
 pub(super) const PSD_SPOTS_LEFT_OUT: &str = "PSD spot channels were left out";
+const UNKNOWN_DISPLAY_INFO: &str = "unrecognized PSD channel display information";
 
 impl SpotError {
     pub(crate) fn note(&self) -> String {
         let detail = match self {
             Self::Unavailable(detail) | Self::Damaged(detail) => detail,
         };
+        if detail == UNKNOWN_DISPLAY_INFO {
+            return "The PSD's extra channels could not be identified because its channel display information uses an unsupported version".into();
+        }
         format!("{PSD_SPOTS_LEFT_OUT}: {detail}")
     }
 }
@@ -725,7 +833,7 @@ pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) 
     let mut planes = raw.chunks_exact(pixels as usize);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
-    let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_embedded_cmyk(profile));
+    let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_cmyk_icc(profile).ok());
     let usable = same_profile || embedded.is_some();
     // With an unusable source profile, interpret both the unchanged base ink numbers and the
     // spot equivalents in the document's CMYK space, as for an untagged file.

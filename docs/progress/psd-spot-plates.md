@@ -1,0 +1,3 @@
+Opening or placing an opaque 8-bit RGB, grayscale, or CMYK PSD or PSB keeps its named printing channels with the merged image. When Last Document State would otherwise import editable layers, the import reports that it used the merged image to preserve the plates. An explicitly chosen layer comp opens as editable layers and reports any spot channels it leaves out. Native CMYK layer import still applies when the file opens as layers.
+
+Linked updates, embedding, separations, and PDF export use the stored spot samples. The separated TIFF keeps up to 16 MiB of CMYK ICC data alongside separately bounded descriptions for the composite and plates.

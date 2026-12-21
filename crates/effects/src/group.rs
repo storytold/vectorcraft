@@ -19,10 +19,10 @@
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
+use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
-use vectorcraft_pathops::{self as po, PathfinderOp};
 
 use crate::reshape::SymbolNodes;
 
@@ -564,13 +564,19 @@ fn within_budget<'a>(leaves: impl IntoIterator<Item = &'a Node>) -> bool {
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect) it returns the children as they are. The swatches and patterns that live-effect
+/// each effect) it returns the children as they are, and a Trap effect with too many shapes near each
+/// other ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
+/// effects ([`crate::try_whole_effects`]). The swatches and patterns that live-effect
 /// plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
     if !has_pathfinder(group) {
         return None;
     }
     let source: &[Arc<Node>] = group.children()?;
+    let past_budget = || {
+        crate::note_incomplete_effect();
+        Some(source.to_vec())
+    };
     // A layer's ruler guides take no part in the operation: they stay above its result.
     let art = Node::guide_run_start(source);
     if art < source.len() {
@@ -605,7 +611,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         match compound_shape_area(doc, group, hook) {
             Some(area) if area.is_empty() => vec![],
             Some(area) => vec![Arc::new(Node::path(group.id, area, Appearance::default()))],
-            None => return Some(source.to_vec()),
+            None => return past_budget(),
         }
     } else {
         source.to_vec()
@@ -617,7 +623,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                 leaves(doc, c, hook, &nodes, &mut lv);
             }
             if nodes.spent() || !within_budget(&lv) {
-                return Some(source.to_vec());
+                return past_budget();
             }
             let (ids, srcs): (Vec<NodeId>, Vec<crate::trap::TrapSource>) = lv
                 .iter()
@@ -627,7 +633,10 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
                     Some((l.id, crate::trap::TrapSource { path, rule, fill }))
                 })
                 .unzip();
-            let made = crate::trap::traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params));
+            let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
+                crate::note_incomplete_effect();
+                continue;
+            };
             stack.extend(made.into_iter().map(|p| Arc::new(crate::trap::trap_node(ids.get(p.from).copied().unwrap_or(NodeId(0)), p))));
             continue;
         }
@@ -645,7 +654,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
             })
             .collect();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
-            return Some(source.to_vec());
+            return past_budget();
         }
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
@@ -806,6 +815,14 @@ pub fn paints(item: &AppearanceItem) -> bool {
             AppearanceItem::Stroke(s) => s.width > 0.0,
             AppearanceItem::Fill(_) => true,
         }
+}
+
+/// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
+/// one that has a paint can, a stroke of no weight included (Rasterize's white background draws
+/// for it), and those of any visible one of a symbol instance, whose art takes them on its own
+/// fills and strokes.
+pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
+    item.visible() && (!item.paint().is_none() || matches!(n.kind, NodeKind::SymbolInstance { .. }))
 }
 
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?
@@ -1071,7 +1088,12 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let (below, above) = m.appearance.split_contents();
         let (below, above) = (art(below), art(above));
         let at = usize::from(wrapped || m.clips());
-        let target = if wrapped { m.children_mut().and_then(|ch| ch.first_mut()).map(Arc::make_mut) } else { Some(&mut m) };
+        let inner_id = wrapped.then(|| crate::reshape::painted_clip_inner(&m).map(|inner| inner.id)).flatten();
+        let target = if let Some(id) = inner_id {
+            m.children_mut().and_then(|ch| ch.iter_mut().find(|c| c.clips() && c.id == id)).map(Arc::make_mut)
+        } else {
+            Some(&mut m)
+        };
         if let Some(ch) = target.and_then(Node::children_mut) {
             let at = at.min(ch.len());
             ch.splice(at..at, below);

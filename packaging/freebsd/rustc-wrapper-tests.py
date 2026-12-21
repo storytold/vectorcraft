@@ -4,6 +4,7 @@ import fcntl
 import importlib.util
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,14 @@ STAND_IN = textwrap.dedent(
 )
 
 
+def load_wrapper():
+    """Import rustc-wrapper.py as a module."""
+    spec = importlib.util.spec_from_file_location("rustc_wrapper", WRAPPER)
+    wrapper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wrapper)
+    return wrapper
+
+
 class RustcWrapperTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -66,6 +75,17 @@ class RustcWrapperTests(unittest.TestCase):
         self.assertEqual(line[0], "ready")
         return process, line[1], line[2]
 
+    def run_once(self, *rustc_args, env=None):
+        """Run the wrapper around a compiler that prints "compiled"; returns the finished process."""
+        full_env = dict(os.environ, CARGO_TARGET_DIR=str(self.target))
+        full_env.update(env or {})
+        return subprocess.run(
+            [sys.executable, str(WRAPPER), sys.executable, "-c", "print('compiled')", *rustc_args],
+            env=full_env,
+            capture_output=True,
+            text=True,
+        )
+
     def cargo_jobserver(self, tokens):
         """A jobserver pipe holding `tokens` tokens, and the CARGO_MAKEFLAGS that names it."""
         read_fd, write_fd = os.pipe()
@@ -81,8 +101,8 @@ class RustcWrapperTests(unittest.TestCase):
             process.wait()
         process.stdout.close()
 
-    def can_lock(self, mode):
-        fd = os.open(self.target / LOCK_NAME, os.O_RDONLY)
+    def can_lock(self, mode, path=None):
+        fd = os.open(path or self.target / LOCK_NAME, os.O_RDONLY)
         try:
             fcntl.flock(fd, mode | fcntl.LOCK_NB)
             return True
@@ -96,21 +116,110 @@ class RustcWrapperTests(unittest.TestCase):
         self.assertFalse(self.can_lock(fcntl.LOCK_SH))
 
     def test_a_relative_target_dir_uses_the_same_lock_from_different_working_directories(self):
-        spec = importlib.util.spec_from_file_location("rustc_wrapper", WRAPPER)
-        wrapper = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(wrapper)
-
+        wrapper = load_wrapper()
         self.addCleanup(os.chdir, os.getcwd())
+        root = Path(self.dir.name).resolve()
+        first = root / "first" / "package"
+        second = root / "second" / "package"
         env = {"CARGO_TARGET_DIR": "relative-target", "TMPDIR": "../tmp"}
-        for name in ("first", "second"):
-            with self.subTest(directory=name):
-                root = Path(self.dir.name) / name
-                package = root / "package"
-                package.mkdir(parents=True)
-                (root / "tmp").mkdir()
-                os.chdir(package)
-                with patch.dict(os.environ, env), patch.object(tempfile, "tempdir", None):
-                    self.assertEqual(wrapper.lock_path(env), Path("/tmp/.rustc-wrapper.lock"))
+        paths = []
+        for package in (first, second):
+            package.mkdir(parents=True)
+            (package.parent / "tmp").mkdir()
+            os.chdir(package)
+            paths.append(wrapper.lock_path(env))
+        self.assertTrue(paths[0].is_absolute())
+        self.assertEqual(paths[0], paths[1])
+
+        temp = root / "tmp"
+        temp.mkdir()
+        env["TMPDIR"] = str(temp)
+        os.chdir(first)
+        path = wrapper.lock_path(env)
+        fd = wrapper.take_lock(env, True)
+        try:
+            os.chdir(second)
+            self.assertEqual(path, wrapper.lock_path(env))
+            self.assertFalse(self.can_lock(fcntl.LOCK_SH, path))
+        finally:
+            os.close(fd)
+        self.assertTrue(self.can_lock(fcntl.LOCK_SH, path))
+
+    def test_without_a_target_dir_the_lock_is_in_a_private_folder_in_an_absolute_tmpdir(self):
+        temp = Path(self.dir.name) / "tmp"
+        temp.mkdir()
+        self.start("--crate-name", "vectorcraft_engine", env={"CARGO_TARGET_DIR": "", "TMPDIR": str(temp)})
+        folder = temp / f"rustc-wrapper-{os.geteuid()}"
+        self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        self.assertFalse(self.can_lock(fcntl.LOCK_SH, folder / LOCK_NAME))
+
+    def test_a_tmpdir_that_cannot_be_inspected_falls_back_to_tmp(self):
+        wrapper = load_wrapper()
+        with patch.object(wrapper.Path, "is_dir", side_effect=PermissionError):
+            folder = wrapper.private_folder({"TMPDIR": "/inaccessible/tmp"})
+        self.assertEqual(folder, Path("/tmp") / f"rustc-wrapper-{os.geteuid()}")
+
+    def test_a_tmpdir_without_write_or_search_access_falls_back_to_tmp(self):
+        wrapper = load_wrapper()
+        temp = Path(self.dir.name).resolve() / "tmp"
+        temp.mkdir()
+        with patch.object(wrapper.os, "access", return_value=False):
+            folder = wrapper.private_folder({"TMPDIR": str(temp)})
+        self.assertEqual(folder, Path("/tmp") / f"rustc-wrapper-{os.geteuid()}")
+
+    def test_an_absolute_target_dir_keeps_its_mode_where_the_private_folder_would_be(self):
+        temp = Path(self.dir.name) / "tmp"
+        target = temp / f"rustc-wrapper-{os.geteuid()}"
+        target.mkdir(parents=True)
+        target.chmod(0o755)
+        self.start("--crate-name", "vectorcraft_geom", env={"CARGO_TARGET_DIR": str(target), "TMPDIR": str(temp)})
+        self.assertEqual(stat.S_IMODE(os.lstat(target).st_mode), 0o755)
+
+    def test_the_lock_file_in_the_private_folder_is_created_for_its_owner_only(self):
+        temp = Path(self.dir.name) / "tmp"
+        temp.mkdir()
+        self.start("--crate-name", "vectorcraft_geom", env={"CARGO_TARGET_DIR": "", "TMPDIR": str(temp)})
+        lock = temp / f"rustc-wrapper-{os.geteuid()}" / LOCK_NAME
+        self.assertEqual(stat.S_IMODE(os.lstat(lock).st_mode), 0o600)
+
+    def test_a_private_folder_with_group_or_other_permissions_stops_the_compile(self):
+        temp = Path(self.dir.name).resolve() / "tmp"
+        folder = temp / f"rustc-wrapper-{os.geteuid()}"
+        folder.mkdir(parents=True)
+        folder.chmod(0o755)
+        result = self.run_once("--crate-name", "vectorcraft_geom", env={"CARGO_TARGET_DIR": "", "TMPDIR": str(temp)})
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("compiled", result.stdout)
+        self.assertIn(f"{folder} has mode 0755", result.stderr)
+        self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o755)
+
+    def test_a_symbolic_link_in_place_of_the_private_folder_stops_the_compile(self):
+        temp = Path(self.dir.name) / "tmp"
+        elsewhere = Path(self.dir.name) / "elsewhere"
+        temp.mkdir()
+        elsewhere.mkdir()
+        (temp / f"rustc-wrapper-{os.geteuid()}").symlink_to(elsewhere)
+        result = self.run_once("--crate-name", "vectorcraft_geom", env={"CARGO_TARGET_DIR": "", "TMPDIR": str(temp)})
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("compiled", result.stdout)
+        self.assertFalse((elsewhere / LOCK_NAME).exists())
+
+    def test_a_private_folder_of_another_user_is_refused(self):
+        wrapper = load_wrapper()
+        folder = Path(self.dir.name) / "other"
+        folder.mkdir(mode=0o700)
+        with patch.object(wrapper.os, "geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaisesRegex(OSError, "belongs to user"):
+                wrapper.open_private_folder(folder)
+
+    def test_a_symbolic_link_in_place_of_the_lock_file_stops_the_compile(self):
+        elsewhere = Path(self.dir.name) / "elsewhere"
+        self.target.mkdir()
+        (self.target / LOCK_NAME).symlink_to(elsewhere)
+        result = self.run_once("--crate-name", "vectorcraft_geom")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("compiled", result.stdout)
+        self.assertFalse(elsewhere.exists())
 
     def test_other_crates_compile_together_but_not_beside_a_large_one(self):
         self.start("--crate-name", "vectorcraft_geom", "--crate-type", "lib")

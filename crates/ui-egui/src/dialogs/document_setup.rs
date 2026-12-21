@@ -13,7 +13,7 @@
 //! side, the status bar counts the objects that reach an artboard's trim edge on a side OK raised
 //! but stop short of the new bleed there.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::Mixed;
 use craft::color_ui::display::DisplayTransform;
@@ -22,22 +22,18 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::dialog_id;
-use craft::ui::display::Picture;
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{
     CustomContext, DialogFields, FieldValue, HostedPropertiesDialog, Param, ParamKind, PropertiesDialog, PropertiesTab, PropertyRow,
 };
 use craft::ui::pickers::Select;
-use craft::ui::primitives::Checker;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
-use craft::ui::style::DataColor;
 use craft::ui::text::{HexField, LinkMode, LinkedFields, LinkedLayout};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_doc::setup::{GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED, bleed_in_range, language_quotes};
-use vectorcraft_doc::{ColorMode, DocSetup, GridSize, Quotes, Unit};
+use vectorcraft_doc::{CanvasKind, ColorMode, DocSetup, GridSize, Quotes, Unit};
 use vectorcraft_engine::cmd::colormgmt::doc_profiles;
 use vectorcraft_engine::cmd::fileio::pdf;
 
@@ -77,9 +73,15 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let Value::Object(map) = fields else { return Err("document.setup reported no settings".into()) };
     let presets: Vec<String> = app.session.flattener_presets().into_iter().map(|p| p.name).collect();
     let display = app.display_profile.transform(app.session.prefs.monitor_profile_display);
-    let tabs = tabs(mode, setup, presets, display);
+    // The tabs are built again when the interface language changes while the dialog is open.
+    let built = Mutex::new((crate::i18n::current(), tabs(mode, setup.clone(), presets.clone(), display.clone())));
     let dialog = HostedPropertiesDialog::new(KIND, dialog_fields(flatten(map)), move |values| {
-        PropertiesDialog::new(KIND, tl!("Document Setup"), tabs.clone(), values)
+        let lang = crate::i18n::current();
+        let mut built = built.lock().unwrap_or_else(PoisonError::into_inner);
+        if built.0 != lang {
+            *built = (lang, tabs(mode, setup.clone(), presets.clone(), display.clone()));
+        }
+        PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values)
     });
     super::host::open_held(app, dialog, |app, fields| confirm(app, fields).map(|_| ())).ok_or("no window to show the dialog in")?;
     app.document_setup_source = Some(source);
@@ -297,13 +299,18 @@ fn unit_kind(unit: Unit) -> UnitKind {
     }
 }
 
-/// The General tab (units, bleed, artboard editing, options).
+/// The General tab (units, bleed, artboard editing, canvas, options).
 fn general() -> Vec<PropertyRow> {
-    let units = Unit::ALL.iter().map(|u| (u.label().to_string(), u.label().to_string()));
+    let units = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).to_string()));
+    let canvases = [CanvasKind::Standard, CanvasKind::Infinite].map(|c| {
+        let name = if c.is_infinite() { tl!("Infinite") } else { tl!("Standard") };
+        (c.key().to_string(), name.to_string())
+    });
     vec![
         choice("units", tl!("Units:"), units),
         PropertyRow::field(Param::custom("bleed", tl!("Bleed:"), bleed_row).companions(["bleedLinked"])),
         PropertyRow::field(Param::custom("editArtboards", "", edit_artboards_row)),
+        choice("canvas", tl!("Canvas:"), canvases),
         check("outlineImages", tl!("Show Images in Outline Mode")),
         check("highlightSubstitutedGlyphs", tl!("Highlight Substituted Glyphs")),
     ]
@@ -356,9 +363,9 @@ fn edit_artboards_row(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut Cust
     button
 }
 
-/// The Transparency tab: the grid, its preview beside it, paper simulation and the flattener.
+/// The Transparency tab: the grid, its preview under its settings, paper simulation and the flattener.
 fn transparency(setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<PropertyRow> {
-    let sizes = GridSize::ALL.iter().map(|g| (g.id().to_string(), g.label().to_string()));
+    let sizes = GridSize::ALL.iter().map(|g| (g.id().to_string(), tl!(g.label()).to_string()));
     vec![
         section(tl!("Transparency Grid")),
         choice("gridSize", tl!("Grid Size:"), sizes),
@@ -366,7 +373,14 @@ fn transparency(setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<
         PropertyRow::field(grid_preview_row(setup, display)),
         check("simulatePaper", tl!("Simulate Colored Paper")),
         section(tl!("Export and Clipboard Transparency Flattener Settings")),
-        choice("flattenerPreset", tl!("Preset:"), presets.into_iter().map(|p| (p.clone(), p))),
+        choice(
+            "flattenerPreset",
+            tl!("Preset:"),
+            presets.into_iter().map(|p| {
+                let shown = if super::flatten::is_builtin(&p) { tl!(&p).to_string() } else { p.clone() };
+                (p, shown)
+            }),
+        ),
         check("discardWhiteOverprint", tl!("Discard White Overprint in Output")),
     ]
 }
@@ -392,7 +406,7 @@ fn grid_colors_row(setup: DocSetup) -> Param {
         }
         let resolved = grid_colors(&json_map(fields), &setup);
         let menu: Vec<Entry<String>> =
-            GRID_COLOR_PRESETS.iter().map(|(n, _)| *n).chain(["Custom"]).map(|n| Entry::new(n.to_string(), n.to_string())).collect();
+            GRID_COLOR_PRESETS.iter().map(|(n, _)| *n).chain(["Custom"]).map(|n| Entry::new(n.to_string(), tl!(n).to_string())).collect();
         let mut picked = None;
         let (mut wells, mut edits) = ([None; 2], [None; 2]);
         let shown = Stack::new().show(ui, |ui, _| {
@@ -441,7 +455,7 @@ fn fold_picked(fields: &mut DialogFields, setup: &DocSetup) {
             let map = json_map(fields);
             let shown = grid_colors(&map, setup).get(i).map(box_color).map(|s| [s.r, s.g, s.b]);
             if pending_grid_pair(&map).is_none() || shown != Some([r, g, b]) {
-                set_grid_entry(fields, setup, i, &Color::rgb(r, g, b));
+                set_grid_entry(fields, setup, i, &Color::from_display_rgb([r, g, b]));
             }
         }
     }
@@ -476,13 +490,9 @@ fn entries_value(pair: [Color; 2]) -> FieldValue {
 fn grid_preview_row(setup: DocSetup, display: Display) -> Param {
     Param::custom("gridPreview", "", move |ui, fields, _| {
         let (size, colors) = preview_grid(&json_map(fields), &setup);
-        let [light, dark] = colors.map(|c| DataColor(crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c))));
-        let checker = Checker::new().size(size.cell()).colors(light, dark);
-        // PLAN: the picture takes the default extent; the 112 × 72 pt size wants a sample extent in the framework.
-        Picture::painter(tl!("Transparency Grid"), ThumbAspect::new(14, 9), move |cx, rect| cx.checker_with(&checker, rect, egui::CornerRadius::ZERO))
-            .show(ui)
+        let colors = colors.map(|c| crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c)));
+        crate::canvas::transparency_grid_preview(tl!("Transparency Grid"), size, colors).show(ui)
     })
-    .beside()
 }
 
 /// The grid size and the two colors the grid preview shows for the dialog's fields `fields`, read
@@ -566,7 +576,11 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
     let convert = if mode == ColorMode::Rgb { tl!("Convert to CMYK") } else { tl!("Convert to RGB") };
     let mut rows = vec![
         section(tl!("Document Color Mode")),
-        choice("colorMode", tl!("Color Mode:"), [("rgb", "RGB Color"), ("cmyk", "CMYK Color")].map(|(a, b)| (a.to_string(), b.to_string()))),
+        choice(
+            "colorMode",
+            tl!("Color Mode:"),
+            [("rgb", tl!("RGB Color")), ("cmyk", tl!("CMYK Color"))].map(|(id, label)| (id.to_string(), label.to_string())),
+        ),
         PropertyRow::field(Param::new("convertColors", convert, ParamKind::bool(true)).enabled_when_in("colorMode", others)),
         section(tl!("Assign Profile")),
     ];
@@ -684,6 +698,112 @@ mod tests {
         assert!(!is_open(&app), "{}", app.ui.status);
     }
 
+    /// The bleed fields show a length with the document unit's decimals, four in millimeters.
+    #[test]
+    fn the_bleed_shows_the_document_units_decimals() {
+        let mut panel = setup_panel("General");
+        set(&panel.app(), panel.ctx(), "units", json!("Millimeters"));
+        set(&panel.app(), panel.ctx(), "bleed", json!([10, 10, 10, 10]));
+        panel.frame();
+        assert!(panel.shows_value("3.5278 mm"), "{:?}", panel.values());
+    }
+
+    /// In a translated interface the Units, Grid Size, Grid Colors, flattener Preset and Color Mode menus show their
+    /// choices in that language, and a unit or preset picked is stored under its English name.
+    #[test]
+    fn menus_show_their_choices_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let words = ["Points", "Medium", "RGB Color", "Units", "Light", "Low Resolution"];
+        let [points, medium, rgb, units, light, low] = words.map(|w| crate::i18n::tr(pt, w));
+        assert_eq!(words.map(|w| crate::i18n::tr(pt, w) != w), [true; 6], "pt-br translates {words:?}");
+        crate::i18n::set_current(pt);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1280.0, 1100.0));
+        panel.app().run("file.documentSetup", json!({})).unwrap();
+        let tab = |panel: &mut Panel, tab: &str| {
+            set(&panel.app(), panel.ctx(), "tab", json!(tab));
+            panel.frame();
+            panel.frame();
+        };
+        tab(&mut panel, "General");
+        let units_shown = (panel.shows_value(points), panel.shows_value("Points"));
+        panel.click_role(units, Role::COMBO_BOX);
+        panel.key(Key::ArrowDown, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        let picked = panel_values(&panel)["units"].clone();
+        set(&panel.app(), panel.ctx(), "flattenerPreset", json!("Low Resolution"));
+        tab(&mut panel, "Transparency");
+        let size_shown = (panel.shows_value(medium), panel.shows_value("Medium"));
+        let grid_colors_shown = (panel.shows_value(light), panel.shows_value("Light"));
+        let preset_shown = (panel.shows_value(low), panel.shows_value("Low Resolution"));
+        tab(&mut panel, "Color");
+        let mode_shown = (panel.shows_value(rgb), panel.shows_value("RGB Color"));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!(
+            [units_shown, size_shown, grid_colors_shown, preset_shown, mode_shown],
+            [(true, false); 5],
+            "Units, Grid Size, Grid Colors, Preset and Color Mode: {:?}",
+            panel.values()
+        );
+        assert_eq!(panel_values(&panel)["flattenerPreset"], json!("Low Resolution"), "the field keeps the preset's English name");
+        assert_eq!(picked, json!("Picas"), "the field keeps the English unit name");
+    }
+
+    /// A language change while the dialog is open redraws its rows and choices in the new language.
+    #[test]
+    fn an_open_dialog_follows_a_language_change() {
+        use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let points = crate::i18n::tr(pt, "Points");
+        assert_ne!(points, "Points", "pt-br translates Points");
+        let mut panel = setup_panel("General");
+        let english = (panel.shows_value("Points"), panel.shows_value(points));
+        crate::i18n::set_current(pt);
+        panel.frame();
+        panel.frame();
+        let translated = (panel.shows_value(points), panel.shows_value("Points"));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!([english, translated], [(true, false); 2], "{:?}", panel.values());
+    }
+
+    /// Choosing an interface-language color mode still submits the original mode ID.
+    #[test]
+    fn color_mode_choices_use_the_interface_language_and_keep_their_ids() {
+        use crate::i18n::{self, LangExt as _};
+
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::color_mode_choices_use_the_interface_language_and_keep_their_ids") {
+            return;
+        }
+        i18n::set_current(i18n::Lang::from_code("cs").expect("cs registered"));
+        let mut panel = setup_panel("Color");
+        let field = "Barevný režim";
+        let convert = "Převést na CMYK";
+        assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy RGB"));
+        assert_eq!(panel_values(&panel)["colorMode"], json!("rgb"));
+        assert!(!panel.enabled_role(convert, Role::CHECK_BOX));
+
+        panel.click_role(field, Role::COMBO_BOX);
+        panel.key(Key::End, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy CMYK"));
+        let values = panel_values(&panel);
+        assert_eq!(values["colorMode"], json!("cmyk"));
+        assert_eq!(values["convertColors"], json!(true));
+        assert!(panel.enabled_role(convert, Role::CHECK_BOX));
+
+        panel.click_role(field, Role::COMBO_BOX);
+        panel.key(Key::Home, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel.value_role(field, Role::COMBO_BOX).as_deref(), Some("Barvy RGB"));
+        assert_eq!(panel_values(&panel)["colorMode"], json!("rgb"));
+        assert!(!panel.enabled_role(convert, Role::CHECK_BOX));
+        i18n::set_current(i18n::Lang::EN);
+    }
+
     /// A language highlighted in the Language menu changes neither the language nor the quotes, and
     /// Escape closes the menu with the dialog open and its values as they were.
     #[test]
@@ -716,6 +836,34 @@ mod tests {
         panel_ok(&mut panel);
         let setup = panel.app().session.active().unwrap().doc.setup.clone();
         assert_eq!((setup.language.as_str(), setup.quotes), (language, quotes));
+    }
+
+    /// The Canvas choice opens on the document's canvas and OK changes it in one undo step; back to
+    /// standard is refused, with the dialog kept open, while art lies past the standard limit.
+    #[test]
+    fn the_canvas_choice_changes_the_canvas_and_ok_refuses_a_standard_canvas_with_far_art() {
+        let mut panel = setup_panel("General");
+        assert_eq!(panel_values(&panel)["canvas"], json!("standard"));
+        let before = undo_steps(&panel.app());
+        panel.click_role("Canvas", Role::COMBO_BOX);
+        panel.key(Key::End, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(panel_values(&panel)["canvas"], json!("infinite"));
+        panel_ok(&mut panel);
+        assert!(panel.app().session.active().unwrap().doc.canvas.is_infinite());
+        assert_eq!(undo_steps(&panel.app()), before + 1, "one undo step");
+        let far = vectorcraft_doc::MAX_COORD * 3.0;
+        panel.app().run("shape.rectangle", json!({"x": far, "y": 0, "width": 10, "height": 10})).unwrap();
+        panel.app().run("file.documentSetup", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel_values(&panel)["canvas"], json!("infinite"));
+        set(&panel.app(), panel.ctx(), "canvas", json!("standard"));
+        panel.frame();
+        panel.click("OK");
+        let app = panel.app();
+        assert!(is_open(&app), "OK is refused while art lies past the standard limit");
+        assert!(app.session.active().unwrap().doc.canvas.is_infinite());
     }
 
     /// A preset highlighted in the Grid Colors menu changes no color, and Escape closes the menu with
@@ -761,6 +909,17 @@ mod tests {
         assert_eq!(dialog_grid(&panel.app()), ["#123456", LIGHT[1]].map(hex).to_vec());
         panel_ok(&mut panel);
         assert_eq!(panel.app().session.active().unwrap().doc.setup.grid_colors, ["#123456", LIGHT[1]].map(hex));
+    }
+
+    /// The bleed fields line up in their two columns whatever their captions' widths: Bottom starts where Top does,
+    /// and Right where Left does.
+    #[test]
+    fn the_bleed_fields_line_up_in_their_columns() {
+        let panel = setup_panel("General");
+        for (first, second) in [("Top", "Bottom"), ("Left", "Right")] {
+            let (a, b) = (panel.rect(first), panel.rect(second));
+            assert!((a.left() - b.left()).abs() <= 0.5, "{second} at {b:?} starts where {first} at {a:?} does");
+        }
     }
 
     /// A bleed typed into Top changes no side while it is a draft; Tab commits it to the four linked
@@ -1304,6 +1463,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grid_picker_preserves_display_rgb_in_working_space() {
+        let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+        for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+            let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+            cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                for (index, other) in [(0, "lab 55 60 40"), (1, "cmyk 0 50 100 0")] {
+                    let (mut app, ctx) = new_app();
+                    app.run("edit.assignProfile", json!({"rgb": profile})).unwrap();
+                    let mut pair = [other; 2];
+                    pair[index] = "#cccccc";
+                    app.run("document.setup", json!({"gridColors": pair})).unwrap();
+                    let before = app.session.active().unwrap().doc.setup.grid_colors;
+                    let steps = undo_steps(&app);
+                    assert_eq!(cms::active_settings().rgb, profile);
+                    if profile == cms::PROPHOTO_RGB {
+                        let misread = Color::rgb8(200, 60, 40).to_rgb();
+                        assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+                    }
+                    app.run("file.documentSetup", json!({})).unwrap();
+                    set(&app, &ctx, "tab", json!("Transparency"));
+                    settle(&app, &ctx);
+                    let unchanged = super::box_color(&before[1 - index]);
+                    app.dialogs().unwrap().with(|h| h.answer_color(id(), super::GRID_KEYS[1 - index], unchanged));
+                    settle(&app, &ctx);
+                    assert!(press_ok(&mut app, &ctx));
+                    assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before);
+                    assert_eq!(undo_steps(&app), steps);
+
+                    app.run("file.documentSetup", json!({})).unwrap();
+                    set(&app, &ctx, "tab", json!("Transparency"));
+                    settle(&app, &ctx);
+                    answer(&app, &ctx, index, "#c83c28");
+                    assert_eq!(undo_steps(&app), steps);
+                    assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before);
+                    assert!(press_ok(&mut app, &ctx));
+                    let after = app.session.active().unwrap().doc.setup.grid_colors;
+                    assert_eq!(after[1 - index], before[1 - index]);
+                    assert!(matches!(after[index], Color::Rgb { .. }));
+                    assert_eq!(undo_steps(&app), steps + 1);
+                    let shown = after[index].to_rgb();
+                    assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+                    app.run("edit.undo", json!({})).unwrap();
+                    assert_eq!(app.session.active().unwrap().doc.setup.grid_colors, before);
+                    assert_eq!(undo_steps(&app), steps);
+                }
+            });
+        }
+    }
+
     /// The Grid Colors menu names a preset only when the pair is that preset's colors, as
     /// `document.setup` names it: a color that rounds to the preset's hex code makes it Custom.
     #[test]
@@ -1433,6 +1642,18 @@ mod tests {
     fn tile(a: &str, b: &str) -> Vec<egui::Color32> {
         let c = |h| crate::panels::c32(&hex(h));
         vec![c(a), c(b), c(b), c(a)]
+    }
+
+    /// The grid preview starts under the Grid Size menu, where the tab's controls start, and is as high as the
+    /// theme's medium sample.
+    #[test]
+    fn the_grid_preview_stands_under_the_grid_settings_at_the_sample_size() {
+        let panel = setup_panel("Transparency");
+        let preview = panel.rect_role("Transparency Grid", Role::IMAGE);
+        let size = panel.rect_role("Grid Size", Role::COMBO_BOX);
+        let side = craft::ui::runtime::env::Env::of_root(panel.ctx()).tokens.size.thumb.sample.md;
+        assert!((preview.height() - side).abs() <= 1.0, "the preview {preview:?} is {side} high");
+        assert!((preview.left() - size.left()).abs() <= 0.5, "the preview {preview:?} starts at Grid Size's menu {size:?}");
     }
 
     /// In an open dialog, the preview follows each edit of Grid Colors and Grid Size: after a

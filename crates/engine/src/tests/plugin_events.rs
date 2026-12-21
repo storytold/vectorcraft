@@ -1099,3 +1099,154 @@ fn a_document_added_before_the_first_check_gives_its_first_change() {
     s.deliver_plugin_events();
     assert_eq!(types(&given(&mut s, id)), ["selection.changed"]);
 }
+
+#[test]
+fn document_content_events_follow_settled_edits_and_history() {
+    let id = "test.events.content";
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    install(&mut s, id, r#"["document.changed"]"#, &[], "", tpl::LOG_EVENT, &[]);
+    let uid = s.doc().unwrap().uid;
+    let expected = [json!({"type": "document.changed", "document": uid})];
+
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!(given(&mut s, id), expected);
+    for command in ["edit.undo", "edit.redo"] {
+        run(&mut s, command, json!({}));
+        assert_eq!(given(&mut s, id), expected);
+    }
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    s.active_mut().unwrap().stamp_dates(|doc| std::sync::Arc::make_mut(doc).metadata.modified = Some(123));
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty(), "selection and non-content replacements");
+
+    for commit in [false, true] {
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 15, "dy": 0})).unwrap();
+        s.deliver_plugin_events();
+        assert!(given(&mut s, id).is_empty(), "still previewing");
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        s.deliver_plugin_events();
+        let got = given(&mut s, id);
+        if commit {
+            assert_eq!(got, expected);
+        } else {
+            assert!(got.is_empty());
+        }
+    }
+
+    s.plugin_event_frames = true;
+    for _ in 0..3 {
+        run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+    }
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), expected);
+    run(&mut s, "swatch.new", json!({"name": "Event color", "color": "#00ff00"}));
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), expected, "resource-only edit");
+    run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+    assert!(s.close_document(0));
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty());
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn document_content_handler_cannot_call_edits() {
+    let id = "test.events.content_readonly";
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    let (imports, handler) = calling("select.none", "{}");
+    install(&mut s, id, r#"["document.changed"]"#, &["doc.read", "commands"], &imports, &handler, &["select.none"]);
+    s.plugin_event_frames = true;
+    run(&mut s, "object.move", json!({"dx": 4, "dy": 0}));
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.deliver_plugin_events();
+    let notices = s.take_plugin_event_notices();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.plugin == id && n.text.contains("a document.changed handler only reads: `select.none` is not a command it may call")),
+        "{notices:?}"
+    );
+    let st = s.doc().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &st.doc));
+    assert_eq!(st.selection.objects, [r]);
+    assert_eq!(st.history.undo.len(), undo);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn document_panel_event_refuses_commands_before_state_or_document_changes() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    for (id, subscriptions) in [("test.events.panel_content", r#"["document"]"#), ("test.events.panel_quiet", "[]")] {
+        let manifest = tpl::panel(id, r#"["shape.rectangle"]"#, subscriptions);
+        let src = tpl::when_given_else(
+            &manifest,
+            tpl::Given::Input,
+            r#""type":"document""#,
+            r#"{"panel":{},"state":"changed","commands":[{"command":"shape.rectangle","params":{"x":20,"y":20,"width":10,"height":10}}]}"#,
+            r#"{"panel":{},"state":"initial"}"#,
+        );
+        let wasm = wat::parse_str(src).unwrap();
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant}));
+        run(&mut s, "plugin.panelEvent", json!({"id": id, "event": {"type": "open"}}));
+        let state = s.panel_states[id].clone();
+        let doc = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute("plugin.panelEvent", &json!({"id": id, "event": {"type": "document"}})).unwrap_err().to_string();
+        let reason = if subscriptions == "[]" { "doesn't ask for document events" } else { "may not run commands in answer to a document event" };
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(s.panel_states[id], state);
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
+#[test]
+fn content_events_coalesce_while_waiting_for_the_next_frame_and_drop_on_close() {
+    let mut s = local_session();
+    let r = rect(&mut s, 10.0);
+    run(&mut s, "select.set", json!({"ids": [r.0]}));
+    let id = "test.events.content_queue";
+    subscribe(&mut s, id, r#"["document.saved","document.changed"]"#, tpl::LOG_EVENT);
+    s.plugin_event_frames = true;
+    let uid = s.doc().unwrap().uid;
+    s.begin_plugin_event_frame();
+    for _ in 0..crate::plugin_events::MAX_FRAME_HANDLERS {
+        s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
+    }
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id).len(), crate::plugin_events::MAX_FRAME_HANDLERS);
+    for _ in 0..3 {
+        run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+        assert!(s.deliver_plugin_events(), "queued behind the frame budget");
+        assert!(given(&mut s, id).is_empty());
+    }
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert_eq!(given(&mut s, id), [json!({"type": "document.changed", "document": uid})]);
+    for _ in 1..crate::plugin_events::MAX_FRAME_HANDLERS {
+        s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
+    }
+    s.deliver_plugin_events();
+    given(&mut s, id);
+    run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+    assert!(s.deliver_plugin_events());
+    assert!(s.close_document(0));
+    s.begin_plugin_event_frame();
+    s.deliver_plugin_events();
+    assert!(given(&mut s, id).is_empty());
+}

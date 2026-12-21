@@ -38,7 +38,7 @@ in `crates/engine/src/cmd/plugin.rs`).
 | `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
-| `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` goes only to a panel that asks for it) and runs the commands it returns. → `{plugin, panel, results}` |
+| `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
 | `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop) or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.inspect` | as `plugin.install`: `{"path"}` or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
@@ -81,6 +81,9 @@ An importer adds a read-only format, `plugin.<id>`, which `document.formats` lis
 holds the extensions File › Open opens with the importer (the lists below describe which are left out). `document.open
 {"path"}` (or `{"name", "dataBase64"}`) opens a file with it when no built-in format reads the file, by its content or
 by its extension, and the importer lists the file's extension; when several do, the one whose id sorts first opens it.
+FreeHand extensions are shared with installed importers. When only the extension suggests FreeHand, an eligible
+importer takes precedence. A recognised FreeHand header or product signature keeps the built-in reader, including
+its input limit and its errors for damaged files. The same rule applies to placement among importers that set `place`.
 `document.open {"importer": "plugin.<id>", "params"?: {…}}` names the importer, which must list the file's extension,
 also one a built-in format reads (an importer that lists `svg` opens an `.svg` only this way). A damaged file of a
 built-in format reports that format's error, and the file is not handed to an importer. The importer's objects become a
@@ -290,7 +293,7 @@ puts it (or in its plug-in's submenu) as well.
 
 **Preference folder.** Edit › Preferences › Plug-ins & Scratch Disks › *Additional Plug-ins Folder*: when set, every
 `*.wasm` in that folder (not recursive) is installed at startup and whenever the preference changes (desktop builds;
-the web build installs from bytes). On the desktop, Choose… beside the field picks the folder; the dialog refuses a
+the web build installs from bytes). On the desktop, Browse… beside the field picks the folder; the dialog refuses a
 picked or typed folder whose contents can't be listed, and `prefs.set` refuses such a folder too. A folder load reads at
 most 1,000 `.wasm` files, the first ones by file name (VectorCraft's own limit); its report counts the files left out
 (`leftOut`). An entry that is not a regular file, such as a subfolder or a named pipe with a `.wasm` name, is listed in
@@ -371,6 +374,15 @@ own.
   were selected (not edits to them). It is sent while the panel shows, once a drag or typing ends, and at most every
   quarter of a second. Its answer runs no commands: one with commands is refused, as they could change the selection
   again.
+- **Document.** A panel that explicitly asks for `"panelEvents": ["document"]` is sent `{"type": "document"}`
+  when the active document's settled persistent content changes, another document becomes active, or there is
+  no longer an active document. Content follows `DocState::same_content`: ordinary artwork, resource and
+  document settings edits count, including Undo and Redo when they change content. Transient selection,
+  view and active-layer state and save timestamps do not count. The event follows the same interaction and
+  text-edit deferral as selection events, and both share the quarter-second refresh budget. A panel subscribed
+  to both can receive both events. Manual events receive the current input as usual. Automatic answers with
+  commands are refused before their state or commands are applied. No additional document input is granted.
+  Older hosts refuse installation of a manifest naming an unknown event, including this new name.
 
 The panel draws the plug-in's last answer, the `items` of `panel`, top to bottom, scrolling when they are taller than
 the panel, with the app's own controls:
@@ -382,11 +394,26 @@ the panel, with the app's own controls:
 | `button` | a button: a `click` event | `id`, `label`, `enabled`? (default true) |
 | `file` | a button that opens a file dialog: a `file` event | `id`, `label`, `extensions`? (lower-case, without the dot; default: any file), `enabled`? |
 | `string` | a text field | `id`, `label`?, `value`?, `multiline`? |
-| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
+| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change), or a native slider beside it with `widget: "slider"` | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`?, `widget`? |
 | `bool` | a checkbox | `id`, `label`, `value`? |
 | `choice` | a dropdown | `id`, `label`?, `options` (strings), `value`? |
 | `row` | its `items` side by side | `items` |
 | `group` | its `items` under a heading that folds | `label`, `items`, `open`? (default true) |
+
+Numeric panel sliders were added at API level 6. A panel that requires them declares `"api": 6`, so older hosts
+refuse it rather than silently showing a number field alone. They use the shared native slider and number field,
+with the same name and unit. Typing keeps up to 12 decimal places independently of the slider's step; integers stay
+whole. A held slider does not run the plug-in's action: its committed value sends one `change` event through the
+existing panel transaction path. A change of the document, the selection or the active artboard discards a held
+value. Number-only rows keep their previous behavior.
+
+An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
+UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
+slider's bounds stay within −2^53 to 2^53 and must contain at least two whole numbers; its step is rounded to at
+least one. A supplied `step` must be finite and positive, and the span divided by it must be finite. The host validates the slider descriptions among the same
+500 items and 6 nesting levels it takes, folded groups included, before accepting the answer's commands or state.
+Malformed slider output fails the event and leaves the previous valid view in place. This adds no permissions or
+command authority. The host-drawn layout follows [1425sd's design proposal in #8278](https://github.com/storytold/vectorcraft/pull/8278).
 
 A control without a `label` is named by its `id`. A field takes the `value` the answer gives it, else keeps the one it
 had. The `id` that a `click`, `change` or `file` event names is 1 to 64 bytes of UTF-8: a control with a longer one is
@@ -419,7 +446,11 @@ defaults):
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
 
 An export runs where the export runs: with Background Export on, on the export's worker, whose Cancel stops the
-plug-in between two of those 20 M-instruction slices or after a storage call; nothing is written then. An import stops the same way when the
+plug-in between two of those 20 M-instruction slices or after a storage call; nothing is written then. An export that
+a limit stops names the plug-in and the limit, with what this export had of the instruction and time budgets: `the
+exporter “Plotter” stopped at its instruction budget (up to 10000480000 instructions for this export): no file was written`
+(`document.export` and Export As alike; a cancelled export still reports `cancelled`). A document larger than the exporter takes
+(half its memory budget) is not handed over: `the document is too large for the exporter “Plotter”: no file was written`. An import stops the same way when the
 open it runs in is cancelled, and nothing opens then.
 
 ### Instruction budget preference
@@ -653,9 +684,9 @@ capability model proposed for PhotoCraft plug-ins
   symbols](#reading-type-images-and-symbols)) and a live effect's [`paintOutput`](#painted-live-effects); `3`, which
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
-  information](#document-information)); or `4`, which adds an importer's
-  [`outputKinds`](#importer-output-kinds). A higher one is refused. `plugin.list` and
-  `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
+  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds); or
+  `5`, which adds a live effect's [overlay](#output). A higher one is refused. `plugin.list` and `plugin.info` give it
+  as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
   reads the document's settings, artboards, layers and swatches. A level 2 effect that declares `paintOutput` needs no
@@ -951,6 +982,7 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 | `document.opened` | A file opened as a document (File › Open, Open Recent, New from Template). A new blank document is not one. | `{"type", "document"}` |
 | `document.saved` | Save or Save As wrote the document's own file. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
+| `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
 
 `document` is a number that names the open document for the rest of the session. No event carries a path, a file name
 or the document's contents.
@@ -962,7 +994,7 @@ or the document's contents.
   events, also none that were waiting for the next delivery when it was installed. A change made to a document opened
   or created since the last delivery is an event at the next one, after that document's `document.opened`.
 - The selection changes of one document between two deliveries are one `selection.changed` with the state they ended
-  with, and its layer changes are one `layer.changed`; each document's events are separate. The desktop app delivers
+  with, its content changes are one `document.changed`, and its layer changes are one `layer.changed`; each document's events are separate. Content changes waiting for delivery are dropped if their document closes. The desktop app delivers
   in each frame, after the work that finished in the background and again at the end of the frame, after the canvas,
   panels, dialogs and window keys have run, so a burst of selection changes in one frame is one `selection.changed` and an idle window does
   not hold an event back. Requests through the control channel, and through MCP in remote mode, run in the desktop app
@@ -1080,10 +1112,10 @@ or the document's contents.
   no empty part between dots. A malformed list is refused when the module is installed, and the error names the id.
 - `events` (any kind at `api` 2, and only with the `events` permission, which needs it): the
   [events](#events-api-level-2) the plug-in reacts to, any of `"selection.changed"`, `"document.opened"`,
-  `"document.saved"` and `"layer.changed"`, each at most once. The module then exports `vc_event`. An unknown or
+  `"document.saved"`, `"layer.changed"` and `"document.changed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
-  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault.
-- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection"]`
+  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts refuse the new `document.changed` name as unknown; the API level is unchanged.
+- `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document"]`
   ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
@@ -1490,6 +1522,42 @@ For a **live effect**, the geometry of every returned object's `path` (their sub
 object's; the rest is ignored (the object keeps its own appearance). An empty list removes the geometry. A live effect
 that declares `paintOutput` returns painted pieces instead ([below](#painted-live-effects)).
 
+A live effect whose manifest has `"api": 5` may also show an **overlay**: lines on the canvas beside its geometry, or
+instead of it, such as a preview of how a machine will work the object (a pen's path, a cutter's passes) or
+construction lines. They are for
+the eyes only: the canvas draws them above the artwork, and nothing exports, prints, measures or hit-tests them. The
+document doesn't hold them either: they are cached with the effect's result (`vectorcraft_plugins::overlay`). The canvas
+shows those of the frame on screen, from the runs that drawing it made: it never runs a plug-in for them, so a heavy
+document's overlays come with the render worker's frame, as its art does, and an object whose effect is
+[deferred](#live-effects-while-a-document-opens) shows none until the effect runs. They show where the canvas draws
+effects: not in Outline view nor in a layer whose Preview is off, but in a template layer, which stays in Preview,
+unless View › Hide Template hides it. The canvas shows the overlays of effects on paths
+and compound paths; effects on type, groups and symbols draw theirs nowhere yet, and an object with a [painted live
+effect](#painted-live-effects) shows none: its pieces are drawn as objects of their own, and a painted result can't carry an overlay. The cache keeps overlays of at most
+4,000,000 points in all: past them it lets the oldest results with an overlay go, and keeps the others, so a large
+overlay doesn't make the other live effects run again. It starts over past 512 results.
+
+```json
+{"objects": [...], "overlay": {"format": "f32-polylines", "data": "<base64>"}}
+```
+
+Without `objects`, the geometry stays as it was. The data is padded base64 (`=` only at its end) of little-endian
+binary, 4 bytes a coordinate:
+
+| Field | Type | Meaning |
+|---|---|---|
+| count | `u32` | lines, at most 100,000 |
+| each line: colour | 4 × `u8` | red, green, blue, alpha, not premultiplied |
+| width | `f32` | in points, 0–1,000; 0 is one screen point wide at any zoom |
+| n | `u32` | points, at least 2 |
+| points | n × 2 × `f32` | x, y in the geometry's coordinates, finite and within ±4,000,000 pt |
+
+An overlay holds at most 1,000,000 points, and nothing may follow its last line. An overlay that breaks a rule fails
+the run as a bad `objects` would: the geometry is drawn unchanged and `plugin.info` says why (`lastError`). So does an
+overlay from an effect whose manifest gives an `api` below 5. Hosts from before level 5 refuse the manifest for its
+`api`, so an effect that returns an overlay, alone or with its objects, never runs where the overlay isn't read. The
+canvas draws at most 100,000 points of overlays at a time, as it does for selection outlines.
+
 #### Painted live effects
 
 A live effect whose manifest has `"api": 2` and `"paintOutput": true` returns `{"objects": [...]}` too, but each entry
@@ -1597,9 +1665,18 @@ error names the kind. An importer that lists no kinds is read as before, and the
   sizes the images give, and the length of `pixelsBase64`, before it decodes any pixels.
 - `transform` is six finite numbers `[a, b, c, d, e, f]` within ±4,000,000 that don't flatten the object; left out,
   the identity. Type or an image that then reaches more than 4,000,000 pt from the origin is refused.
-- `layers` (kind `layer`): 1–256 top-level layers, bottom first. Each has a `name`, `visible` (default `true`),
-  `locked` (default `false`) and `objects`, the indexes of its objects in `objects` in increasing order. Every object
-  is in exactly one layer, and a layer may hold none. Without `layers`, every object goes in one layer.
+- `layers` (kind `layer`): one or more top-level layers, bottom first, with at most 256 layers total including
+  sublayers. Each layer has a `name`, `visible` (default `true`) and `locked` (default `false`). A layer may use
+  either `objects`, the indexes of its objects in increasing order, or `children`, an ordered array mixing object
+  indexes and complete layer objects. Each array is in paint order, bottom first. With `children`, indexes may
+  appear in any order, for example `{"name":"Outer","children":[2,{"name":"Inside","objects":[0]},1]}`.
+  The two fields are mutually exclusive even when null. Null `children` is invalid; omitted fields, null
+  `objects` or an empty array denote an empty layer. Every object index must be a nonnegative integer below
+  the length of the top-level `objects` array, and every object must occur exactly once across the entire
+  layer forest. The same name, flag and unknown-field checks apply to sublayers. Layers may nest at most
+  32 levels, and the assembled native tree, including compound-path members, must also fit the native
+  32-level limit. Excess depth refuses the entire output. Without `layers`, every object goes in one layer.
+  Without explicit artboards, the imported objects determine the bounds, including art in hidden layers.
 - `artboards` (kind `artboard`): 1–100 artboards, each with a `name` used once and a `rect`, `[x, y, width, height]`
   with a width and height above 0. Each computed endpoint must differ from its origin and remain within
   ±4,000,000. They replace the one artboard around the art.
@@ -1607,8 +1684,10 @@ error names the kind. An importer that lists no kinds is read as before, and the
   only spaces, without control characters or characters that change the direction of text.
 - An output whose `objects` is empty opens as a blank document when it has `layers` or `artboards`.
 - To place (`_context.mode` `"place"`), the objects of the visible layers are placed in one group with their type and
-  images, the objects of hidden layers are left out, and `artboards` are left out. Without layers, all objects are
-  placed. Transformed art beyond ±4,000,000 pt on either axis is rejected before the edit, including template placement.
+  images. Visible sublayers become groups at their original positions in paint order. A hidden layer and
+  all its descendants are excluded, even when a descendant is marked visible. Native placement locking
+  behavior applies to these groups. Artboards are left out. Without layers, all objects are placed. Transformed art past the destination document's coordinate limit on either axis (±4,000,000 pt on a standard
+  canvas, ±1,000,000,000 pt on an infinite canvas) is rejected before the edit, including template placement.
 - Imported paths require `path` geometry and cannot include an `id`, at every plug-in API level.
 
 #### Opacity, blending and effects on pieces
@@ -1766,8 +1845,8 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
   paints itself, importers
-  that make area type, type on a path, nested layers or linked images (an importer at `api` 4 makes point type,
-  embedded images, top-level layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
+  that make area type, type on a path or linked images (an importer at `api` 4 makes point type,
+  embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).

@@ -25,8 +25,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
-use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen};
+use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
@@ -309,6 +310,14 @@ const MAX_KERN_RUNS: usize = 1 << 16;
 pub(crate) const MAX_FRAMES: usize = 4096;
 pub(crate) const MAX_SEGMENTS: usize = 1 << 16;
 
+/// The kind of a frame by what it carries: [`POINT_FRAME`], 1 for area type, 2 for type on a path.
+fn frame_kind(carries: &Val) -> i64 {
+    carries.get("0").and_then(Val::num).unwrap_or(0.0) as i64
+}
+
+/// [`frame_kind`] of point type, which has no path.
+const POINT_FRAME: i64 = 0;
+
 /// Where a frame puts its story's text.
 #[derive(Debug, Clone, PartialEq)]
 enum FrameKind {
@@ -338,26 +347,36 @@ fn on_canvas(m: &[f64; 6], s: &[f64; 8]) -> [f64; 8] {
 }
 
 /// The scale of the frame matrix `m` and its turn (the matrix without its scale or its move), or
-/// `None` for a matrix that mirrors, has no size or isn't finite.
+/// `None` for a matrix that mirrors, has no size, isn't finite or can't be turned back.
 fn turn_of(m: &[f64; 6]) -> Option<(f64, Affine)> {
     let [a, b, c, d, ..] = *m;
     let det = a * d - b * c;
     let scale = det.abs().sqrt();
-    (scale.is_finite() && scale > 1e-6 && det > 0.0).then(|| (scale, Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0])))
+    let turn = Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0]);
+    // The norm says how far the type reaches off its path ([`Story::region`]).
+    let usable = turn.spectral_norm().is_finite() && turn.inverse().is_finite();
+    (scale.is_finite() && scale > 1e-6 && det > 0.0 && usable).then_some((scale, turn))
 }
 
-/// The scale and turn of the frame `kind` that its text object takes ([`Story::node`]; `threaded`:
-/// a frame past the first of threaded type), or `None` when no text object is made from it: a
-/// point frame of threaded type, or a frame matrix [`turn_of`] refuses. The glyphs on a path follow
-/// its tangent and grow by one scale, so a path frame whose matrix also stretches or slants them
-/// makes none either (the page draws that type).
+/// How far from a turn and one scale the matrix of a path frame may be, as a share of that scale,
+/// for its type to be made without the stretch: its glyphs are then off by at most about a
+/// thousandth of their size.
+const EVEN_PATH_TYPE: f64 = 1e-3;
+
+/// The scale of the frame `kind` and the transform its text object takes round it
+/// ([`Story::node`]; `threaded`: a frame past the first of threaded type), or `None` when no text
+/// object is made from it: a point frame of threaded type, or a frame matrix [`turn_of`] refuses.
+/// The glyphs on a path follow its tangent and grow by one scale, so type on a path takes no
+/// transform from a matrix that only turns and scales it (within [`EVEN_PATH_TYPE`]). A matrix that
+/// also stretches or slants the type is its transform, with the path in the type's own space.
 fn frame_turn(kind: &FrameKind, threaded: bool) -> Option<(f64, Affine)> {
     match kind {
         FrameKind::Point(m) => turn_of(m).filter(|_| !threaded),
         FrameKind::Area(_, _, m) => turn_of(m),
-        FrameKind::OnPath { matrix, .. } => turn_of(matrix).filter(|(_, turn)| {
+        FrameKind::OnPath { matrix, .. } => turn_of(matrix).map(|(scale, turn)| {
             let [a, b, c, d, ..] = turn.as_coeffs();
-            (a - d).abs() < 1e-6 && (b + c).abs() < 1e-6
+            let even = (a - d).abs() < EVEN_PATH_TYPE && (b + c).abs() < EVEN_PATH_TYPE;
+            (scale, if even { Affine::IDENTITY } else { turn })
         }),
     }
 }
@@ -374,6 +393,13 @@ struct PathFrame {
     /// Key 0: the type is flipped across its path. The frame's path runs as it did before the flip,
     /// from the start of its range.
     flip: bool,
+    /// Key 4, or key 18 where key 4 is left out (files that keep both keep the same number there),
+    /// in the text document's units, held to ±1000; 0 where the frame leaves both out. It is what the file spaces type on a path round curves by (see
+    /// [`Story::space_on_path`]). In the files read so far it is a whole number that is mostly the
+    /// line's ascent at baseline alignment (its layout's key 14, rounded), though not always (a line
+    /// set larger since keeps its number): whether it is Type on a Path Options › Spacing isn't
+    /// known.
+    spacing: f64,
 }
 
 impl PathFrame {
@@ -397,7 +423,9 @@ impl PathFrame {
             Some(2.0) => PathAlign::Center,
             _ => PathAlign::Baseline,
         };
-        PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))) }
+        // Held to ±1000, as a spacing fitted from the layout is (`path_spacing`).
+        let spacing = code("4").or_else(|| code("18")).filter(|v| v.is_finite()).map_or(0.0, |v| v.clamp(-1000.0, 1000.0));
+        PathFrame { effect, align, flip: matches!(options.get("0"), Some(Val::Bool(true))), spacing }
     }
 }
 
@@ -595,8 +623,10 @@ pub(super) struct Story {
     /// (key 8 of the story's text, a run's value its key 0), `None` where the automatic kerning
     /// applies. Empty when the story has none.
     kerns: Vec<(usize, Option<f64>)>,
-    /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]).
-    path_spacing: f64,
+    /// Type on a path: the spacing its first frame's layout implies ([`path_spacing`]); `None` where
+    /// the layout keeps no glyph positions to measure it from ([`Story::space_on_path`] gives it
+    /// then).
+    path_spacing: Option<f64>,
     /// Vertical type (Type › Type Orientation › Vertical): its lines are columns, from right to
     /// left. Its layout's lines run down from the anchor, each column further left.
     vertical: bool,
@@ -656,9 +686,62 @@ struct Style {
     /// Key 35 at 1 (Standard): Standard Vertical Roman Alignment, half-width characters upright in
     /// a column. Any other value, or no key in the run, its character style or the defaults, is off.
     standard_vertical_roman: bool,
+    /// The dictionary language of the run, as a BCP 47 tag.
+    language: Option<&'static str>,
     /// Keys 49 and 50, Insert Aki Left and Right ([`CharStyle::aki_left`]), in 1/1000 em.
     aki_left: f64,
     aki_right: f64,
+}
+
+/// Dictionary languages in a text document's character features. Earlier EPS text uses a
+/// different numbering for the `XL` operator. Spelling reform variants use the same language
+/// tag when VectorCraft has one dictionary for them.
+fn dictionary_language(code: f64) -> Option<&'static str> {
+    Some(match code {
+        0.0 => "en-US",
+        1.0 => "fi",
+        2.0 => "fr",
+        3.0 => "fr-CA",
+        4.0 | 5.0 | 42.0 => "de",
+        6.0 | 44.0 => "de-CH",
+        7.0 => "it",
+        8.0 => "nb",
+        9.0 => "nn",
+        10.0 => "pt",
+        11.0 => "pt-BR",
+        12.0 => "es",
+        13.0 => "sv",
+        14.0 => "en-GB",
+        15.0 | 43.0 => "nl",
+        16.0 => "da",
+        17.0 => "ca",
+        18.0 => "ru",
+        19.0 => "uk",
+        20.0 => "bg",
+        21.0 => "sr",
+        22.0 => "cs",
+        23.0 => "pl",
+        24.0 => "ro",
+        25.0 => "el",
+        26.0 => "tr",
+        27.0 => "is",
+        28.0 => "hu",
+        29.0 => "zh",
+        30.0 => "ja",
+        39.0 => "ar",
+        41.0 => "fa",
+        49.0 => "hi",
+        50.0 => "mr",
+        51.0 => "bn",
+        52.0 => "pa",
+        53.0 => "gu",
+        54.0 => "or",
+        55.0 => "ta",
+        56.0 => "te",
+        57.0 => "kn",
+        58.0 => "ml",
+        _ => return None,
+    })
 }
 
 /// Insert Aki Left or Right as key `v` of a character style gives it, in 1/1000 em (the unit the
@@ -712,6 +795,8 @@ impl DocFont {
 thread_local! {
     /// How many times [`Texts::read`] has read a text document on this thread.
     pub(super) static TEXTS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many stories [`Texts::story`] was asked for on this thread.
+    pub(super) static STORIES_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The text document of an editing copy.
@@ -861,8 +946,8 @@ impl Texts {
         TEXTS_READS.set(TEXTS_READS.get() + 1);
         let start = find(data, b"%AI11_BeginTextDocument", 0)?;
         let from = find(data, b"/ASCII85Decode", start)? + b"/ASCII85Decode".len();
-        let end = find(data, b"~>", from)? + 2;
-        // Each line after the first starts with a `%`.
+        // Each line after the first starts with a `%`, and the end may be split across two of them.
+        let end = super::lex::ascii85_end(data.get(from..)?)?.end + from;
         // ASCII85 makes at most four bytes of a character (`z`): more than this would be over `MAX_BYTES`.
         if end - from > MAX_BYTES / 4 {
             return None;
@@ -948,8 +1033,8 @@ impl Texts {
             let (chunks, rest) = n.as_chunks::<8>();
             (rest.is_empty() && !chunks.is_empty() && chunks.len() <= MAX_SEGMENTS).then(|| chunks.iter().map(|s| on_canvas(&matrix, s)).collect())
         };
-        match carries.get("0").and_then(Val::num).unwrap_or(0.0) as i64 {
-            0 => Some(FrameKind::Point(matrix)),
+        match frame_kind(carries) {
+            POINT_FRAME => Some(FrameKind::Point(matrix)),
             1 => Some(FrameKind::Area(segments()?, AreaFrame::read(carries), matrix)),
             2 => {
                 let range = carries.get("6").and_then(Val::nums).unwrap_or_default();
@@ -979,8 +1064,28 @@ impl Texts {
         orientation.and_then(Val::num) == Some(2.0)
     }
 
+    /// How many frames story `i` flows through, and its size: its bytes of text and the path segments
+    /// of those frames that are area type or type on a path, a frame named again counted again. Path
+    /// data in a point type frame isn't read ([`Self::frame`]) and doesn't count. They are counted
+    /// without decoding the story, so that its size can be held to a limit first. `None` for a story
+    /// [`Self::story`] doesn't read for want of text or frames, or for too much text.
+    pub(super) fn story_size(&self, i: usize) -> Option<(usize, usize)> {
+        let s = self.stories.get(i)?;
+        let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?;
+        let view = s.get("1")?.get("0")?.list();
+        let segments = |f: &Val| {
+            let frame = f.get("0").and_then(Val::num).and_then(|n| self.frames.get(n as usize)?.get("0"));
+            let frame = frame.filter(|f| f.get("2").is_some_and(|carries| frame_kind(carries) != POINT_FRAME));
+            frame.and_then(|f| f.get("1")?.get("0")).map_or(0, |n| n.list().len() / 8)
+        };
+        let frames = view.len().min(MAX_FRAMES);
+        (frames > 0).then(|| (frames, view.iter().take(MAX_FRAMES).map(segments).fold(text.len(), usize::saturating_add)))
+    }
+
     /// Story `i`, if its frames are of kinds this reads.
     pub(super) fn story(&self, i: usize) -> Option<Story> {
+        #[cfg(test)]
+        STORIES_DECODED.set(STORIES_DECODED.get() + 1);
         let s = self.stories.get(i)?;
         let text = s.get("0")?.get("0")?.str().filter(|t| t.len() <= MAX_STORY)?.to_string();
         let view = s.get("1")?;
@@ -1004,7 +1109,7 @@ impl Texts {
                 _ => (0.0, 0.0),
             },
             vec![],
-            0.0,
+            None,
         );
         if let Some(f) = view.get("2").and_then(|l| find_node(l, "F")) {
             // Vertical type on a path turns its glyphs across the path: their matrices don't give
@@ -1012,7 +1117,7 @@ impl Texts {
             if let Some(FrameKind::OnPath { options, .. }) = frames.first()
                 && !vertical
             {
-                path_spacing = self::path_spacing(f, options.effect);
+                path_spacing = has_glyph_positions(f, options.effect).then(|| self::path_spacing(f, options.effect));
             }
             if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(Val::nums)
                 && let [x, y, ..] = a.as_slice()
@@ -1055,12 +1160,14 @@ impl Texts {
         Some(Story { text, anchor, lines, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
     }
 
-    /// A paragraph's attributes (`run`: its attributes, key 5, and the paragraph style it is based
-    /// on, key 6): its own keys, else those of its paragraph style and the ones that is based on,
-    /// else those of `[Normal Paragraph Style]`, else the document's.
+    /// A paragraph run is a direct sheet index or a dictionary of its own attributes (key 5)
+    /// and parent sheet (key 6). Missing attributes come from the sheet and its parents, then
+    /// `[Normal Paragraph Style]`, then the document defaults.
     fn para(&self, run: Option<&Val>) -> Para {
+        let sheet_index = |n: f64| (n >= 0.0 && n.fract() == 0.0).then_some(n as usize);
+        let direct_sheet = run.and_then(Val::num).and_then(sheet_index);
         let mut chain = vec![];
-        let mut at = run;
+        let mut at = direct_sheet.and_then(|i| self.para_sheets.get(i)).or(run);
         for _ in 0..=MAX_SHEETS_BASED_ON {
             let Some(style) = at else { break };
             chain.extend(style.get("5"));
@@ -1092,11 +1199,9 @@ impl Texts {
         let kinsoku = |s: &Val| s.get("27").and_then(|v| set(v, Kinsoku::None, &self.kinsoku_sets));
         let mojikumi = |s: &Val| s.get("28").and_then(|v| set(v, Mojikumi::None, &self.mojikumi_sets));
         Para {
-            style_name: run
-                .and_then(|style| style.get("6"))
-                .and_then(Val::num)
-                .filter(|i| i.is_finite() && i.fract() == 0.0 && *i >= 0.0)
-                .and_then(|i| self.para_style_names.get(i as usize))
+            style_name: direct_sheet
+                .or_else(|| run.and_then(|style| style.get("6")).and_then(Val::num).and_then(sheet_index))
+                .and_then(|i| self.para_style_names.get(i))
                 .and_then(Clone::clone)
                 .filter(|name| name != NORMAL_PARA_STYLE),
             kinsoku: levels().find_map(|s| kinsoku(s).flatten()),
@@ -1186,6 +1291,8 @@ impl Texts {
         let on = |k: &str| !matches!(pick(k), Some(Val::Bool(false)));
         let font = num("0").and_then(|i| self.fonts.get(i as usize)).filter(|f| !f.name.is_empty());
         let size = num("1").filter(|v| *v > 0.0 && *v < 1e5).unwrap_or(12.0);
+        let language =
+            chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
         Style {
@@ -1226,6 +1333,7 @@ impl Texts {
             },
             tate_chu_yoko: num("35") == Some(3.0),
             standard_vertical_roman: num("35") == Some(1.0),
+            language,
             aki_left: aki(pick("49")),
             aki_right: aki(pick("50")),
         }
@@ -1304,19 +1412,39 @@ fn closed(segments: &[[f64; 8]]) -> bool {
 }
 
 /// Where on `segments` the place `t` (segment index and the place in it) is, as a fraction of their
-/// length.
-fn length_fraction(segments: &[[f64; 8]], t: f64) -> f64 {
-    let cubic = |s: &[f64; 8]| CubicBez::new((s[0], s[1]), (s[2], s[3]), (s[4], s[5]), (s[6], s[7]));
-    let lengths: Vec<f64> = segments.iter().map(|s| cubic(s).arclen(0.01)).collect();
-    let total: f64 = lengths.iter().sum();
+/// length. Each segment is measured where it lies in the document, as [`path_of`] carries it there
+/// with `template` and `to_doc`, by [`arc_length`]: as the text engine measures the path to place
+/// the type, and as [`turn_under`] measures it.
+fn length_fraction(segments: &[[f64; 8]], t: f64, template: (f64, f64), to_doc: Affine) -> f64 {
+    let at = |x: f64, y: f64| {
+        let (x, y) = to_art((x, y), template);
+        to_doc * Point::new(x, y)
+    };
+    let cubic = |s: &[f64; 8]| CubicBez::new(at(s[0], s[1]), at(s[2], s[3]), at(s[4], s[5]), at(s[6], s[7]));
+    let lengths: Vec<f64> = segments.iter().map(|s| arc_length(PathSeg::Cubic(cubic(s)))).collect();
+    // `path_of` closes a frame whose endpoints agree within the source tolerance.
+    // After scaling, the closing edge can have a measurable length.
+    let closing = if closed(segments) {
+        segments
+            .first()
+            .zip(segments.last())
+            .map_or(0.0, |(first, last)| arc_length(PathSeg::Line(Line::new(at(last[6], last[7]), at(first[0], first[1])))))
+    } else {
+        0.0
+    };
+    let total: f64 = lengths.iter().sum::<f64>() + closing;
     if !total.is_finite() || total <= 1e-9 {
         return 0.0;
     }
     let whole = t.floor().max(0.0) as usize;
     let before: f64 = lengths.iter().take(whole).sum();
-    let within = match segments.get(whole) {
-        Some(s) => cubic(s).subsegment(0.0..t.fract().clamp(0.0, 1.0)).arclen(0.01),
-        None => 0.0,
+    // The part of the segment `t` is on, held to the segment's whole length: a segment too far out
+    // to measure has none, though a part near its start may lie close enough in to measure, and a
+    // part measured on its own may come out a little longer than the whole. So the fraction never
+    // passes the next segment's start.
+    let within = match (segments.get(whole), lengths.get(whole)) {
+        (Some(s), Some(&of)) if of > 0.0 => arc_length(PathSeg::Cubic(cubic(s).subsegment(0.0..t.fract().clamp(0.0, 1.0)))).min(of),
+        _ => 0.0,
     };
     ((before + within) / total).clamp(0.0, 1.0)
 }
@@ -1398,6 +1526,490 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
     if turns > 1e-6 && spacing.is_finite() { spacing.clamp(-1000.0, 1000.0) } else { 0.0 }
 }
 
+/// Does layout `f` keep its glyphs' positions (key 21 of a line's glyph run), which
+/// [`path_spacing`] measures the spacing from? Some files keep only the glyphs and their tracking.
+fn has_glyph_positions(f: &Val, effect: PathEffect) -> bool {
+    let mut found = vec![];
+    find_nodes(f, "G", &mut found);
+    found.iter().any(|g| {
+        let Some(at) = g.get("21") else { return false };
+        let readable =
+            |key, count| at.get(key).is_some_and(|v| v.list().len() >= count && v.list().iter().all(|n| n.num().is_some_and(f64::is_finite)));
+        // Stair Step uses the origins and advances without baseline matrices.
+        readable("1", 1) && readable("2", 1) && readable("4", 2) && (effect == PathEffect::StairStep || readable("3", 6))
+    })
+}
+
+/// The most points [`turn_under`] retains, counted as the path is flattened. Type on a
+/// path in the files read so far runs along a few curves, which flatten within
+/// [`TURN_TOLERANCE`] into a few hundred points (a circle 10,000 pt across takes about 530), so
+/// 16,384 leaves room for paths far longer and more detailed than those, while a path made to
+/// flatten into millions of points (a huge number of segments, or a curve whose points lie very far
+/// apart) retains no more points than this. Each segment's length is measured as the text engine
+/// measures it to lay the type out, with one extra pass to locate brackets in a coarse outline.
+const MAX_TURN_POINTS: usize = 16_384;
+
+/// How far [`turn_under`]'s flattened outline of a path may stray from it, in points.
+const TURN_TOLERANCE: f64 = 0.1;
+
+/// How closely [`arc_length`] measures a segment, in document points: as the text engine measures
+/// the path it places type on (`craft_geom::ArcPath`).
+const ARC_ACCURACY: f64 = 1e-4;
+
+/// The points [`turn_under`] measures a path on, each with its distance along the
+/// path: the length of the segments before it, as the text engine measures them
+/// ([`segment_length`]), and its share of its own segment's length. The brackets are placed by
+/// those lengths, so a corner between segments lies where a bracket put on it does, however much
+/// shorter the flattened segments run.
+#[derive(Default)]
+struct Outline {
+    points: Vec<Point>,
+    /// The chord into each point, computed from the source curve's derivative rather
+    /// than by subtracting two interpolated coordinates far from the origin.
+    directions: Vec<kurbo::Vec2>,
+    along: Vec<f64>,
+    /// Indices of the first retained point in each subpath, with no step across the move.
+    breaks: Vec<usize>,
+    /// Curves retained in the detailed outline and segments at coarse brackets, for actual tangents.
+    curves: Vec<CurveMeasure>,
+    /// The turn accumulated before thinning the coarse control polygon.
+    coarse_turn: Option<f64>,
+    closed: bool,
+}
+
+struct CurveMeasure {
+    segment: PathSeg,
+    start: f64,
+    length: f64,
+    first: usize,
+    end: usize,
+}
+
+impl Outline {
+    fn push_coarse_point(&mut self, p: Point, at: f64, at_break: &mut bool) {
+        let direction = if *at_break { kurbo::Vec2::ZERO } else { self.points.last().map_or(kurbo::Vec2::ZERO, |q| p - *q) };
+        if *at_break {
+            self.breaks.push(self.points.len());
+            *at_break = false;
+        }
+        self.points.push(p);
+        self.directions.push(direction);
+        self.along.push(at);
+    }
+
+    /// Gives the points from `first` on, made along a segment that is `length` long and
+    /// starts `start` along the path, their distances: the segment's length shared out by the
+    /// lengths of the steps between them, so the last is at its end.
+    fn spread(&mut self, first: usize, start: f64, length: f64) {
+        let made = self.directions.get(first..).unwrap_or_default();
+        let mut walked = Vec::with_capacity(made.len());
+        let mut sum = 0.0;
+        for d in made {
+            sum += d.hypot();
+            walked.push(sum);
+        }
+        let n = walked.len() as f64;
+        for (k, w) in walked.iter().enumerate() {
+            let share = if sum > 0.0 && sum.is_finite() { w / sum } else { (k + 1) as f64 / n };
+            self.along.push(start + length * share);
+        }
+    }
+}
+
+/// How long the segment `el` from `from` is ([`arc_length`]); 0 for a move or a close.
+fn segment_length(from: Point, el: &PathEl) -> f64 {
+    match *el {
+        PathEl::LineTo(p) => arc_length(PathSeg::Line(Line::new(from, p))),
+        PathEl::QuadTo(c, p) => arc_length(PathSeg::Quad(QuadBez::new(from, c, p))),
+        PathEl::CurveTo(a, b, p) => arc_length(PathSeg::Cubic(CubicBez::new(from, a, b, p))),
+        PathEl::MoveTo(_) | PathEl::ClosePath => 0.0,
+    }
+}
+
+/// How long `seg` is, as the text engine measures it (`craft_geom::path::measured_arclen`, which
+/// gives 0 for a segment too far out to measure, before integrating), to [`ARC_ACCURACY`] or a
+/// billionth of its control polygon's length, whichever is looser: a huge segment then takes no
+/// more work to measure than a small one. The brackets of type on a path ([`length_fraction`]) and
+/// [`turn_under`]'s outline are both measured by it, so a bracket on an anchor and the outline's
+/// corner there agree to that accuracy.
+fn arc_length(seg: PathSeg) -> f64 {
+    let polygon: f64 = match seg {
+        PathSeg::Line(l) => (l.p1 - l.p0).hypot(),
+        PathSeg::Quad(q) => (q.p1 - q.p0).hypot() + (q.p2 - q.p1).hypot(),
+        PathSeg::Cubic(c) => (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot(),
+    };
+    measured_arclen(&seg, ARC_ACCURACY.max(polygon * 1e-9))
+}
+
+/// `path` as an [`Outline`] for [`turn_under`]: each curve in even steps of its parameter,
+/// as many as keep within [`TURN_TOLERANCE`] of it ([`curve_steps`]), counted against what is
+/// left of [`MAX_TURN_POINTS`] before any is made. Each later element keeps one point of that,
+/// including moves and closes. A path with more elements than fit is outlined by its control
+/// polygon, thinned to fit while retaining the bracket segments ([`control_polygon`]). Distances run across all subpaths as they do
+/// in `ArcPath`, with no segment across a move. Empty where a curve's points aren't numbers.
+fn turn_outline(path: &BezPath, brackets: [f64; 2]) -> Outline {
+    let elements = path.elements();
+    let moves = elements.iter().filter(|el| matches!(el, PathEl::MoveTo(_))).count();
+    let closes = elements.iter().filter(|el| matches!(el, PathEl::ClosePath)).count();
+    let implicit_close = moves == 1
+        && elements.len() > 1
+        && elements
+            .first()
+            .and_then(|el| el.end_point())
+            .zip(elements.last().and_then(|el| el.end_point()))
+            .is_some_and(|(a, b)| (a - b).hypot() <= 1e-9);
+    let closed = (moves > 0 && moves == closes) || implicit_close;
+    if elements.len() > MAX_TURN_POINTS {
+        let length: f64 = path.segments().map(arc_length).sum();
+        return Outline { closed, ..control_polygon(elements, brackets, length, closed) };
+    }
+    let mut out = Outline { closed, ..Outline::default() };
+    let mut start = 0.0;
+    let mut subpath_start = Point::ZERO;
+    for (i, el) in elements.iter().enumerate() {
+        if let PathEl::MoveTo(p) = *el {
+            subpath_start = p;
+            out.breaks.push(out.points.len());
+            out.points.push(p);
+            out.directions.push(kurbo::Vec2::ZERO);
+            out.along.push(start);
+            continue;
+        }
+        let Some(from) = out.points.last().copied() else { continue };
+        // The close is its own segment, with a point at the start of this subpath.
+        let el = if matches!(el, PathEl::ClosePath) { PathEl::LineTo(subpath_start) } else { *el };
+        let remaining = elements.len().saturating_sub(i + 1);
+        let room = MAX_TURN_POINTS.saturating_sub(out.points.len() + remaining);
+        let Some(steps) = curve_steps(from, &el, room) else { return Outline { closed, ..Outline::default() } };
+        let first = out.points.len();
+        let at = |i: usize| i as f64 / steps as f64;
+        match el {
+            PathEl::LineTo(p) => {
+                out.points.push(p);
+                out.directions.push(p - from);
+            }
+            PathEl::QuadTo(c, p) => {
+                let q = QuadBez::new(from, c, p);
+                out.points.extend((1..=steps).map(|i| q.eval(at(i))));
+                let d = q.deriv();
+                out.directions.extend((1..=steps).map(|i| {
+                    let (a, b) = (at(i - 1), at(i));
+                    d.eval((a + b) * 0.5).to_vec2() * (b - a)
+                }));
+            }
+            PathEl::CurveTo(a, b, p) => {
+                let c = CubicBez::new(from, a, b, p);
+                out.points.extend((1..=steps).map(|i| c.eval(at(i))));
+                let d = c.deriv();
+                // The cubic's quadratic derivative integrates exactly with Simpson's rule.
+                out.directions.extend((1..=steps).map(|i| {
+                    let (a, b) = (at(i - 1), at(i));
+                    (d.eval(a).to_vec2() + 4.0 * d.eval((a + b) * 0.5).to_vec2() + d.eval(b).to_vec2()) * ((b - a) / 6.0)
+                }));
+            }
+            PathEl::MoveTo(_) | PathEl::ClosePath => {}
+        }
+        let length = segment_length(from, &el);
+        out.spread(first, start, length);
+        let segment = match el {
+            PathEl::QuadTo(c, p) => Some(PathSeg::Quad(QuadBez::new(from, c, p))),
+            PathEl::CurveTo(a, b, p) => Some(PathSeg::Cubic(CubicBez::new(from, a, b, p))),
+            _ => None,
+        };
+        if let Some(segment) = segment
+            && length.is_finite()
+            && length > 0.0
+        {
+            out.curves.push(CurveMeasure { segment, start, length, first: first - 1, end: out.points.len() - 1 });
+        }
+        start += length;
+    }
+    out
+}
+
+/// How many even steps of its parameter the segment `el` from `from` takes to keep within
+/// [`TURN_TOLERANCE`], found from its points without making any: a step strays from a curve by at
+/// most an eighth of the step squared times the largest length of the curve's second derivative.
+/// At least 1 and at most `room` (fewer steps than it needs where it needs more). `None` where the
+/// curve's points aren't numbers, so it can't be measured.
+fn curve_steps(from: Point, el: &PathEl, room: usize) -> Option<usize> {
+    let bend = match *el {
+        PathEl::LineTo(_) => return Some(1),
+        PathEl::MoveTo(_) | PathEl::ClosePath => return Some(0),
+        // The second derivative is 2 (p0 - 2 p1 + p2) throughout.
+        PathEl::QuadTo(c, p) => 2.0 * ((p - c) - (c - from)).hypot(),
+        // It runs straight from 6 (p0 - 2 p1 + p2) to 6 (p1 - 2 p2 + p3).
+        PathEl::CurveTo(a, b, p) => {
+            let middle = b - a;
+            6.0 * (middle - (a - from)).hypot().max(((p - b) - middle).hypot())
+        }
+    };
+    // `f64::max` passes over a NaN, so a point that isn't a number is checked here. A curve so
+    // large that its bend is infinite needs more steps than any room and takes all of it.
+    if bend.is_nan() {
+        return None;
+    }
+    // Even a shallow curve needs an interior sample to measure its turn. Keep the one
+    // reserved point when there is no room for another.
+    let minimum = if bend > 0.0 { 2.0 } else { 1.0 };
+    let steps = (bend / (8.0 * TURN_TOLERANCE)).sqrt().ceil().max(minimum);
+    // Compared as floats, so steps too many for a `usize` don't fit.
+    Some(if steps < room as f64 { steps as usize } else { room.max(1) })
+}
+
+/// The control polygon of a path's `elements` (each segment's control points and its end, in
+/// order), for a path with more elements than [`MAX_TURN_POINTS`]: every so many of its points,
+/// few enough to fit, and its last, each with its distance along the path (its segment's length
+/// shared out along the segment's control polygon). Thinned out like this it is a coarser outline of
+/// the path, as a polygon through every so many of a long path's points is. A curve's control
+/// polygon leaves and reaches it along its tangents, so where the curve bends one way the polygon
+/// turns as far, to the same side.
+fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed: bool) -> Outline {
+    let points_of = |el: &PathEl| match *el {
+        PathEl::MoveTo(p) | PathEl::LineTo(p) => [Some(p), None, None],
+        PathEl::QuadTo(c, p) => [Some(c), Some(p), None],
+        PathEl::CurveTo(a, b, p) => [Some(a), Some(b), Some(p)],
+        PathEl::ClosePath => [None; 3],
+    };
+    let count = elements.iter().flat_map(points_of).flatten().count() + elements.iter().filter(|el| matches!(el, PathEl::ClosePath)).count();
+    // Reserve up to four points for each bracket segment; thin the remaining polygon.
+    let every = count.div_ceil(MAX_TURN_POINTS - 9).max(1);
+    let span = TurnSpan::new(brackets, length, closed);
+    let near = span.near;
+    let whole = span.whole;
+    let mut turns = TurnSum::new(span);
+    let distance = |fraction: f64| if closed { (fraction * length).rem_euclid(length) } else { fraction * length };
+    let [from, to] = brackets.map(distance);
+    let from = if closed && from >= length - near { 0.0 } else { from };
+    let to = if closed && to <= near { length } else { to };
+    let retain = |start: f64, end: f64| !whole && ((from >= start - near && from < end - near) || (to > start + near && to <= end + near));
+    let mut out = Outline::default();
+    let (mut index, mut start, mut from) = (0usize, 0.0, None::<Point>);
+    let mut subpath_start = Point::ZERO;
+    let mut at_break = false;
+    for el in elements {
+        if let PathEl::MoveTo(p) = *el {
+            subpath_start = p;
+            from = Some(p);
+            at_break = true;
+        }
+        let el = if matches!(el, PathEl::ClosePath) { PathEl::LineTo(subpath_start) } else { *el };
+        let corners = points_of(&el);
+        let length = from.map_or(0.0, |f| segment_length(f, &el));
+        let mut prev = from.unwrap_or_default();
+        let curve = match el {
+            PathEl::LineTo(p) => Some(PathSeg::Line(Line::new(prev, p))),
+            PathEl::QuadTo(c, p) => Some(PathSeg::Quad(QuadBez::new(prev, c, p))),
+            PathEl::CurveTo(a, b, p) => Some(PathSeg::Cubic(CubicBez::new(prev, a, b, p))),
+            _ => None,
+        }
+        .filter(|_| out.curves.len() < 2 && length > 0.0 && length.is_finite() && retain(start, start + length));
+        let first = if curve.is_some() {
+            if at_break || out.points.last() != Some(&prev) || out.along.last() != Some(&start) {
+                out.push_coarse_point(prev, start, &mut at_break);
+            }
+            out.points.len().saturating_sub(1)
+        } else {
+            0
+        };
+        let polygon: f64 = corners.iter().flatten().fold((0.0, prev), |(sum, q), p| (sum + (*p - q).hypot(), *p)).0;
+        let mut walked = 0.0;
+        let share = |walked: f64| if polygon > 0.0 && polygon.is_finite() { walked / polygon } else { 1.0 };
+        for p in corners.into_iter().flatten() {
+            let direction = p - prev;
+            // Count each control-polygon turn before thinning, so skipped internal loops
+            // cannot disappear even when the brackets' actual segments are retained.
+            turns.push(direction, start + length * share(walked));
+            walked += direction.hypot();
+            prev = p;
+            if curve.is_some() || index % every == 0 || index + 1 == count {
+                out.push_coarse_point(p, start + length * share(walked), &mut at_break);
+            }
+            index += 1;
+        }
+        if let Some(segment) = curve {
+            out.curves.push(CurveMeasure { segment, start, length, first, end: out.points.len() - 1 });
+        }
+        start += length;
+        from = el.end_point().or(from);
+    }
+    out.coarse_turn = Some(turns.finish());
+    out
+}
+
+/// How far `path` turns between `from` and `to` (fractions of its length, `to` up to 2 round a
+/// closed path, as [`TextKind::path_span`] gives them), in radians: positive where it turns from x
+/// towards y, as the text engine measures a turn away from the glyphs' tops. The complete path
+/// has the same distance order as `ArcPath`, and successive real segments supply the directions
+/// across a compound path's seam.
+fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
+    let outline = turn_outline(path, [from, to]);
+    let Outline { directions, along, breaks, closed, .. } = &outline;
+    let closed = *closed;
+    let length = along.last().copied().unwrap_or(0.0);
+    if !(length.is_finite() && length > 1e-9) {
+        return 0.0;
+    }
+    let span = TurnSpan::new([from, to], length, closed);
+    let TurnSpan { from, to, near, whole, .. } = span;
+    // Detailed chords are computed from derivatives, and coarse turns are accumulated
+    // before thinning. Neither needs a second allocation or a wraparound point list.
+    let mut total = outline.coarse_turn.unwrap_or_else(|| {
+        let mut turns = TurnSum::new(span);
+        for (index, (direction, at)) in directions.iter().skip(1).zip(along).enumerate() {
+            if breaks.binary_search(&(index + 1)).is_err() {
+                turns.push(*direction, *at);
+            }
+        }
+        turns.finish()
+    });
+    if !whole {
+        // Chord joins wholly inside the span approximate the turn, but its two clipped
+        // ends can lie inside a curve, even in a single chord. Correct the direction at
+        // each such bracket with that curve's actual tangent. The chord on the inside of
+        // the bracket is the one used by the sum above, including its corner tolerance.
+        let inside_start = (from + near).min((from + to) * 0.5);
+        let inside_end = (to - near).max((from + to) * 0.5);
+        let on_path = |at: f64| if closed { at.rem_euclid(length) } else { at };
+        let start_at = on_path(from);
+        let start_at = if closed && start_at >= length - near { 0.0 } else { start_at };
+        let end_at = on_path(to);
+        let end_at = if closed && end_at <= near { length } else { end_at };
+        if let Some((tangent, chord)) = boundary_directions(&outline, start_at, on_path(inside_start), true, true, near) {
+            total += tangent.cross(chord).atan2(tangent.dot(chord));
+        }
+        if let Some((tangent, chord)) = boundary_directions(&outline, end_at, on_path(inside_end), false, inside_start == inside_end, near) {
+            total += chord.cross(tangent).atan2(chord.dot(tangent));
+        }
+    }
+    if total.is_finite() { total } else { 0.0 }
+}
+
+/// The brackets in the same cumulative distances used to measure the chords.
+#[derive(Clone, Copy)]
+struct TurnSpan {
+    from: f64,
+    to: f64,
+    length: f64,
+    near: f64,
+    closed: bool,
+    whole: bool,
+}
+
+impl TurnSpan {
+    fn new([from, to]: [f64; 2], length: f64, closed: bool) -> Self {
+        // Only a full lap counts a corner at its start. A nearly complete lap is
+        // still partial, even if the gap is within the corner-matching tolerance.
+        let whole = closed && to >= from + 1.0;
+        let (from, to) = (from * length, to * length);
+        // The brackets and corners use the same segment lengths. Match their
+        // local measurement and cumulative-distance rounding, independent of
+        // the approximation tolerance of a remote long segment.
+        let near = (2.0 * ARC_ACCURACY + length * f64::EPSILON * 8.0).min((to - from).max(0.0) * 0.25);
+        Self { from, to, length, near, closed, whole }
+    }
+
+    fn includes(self, at: f64) -> bool {
+        let inside = |at| (at > self.from + self.near || (self.whole && at >= self.from - self.near)) && at < self.to - self.near;
+        inside(at) || (self.closed && inside(at + self.length))
+    }
+}
+
+/// Sum chord turns in path order, retaining only the first and previous
+/// directions. Moving between subpaths supplies no artificial connecting chord.
+struct TurnSum {
+    span: TurnSpan,
+    first: Option<(kurbo::Vec2, f64)>,
+    previous: Option<kurbo::Vec2>,
+    total: f64,
+}
+
+impl TurnSum {
+    fn new(span: TurnSpan) -> Self {
+        Self { span, first: None, previous: None, total: 0.0 }
+    }
+
+    fn push(&mut self, direction: kurbo::Vec2, at: f64) {
+        if !has_turn_direction(direction) {
+            return;
+        }
+        if let Some(previous) = self.previous {
+            if self.span.includes(at) {
+                self.total += previous.cross(direction).atan2(previous.dot(direction));
+            }
+        } else {
+            self.first = Some((direction, at));
+        }
+        self.previous = Some(direction);
+    }
+
+    fn finish(mut self) -> f64 {
+        if self.span.closed
+            && let (Some((first, at)), Some(last)) = (self.first, self.previous)
+            && self.span.includes(at)
+        {
+            self.total += last.cross(first).atan2(last.dot(first));
+        }
+        self.total
+    }
+}
+
+/// Stationary steps cannot supply a direction. The cutoff is independent of path extent.
+fn has_turn_direction(d: kurbo::Vec2) -> bool {
+    let length = d.hypot();
+    length > 1e-9 && length.is_finite()
+}
+
+/// The real tangent at a bracket clipped inside a curve, and the sampled chord just inside it.
+/// At a segment boundary, use the curve tangent on the inside of the span. This excludes
+/// the corner across the boundary while retaining the turn of the curve itself.
+fn boundary_directions(outline: &Outline, at: f64, inside: f64, start: bool, after: bool, near: f64) -> Option<(kurbo::Vec2, kurbo::Vec2)> {
+    let curve = outline.curves.iter().find(|c| {
+        let end = c.start + c.length;
+        if start { at >= c.start - near && at < end - near } else { at > c.start + near && at <= end + near }
+    })?;
+    let distances = &outline.along[curve.first..=curve.end];
+    let offset = distances.partition_point(|&d| if after { d <= inside } else { d < inside }).saturating_sub(1).min(distances.len() - 2);
+    let index = curve.first + offset;
+    let chord = outline.directions[index + 1];
+    let chord = if has_turn_direction(chord) {
+        chord
+    } else if start {
+        outline.directions[index + 1..=curve.end].iter().copied().find(|d| has_turn_direction(*d))?
+    } else {
+        outline.directions[curve.first + 1..=index + 1].iter().rev().copied().find(|d| has_turn_direction(*d))?
+    };
+    let offset = (at - curve.start).clamp(0.0, curve.length);
+    let t = if offset <= near {
+        0.0
+    } else if curve.length - offset <= near {
+        1.0
+    } else {
+        curve.segment.inv_arclen(offset, ARC_ACCURACY.max(curve.length * 1e-9))
+    };
+    let tangent = curve_tangent(curve.segment, t)?;
+    Some((tangent, chord))
+}
+
+/// A regular derivative gives the tangent. A collapsed end handle still has an
+/// inward one-sided tangent, found from the first distinct control point.
+fn curve_tangent(segment: PathSeg, t: f64) -> Option<kurbo::Vec2> {
+    let unit = |d: kurbo::Vec2| {
+        let length = d.hypot();
+        (length.is_finite() && length > 0.0).then(|| d / length)
+    };
+    let candidates = match segment {
+        PathSeg::Quad(q) if t == 0.0 => [q.p1 - q.p0, q.p2 - q.p0, kurbo::Vec2::ZERO],
+        PathSeg::Quad(q) if t == 1.0 => [q.p2 - q.p1, q.p2 - q.p0, kurbo::Vec2::ZERO],
+        PathSeg::Cubic(c) if t == 0.0 => [c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0],
+        PathSeg::Cubic(c) if t == 1.0 => [c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0],
+        PathSeg::Quad(q) => [q.deriv().eval(t).to_vec2(), kurbo::Vec2::ZERO, kurbo::Vec2::ZERO],
+        PathSeg::Cubic(c) => [c.deriv().eval(t).to_vec2(), kurbo::Vec2::ZERO, kurbo::Vec2::ZERO],
+        PathSeg::Line(l) => [l.p1 - l.p0, kurbo::Vec2::ZERO, kurbo::Vec2::ZERO],
+    };
+    candidates.into_iter().find_map(unit)
+}
+
 /// [`path_spacing`]'s sums for one line of Stair Step type, from its glyphs' origins `xs`, `ys` and
 /// where they end along the line, `ends`. Stair Step's glyphs stay upright, so their matrices don't
 /// show how the path turns; each origin lies on the path (all of them moved the same way by an
@@ -1438,11 +2050,6 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
-    /// How many bytes of text the story has.
-    pub(super) fn len(&self) -> usize {
-        self.text.len()
-    }
-
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {
@@ -1487,10 +2094,18 @@ impl Story {
         let bounds = |segments: &[[f64; 8]]| path_of(segments, template, to_doc).bounds();
         let r = match self.frames.first()? {
             FrameKind::Area(s, ..) => bounds(s)?,
-            FrameKind::OnPath { segments, .. } => bounds(segments)?.inflate(size * 1.5, size * 1.5),
+            kind @ FrameKind::OnPath { segments, .. } => {
+                // Stretched type stands off its path by as much as the stretch takes it.
+                let size = size * frame_turn(kind, false).map_or(1.0, |(scale, turn)| scale * turn.spectral_norm());
+                bounds(segments)?.inflate(size * 1.5, size * 1.5)
+            }
             FrameKind::Point(m) => {
+                // The frame's matrix scales the type along its lines and across them.
+                let (run, rise) = (m[0].hypot(m[1]), m[2].hypot(m[3]));
+                let (run, rise) = if self.vertical { (rise, run) } else { (run, rise) };
                 let longest = self.text.split(['\r', '\x03']).map(|l| l.chars().count()).max().unwrap_or(0) as f64;
-                let reach = longest * size + size;
+                let reach = (longest * size + size) * run;
+                let size = size * rise;
                 let points: Vec<Point> = self.line_starts(template).into_iter().map(|(_, (x, y))| to_doc * Point::new(x, y)).collect();
                 let first = points.first().copied().unwrap_or_else(|| {
                     let (x, y) = self.place(template);
@@ -1559,14 +2174,17 @@ impl Story {
             FrameKind::Area(s, _, _) => (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) }),
             FrameKind::OnPath { segments, start, end, options, .. } => {
                 let n = segments.len() as f64;
+                // Stretched type keeps its path in the type's own space, where the brackets are
+                // measured and the glyphs are laid out.
+                let to_own = turn.inverse() * to_doc;
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
                 // full turn, see `TextKind::path_span`); an open one's end at its end is none, unless
                 // a flip makes it the place the type starts.
-                let end = (closed(segments) || options.flip || *end < n - 0.02).then(|| length_fraction(segments, *end));
+                let end = (closed(segments) || options.flip || *end < n - 0.02).then(|| length_fraction(segments, *end, template, to_own));
                 (
                     scale,
-                    Affine::IDENTITY,
-                    TextKind::OnPath { path: path_of(segments, template, to_doc), start: length_fraction(segments, *start), end },
+                    turn,
+                    TextKind::OnPath { path: path_of(segments, template, to_own), start: length_fraction(segments, *start, template, to_own), end },
                 )
             }
         };
@@ -1624,7 +2242,7 @@ impl Story {
             t.paras = paras;
         }
         if matches!(kind, TextKind::OnPath { .. }) && !threaded {
-            t.path_spacing = self.path_spacing * scale;
+            t.path_spacing = self.path_spacing.unwrap_or(0.0) * scale;
         }
         // Each frame of a thread keeps its own options.
         match self.frames.get(frame) {
@@ -1650,6 +2268,42 @@ impl Story {
         {
             t.flip_on_path();
         }
+    }
+
+    /// Spaces type on a path (`node`, made from frame `frame` and placed on the path it ends up with,
+    /// flipped or not) whose first frame's layout keeps no glyph positions, by the number its frame's
+    /// options keep at key 4 ([`PathFrame::spacing`]). Files that keep the positions show how that
+    /// number spaces the glyphs: their fitted spacing is a fifth of it where the path turns away from
+    /// the glyphs' tops (type round the outside of a curve), and half of it where the path turns
+    /// towards them (type hanging under an arc or round the inside of a circle), for Rainbow type
+    /// aligned by its baseline. The side is how the path turns under the stretch between its
+    /// brackets. Other effects and alignments, vertical type, a frame without the number, a path that
+    /// doesn't turn there, and a layout with positions (its fit is already the spacing) are left as
+    /// they are.
+    pub(super) fn space_on_path(&self, node: &mut Node, frame: usize, to_doc: Affine) {
+        let Some(FrameKind::OnPath { options, .. }) = self.frames.get(frame) else { return };
+        if frame > 0 || self.path_spacing.is_some() || self.vertical {
+            return;
+        }
+        if options.effect != PathEffect::Rainbow || options.align != PathAlign::Baseline || options.spacing == 0.0 {
+            return;
+        }
+        let NodeKind::Text(t) = &mut node.kind else { return };
+        let (TextKind::OnPath { path, .. }, Some((from, to))) = (&t.kind, t.kind.path_span()) else { return };
+        let turn = turn_under(&path.to_bezpath(), from, to);
+        // Less than a tenth of a degree is a straight stretch, where spacing changes nothing.
+        let share = if turn > 1e-3 {
+            0.2
+        } else if turn < -1e-3 {
+            0.5
+        } else {
+            return;
+        };
+        // The number is in the frame's own space, as its layout is (it is mostly the layout's
+        // ascent, key 14): the frame's matrix and the art scale it as they scale the type and a
+        // fitted spacing (`Self::made_node`).
+        let Some(own) = self.own_scale(frame) else { return };
+        t.path_spacing = options.spacing * share * own * art_scale(to_doc);
     }
 
     /// Area type that the file lays lines out in, in a frame too short for its first line as it is
@@ -1901,6 +2555,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         position: s.position,
         tate_chu_yoko: s.tate_chu_yoko,
         standard_vertical_roman: s.standard_vertical_roman,
+        language: s.language.map(str::to_owned),
         // In ems of the type's own size, so the art's scale does not apply.
         aki_left: s.aki_left,
         aki_right: s.aki_right,
@@ -2413,6 +3068,30 @@ mod tests {
         s.vertical = true;
         let (w, h) = size(&s);
         assert!(h > 3.0 * w, "vertical: {w} × {h}");
+        // The frame's matrix scales it along its lines and across them, down the page here.
+        let sized = |s: &Story, (w, h): (f64, f64), what: &str| {
+            let got = size(s);
+            assert!((got.0 - w).abs() < 1e-6 && (got.1 - h).abs() < 1e-6, "{what}: {got:?}, not {w} × {h}");
+        };
+        s.frames = vec![FrameKind::Point([2.0, 0.0, 0.0, 10.0, 0.0, 0.0])];
+        sized(&s, (2.0 * w, 10.0 * h), "vertical, scaled");
+        s.vertical = false;
+        sized(&s, (2.0 * h, 10.0 * w), "level, scaled");
+        // Type on a path reaches as far from it as its size at the frame's scale.
+        let on_path = |across: f64, down: f64| FrameKind::OnPath {
+            segments: vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]],
+            start: 0.0,
+            end: 1.0,
+            options: PathFrame::default(),
+            matrix: [across, 0.0, 0.0, down, 0.0, 0.0],
+        };
+        s.frames = vec![on_path(1.0, 1.0)];
+        let (w, h) = size(&s);
+        s.frames = vec![on_path(10.0, 10.0)];
+        sized(&s, (w + 9.0 * h, 10.0 * h), "on a path, scaled");
+        // Stretched, it reaches as far as the longer way takes it.
+        s.frames = vec![on_path(1.0, 10.0)];
+        sized(&s, (w + 9.0 * h, 10.0 * h), "on a path, stretched");
     }
 
     /// A vertical layout's lines run down the canvas from the anchor, each next one further left:
@@ -2514,6 +3193,30 @@ mod tests {
             assert!(!roman(b"/0 0", other), "{}", String::from_utf8_lossy(other));
         }
         assert!(texts(b"/35 3").style(None).tate_chu_yoko && !texts(b"/35 3").style(None).standard_vertical_roman);
+    }
+
+    #[test]
+    fn a_run_keeps_its_dictionary_language_and_named_style_default() {
+        let doc = b"/DocumentResources << /FontSet << /Resources [ ] >> /TextFrameSet << /Resources [ ] >> \
+            /StyleSheetSet << /Resources [ << /Resource << /Features << >> >> >> \
+            << /Resource << /Features << /Language 14 >> >> >> \
+            << /Resource << /Features << /Language 999 >> >> >> ] >> >> \
+            /DocumentObjects << /TextObjects [ ] /OriginalNormalStyleFeatures << /Language 2 >> >>";
+        let data = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n", crate::ps::ascii85(doc));
+        let texts = Texts::read(data.as_bytes()).unwrap();
+        let language = |run: &[u8]| {
+            let style = texts.style(Some(&read(run).unwrap()));
+            char_style(&style, 1.0, Affine::IDENTITY).language
+        };
+        assert_eq!(language(b"/6 << >>").as_deref(), Some("fr"), "the document default");
+        assert_eq!(language(b"/5 1 /6 << >>").as_deref(), Some("en-GB"), "the named style");
+        assert_eq!(language(b"/5 2 /6 << >>").as_deref(), Some("fr"), "an invalid named style leaves the document default");
+        assert_eq!(language(b"/5 1 /6 << /38 3 >>").as_deref(), Some("fr-CA"), "the run's own language");
+        assert_eq!(language(b"/5 1 /6 << /38 0 >>").as_deref(), Some("en-US"), "an explicit English override");
+        for bad in [&b"-1"[..], b"3.5", b"(3)", b"999", b"true"] {
+            let run = [&b"/5 1 /6 << /38 "[..], bad, b" >>"].concat();
+            assert_eq!(language(&run).as_deref(), Some("en-GB"), "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     /// Keys 49 and 50 of a character style are Insert Aki Left and Right in 1/1000 em, each from the
@@ -2886,6 +3589,446 @@ mod tests {
         (*t, b - a)
     }
 
+    /// How a path turns under a stretch of it: round a circle clockwise on the page (y down) by a
+    /// full turn one way, drawn the other way round the other way; a straight line not at all; an S
+    /// one way under its first half and the other under its second; a closed path's stretch past its
+    /// start counted once; the corners at a stretch's brackets left out.
+    #[test]
+    fn a_path_turns_as_it_runs_under_a_stretch_of_it() {
+        use std::f64::consts::{PI, TAU};
+        let circle = |clockwise: bool| {
+            let mut p = kurbo::Shape::to_path(&kurbo::Circle::new((0.0, 0.0), 50.0), 1e-3);
+            if !clockwise {
+                p = p.reverse_subpaths();
+            }
+            p
+        };
+        let (cw, ccw) = (circle(true), circle(false));
+        let whole_cw = turn_under(&cw, 0.0, 1.0);
+        assert!((whole_cw.abs() - TAU).abs() < 0.01, "{whole_cw}");
+        assert!((turn_under(&ccw, 0.0, 1.0) + whole_cw).abs() < 0.01);
+        // A quarter of it, and a quarter across its start, give or take a step of its flattened
+        // outline (the turn is counted where the steps meet).
+        let step = TAU / 16.0;
+        assert!((turn_under(&cw, 0.25, 0.5) - whole_cw / 4.0).abs() < step, "{}", turn_under(&cw, 0.25, 0.5));
+        assert!((turn_under(&cw, 0.875, 1.125) - whole_cw / 4.0).abs() < step, "{}", turn_under(&cw, 0.875, 1.125));
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((100.0, 0.0));
+        assert_eq!(turn_under(&line, 0.0, 1.0), 0.0);
+        // An S: a half circle bending one way, then one bending the other.
+        let mut s = BezPath::new();
+        s.move_to((0.0, 0.0));
+        kurbo::Arc::new((50.0, 0.0), (50.0, 50.0), PI, PI, 0.0).to_cubic_beziers(1e-3, |a, b, c| s.curve_to(a, b, c));
+        kurbo::Arc::new((150.0, 0.0), (50.0, 50.0), PI, -PI, 0.0).to_cubic_beziers(1e-3, |a, b, c| s.curve_to(a, b, c));
+        let (first, second) = (turn_under(&s, 0.0, 0.5), turn_under(&s, 0.5, 1.0));
+        assert!(first.abs() > 3.0 && second.abs() > 3.0 && first.signum() != second.signum(), "{first} {second}");
+        assert!(turn_under(&s, 0.0, 1.0).abs() < first.abs());
+        // Nothing but a point has no turn.
+        let mut dot = BezPath::new();
+        dot.move_to((5.0, 5.0));
+        assert_eq!(turn_under(&dot, 0.0, 1.0), 0.0);
+        // A stretch that starts at a corner doesn't run round it: only the corner after it counts.
+        let mut bent = BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.line_to((100.0, 0.0));
+        bent.line_to((100.0, 100.0));
+        bent.line_to((160.0, 180.0));
+        let after = -(0.6_f64.atan2(0.8));
+        assert!((turn_under(&bent, 1.0 / 3.0, 1.0) - after).abs() < 1e-9, "{}", turn_under(&bent, 1.0 / 3.0, 1.0));
+        assert!((turn_under(&bent, 0.0, 1.0) - (PI / 2.0 + after)).abs() < 1e-9);
+        // A straight segment, a curve that turns the other way, and a short hook, with the brackets
+        // on the anchors either side of the curve (the frame's range 1 to 2): only the curve's own
+        // turn counts, not the corner at the start bracket, though the flattened curve runs a little
+        // shorter than the lengths the brackets are placed by. The straight segment alone (0 to 1)
+        // doesn't count the corner at its end bracket.
+        let segments = [
+            [0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0],
+            [100.0, 0.0, 100.0, 33.508036, 108.418879, 66.479039, 124.483488, 95.885108],
+            [124.483488, 95.885108, 124.748267, 96.369783, 124.570006, 96.977336, 124.085331, 97.242116],
+        ];
+        let mut hooked = BezPath::new();
+        hooked.move_to((0.0, 0.0));
+        for g in &segments {
+            hooked.curve_to((g[2], g[3]), (g[4], g[5]), (g[6], g[7]));
+        }
+        let [_, g, _] = segments;
+        let mut curve = BezPath::new();
+        curve.move_to((g[0], g[1]));
+        curve.curve_to((g[2], g[3]), (g[4], g[5]), (g[6], g[7]));
+        let alone = turn_under(&curve, 0.0, 1.0);
+        let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
+        let (one, two) = (measure(1.0), measure(2.0));
+        let on_curve = turn_under(&hooked, one, two);
+        assert!(alone < -0.1 && (on_curve - alone).abs() < 0.01, "{on_curve} against {alone}");
+        // A control: the shorter outline moves an end bracket back, away from its corner, so this
+        // held before the outline was measured by the brackets' lengths too.
+        assert!(turn_under(&hooked, 0.0, one).abs() < 1e-9, "{}", turn_under(&hooked, 0.0, one));
+        // A bracket a ten-thousandth of a point short of a corner is on it; a hundredth short, it
+        // runs round it.
+        let at = |d: f64| (100.0 - d) / 300.0;
+        assert!((turn_under(&bent, at(1e-4), 1.0) - after).abs() < 1e-9, "{}", turn_under(&bent, at(1e-4), 1.0));
+        assert!((turn_under(&bent, at(1e-2), 1.0) - (PI / 2.0 + after)).abs() < 1e-9, "{}", turn_under(&bent, at(1e-2), 1.0));
+    }
+
+    #[test]
+    fn shallow_curves_keep_their_turn_with_room_for_an_interior_point() {
+        let mut cubic = BezPath::new();
+        cubic.move_to((0.0, 0.0));
+        cubic.curve_to((1.0, 0.0), (2.0, 0.1), (3.0, 0.3));
+        let turn = turn_under(&cubic, 0.0, 1.0);
+        assert!(turn > 1e-3, "shallow cubic turn {turn}");
+        assert!(turn_under(&cubic.reverse_subpaths(), 0.0, 1.0) < -1e-3);
+
+        let mut quad = BezPath::new();
+        quad.move_to((0.0, 0.0));
+        quad.quad_to((1.0, 0.0), (2.0, 0.1));
+        assert!(turn_under(&quad, 0.0, 1.0) > 1e-3);
+        let mut straight = BezPath::new();
+        straight.move_to((0.0, 0.0));
+        straight.curve_to((1.0, 1.0), (2.0, 2.0), (3.0, 3.0));
+        assert_eq!(turn_under(&straight, 0.0, 1.0), 0.0);
+
+        let el = cubic.elements()[1];
+        assert_eq!(curve_steps(Point::ZERO, &el, 1), Some(1));
+        let mut crowded = cubic;
+        for i in 0..MAX_TURN_POINTS - 2 {
+            crowded.line_to((4.0 + i as f64, 0.3));
+        }
+        assert!(turn_outline(&crowded, [0.0, 1.0]).points.len() <= MAX_TURN_POINTS);
+    }
+
+    #[test]
+    fn partial_curve_brackets_measure_turn_between_samples() {
+        let curve = CubicBez::new((0.0, 0.0), (20.0, 0.0), (40.0, 0.1), (60.0, 0.3));
+        let mut path = BezPath::new();
+        path.move_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        assert_eq!(turn_outline(&path, [0.0, 1.0]).points.len(), 3);
+        let length = arc_length(PathSeg::Cubic(curve));
+        let fraction = |t| arc_length(PathSeg::Cubic(curve.subsegment(0.0..t))) / length;
+        let (from, to) = (fraction(0.1), fraction(0.4));
+        let expected = 0.004_f64.atan() - 0.001_f64.atan();
+        assert!((turn_under(&path, 0.0, from) - 0.001_f64.atan()).abs() < 1e-5);
+        assert!((turn_under(&path, to, 1.0) - (0.01_f64.atan() - 0.004_f64.atan())).abs() < 1e-5);
+        let mut joined = BezPath::new();
+        joined.move_to((0.0, -3.0));
+        joined.line_to(curve.p0);
+        joined.curve_to(curve.p1, curve.p2, curve.p3);
+        joined.line_to((60.0, 3.3));
+        let joined_fraction = |t| (3.0 + fraction(t) * length) / (6.0 + length);
+        assert!((turn_under(&joined, joined_fraction(0.0), joined_fraction(0.1)) - 0.001_f64.atan()).abs() < 1e-5);
+        assert!((turn_under(&joined, joined_fraction(0.4), joined_fraction(1.0)) - (0.01_f64.atan() - 0.004_f64.atan())).abs() < 1e-5);
+        assert!((turn_under(&path, from, to) - expected).abs() < 1e-5);
+        assert!((turn_under(&path.reverse_subpaths(), 1.0 - to, 1.0 - from) + expected).abs() < 1e-5);
+        let mut closed = BezPath::new();
+        closed.move_to(curve.p0);
+        closed.line_to(curve.p3);
+        closed.curve_to(curve.p2, curve.p1, curve.p0);
+        closed.close_path();
+        let closed_length = (curve.p3 - curve.p0).hypot() + length;
+        assert!((turn_under(&closed, 1.0 - from * length / closed_length, 1.0) + 0.001_f64.atan()).abs() < 1e-5);
+        let mut crowded = path;
+        for i in 0..MAX_TURN_POINTS - 2 {
+            crowded.line_to((61.0 + i as f64, 0.3));
+        }
+        let outline = turn_outline(&crowded, [0.0, 1.0]);
+        assert_eq!(outline.points.len(), MAX_TURN_POINTS);
+        assert_eq!(outline.points[1], curve.p3);
+        let total = *outline.along.last().unwrap();
+        assert!((turn_under(&crowded, from * length / total, to * length / total) - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn coarse_outline_retains_curves_containing_both_brackets() {
+        let c = CubicBez::new((0.0, 0.0), (20.0, 0.0), (40.0, 0.1), (60.0, 0.3));
+        let mut path = BezPath::new();
+        path.move_to(c.p0);
+        path.curve_to(c.p1, c.p2, c.p3);
+        for i in 0..MAX_TURN_POINTS - 1 {
+            let x = 60.0 + i as f64;
+            path.curve_to((x + 0.3, 0.3), (x + 0.7, 0.3), (x + 1.0, 0.3));
+        }
+        let length = arc_length(PathSeg::Cubic(c)) + (MAX_TURN_POINTS - 1) as f64;
+        let fraction = |t| arc_length(PathSeg::Cubic(c.subsegment(0.0..t))) / length;
+        let expected = 0.004_f64.atan() - 0.001_f64.atan();
+        assert!((turn_under(&path, fraction(0.1), fraction(0.4)) - expected).abs() < 1e-5);
+    }
+
+    #[test]
+    fn near_closed_brackets_include_the_real_closing_edge() {
+        let segments = [
+            [0.0, 0.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0],
+            [10.0, 0.0, 10.0, 0.0, 10.0, 10.0, 10.0, 10.0],
+            [10.0, 10.0, 10.0, 10.0, 0.0008, 0.0, 0.0008, 0.0],
+        ];
+        let scale = Affine::scale(10.0);
+        let end = length_fraction(&segments, 1.0, (0.0, 0.0), scale);
+        let path = path_of(&segments, (0.0, 0.0), scale).to_bezpath();
+        assert!(turn_under(&path, 0.0, end).abs() < 1e-9);
+        let total: f64 = path.segments().map(arc_length).sum();
+        assert!((end * total - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_long_open_path_does_not_acquire_a_wraparound_corner() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((100_000.0, 0.0));
+        path.line_to((0.0, 100_000.0));
+        path.line_to((100_000.0, 100_000.0));
+        path.line_to((0.01, 0.01));
+        // The real turns total -135 degrees; adding a fictitious seam cancels them.
+        assert!((turn_under(&path, 0.0, 1.0) + 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn collapsed_handles_keep_the_one_sided_curve_tangent() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.curve_to((0.0, 0.0), (0.0001, 0.0), (60.0, 30.0));
+        let expected = 30.0_f64.atan2(60.0 - 0.0001);
+        assert!((turn_under(&path, 0.0, 1.0) - expected).abs() < 1e-6);
+        assert!((turn_under(&path.reverse_subpaths(), 0.0, 1.0) + expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn empty_glyph_positions_do_not_disable_frame_spacing() {
+        for positions in ["", "/21 << >>", "/21 << /1 [ ] /2 [ ] /3 [ ] /4 [ ] >>"] {
+            let layout = read(format!("/0 << /99 /G {positions} >>").as_bytes()).unwrap();
+            assert!(!has_glyph_positions(&layout, PathEffect::Rainbow), "{positions}");
+        }
+        let layout = read(b"/0 << /99 /G /21 << /1 [ 0 ] /2 [ 0 ] /3 [ 1 0 0 1 0 0 ] /4 [ 0 10 ] >> >>").unwrap();
+        assert!(has_glyph_positions(&layout, PathEffect::Rainbow));
+        assert_eq!(path_spacing(&layout, PathEffect::Rainbow), 0.0);
+        let no_matrix = read(b"/0 << /99 /G /21 << /1 [ 0 ] /2 [ 0 ] /4 [ 0 10 ] >> >>").unwrap();
+        assert!(!has_glyph_positions(&no_matrix, PathEffect::Rainbow));
+        assert!(has_glyph_positions(&no_matrix, PathEffect::StairStep));
+    }
+
+    #[test]
+    fn a_long_single_subpath_preserves_the_turn_of_a_small_later_curve() {
+        let lead = 5e7;
+        let curve = CubicBez::new((lead, 0.0), (lead + 0.1, 0.0), (lead + 0.2, 0.02), (lead + 0.3, 0.06));
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        let bracket = lead / (lead + arc_length(PathSeg::Cubic(curve)));
+        assert!(turn_under(&path, bracket, 1.0) > 1e-3);
+        let mut straight = BezPath::new();
+        straight.move_to(Point::ZERO);
+        straight.line_to(curve.p0);
+        straight.curve_to((lead + 0.1, 0.0), (lead + 0.2, 0.0), (lead + 0.3, 0.0));
+        assert_eq!(turn_under(&straight, 0.0, 1.0), 0.0);
+
+        // Local rounding tolerances must keep representable corners under translation.
+        let corner = |x: f64, size: f64| {
+            let mut path = BezPath::new();
+            path.move_to((x, 0.0));
+            path.line_to((x + size, 0.0));
+            path.line_to((x + size, size));
+            turn_under(&path, 0.0, 1.0)
+        };
+        for size in [0.5, 0.005] {
+            assert_eq!(corner(0.0, size), std::f64::consts::FRAC_PI_2);
+            assert_eq!(corner(9e8, size), corner(0.0, size));
+        }
+    }
+
+    #[test]
+    fn short_curve_brackets_survive_a_very_long_lead_in() {
+        let lead = 5e8;
+        let curve = CubicBez::new((lead, 0.0), (lead + 0.1, 0.0), (lead + 0.2, 0.02), (lead + 0.3, 0.06));
+        let curve_length = arc_length(PathSeg::Cubic(curve));
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        let length = lead + curve_length;
+        let expected = (curve.p3 - curve.p2).atan2() - (curve.p1 - curve.p0).atan2();
+        assert!((turn_under(&path, lead / length, 1.0) - expected).abs() < 1e-4);
+        assert!((turn_under(&path.reverse_subpaths(), 0.0, curve_length / length) + expected).abs() < 1e-4);
+        let fraction = |t| (lead + arc_length(PathSeg::Cubic(curve.subsegment(0.0..t)))) / length;
+        let partial = curve.deriv().eval(0.8).to_vec2().atan2() - curve.deriv().eval(0.2).to_vec2().atan2();
+        assert!((turn_under(&path, fraction(0.2), fraction(0.8)) - partial).abs() < 1e-3);
+    }
+
+    #[test]
+    fn coarse_outline_keeps_short_brackets_after_a_very_long_lead_in() {
+        let lead = 5e8;
+        let curve = CubicBez::new((lead, 0.0), (lead + 0.1, 0.0), (lead + 0.2, 0.02), (lead + 0.3, 0.06));
+        let curve_length = arc_length(PathSeg::Cubic(curve));
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to(curve.p0);
+        path.curve_to(curve.p1, curve.p2, curve.p3);
+        for i in 1..MAX_TURN_POINTS {
+            path.line_to((curve.p3.x + i as f64, curve.p3.y));
+        }
+        let length = lead + curve_length + (MAX_TURN_POINTS - 1) as f64;
+        let expected = (curve.p3 - curve.p2).atan2() - (curve.p1 - curve.p0).atan2();
+        assert!((turn_under(&path, lead / length, (lead + curve_length) / length) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn coarse_thinning_preserves_a_loop_strictly_inside_the_brackets() {
+        let linear_cubic = |path: &mut BezPath, a: Point, b: Point| {
+            path.curve_to(a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b);
+        };
+        let points = [Point::new(-100.0, 0.0), Point::ZERO, Point::new(30.0, 30.0), Point::new(-30.0, 30.0), Point::ZERO, Point::new(100.0, 0.0)];
+        let mut path = BezPath::new();
+        path.move_to(points[0]);
+        for pair in points.windows(2) {
+            linear_cubic(&mut path, pair[0], pair[1]);
+        }
+        let initial_length: f64 = path.segments().map(arc_length).sum();
+        let full_turn = std::f64::consts::TAU;
+        assert!((turn_under(&path, 50.0 / initial_length, (initial_length - 50.0) / initial_length) - full_turn).abs() < 1e-9);
+        for i in 1..=(4 * MAX_TURN_POINTS - 5) {
+            linear_cubic(&mut path, Point::new(99.0 + i as f64, 0.0), Point::new(100.0 + i as f64, 0.0));
+        }
+        let length: f64 = path.segments().map(arc_length).sum();
+        let brackets = [50.0 / length, (initial_length - 50.0) / length];
+        assert!(turn_outline(&path, brackets).points.len() <= MAX_TURN_POINTS);
+        assert!((turn_under(&path, brackets[0], brackets[1]) - full_turn).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_nearly_complete_lap_does_not_count_its_start_corner() {
+        let mut path = BezPath::new();
+        path.move_to(Point::ZERO);
+        path.line_to((100.0, 100.0));
+        path.line_to((0.0, 100.0));
+        path.line_to((100.0, 0.0));
+        path.close_path();
+        let length: f64 = path.segments().map(arc_length).sum();
+        assert!(turn_under(&path, 0.0, 1.0).abs() < 1e-9);
+        assert!((turn_under(&path, 0.0, (length - 1e-4) / length) - 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_corner_inside_the_span_survives_a_very_long_lead_in() {
+        for lead in [100.0, 5e8] {
+            let mut path = BezPath::new();
+            path.move_to(Point::ZERO);
+            path.line_to((lead, 0.0));
+            path.line_to((lead, 100.0));
+            let length = lead + 100.0;
+            let expected = std::f64::consts::FRAC_PI_2;
+            assert!((turn_under(&path, (lead - 0.25) / length, 1.0) - expected).abs() < 1e-9);
+            assert_eq!(turn_under(&path, lead / length, 1.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn compound_path_brackets_measure_the_subpath_where_type_runs() {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((10.0, 0.0));
+        let mut curve = BezPath::new();
+        curve.move_to((100.0, 100.0));
+        curve.quad_to((110.0, 100.0), (110.0, 110.0));
+        let line_length = craft_geom::ArcPath::new(&PathData::from_bezpath(&line)).len();
+        let curve_length = craft_geom::ArcPath::new(&PathData::from_bezpath(&curve)).len();
+        let seam = line_length / (line_length + curve_length);
+        let curve_turn = turn_under(&curve, 0.0, 1.0);
+        let mut compound = line.clone();
+        compound.extend(curve.iter());
+        assert!(curve_turn > 0.1);
+        assert_eq!(turn_under(&compound, 0.0, seam), 0.0);
+        let after = turn_under(&compound, seam, 1.0);
+        assert!((after - curve_turn).abs() < 1e-6, "{after} against {curve_turn}");
+        assert!((turn_under(&compound, 0.0, 1.0) - curve_turn).abs() < 0.2);
+
+        // Parallel lines have no turn under type, even across distant subpaths. The same
+        // remains true when their control polygon is thinned to fit the point budget.
+        let mut parallel = line;
+        parallel.move_to((100.0, 100.0));
+        parallel.line_to((110.0, 100.0));
+        assert_eq!(turn_under(&parallel, 0.0, 1.0), 0.0);
+        for i in 0..MAX_TURN_POINTS {
+            parallel.line_to((111.0 + i as f64, 100.0));
+        }
+        assert!(turn_outline(&parallel, [0.0, 1.0]).points.len() <= MAX_TURN_POINTS);
+        assert_eq!(turn_under(&parallel, 0.0, 1.0), 0.0);
+
+        // A far longer first subpath must not suppress the small real steps of the second.
+        let mut long = BezPath::new();
+        long.move_to((0.0, 0.0));
+        long.line_to((5e8, 0.0));
+        long.extend(curve.iter());
+        let later = 5e8 / (5e8 + curve_length);
+        assert!((turn_under(&long, later, 1.0) - curve_turn).abs() < 0.2);
+    }
+
+    /// A segment too far out for the text engine to measure measures nothing where the brackets
+    /// are placed either: the bracket at the end of the 100 pt line before it is the path's end, as
+    /// the text engine lays the type out. Measuring it instead would overflow and subdivide to the
+    /// limit for each such segment. (The work itself can't be counted from outside the integrator;
+    /// this pins that the measure that refuses it first is the one used.)
+    #[test]
+    fn a_segment_too_far_out_to_measure_has_no_length_for_the_brackets() {
+        let segments = [[0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0], [100.0, 0.0, 1e200, 1e200, -1e200, 1e200, 100.0, 100.0]];
+        let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
+        assert_eq!(measure(1.0), 1.0);
+        assert!((measure(0.5) - 0.5).abs() < 1e-9, "{}", measure(0.5));
+    }
+
+    /// Brackets on a segment too far out to measure, which has no length, lie at its start, even
+    /// where the part of it before the bracket lies close enough in to measure: a bracket on it
+    /// never lies past one at the end of it.
+    #[test]
+    fn a_bracket_on_a_segment_too_far_out_to_measure_lies_at_its_start() {
+        let segments = [[0.0, 0.0, 2e9, 0.0, 2e9, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 100.0, 0.0]];
+        let measure = |t: f64| length_fraction(&segments, t, (0.0, 0.0), Affine::IDENTITY);
+        for t in [0.01, 0.5, 0.99] {
+            assert!(measure(t) <= measure(1.0), "{t}: {} past {}", measure(t), measure(1.0));
+        }
+        assert!(measure(1.5) > measure(1.0));
+    }
+
+    /// A path whose outline would take more than [`MAX_TURN_POINTS`] points is measured on at most
+    /// that many, and still turns as it bends, by about as much as the same shape drawn plainly,
+    /// under the whole of it and under a stretch of it: a circle drawn in 200,000 straight steps
+    /// (outlined by its corners, thinned), and a half circle drawn as one curve a billion points
+    /// across (flattened more coarsely; its control points stay inside the coordinates the text
+    /// engine measures). Flattened within a tenth of a point, the first takes 200,001 points and the
+    /// second tens of thousands.
+    #[test]
+    fn a_path_too_detailed_to_flatten_turns_within_the_point_budget() {
+        use std::f64::consts::{PI, TAU};
+        let polygon = |steps: usize| {
+            let mut p = BezPath::new();
+            for i in 0..=steps {
+                let a = TAU * i as f64 / steps as f64;
+                let at = (50.0 * a.cos(), 50.0 * a.sin());
+                if i == 0 { p.move_to(at) } else { p.line_to(at) }
+            }
+            p.close_path();
+            p
+        };
+        let half_circle = |radius: f64| {
+            let mut p = BezPath::new();
+            p.move_to((-radius, 0.0));
+            p.curve_to((-radius, -radius * 4.0 / 3.0), (radius, -radius * 4.0 / 3.0), (radius, 0.0));
+            p
+        };
+        for (hostile, plain, from, to) in [
+            (polygon(200_000), polygon(64), 0.0, 1.0),
+            (polygon(200_000), polygon(64), 0.25, 0.5),
+            (half_circle(5e8), half_circle(50.0), 0.0, 1.0),
+            (half_circle(5e8), half_circle(50.0), 0.0, 0.25),
+            (half_circle(5e8), half_circle(50.0), 0.25, 0.5),
+        ] {
+            let made = turn_outline(&hostile, [0.0, 1.0]).points.len();
+            assert!(made <= MAX_TURN_POINTS, "{made} points");
+            let (turn, expected) = (turn_under(&hostile, from, to), turn_under(&plain, from, to));
+            assert!(expected.abs() > PI / 8.0, "{expected}");
+            assert!(turn.signum() == expected.signum() && (turn - expected).abs() < PI / 8.0, "{from}..{to}: {turn} against {expected}");
+        }
+    }
+
     /// Key 11's codes for the effect and the alignment, each read on its own. The defaults are the
     /// keys left out.
     #[test]
@@ -3079,12 +4222,13 @@ mod tests {
                     position: CharPosition::Normal,
                     tate_chu_yoko: false,
                     standard_vertical_roman: false,
+                    language: None,
                     aki_left: 0.0,
                     aki_right: 0.0,
                 },
             )],
             kerns: vec![],
-            path_spacing: 0.0,
+            path_spacing: None,
             vertical: false,
             tabs_left_out: false.into(),
         }
@@ -3636,21 +4780,64 @@ mod tests {
         assert!(turned.width() < 1e-6 && (turned.height() - plain.width()).abs() < 1e-6, "{turned:?}");
     }
 
+    /// Type on an arch from a quarter of the way along it, in a frame that keeps `options`, as it is
+    /// placed on the document, which here has the canvas's own coordinates.
+    fn arched_type(options: &str) -> Option<TextObject> {
+        let arch = [[0.0, 0.0, 0.0, -80.0, 160.0, -80.0, 160.0, 0.0]];
+        let mut st = story("type", &[0.0], &Para::default());
+        st.frames = vec![on_path_frame_with(&arch, [0.25, 1.0], options).unwrap()];
+        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+        let mut node = st.node(NodeId(1), 0, (CANVAS_CENTRE, -CANVAS_CENTRE), to_doc)?;
+        st.flip_on_path(&mut node, 0);
+        st.space_on_path(&mut node, 0, to_doc);
+        match node.kind {
+            NodeKind::Text(t) => Some(*t),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn type_on_a_stretched_path_is_left_to_the_page() {
+    fn stretched_type_on_a_path_draws_as_its_frames_matrix_carries_it() {
         // GUARDS: a frame matrix that stretched the path four times and the type not at all came
-        // in with glyphs twice as wide and twice as tall.
-        let open = [[0.0, 0.0, 30.0, 0.0, 70.0, 0.0, 100.0, 0.0], [100.0, 0.0, 130.0, 0.0, 170.0, 0.0, 200.0, 0.0]];
-        let made = |options: &str| {
-            let mut st = story("type", &[0.0], &Para::default());
-            st.frames = vec![on_path_frame_with(&open, [0.0, 2.0], options).unwrap()];
-            st.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY)
+        // in with glyphs twice as wide and twice as tall, then as no type at all, which lost it
+        // where the file has no page to draw it.
+        let glyphs = |t: &TextObject| -> Vec<Rect> {
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            laid.glyphs.iter().map(|g| kurbo::Shape::bounding_box(&(t.xf * g.outline.clone()))).collect()
         };
-        assert!(made("/2 [ 4 0 0 1 0 0 ]").is_none());
-        assert!(made("/2 [ 1 0.5 0 1 0 0 ]").is_none());
-        // A uniform scale and a turn are still made.
-        assert!(made("/2 [ 2 0 0 2 0 0 ]").is_some());
-        assert!(made("/2 [ 0 2 -2 0 0 0 ]").is_some());
+        for options in ["", "/11 << /0 false /4 30 >>", "/11 << /0 true /4 30 >>"] {
+            let plain = arched_type(options).unwrap();
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &plain);
+            assert_eq!(laid.glyphs.len(), 4, "{options}");
+            // Stretched across and down, slanted, and turned a quarter with a stretch.
+            for m in [[4.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 3.0], [1.0, 0.5, 0.0, 1.0], [0.0, 2.0, -1.0, 0.0]] {
+                let [a, b, c, d] = m;
+                let t = arched_type(&format!("/2 [ {a} {b} {c} {d} 0 0 ] {options}")).unwrap();
+                let carried = Affine::new([a, b, c, d, 0.0, 0.0]);
+                let want: Vec<Rect> = laid.glyphs.iter().map(|g| kurbo::Shape::bounding_box(&(carried * g.outline.clone()))).collect();
+                let got = glyphs(&t);
+                assert_eq!(got.len(), want.len(), "{m:?} {options}");
+                for (g, w) in got.iter().zip(&want) {
+                    let off = [g.x0 - w.x0, g.y0 - w.y0, g.x1 - w.x1, g.y1 - w.y1].into_iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+                    assert!(off < 0.05, "{m:?} {options}: {g:?}, not {w:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearly_even_type_on_a_path_takes_no_transform() {
+        // GUARDS: a horizontal scale of 0.99999 made no type on a path.
+        for even in ["/2 [ 0.99999 0 0 1 0 0 ]", "/2 [ 2 0 0 2 0 0 ]", "/2 [ 0 2 -2 0 0 0 ]"] {
+            assert_eq!(arched_type(even).unwrap().xf, Affine::IDENTITY, "{even}");
+        }
+        assert_ne!(arched_type("/2 [ 1.01 0 0 1 0 0 ]").unwrap().xf, Affine::IDENTITY, "a stretch that shows is kept");
+        // Mirrored type makes none, nor does a matrix that flattens it, one whose stretch is past
+        // what a number holds, or one too close to flat to be turned back.
+        let close_to_flat = "/2 [ 97.6 27.4 458.71999999999997 128.78 0 0 ]";
+        for none in ["/2 [ -1 0 0 1 0 0 ]", "/2 [ 1 2 1 2 0 0 ]", "/2 [ 1e160 0 0 1e-160 0 0 ]", close_to_flat] {
+            assert!(arched_type(none).is_none(), "{none}");
+        }
     }
 
     #[test]

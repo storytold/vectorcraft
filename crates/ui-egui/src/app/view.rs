@@ -2,6 +2,7 @@ use craft::behavior::{CanvasView, ZoomScheme};
 use craft::ui::canvas::{NavigationOptions, ViewCommands, ViewRequest, WheelScheme};
 use serde_json::Value;
 use vectorcraft_engine::Prefs;
+use vectorcraft_engine::doc::CanvasKind;
 
 use super::{VectorcraftApp, View, ViewInfo, panels};
 use crate::state::ViewMove;
@@ -13,7 +14,7 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.zoom_at_pointer_off_document = true;
     options.ctrl_wheel_sideways = p.ctrl_wheel_scrolls_sideways && !p.zoom_with_mouse_wheel;
     options.animated_zoom = crate::canvas::animated_zoom(p);
-    options.eased_wheel_zoom = p.zoom_with_mouse_wheel && options.animated_zoom;
+    options.eased_wheel_zoom = options.animated_zoom;
     options.scrubby_zoom = options.animated_zoom;
     options.trackpad_rotate = p.trackpad_rotate_view;
     options.touch_gestures = p.touch_gestures;
@@ -22,11 +23,12 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options
 }
 
-/// The zoom rungs and range of the app, with 100 % at the device zoom that shows a document inch in
-/// `print` screen points ([`crate::state::print_ppi`]; one document point per screen point when
-/// `None`) on a display of `native_ppp` pixels per point.
-pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32) -> ZoomScheme {
-    ZoomScheme::ILLUSTRATOR.with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
+/// The zoom rungs and range of a document on `canvas` ([`crate::state::canvas_zoom_scheme`]), with
+/// 100 % at the device zoom that shows a document inch in `print` screen points
+/// ([`crate::state::print_ppi`]; one document point per screen point when `None`) on a display of
+/// `native_ppp` pixels per point.
+pub(crate) fn zoom_scheme(print: Option<f64>, native_ppp: f32, canvas: CanvasKind) -> ZoomScheme {
+    crate::state::canvas_zoom_scheme(canvas).with_hundred(crate::state::zoom_baseline(print) * f64::from(native_ppp))
 }
 
 /// Whether view command `command` fits the view to the window (`Some(true)`), sets a zoom
@@ -49,6 +51,7 @@ impl VectorcraftApp {
     /// to the documents by the uid each was synced with, a closed document's view is dropped and a
     /// new document gets its saved view.
     pub fn sync_views(&mut self) {
+        panels::gradient::settle_ended_location_scrub(self);
         let docs = self.session.documents();
         let documents_changed = docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied());
         if documents_changed && self.view_uids.len() == self.views.len() {
@@ -71,12 +74,17 @@ impl VectorcraftApp {
         let uids: Vec<u64> = docs.iter().map(|d| d.uid).collect();
         if documents_changed {
             self.ui.image_trace_panel.retain_open_drawings(&uids);
+            self.ui.svg_source_editor.retain_documents(docs);
         }
+        // Each source holds a box for every object of its drawing.
+        self.canvas.content_bounds.retain(|((uid, _), _)| uids.contains(uid));
+        self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
         if let Some(ctx) = &self.ui_ctx {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
                 panels::layers::forget(ctx, *closed);
             }
             panels::layers::retain_open(ctx, &uids);
+            panels::history::retain_bookmark_thumbnails(ctx, docs);
         }
         self.view_uids = uids;
         crate::doc_windows::retain_views(self);
@@ -162,6 +170,13 @@ impl VectorcraftApp {
         self.print_ppi_of(crate::doc_windows::current(self))
     }
 
+    /// The canvas of window `w`'s document, or of the active document without `w`; standard when
+    /// there is none.
+    pub(crate) fn canvas_of(&self, w: Option<crate::doc_windows::Win>) -> CanvasKind {
+        let index = w.map(|w| w.0).or_else(|| crate::doc_windows::current(self).map(|w| w.0));
+        index.and_then(|i| self.session.documents().get(i)).map_or(CanvasKind::Standard, |st| st.doc.canvas)
+    }
+
     /// [`Self::print_ppi`] for window `w`: the density its view's zoom counts from, which is the
     /// density of the display that shows it once [`Self::settle_screen_ppi`] has run.
     pub(crate) fn print_ppi_of(&self, w: Option<crate::doc_windows::Win>) -> Option<f64> {
@@ -230,6 +245,7 @@ impl VectorcraftApp {
         let on = self.session.prefs.display_print_size;
         let now = self.window_ppi(w);
         let reading = crate::doc_windows::screen_ppi(self, w).unwrap_or(self.services.screen_ppi);
+        let canvas = self.canvas_of(Some(w));
         let Some(v) = crate::doc_windows::view_mut(self, w) else { return };
         // Off, a view counts from no reading, so the first one after the preference is turned on
         // keeps the zoom chosen meanwhile.
@@ -273,7 +289,7 @@ impl VectorcraftApp {
             && before != after
             && let (Some(b), Some(a)) = (crate::state::print_ppi(on, before), crate::state::print_ppi(on, after))
         {
-            v.zoom = (v.zoom * a / b).clamp(0.0313, 640.0);
+            v.zoom = canvas.clamp_zoom(v.zoom * a / b);
         }
         v.shown_ppi = Some(now);
     }
@@ -362,7 +378,7 @@ impl VectorcraftApp {
         };
         let (scaling, ppp) = (self.ui_scaling(), ctx.pixels_per_point());
         self.before_view_command(win, command);
-        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor());
+        let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor(), self.canvas_of(Some(win)));
         let target = crate::canvas::view_target(self, win, &scheme);
         let Some(v) = self.view_mut() else { return };
         let before = *v;
@@ -401,6 +417,7 @@ impl VectorcraftApp {
             outline: self.outline_view(),
             smart_guides: self.ui.view.smart_guides,
             guides: self.ui.view.guides_shown(),
+            hide_templates: !self.ui.view.templates,
             snap_to_grid: self.ui.view.snap_to_grid,
             pixel_preview: self.ui.view.pixel_preview,
             snap_to_pixel: self.ui.view.snap_to_pixel,
@@ -414,6 +431,9 @@ impl VectorcraftApp {
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),
             precise: self.precise_cursors(),
+            // The handle side the canvas draws the bounding box's handles from, so that a press takes the whole drawn
+            // handle.
+            theme_handle_side: self.canvas.theme_handle_side.map_or(vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE, f64::from),
         }
     }
 
@@ -432,8 +452,9 @@ impl VectorcraftApp {
         }
         let first_reading = self.canvas.host_caps_lock.is_none();
         self.canvas.host_caps_lock = Some(on);
-        // A `view.capsLock` call that ran before the first reading stays in place; that reading is only the baseline.
-        if first_reading && self.session.caps_lock {
+        // A `view.capsLock` call that set the state before the first reading stays in place, whichever value it set;
+        // that reading is only the baseline.
+        if first_reading && self.session.caps_lock_set {
             return;
         }
         if self.session.caps_lock != on
@@ -446,13 +467,13 @@ impl VectorcraftApp {
 
 impl VectorcraftApp {
     /// The selection's bounding box, rotated with rotated objects ([`Session::transform_box`]); with
-    /// anchors selected with Direct Selection, the box around them square to the page, which
-    /// `object.setBounds` then edits (#1824). The canvas and the transform fields read it every
+    /// anchors selected with Direct Selection, the box around them and any whole objects, square to the page, which
+    /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
         let measure = self.session.bounds_measure();
-        let key = (st.uid, st.revision, measure);
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
         if let Some((k, b)) = self.canvas.selection_box
             && k == key
         {
@@ -464,6 +485,27 @@ impl VectorcraftApp {
         };
         self.canvas.selection_box = Some((key, b));
         b
+    }
+
+    /// The selection's page-aligned box for X, Y, W and H and the Info panel. Its reference
+    /// points are used unless the symbol registration point is active.
+    pub fn selection_page_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
+        self.selection_page_readout().map(|measured| vectorcraft_doc::OrientedBox::aligned(measured.rect))
+    }
+
+    /// The panel readout is measured once per document revision and measurement preference.
+    pub(crate) fn selection_page_readout(&mut self) -> Option<vectorcraft_effects::preview::PageBoundsReadout> {
+        let st = self.session.active()?;
+        let measure = self.session.bounds_measure();
+        let key = (st.uid, st.revision, measure, measure.preview.then(vectorcraft_render::effects::stroke::trim_key));
+        if let Some((k, measured)) = self.canvas.selection_page_bounds
+            && k == key
+        {
+            return measured;
+        }
+        let measured = self.session.selection_page_readout();
+        self.canvas.selection_page_bounds = Some((key, measured));
+        measured
     }
 
     /// The selection's visual bounds (strokes included, effects left out), square to the page:
@@ -482,29 +524,43 @@ impl VectorcraftApp {
         b
     }
 
-    /// The art and the artboards together, the span of the canvas's scroll bars: measured once
-    /// per revision, as the canvas reads it every frame.
+    /// The art and the artboards together, the span of the canvas's scroll bars.
     pub fn content_bounds(&mut self) -> Option<craft_geom::Rect> {
         let index = self.session.active_index()?;
         self.content_bounds_of(index)
     }
 
     /// The art and the artboards together of the document at `index`, the size each of its windows' canvases fits
-    /// and scrolls in: measured once per revision of each open document, as every canvas pass reads it.
+    /// and scrolls in. Selection changes keep the drawing snapshot, so they keep its measurements too.
     pub(crate) fn content_bounds_of(&mut self, index: usize) -> Option<craft_geom::Rect> {
         let docs = self.session.documents();
         let st = docs.get(index)?;
         let key = (st.uid, st.revision);
-        if let Some((_, b)) = self.canvas.content_bounds.iter().find(|(k, _)| *k == key) {
-            return *b;
+        let fonts = vectorcraft_text::shared_layout_inputs();
+        let art = std::sync::Arc::as_ptr(&st.doc);
+        // Only reuse measurements this cache made. A caller can clear or replace the public entries.
+        if let Some(source) = self.canvas.content_bounds_sources.get_mut(&st.uid)
+            && source.doc.as_ptr() == art
+            && source.fonts == fonts
+            && let Some((previous, rect)) =
+                self.canvas.content_bounds.iter_mut().find(|(previous, rect)| *previous == (st.uid, source.revision) && *rect == source.rect)
+        {
+            *previous = key;
+            source.revision = st.revision;
+            return *rect;
         }
         #[cfg(test)]
         CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
-        let b = craft_geom::union_opt(st.doc.art_bounds(), boards);
-        // An older revision of this document and the documents that have closed leave the cache.
-        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != key.0 && docs.iter().any(|d| d.uid == *uid));
+        // The objects that this version of the drawing shares with the one measured last keep their boxes.
+        let mut kept = self.canvas.content_bounds_sources.remove(&st.uid).map(|source| source.kept).unwrap_or_default();
+        let b = craft_geom::union_opt(kept.measure(&st.doc, fonts), boards);
+        // An older snapshot of this drawing and the drawings that have closed leave the cache.
+        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != st.uid && docs.iter().any(|d| d.uid == *uid));
         self.canvas.content_bounds.push((key, b));
+        self.canvas.content_bounds_sources.retain(|uid, _| docs.iter().any(|d| d.uid == *uid));
+        let source = crate::caches::ContentBoundsSource { doc: std::sync::Arc::downgrade(&st.doc), fonts, revision: st.revision, rect: b, kept };
+        self.canvas.content_bounds_sources.insert(st.uid, source);
         b
     }
 }
@@ -513,4 +569,17 @@ impl VectorcraftApp {
 thread_local! {
     /// How many times this thread measured a document's content bounds ([`VectorcraftApp::content_bounds_of`]).
     pub(crate) static CONTENT_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animated_wheel_zoom_is_enabled_when_the_wheel_usually_scrolls() {
+        let mut prefs = Prefs { gpu_performance: true, animated_zoom: true, zoom_with_mouse_wheel: false, ..Default::default() };
+        assert!(navigation(&prefs).eased_wheel_zoom);
+        prefs.animated_zoom = false;
+        assert!(!navigation(&prefs).eased_wheel_zoom);
+    }
 }

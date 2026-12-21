@@ -9,8 +9,8 @@ use std::time::Duration;
 use rusb::{Direction, GlobalContext, TransferType};
 
 use super::{
-    Connection, Found, READ_TIMEOUT, USB_BUFFER, UsbEndpoint, WRITE_TIMEOUT, bulk_pair, closed, drain, is_usb_cutter, timed_out_is_empty,
-    usb_location, usb_name,
+    Connection, Found, READ_TIMEOUT, USB_BUFFER, UsbEndpoint, WRITE_TIMEOUT, bulk_pair, closed, default_usb_cutter, drain, is_usb_cutter,
+    timed_out_is_empty, usb_location, usb_name,
 };
 use crate::send::Port;
 
@@ -18,19 +18,19 @@ use crate::send::Port;
 /// of 0, so the shortest wait it takes is 1 ms.
 const DISCARD_WAIT: Duration = Duration::from_millis(1);
 
-/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes.
+/// The USB cutters connected, of the ids [`is_usb_cutter`] takes.
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let mut found = Vec::new();
     for device in rusb::devices().map_err(usb_error)?.iter() {
         let Ok(d) = device.device_descriptor() else { continue };
-        if !is_usb_cutter(d.vendor_id()) {
+        if !is_usb_cutter(d.vendor_id(), d.product_id()) {
             continue;
         }
         let location = usb_location(device.bus_number(), device.address());
         // The product name is read from the device, which a user without access to it cannot open.
         let reported = device.open().ok().and_then(|h| h.read_product_string_ascii(&d).ok());
         let product = usb_name(d.vendor_id(), d.product_id(), reported.as_deref());
-        found.push(Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } });
+        found.push(Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None } });
     }
     Ok(found)
 }
@@ -48,13 +48,24 @@ pub(super) struct UsbPort {
 }
 
 impl UsbPort {
-    pub(super) fn open(at: Option<&str>) -> io::Result<Self> {
+    pub(super) fn open(at: Option<&str>, machine: Option<&str>) -> io::Result<Self> {
         let devices = rusb::devices().map_err(usb_error)?;
-        let device = devices
+        let cutters: Vec<_> = devices
             .iter()
-            .filter(|d| d.device_descriptor().is_ok_and(|desc| is_usb_cutter(desc.vendor_id())))
-            .find(|d| at.is_none_or(|l| usb_location(d.bus_number(), d.address()) == l))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
+            .filter_map(|d| {
+                let desc = d.device_descriptor().ok()?;
+                is_usb_cutter(desc.vendor_id(), desc.product_id()).then(|| (desc.vendor_id(), desc.product_id(), d))
+            })
+            .collect();
+        let device = match at {
+            Some(at) => cutters
+                .into_iter()
+                .map(|(_, _, d)| d)
+                .find(|d| usb_location(d.bus_number(), d.address()) == at)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?,
+            // The device that matched is the one opened.
+            None => default_usb_cutter(machine, cutters)?,
+        };
         let config = device.active_config_descriptor().map_err(usb_error)?;
         let mut endpoints = Vec::new();
         if let Some(setting) = config.interfaces().find(|i| i.number() == 0).and_then(|i| i.descriptors().next()) {

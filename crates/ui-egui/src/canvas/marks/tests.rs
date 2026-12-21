@@ -496,14 +496,13 @@ fn auto_spell_check_is_a_toggle_of_the_canvas_lines() {
 /// A document with a placed document whose file is gone, View › Show Missing Links on and its markers
 /// inspected → (app, the placed object).
 fn missing_placed(name: &str) -> (VectorcraftApp, NodeId) {
-    let dir = std::env::temp_dir().join(format!("vectorcraft-marks-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new(&format!("marks-{name}"));
     let path = dir.join("placed.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&vectorcraft_doc::Document::new(80.0, 40.0))).unwrap();
     let mut app = app();
     let r = app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150]})).unwrap();
     let id = NodeId(r["ids"][0].as_u64().unwrap());
-    std::fs::remove_dir_all(&dir).unwrap();
+    drop(dir);
     app.run("view.showMissingLinks", json!({"on": true})).unwrap();
     // The synchronous inspection stands in for the link watcher's scan.
     app.run("links.marked", json!({})).unwrap();
@@ -535,4 +534,81 @@ fn the_missing_links_menu_item_uses_the_engine_toggle() {
     assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Hide Missing Links");
     app.run("view.showMissingLinks", json!({"on": false})).unwrap();
     assert!(!app.session.active().unwrap().show_missing_links);
+}
+
+#[test]
+fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
+    let mut app = app();
+    app.session.active_mut().unwrap().print_tiling = true;
+    marks_of(&mut app, &view());
+    let before = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    marks_of(&mut app, &view());
+    assert!(Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    marks_of(&mut app, &view());
+    assert!(!Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
+
+    let dir = vectorcraft_testkit::TempDir::new("vc-marks-ppd");
+    let path = dir.join("fixture.ppd");
+    let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+    std::fs::write(&path, ppd(600)).unwrap();
+    app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    let first = marks_of(&mut app, &view()).tile_boxes;
+    assert!(!first.is_empty());
+    let kept = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert_eq!(marks_of(&mut app, &view()).tile_boxes, first);
+    assert!(Arc::ptr_eq(&kept, &app.canvas.print_tiling.as_ref().unwrap().1));
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, ppd(900)).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+    app.canvas.print_ppd_watch = Default::default(); // Run the next content poll without waiting.
+    let changed = marks_of(&mut app, &view()).tile_boxes;
+    assert_ne!(changed, first);
+    std::fs::remove_file(&path).unwrap();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*% no usable page sizes\n").unwrap();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    let failed = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    let failed_at = app.canvas.print_tiling_failed.unwrap();
+    // Keep scheduling time out of the cache-reuse assertion.
+    app.canvas.print_tiling_failed = Some(failed_at + std::time::Duration::from_secs(86_400));
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1), "unchanged failures stay cached");
+    app.canvas.print_tiling_failed = Some(failed_at - crate::print::PPD_RETRY);
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(!Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1), "failed reads retry after the interval");
+    std::fs::write(&path, ppd(900)).unwrap();
+    assert_eq!(marks_of(&mut app, &view()).tile_boxes, changed);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn ppd_tiling_failures_retry_at_bounded_intervals() {
+    let mut app = app();
+    app.session.execute("print.setup", &json!({"settings": {"media": "custom", "width": 72, "height": 72, "margin": 100}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    let invalid_settings = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(app.canvas.print_tiling_failed.is_none(), "document errors wait for a settings change");
+    assert!(Arc::ptr_eq(&invalid_settings, &app.canvas.print_tiling.as_ref().unwrap().1));
+    let dir = vectorcraft_testkit::TempDir::new("vc-failed-marks-ppd");
+    let path = dir.join("fixture.ppd");
+    std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*% no usable page sizes\n").unwrap();
+    app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    let failed = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    let failed_at = app.canvas.print_tiling_failed.unwrap();
+    // Keep scheduling time out of the cache-reuse assertion.
+    app.canvas.print_tiling_failed = Some(failed_at + std::time::Duration::from_secs(86_400));
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1));
+    app.canvas.print_tiling_failed = Some(failed_at - crate::print::PPD_RETRY);
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(!Arc::ptr_eq(&failed, &app.canvas.print_tiling.as_ref().unwrap().1));
+    std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n").unwrap();
+    assert!(!marks_of(&mut app, &view()).tile_boxes.is_empty(), "changed stamps bypass the failure delay");
+    std::fs::remove_file(path).unwrap();
 }

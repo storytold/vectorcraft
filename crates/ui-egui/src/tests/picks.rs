@@ -363,7 +363,7 @@ fn a_command_asks_for_a_file_and_goes_on_with_the_answer() {
     let rows: [(&str, PickKind, Answer, Then); 3] = [
         (
             "file.open",
-            PickKind::Open,
+            PickKind::OpenMany,
             |p| p.answer(&["/art/a.svg"]),
             |app, _| {
                 assert_eq!(app.session.documents().len(), 2);
@@ -708,6 +708,32 @@ fn save_as_saves_the_document_that_asked() {
     assert_eq!(app.session.active().map(|d| d.uid), Some(uids[0]));
 }
 
+/// An engine `document.save` of the document while its Save As panel is open leaves the panel's save
+/// to its answer.
+#[test]
+fn an_engine_save_leaves_an_open_save_as_panel_waiting() {
+    let dir = std::env::temp_dir().join(format!("vc-ui-picks-engine-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    let own = dir.join("own.vectorcraft").to_string_lossy().to_string();
+    app.run("document.save", json!({"path": own})).unwrap();
+    asks(&mut app, "file.saveAs");
+    let saved = app.run("document.save", json!({}));
+    picker.answer_saved("/art/a.svg", None);
+    settle(&mut app);
+    let options = find(&app, "svgOptions");
+    if let Some(options) = options {
+        answer_dialog(&mut app, options, &[], true);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(saved.as_ref().is_ok_and(|r| r["bytes"].is_u64()), "the engine's save writes the file: {saved:?}");
+    assert!(options.is_some(), "the panel's answer goes on to SVG Options: {}", app.ui.status);
+    assert_eq!(picker.written(), ["/art/a.svg"]);
+}
+
 /// An answer for a document closed meanwhile (here through the engine, as an agent can) is dropped:
 /// nothing is written, no other document is saved, and the status says why.
 #[test]
@@ -828,6 +854,102 @@ fn an_open_answer_goes_on_after_the_active_document_closes() {
     settle(&mut app);
     assert_eq!(app.session.documents().iter().map(|d| d.path.clone()).collect::<Vec<_>>(), [Some("/art/b.svg".to_string())]);
     assert_ne!(app.ui.status, file_asks::closed());
+}
+
+/// The paths of the open documents, in tab order.
+fn document_paths(app: &VectorcraftApp) -> Vec<Option<String>> {
+    app.session.documents().iter().map(|d| d.path.clone()).collect()
+}
+
+/// File › Open's picker takes several files, and each opens in its own tab in the order picked (#11373).
+#[test]
+fn file_open_opens_each_picked_file_in_its_own_tab() {
+    let mut app = app();
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    assert_eq!(picker.requests().last().map(|r| r.kind), Some(PickKind::OpenMany), "the picker takes several files");
+    picker.answer(&["/art/b.svg", "/art/a.svg"]);
+    settle(&mut app);
+    assert_eq!(document_paths(&app), [Some("/art/b.svg".to_string()), Some("/art/a.svg".to_string())]);
+}
+
+/// A picked file that can't be read is reported for that file, and the files picked after it open
+/// once the message is closed.
+#[test]
+fn file_open_reports_an_unreadable_file_and_opens_the_others() {
+    let mut app = app();
+    app.services.read = Some(Box::new(|path: &str| if path.ends_with("gone.svg") { Err("no such file".into()) } else { Ok(SVG.to_vec()) }));
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    picker.answer(&["/art/a.svg", "/art/gone.svg", "/art/c.svg"]);
+    settle(&mut app);
+    assert_eq!(
+        crate::dialogs::confirm::open_message(&app),
+        Some(("Can't open “gone.svg”.".to_string(), "no such file".to_string())),
+        "a dialog names the file that failed"
+    );
+    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string())], "the next file waits for the message to close");
+    let message = top(&app);
+    answer_dialog(&mut app, message, &[], true);
+    crate::opening::poll(&mut app);
+    assert_eq!(document_paths(&app), [Some("/art/a.svg".to_string()), Some("/art/c.svg".to_string())]);
+}
+
+/// Two PDFs picked together in File › Open each get their own Import PDF prompt, showing that
+/// file with fresh page options, and the pages chosen in each prompt open from that file (#11373).
+#[test]
+fn file_open_keeps_each_pdf_import_question_with_its_file() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let mut app = app();
+    let a = "/art/a.pdf";
+    let b = "/art/b.pdf";
+    let make = |width| pdf(&[PdfPage::new(width, 100.0, "0 0 10 10 re f"), PdfPage::new(width + 20.0, 100.0, "0 0 10 10 re f")], None);
+    let first = make(100.0);
+    let second = make(200.0);
+    app.services.read = Some(Box::new(move |path: &str| match path {
+        path if path == a => Ok(first.clone()),
+        path if path == b => Ok(second.clone()),
+        _ => Err("unexpected test path".into()),
+    }));
+    let picker = scripted_sheets(&mut app, false);
+    asks(&mut app, "file.open");
+    picker.answer(&[a, b]);
+    settle(&mut app);
+    crate::opening::poll(&mut app);
+
+    let first_dialog = find(&app, "importPdf").expect("the first PDF asks");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, first_dialog).expect("the first prompt shows its file and pages");
+    assert_eq!(fields["path"], json!(a));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert!(app.session.documents().is_empty());
+    answer_dialog(&mut app, first_dialog, &[("allPages", json!(false)), ("range", json!("1"))], true);
+    let doc = app.session.active().expect("the first PDF opened");
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(a));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 100.0);
+    assert!(open_dialogs(&app).is_empty(), "the first prompt closes before the next file is polled");
+
+    crate::opening::poll(&mut app);
+    let second_dialog = find(&app, "importPdf").expect("the second PDF asks after the first");
+    assert_eq!(open_dialogs(&app).len(), 1);
+    let fields = fields_of(&app, second_dialog).expect("the second prompt shows its file and pages");
+    assert_eq!(fields["path"], json!(b));
+    assert_eq!(fields["pageCount"], json!(2));
+    assert_eq!(fields["allPages"], json!(true), "the second prompt starts with fresh page options");
+    assert_eq!(fields["range"], json!(""), "the second prompt does not keep the first file's range");
+    assert_eq!(app.session.documents().len(), 1, "the second document waits for its own answer");
+    answer_dialog(&mut app, second_dialog, &[("allPages", json!(false)), ("range", json!("2"))], true);
+    let doc = app.session.active().expect("the second PDF opened");
+    assert!(doc.path.is_none());
+    assert_eq!(doc.links_from.as_deref(), Some(b));
+    assert_eq!(doc.doc.artboards.len(), 1);
+    assert_eq!(doc.doc.artboards[0].rect.width(), 220.0);
+    assert!(open_dialogs(&app).is_empty(), "the second prompt also closes after its answer");
+    let sources: Vec<_> = app.session.documents().iter().map(|doc| doc.links_from.as_deref()).collect();
+    assert_eq!(sources, [Some(a), Some(b)]);
 }
 
 /// Save Changes' Save, answered by its Save panel, saves and closes the document it asked about,
@@ -1011,7 +1133,7 @@ fn missing_fonts_says_why_the_folder_picked_wasnt_searched() {
     let picker = scripted(&mut app);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
     app.services.write = None;
-    let root = std::fs::canonicalize(vectorcraft_testkit::temp_dir("missing-fonts-refused")).unwrap();
+    let root = vectorcraft_engine::cmd::findfiles::real_path(vectorcraft_testkit::temp_dir("missing-fonts-refused")).unwrap();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.run("text.create", json!({"x": 10, "y": 40, "text": "Type", "font": "Findme Sans 3"})).unwrap();
     let doc = root.join("doc.vectorcraft");

@@ -132,6 +132,51 @@ fn a_png_that_is_not_an_rgba_thumbnail_is_refused() {
     assert!(picture(&png[..png.len() - 20], 8).is_err(), "cut short");
 }
 
+/// Only the number the app writes turns the thumbnails off: a missing value, one of another type
+/// (both `None`), 0 and any other number keep them.
+#[test]
+fn only_the_value_the_app_writes_shows_the_app_icon() {
+    assert!(setting::app_icon(Some(setting::ON)));
+    for kept in [None, Some(0), Some(2), Some(u32::MAX)] {
+        assert!(!setting::app_icon(kept), "{kept:?}");
+    }
+}
+
+/// With the setting on, a request is an error that neither reads the document nor looks for the
+/// command.
+#[test]
+fn the_app_icon_setting_refuses_the_picture() {
+    let mut document = Document::new(io::Cursor::new(b"document bytes".to_vec()));
+    let mut looked = false;
+    let refused = thumbnail(Some(setting::ON), &mut document, 64, || {
+        looked = true;
+        Err("no command".into())
+    });
+    assert!(refused.unwrap_err().contains("app icon"));
+    assert!(document.bytes.is_none() && !looked, "the document was read or the command was looked for");
+}
+
+/// A handler that refused the picture makes it once the setting is off.
+#[cfg(unix)]
+#[test]
+fn the_picture_is_made_once_the_app_icon_setting_is_off() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("setting");
+    let temp = dir.join("temp");
+    std::fs::create_dir(&temp).unwrap();
+    std::fs::write(dir.join("picture.png"), png_of(1, 1, png::ColorType::Rgba, &[1, 2, 3, 255])).unwrap();
+    let cli = dir.join("writes");
+    std::fs::write(&cli, format!("#!/bin/sh\ncp '{}/picture.png' \"$5\"\n", dir.display())).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut document = Document::new(io::Cursor::new(b"document bytes".to_vec()));
+    let places = || Ok((cli.clone(), temp.clone()));
+    assert!(thumbnail(Some(setting::ON), &mut document, 64, places).is_err());
+    assert_eq!(thumbnail(None, &mut document, 64, places).unwrap().bgra, [3, 2, 1, 255]);
+    assert!(thumbnail(None, &mut document, 0, || Err("not asked".into())).unwrap_err().contains("0 pixels"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `render` runs the program with the thumbnail arguments, returns what it writes to OUT, gives
 /// an error for a failed or overlong run, and leaves no file behind. The stand-ins are shell
 /// scripts, all written before the first one runs.

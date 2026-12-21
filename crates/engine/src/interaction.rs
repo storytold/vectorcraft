@@ -1,33 +1,69 @@
+use std::collections::BTreeSet;
+
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
 
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Unique identity of this gesture, unchanged when its baseline is replaced.
+    pub id: u64,
     pub label: String,
+    pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
+    /// Identity edits already sent to subscribers, including any preview prefix needed by later commands.
+    pub(crate) delivered_swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
     pub(crate) effect: Option<&'static str>,
+    /// Whether the current preview should keep its plain step label.
+    pub(crate) suppress_subject: bool,
     pub doc: Arc<Document>,
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
+    /// The baseline document and mesh picks before the first drop, for the active and lending tools respectively.
+    pub(crate) mesh_picks_before_drop: [Option<(Arc<Document>, vectorcraft_tools::meshedit::MeshPointSelection)>; 2],
+    /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
-    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
-    /// baseline advances it to the document's next revision.
+    /// Row at the document baseline, independent of panel actions during a preview.
+    pub(crate) appearance_item_baseline: Option<crate::cmd::appearance::ActiveItem>,
+    /// A command remapped the baseline rows, even if the user subsequently reselected a row.
+    pub(crate) appearance_rows_changed: bool,
+    /// The baseline document's [`crate::DocState::revision`]. Replacing or editing the baseline advances it to the
+    /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// Whether the stored matrix should report pixel alignment when reapplied.
+    pub(crate) preview_warn_on_snap: bool,
+    /// The preview is queued for release rather than already applied.
+    pub(crate) preview_queued: bool,
+    /// Successful direct commands already applied, retained for replay on commit.
+    /// A replacement preview discards them along with the document they changed.
+    pub(crate) preview_commands: Vec<(String, Value)>,
+    /// Indices of buffered screen exports that finished writing to disk.
+    pub(crate) screen_exports_written: BTreeSet<usize>,
+    /// A direct command changed the drawing preview's selection.
+    pub(crate) preview_selection_changed: bool,
+    /// The drawing preview has explicit new-art paints that automatic reselection should keep.
+    pub(crate) preview_defaults_only: bool,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
     /// A dialog's live preview began it: a command from outside the dialog runs as a step of its
     /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
-    /// (a `file.*` command still runs inside it).
+    /// (commands that read the preview, such as Copy and Export, still run inside it).
     pub dialog: bool,
+    /// A dialog's live preview began this interaction and still owns it.
+    /// A canvas press or the start of a tool edit cancels it, including a failed preview. A panel gesture
+    /// that takes over the interaction clears it, and saves then write the drawing on show.
+    pub dialog_preview: bool,
+    /// A tool edit whose start or press canceled a dialog's live preview
+    /// ([`crate::Session::leave_dialog_preview`]). The dialog waits for the edit to end.
+    pub over_dialog_preview: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
-    /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
+    /// A preview or direct command gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
     /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
@@ -58,12 +94,14 @@ pub struct Interaction {
     pub layer_rows: Vec<NodeId>,
     pub variables_highlight: Option<String>,
     pub isolation: Option<NodeId>,
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
-    /// A preview drew an object on, or attached one to, a plane held by Automatic Plane
-    /// Positioning: the plane goes back to its place once the drag is committed.
-    pub(crate) plane_placed: bool,
+    /// The point Automatic Plane Positioning held when a preview drew an object on, or attached
+    /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
+    /// holds this point. An inference made during the interaction starts a new hold and clears it.
+    pub(crate) plane_placed: Option<[f64; 3]>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
@@ -73,6 +111,10 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// A Character or Paragraph panel field's gesture on the Type tool's text began it: a command from outside it runs as
+    /// its own undo step and the field's preview is applied again on that command's result, and typing or a key for the
+    /// active tool keeps the preview first as its own undo step.
+    pub field_preview: bool,
     /// The selected gradient stop, midpoint and freeform point for the interaction's document baseline: the undo step
     /// keeps them. Rebasing onto an outside command's document also takes the marks that command left.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
@@ -81,6 +123,27 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    pub(crate) fn clear_preview_commands(&mut self) {
+        self.preview_commands.clear();
+        self.screen_exports_written.clear();
+        self.preview_selection_changed = false;
+        self.preview_defaults_only = false;
+    }
+
+    /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
+    pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
+        (tool_paints
+            || self.tool_paints
+            || self.used_defaults_only
+            || self.preserve_paint_on_cancel
+            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(id, p))
+            || self.color_mode_paints.is_some()
+            || self.inherited_preview_paint.is_some()
+            || self.inherited_preview_paint_used
+            || (!new_art_basic && (self.preview.is_some() || !self.preview_commands.is_empty()) && self.selection.is_empty()))
+        .then(|| self.paint.clone())
+    }
+
     /// The active tool began it (a drag).
     pub fn by_tool(&self) -> bool {
         self.tool
@@ -100,17 +163,28 @@ pub(crate) struct HeldInteraction {
     /// The [`crate::DocState::uid`] of the interaction's document.
     pub(crate) uid: u64,
     pub(crate) interaction: Interaction,
+    /// The frame the Type tool edits when the command begins during a field gesture without a preview.
+    pub(crate) field_editing: Option<u64>,
     /// The document and the selection on show when the command began, when a preview had changed
     /// them from the interaction's snapshot.
     pub(crate) shown: Option<(Arc<Document>, Selection)>,
+    /// Stamps for objects set aside with the preview, restored only with that preview.
+    pub(crate) svg_source_targets: Vec<(NodeId, u64)>,
     /// The document's current layer, highlighted Layers panel rows, highlighted variable and
     /// isolation when the command began; a cancel puts back the ones it changed as it left them.
     pub(crate) state: ViewState,
+    /// The row on show with `shown`, restored when an outside command preserves the baseline row.
+    pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
+    /// The journal's length before the command's selection steps and the command's own entries, or `None` once the
+    /// command took entries of the interaction's document made before that out of the journal (a canceled undo group).
+    pub(crate) journal_start: Option<usize>,
+    /// The document had an open undo group when the command began.
+    pub(crate) undo_grouped: bool,
     /// The command returned an error.
     pub(crate) refused: bool,
 }
@@ -123,6 +197,7 @@ pub(crate) struct ViewState {
     pub(crate) layer_rows: Vec<NodeId>,
     pub(crate) variables_highlight: Option<String>,
     pub(crate) isolation: Option<NodeId>,
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
 }
 
 impl ViewState {
@@ -132,6 +207,7 @@ impl ViewState {
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
             isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
         }
     }
 
@@ -145,6 +221,9 @@ impl ViewState {
         }
         if now.variables_highlight != self.variables_highlight {
             it.variables_highlight = now.variables_highlight;
+        }
+        if now.isolation_changes != self.isolation_changes {
+            it.isolation_changes = now.isolation_changes;
         }
         if now.isolation != self.isolation {
             it.isolation = now.isolation;
@@ -163,7 +242,7 @@ pub enum LastTransform {
 }
 
 /// This holds the copies that a transform or a perspective edit with `copy` made of an
-/// interaction's snapshot ([`cmd::object::apply_transform`]; `persp_edit` and `plane_move` in
+/// interaction's snapshot ([`cmd::object::preview_copies`]; `persp_edit` and `plane_move` in
 /// `cmd::distortcmds`). A later transform or perspective edit with `copy` of the same objects,
 /// while the document is still that snapshot, starts from `doc` and transforms only the copies.
 #[derive(Debug)]
@@ -185,12 +264,23 @@ pub(crate) struct PreviewCopies {
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
+    /// What tells the group from a later one in the same document.
+    pub(crate) id: Arc<()>,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
-    /// The document before the group's first edit, as the undo step that edit recorded keeps it.
+    /// The document snapshot in the group's current undo step, while that step is on Undo.
     pub(crate) first: Option<Arc<Document>>,
+    /// The redo steps cleared by the group's latest undo step, which a joined scope can restore.
+    pub(crate) redo: Vec<crate::HistoryEntry>,
+    /// The earlier cleared redo steps that remain valid if the group is canceled.
+    pub(crate) earlier_redo: Vec<crate::HistoryEntry>,
+    /// The symbol editing return when the group began, which a canceled group puts back.
+    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
+    /// The saved Reselect layer target cleared by an edit in this group.
+    pub(crate) undone_target: Option<NodeId>,
+    pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
     /// left active, and a canceled group turns it into that change.
@@ -199,34 +289,123 @@ pub struct UndoGroup {
     /// group (by number), each with the index of the document it left active when it changed the
     /// active document: a canceled group drops those steps and keeps the batch's other ones.
     pub(crate) steps: Vec<BatchSteps>,
+    /// The journal entries and batch steps in which Undo or Redo moved through steps outside the group,
+    /// by entry number. A canceled group keeps them. A canceled scope that puts back the document of
+    /// the group's own step drops its own, as they ended where they began.
+    pub(crate) history_moves: Vec<HistoryMove>,
+    /// The open scopes that joined the group, outermost first ([`UndoScope::joined`]).
+    pub(crate) joined_scopes: Vec<JoinedScope>,
+    /// What each Undo or Redo of a step outside the group left while one of `joined_scopes` was open,
+    /// in order. The last of those scopes to end empties it.
+    pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
     /// The isolated object when the group began: a canceled group isolates it again when the
-    /// group's edits removed it ([`crate::DocState::restore_isolation`]).
+    /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
+    /// What Transform Again repeated when the group began, updated by Undo or Redo of a step outside
+    /// the group. Cancellation restores it when it drops the group's journal entries, matching journal
+    /// playback.
+    pub(crate) transform_again: crate::history::RepeatBaseline,
 }
 
-/// A `command.batch` journal entry's number and the steps of it that belong to an undo group, each
-/// with the index of the document it left active when it changed the active document
+/// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryMove {
+    /// The number of its journal entry.
+    pub(crate) entry: usize,
+    /// The index of the document the entry left active, when it changed the active document.
+    pub(crate) switched: Option<usize>,
+    /// Its step in a `command.batch` entry.
+    pub(crate) step: Option<usize>,
+}
+
+/// What an Undo or Redo of a step outside the open undo group left ([`UndoGroup::moved_states`]).
+#[derive(Clone, Debug)]
+pub(crate) struct MovedState {
+    /// Whether it was an Undo.
+    pub(crate) undone: bool,
+    pub(crate) selection: Selection,
+}
+
+/// An open scope that joined an undo group ([`UndoGroup::joined_scopes`]).
+#[derive(Clone, Debug)]
+pub(crate) struct JoinedScope {
+    /// [`UndoScope::id`].
+    pub(crate) id: Arc<()>,
+    /// The number of the scope's first journal entry, moved down when a canceled group or scope of
+    /// another document takes out entries before it.
+    pub(crate) journal: usize,
+    /// The state that also changes without an undo step, from when the scope began, moved on by each
+    /// Undo and Redo of a step outside the group: what playback reaches without the scope's own changes.
+    pub(crate) kept: crate::cmd::Unrecorded,
+}
+
+/// A `command.batch` journal entry's number and the steps of it that belong to an undo group
 /// ([`UndoGroup::steps`]).
-pub(crate) type BatchSteps = (usize, Vec<(usize, Option<usize>)>);
+pub(crate) type BatchSteps = (usize, Vec<(usize, BatchUndoStep)>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BatchUndoStep {
+    Command(Option<usize>),
+    Selection,
+}
+
+/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+#[derive(Debug, Default)]
+pub(crate) struct BatchStash {
+    /// The documents its steps closed or replaced (Revert).
+    pub(crate) docs: Vec<crate::DocState>,
+    /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
+    /// `None` until then, so other batches copy nothing.
+    pub(crate) journal: Option<crate::Journal>,
+}
 
 /// One undo step begun with [`Session::begin_undo_scope`], which [`Session::end_undo_scope`] ends.
 #[derive(Clone, Debug)]
 pub struct UndoScope {
     /// The document ([`DocState::uid`]).
     pub(crate) uid: u64,
-    /// The journal's length when the scope began.
+    /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
+    /// group the scope opened from a later one ([`UndoGroup::id`]).
+    pub(crate) id: Arc<()>,
+    /// The group's [`UndoGroup::joined_scopes`] when the scope began.
+    pub(crate) outer_scopes: Vec<JoinedScope>,
+    /// The active Appearance row when the scope began.
+    pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
+    /// Enclosing step metadata, restored when a joined scope is canceled.
+    pub(crate) row_metadata: Option<(Option<Option<crate::cmd::appearance::ActiveItem>>, bool)>,
+    pub(crate) row_remaps: u64,
+    /// The journal's length when the scope began. [`JoinedScope::journal`] follows it in a joined scope.
     pub(crate) journal: usize,
+    /// Number of identity edits already committed in a joined group.
+    pub(crate) swatch_edits: usize,
     /// When the document's undo group was open already: the document, its selection and the document
     /// that the group's undo step keeps, as they were when the scope began; `None` when the scope
     /// opened the group.
     pub(crate) joined: Option<(Arc<Document>, Selection, Option<Arc<Document>>)>,
+    /// The symbol editing return when the scope began, which canceling a joined scope puts back.
+    pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// The isolated object when the scope began: canceling a joined scope isolates it again when
-    /// the scope's edits removed it.
+    /// the scope's edits removed it or ended isolation.
     pub(crate) isolation: Option<NodeId>,
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// The new-art colors and the group's color-mode history metadata at the scope's start.
     /// Only used when cancelling a joined scope that converted those colors.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    /// The objects the group's step named at the scope's start ([`crate::HistoryEntry::subject`]),
+    /// restored when a joined scope is canceled.
+    pub(crate) subject: Option<(&'static str, crate::history::StepSubject, crate::history::Acted)>,
+    /// What Transform Again repeated when the scope began: a canceled scope whose journal entries go
+    /// puts it back, moved on by the Undos and Redos the journal keeps.
+    pub(crate) transform_again: crate::history::RepeatBaseline,
+    /// The joined group's own baseline ([`UndoGroup::transform_again`]) when the scope began.
+    pub(crate) group_transform_again: Option<crate::history::RepeatBaseline>,
+    /// The length of the joined group's [`UndoGroup::moved_states`] when the scope began.
+    pub(crate) moved_states: usize,
+    /// The selection of each step on Undo when the scope joined a group whose step was the newest one,
+    /// else none: an Undo and Redo in the scope changes it.
+    pub(crate) step_selections: Vec<Arc<Selection>>,
 }

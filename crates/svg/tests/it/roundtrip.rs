@@ -226,11 +226,8 @@ fn linear_gradient_roundtrip() {
     let mut g = Gradient::default();
     g.stops[1].opacity = 0.5;
     let gp = GradientPaint {
-        gradient: g,
         geom: Some(GradientGeom { start: Point::new(10.0, 20.0), end: Point::new(90.0, 60.0), aspect: 1.0, focal: None }),
-        angle: 0.0,
-        swatch: None,
-        freeform: None,
+        ..GradientPaint::new(g)
     };
     let n = rect_node(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0));
     let d = doc_with(vec![n]);
@@ -258,11 +255,8 @@ fn radial_gradient_and_fit_roundtrip() {
     );
     // Elliptical radial via gradientTransform.
     let gp = GradientPaint {
-        gradient: g,
         geom: Some(GradientGeom { start: Point::new(150.0, 150.0), end: Point::new(150.0, 180.0), aspect: 0.5, focal: None }),
-        angle: 0.0,
-        swatch: None,
-        freeform: None,
+        ..GradientPaint::new(g)
     };
     let n2 = rect_node(&mut d, Rect::new(100.0, 100.0, 200.0, 200.0), Appearance::basic(Paint::Gradient(Box::new(gp)), Paint::None, 1.0));
     let r = roundtrip(&doc_with(vec![n, n2]));

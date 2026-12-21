@@ -384,6 +384,12 @@ pub fn is_geometry(id: &str) -> bool {
         && (catalog_index().contains_key(id) || vectorcraft_plugins::effect::plugin_id(id).is_some())
 }
 
+/// Does this effect reshape geometry without supplying painted result pieces of its own?
+/// A plug-in that supplies paint is also classified as geometry for effect ordering.
+pub fn is_geometry_only(id: &str) -> bool {
+    is_geometry(id) && !vectorcraft_plugins::effect::plugin_id(id).is_some_and(vectorcraft_plugins::effect::paints_output)
+}
+
 /// Any visible geometry effect in the list?
 pub fn has_geometry(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && is_geometry(&e.id))

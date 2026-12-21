@@ -67,12 +67,53 @@ fn clicking_a_library_style_adds_and_applies_it_in_one_step() {
     // Find filters by name; list rows describe the styles; looks are computed once per library.
     let lib = GraphicStyleLibraries::get(&app, "shadows-glows").unwrap().1;
     let rows = GraphicStyleLibraries::rows(&lib, "shadows-glows");
-    let ember = rows.iter().find(|r| r.name == "Ember").and_then(|r| r.item).unwrap();
+    let (ember, _) = rows.iter().find(|r| r.name == "Ember").and_then(|r| r.item).unwrap();
     assert_eq!(GraphicStyleLibraries::describe(ember), "1 fill, Inner Glow, Outer Glow");
     assert!(std::sync::Arc::ptr_eq(&lib, &GraphicStyleLibraries::get(&app, "shadows-glows").unwrap().1));
     assert!(app.run("window.graphicStyleLibrary", json!({"library": "nope"})).is_err());
     app.run("window.graphicStyleLibrary", json!({"library": null})).unwrap();
     assert!(last_open(&app.ui).is_none());
+}
+
+/// A `.vcstyles` file opened with Other Library…: with nothing selected, a click adds the style and
+/// sets it for the next object drawn; a click with an object selected applies it; the footer's Add to
+/// Graphic Styles adds the selected style and leaves new art as it is.
+#[test]
+fn a_loaded_library_adds_its_styles_by_click_and_footer_button() {
+    let mut app = app();
+    let ctx = context();
+    let dir = vectorcraft_testkit::TempDir::new("loaded-style-library");
+    let path = dir.join("Mine.vcstyles").to_string_lossy().to_string();
+    let mut source = Session::new();
+    source.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    for (name, color) in [("First Look", "#cc3300"), ("Second Look", "#0033cc"), ("Third Look", "#33cc00")] {
+        source.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        source.execute("paint.setFill", &json!({ "color": color })).unwrap();
+        source.execute("graphicStyle.new", &json!({ "name": name })).unwrap();
+    }
+    source.execute("graphicStyle.saveLibrary", &json!({"path": path, "names": ["First Look", "Second Look", "Third Look"]})).unwrap();
+    app.run("window.graphicStyleLibrary.other", json!({ "path": path })).unwrap();
+    let rectangle = |app: &mut VectorcraftApp| app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 40})).unwrap();
+    let selected = |app: &VectorcraftApp| app.session.selection_graphic_style().map(|(g, linked)| (g.name.clone(), linked));
+    let has = |app: &VectorcraftApp, name: &str| app.session.doc().unwrap().doc.graphic_style(name).is_some();
+
+    let undo = undo_len(&app);
+    click(&mut app, &ctx, "First Look", Modifiers::NONE, 0.0);
+    assert!(has(&app, "First Look"));
+    assert_eq!(undo_len(&app), undo + 1);
+    rectangle(&mut app);
+    assert_eq!(selected(&app), Some(("First Look".to_string(), true)), "the next object drawn takes the style");
+
+    click(&mut app, &ctx, "Second Look", Modifiers::NONE, 0.0);
+    assert_eq!(selected(&app), Some(("Second Look".to_string(), true)), "the selected object takes the style");
+
+    app.run("select.none", json!({})).unwrap();
+    click(&mut app, &ctx, "Third Look", Modifiers::COMMAND, 0.0);
+    assert!(!has(&app, "Third Look"), "a modifier click only selects");
+    let new_art = app.run("appearance.newArt", json!({})).unwrap();
+    click(&mut app, &ctx, GraphicStyleLibraries::ADD, Modifiers::NONE, 0.0);
+    assert!(has(&app, "Third Look"));
+    assert_eq!(app.run("appearance.newArt", json!({})).unwrap(), new_art);
 }
 
 #[test]

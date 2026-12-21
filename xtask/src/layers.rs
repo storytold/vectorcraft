@@ -62,12 +62,15 @@ pub const TABLE: &[(&str, Class)] = &[
     ("metafile", Class::Layer(3)),
     ("plugins", Class::Layer(2)),
     ("affinity", Class::Standalone),
+    ("freehand", Class::Standalone),
     ("scriptcheck", Class::Standalone),
     ("js", Class::Standalone),
     ("apischema", Class::Standalone),
     ("plugin-worker", Class::Exempt),
     ("thumbnail-handler", Class::Exempt),
+    ("ql", Class::Exempt),
     ("cut", Class::Layer(3)),
+    ("quicklook", Class::Layer(4)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).

@@ -504,9 +504,11 @@ fn cancel(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "job": job, "state": "canceled" }))
 }
 
-/// The appearance of variation path `p`, its widths scaled by `unit` (points per pixel).
-fn appearance_of(p: &cv::VectorPath, unit: f64) -> Appearance {
-    let solid = |c: [u8; 3]| Paint::solid(Color::rgb8(c[0], c[1], c[2]));
+/// The appearance of variation path `p`, its widths scaled by `unit` (points per pixel). Its
+/// colors are stored in the model of `to` ([`super::paint::stored_color`]): CMYK in a CMYK
+/// document, RGB when `to` is `None`.
+fn appearance_of(p: &cv::VectorPath, unit: f64, to: Option<&super::paint::StoreIn>) -> Appearance {
+    let solid = |c: [u8; 3]| Paint::solid(super::paint::stored_color(to, Color::rgb8(c[0], c[1], c[2])));
     let mut items = vec![];
     if let Some(c) = p.fill {
         items.push(AppearanceItem::Fill(FillLayer::new(solid(c))));
@@ -676,7 +678,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             // its strokes outside the clip too, whether or not it is shown.
             if clips && let Some(path) = node.children().into_iter().flatten().next() {
                 let paint = path.clip_paint();
-                for part in [paint.fill, paint.stroke].into_iter().flatten() {
+                for part in [paint.background, paint.fill, paint.stroke].into_iter().flatten() {
                     if let Some(b) = vectorcraft_render::painted_bounds_with(&symbols, &part).and_then(cut) {
                         obstacles.push(b);
                     }
@@ -700,22 +702,23 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(room());
     };
     let right = row(x0).iter().map(|r| r.x1).fold(f64::NEG_INFINITY, f64::max);
-    if right > crate::MAX_COORD {
+    if right > crate::coord_limit() {
         return Err(room());
     }
     let ids = s.edit("Concept to Vector", |d, sel| {
         let mut groups = vec![];
+        let to = super::paint::StoreIn::document(d);
         for ((v, label), off) in picked.into_iter().zip(label_of).zip(&offsets) {
             let dx = x0 + off - first;
             let xf = Affine::translate((dx, 0.0)) * image.xf;
             let mut members = Vec::with_capacity(v.paths.len());
             for vp in &v.paths {
                 let path = vp.path.transformed(xf);
-                if path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().any(|c| c.abs() > crate::MAX_COORD)) {
+                if path.bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().any(|c| c.abs() > d.coord_limit())) {
                     return Err(room());
                 }
                 let mut node = shape_node(d, path, None);
-                node.appearance = appearance_of(vp, unit).into();
+                node.appearance = appearance_of(vp, unit, to.as_ref()).into();
                 members.push(Arc::new(node));
             }
             let mut g = Node::group(d.alloc_id(), members);

@@ -1541,6 +1541,31 @@ fn pick_from_swatches_shows_the_limit_to_library_library() {
     assert!(has(&r, "Lib Teal") && has(&r, "Lib Plum"), "the swatches are the Limit to Library library's");
 }
 
+/// A library with more swatches than one row of the picker holds wraps them into rows inside the
+/// picker, and its last swatch can be picked.
+#[test]
+fn a_long_library_wraps_inside_the_picker_and_its_last_swatch_picks() {
+    const COUNT: usize = 120;
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let swatches: Vec<Value> =
+        (0..COUNT).map(|i| json!({"name": format!("Lib {i}"), "color": format!("#{:02x}{:02x}80", 2 * i, 255 - 2 * i)})).collect();
+    let lib = library_of(&mut app, &swatches);
+    let mut r = assign(app, json!({"library": lib}));
+    let at = rect(&r, "New 1").center();
+    right_click(&mut r, at);
+    tap(&mut r, "Pick from Swatches");
+    let (first, last) = (rect(&r, "Lib 0"), rect(&r, &format!("Lib {}", COUNT - 1)));
+    let dialog = r.dialog_rect("Color Picker").expect("one Color Picker dialog is open");
+    let models = rect(&r, "Color Models");
+    assert!(dialog.expand(0.5).contains_rect(models), "the Color Models button {models:?} lies inside the picker {dialog:?}");
+    assert!(dialog.expand(0.5).contains_rect(last), "the last swatch {last:?} lies inside the picker {dialog:?}");
+    assert!(last.top() > first.bottom(), "the swatches wrap into more than one row");
+    tap(&mut r, &format!("Lib {}", COUNT - 1));
+    let picked = r.host(|host, _| host.get::<ColorPickerDialog>().and_then(|p| p.picked_swatch())).flatten();
+    assert_eq!(picked.map(|s| s.index), Some(COUNT - 1), "a click on the last swatch picks it");
+}
+
 /// Each paint under `v`: where it is (`stop` for a gradient stop, `stroke`, `type` for the
 /// characters of a text object, else `fill`), its color, the swatch it is linked to and its tint.
 fn picked_paints(v: &Value, at: &str, out: &mut Vec<(String, Color, Option<String>, f64)>) {
@@ -1794,6 +1819,39 @@ fn reopening_the_picker_on_a_swatch_row_keeps_the_swatch() {
         rows[0]["swatch"]["library"] = json!(id);
         assert_eq!((&row["swatch"], &row["tint"], &row["to"]), (&rows[0]["swatch"], &rows[0]["tint"], &rows[0]["to"]), "{row}");
     }
+}
+
+#[test]
+fn the_remembered_web_picker_keeps_an_unchanged_rows_swatch_and_tint() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#123456", "spot": true})).unwrap();
+    art(&mut app, &["#808080"]);
+    let mut r = assign(app, json!({}));
+    r.use_app_host();
+    let open_picker = |r: &mut Recolor| {
+        r.double_click("New 1").settled();
+        picker(r).expect("the row opens the Color Picker").0
+    };
+
+    let initial = open_picker(&mut r);
+    r.host(|host, ctx| host.set_json_field(ctx, initial, "webColors", json!(true))).unwrap().unwrap();
+    r.host(|host, ctx| host.confirm_by_id(ctx, initial));
+    r.settled();
+
+    let mut rows = field(&r, "rows");
+    rows[0]["to"] = json!("#778899");
+    rows[0]["swatch"] = json!({"name": "Ink", "library": "document"});
+    rows[0]["tint"] = json!(40.0);
+    put(&mut r, "rows", rows);
+    let before = field(&r, "rows");
+    let id = open_picker(&mut r);
+    let (_, _, picked) = picker(&r).unwrap();
+    assert_eq!(picked["webColors"], true);
+    assert!(picked["swatch"].is_null(), "the tinted color does not mark the unmodified swatch: {picked}");
+    r.host(|host, ctx| host.confirm_by_id(ctx, id));
+    r.settled();
+    assert!(picker(&r).is_none());
+    assert_eq!(field(&r, "rows"), before, "the snapped opening is not a user edit");
 }
 
 /// Save Changes with a nonzero Global Adjust and no Limit to Library clears a row's suppressed

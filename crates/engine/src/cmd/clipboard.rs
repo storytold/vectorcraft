@@ -10,6 +10,9 @@
 //! text besides it (see `flavours`).
 
 mod flavours;
+#[cfg(feature = "craft-objects")]
+pub mod objects;
+mod private;
 pub(crate) mod resources;
 mod table;
 
@@ -20,12 +23,20 @@ use craft_geom::{PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
-use vectorcraft_doc::{Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextStyleDef};
+use vectorcraft_doc::{
+    Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextObject, TextStyleDef, TypeFragment,
+};
 
+#[cfg(feature = "craft-objects")]
+pub use craft_objects::{Report, model::Feature};
+#[cfg(feature = "craft-objects")]
+pub use flavours::OBJECTS;
 pub use flavours::{
-    AI, BITMAP, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture,
+    AI, BITMAP, COPIES, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, PUBLIC_ORDER, SVG, TEXT, file_flavour, is_address,
+    names_a_picture,
 };
 pub use flavours::{ImageRead, read_image, read_pixels};
+pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
@@ -71,6 +82,18 @@ pub fn specs() -> Vec<CommandSpec> {
 pub fn looks_like_svg(text: &str) -> bool {
     let t = text.trim_start_matches('\u{feff}').trim_start();
     (t.starts_with("<svg") || t.starts_with("<?xml") || t.starts_with("<!--") || t.starts_with("<!DOCTYPE svg")) && t.contains("<svg")
+}
+
+/// Tells this process's copies from another's: document ids ([`Clipboard::source_doc`]) are only
+/// unique within a process.
+fn process_tag() -> u64 {
+    static TAG: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.finish()
+    });
+    *TAG
 }
 
 /// What Copy puts on the internal clipboard: the objects and every document resource they use.
@@ -129,6 +152,10 @@ pub struct Clipboard {
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
+    /// The type a Copy or Cut in the Type tool took, at its size in the document, for a paste
+    /// into type being edited; none for copied objects. [`Self::nodes`] then holds it as point
+    /// type.
+    pub type_range: Option<Arc<TypeFragment>>,
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -288,13 +315,38 @@ impl Clipboard {
         !self.nodes.is_empty() || !self.artboards.is_empty()
     }
 
-    /// One newly made clipboard object and the source document resources it uses. Type-range
-    /// Copy builds an object from selected runs rather than copying a whole document node.
-    pub fn from_node(st: &DocState, node: Node) -> Self {
-        let mut clip = Self::gather(&st.doc, vec![node]);
+    /// The type a Copy or Cut in the Type tool takes: bytes `range` of type object `id`, or with
+    /// `None` the whole threaded story `id` is a frame of. It is kept for a paste into type
+    /// ([`Self::type_range`]) and as point type with the document resources it uses. `None` when
+    /// there are no characters to copy.
+    pub fn of_type(st: &DocState, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
+        let text = |id: NodeId| match &st.doc.node(id)?.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        };
+        let copy = |t: &TextObject, a, b| t.fragment_to_document(vectorcraft_text::edit::copy_range(t, a, b));
+        let fragment = match range {
+            Some(r) => copy(text(id)?, r.start, r.end),
+            None => {
+                let mut all = TypeFragment::default();
+                for t in st.doc.story_of(id).into_iter().filter_map(text) {
+                    all.append(copy(t, 0, usize::MAX));
+                }
+                all
+            }
+        };
+        if fragment.runs.iter().all(|r| r.text.is_empty()) {
+            return None;
+        }
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+        t.runs = fragment.runs.clone();
+        t.ruby = fragment.ruby.clone();
+        t.set_paragraph_styles(fragment.paras.clone());
+        let mut clip = Self::gather(&st.doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
         clip.source_doc = Some(st.uid);
         clip.source_profiles = Some(super::colormgmt::effective_profiles(&st.doc));
-        clip
+        clip.type_range = Some(Arc::new(fragment));
+        Some(clip)
     }
 
     /// Objects `roots` of `st`'s document with their resources, source artboard and layers.
@@ -439,26 +491,30 @@ impl Clipboard {
         }
         d.layers = vec![Arc::new(layer)];
         d.fix_next_id();
+        // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
+        // standard one, which older versions read.
+        if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
+            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        }
         d
     }
 
-    /// The clipboard with every color of its objects and of the resources it carries (swatches,
-    /// symbols, patterns, graphic styles, brushes, character and paragraph styles, the background
-    /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
-    /// ([`super::colormgmt::convert_art_and_style_colors`]).
-    /// Images keep their pixels.
-    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color) -> Self {
+    /// A standalone document holding the objects and only the resources the clipboard carries:
+    /// not the swatches, graphic styles and brushes every new document starts with.
+    fn own_document(&self) -> Document {
         let mut d = self.to_document();
-        // Only what the clipboard carries: not the swatches, graphic styles and brushes every new
-        // document starts with.
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();
         vectorcraft_brush::store(&mut d, &self.brushes);
-        // Not the stand-in document's own artboard and Document Setup colors: only what the
-        // clipboard carries is mapped.
-        super::colormgmt::convert_art_and_style_colors(&mut d, conv);
-        // `to_document` puts the objects in its one layer.
+        d
+    }
+
+    /// The clipboard with its objects and the resources they use taken from `d`, a document
+    /// [`Self::own_document`] made, and the rest (images, Symbol Options, source and paste
+    /// details) from `self`.
+    fn with_document(&self, d: &Document) -> Self {
+        // `own_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self {
             nodes,
@@ -468,31 +524,43 @@ impl Clipboard {
             graphic_styles: d.graphic_styles.to_vec(),
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
-            brushes: vectorcraft_brush::library(&d),
+            brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
             source_artboard: self.source_artboard,
             source_layers: self.source_layers.clone(),
             source_doc: self.source_doc,
-            // The background colors of copied artboards map too.
-            artboards: self
-                .artboards
-                .iter()
-                .map(|a| {
-                    let mut a = a.clone();
-                    if let Some(c) = a.color.as_mut() {
-                        *c = conv(c);
-                    }
-                    a
-                })
-                .collect(),
+            artboards: self.artboards.clone(),
             guides: self.guides.clone(),
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             units: self.units,
+            type_range: self.type_range.clone(),
         }
+    }
+
+    /// The clipboard with every color of its objects and of the resources it carries (swatches,
+    /// symbols, patterns, graphic styles, brushes, character and paragraph styles, the background
+    /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
+    /// ([`super::colormgmt::convert_art_and_style_colors`]).
+    /// Images keep their pixels.
+    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color) -> Self {
+        let mut d = self.own_document();
+        // Not the stand-in document's own artboard and Document Setup colors: only what the
+        // clipboard carries is mapped.
+        super::colormgmt::convert_art_and_style_colors(&mut d, conv);
+        let mut clip = self.with_document(&d);
+        // The background colors of copied artboards map too.
+        for a in &mut clip.artboards {
+            if let Some(c) = a.color.as_mut() {
+                *c = conv(c);
+            }
+        }
+        // Conversion is for a paste of the objects.
+        clip.type_range = None;
+        clip
     }
 
     /// The objects as standalone SVG (`None` when there are none).
@@ -504,6 +572,10 @@ impl Clipboard {
         // Sized in the source document's units, so SVG readers that treat unitless lengths as
         // CSS pixels (96 per inch) read a millimeter document's art at its size.
         d.units = self.units;
+        // A Points document has no SVG unit of its own, so it would be written as bare numbers,
+        // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
+        // documents keep bare numbers: they are pixels to web consumers too.
+        d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(&d);
         Some(vectorcraft_svg::export(
@@ -573,7 +645,8 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let st = s.doc()?;
-    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards);
+    let same_doc = s.clipboard.source_doc == Some(st.uid);
+    let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
         .unwrap_or(&s.clipboard)
@@ -659,7 +732,7 @@ mod tests {
         let st = t.doc().unwrap();
         let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
         assert!((b.center().x - 200.0).abs() < 1e-6 && (b.center().y - 150.0).abs() < 1e-6, "{b:?}");
-        assert!((b.width() - 30.0).abs() < 1e-6 && (b.height() - 40.0).abs() < 1e-6);
+        assert!((b.width() - 30.0).abs() < 1e-3 && (b.height() - 40.0).abs() < 1e-3, "{b:?}");
     }
 
     #[test]

@@ -20,11 +20,11 @@ use craft_geom::{Affine, PathData};
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_doc::live::{
     Coons, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint, PreserveShape, WARP_NET, envelope_content_boxes,
-    envelope_grid, envelope_stroke_margin, warp_grid,
+    envelope_grid, envelope_stroke_margin, top_object_orientation, top_object_subpath, warp_grid,
 };
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{MAX_NEST, Writer, Xy, hide};
+use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
 use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
 use crate::ps;
 
@@ -178,8 +178,7 @@ fn as_read(m: &GradientMesh) -> Option<(u32, u32, Vec<GridPoint>)> {
 
 /// Does the reader lay out grid `pts` (`rows`×`cols` patches) as it is written?
 fn reads_as_written(rows: usize, cols: usize, pts: &[GridPoint]) -> bool {
-    let points =
-        pts.iter().map(|(p, handles)| MeshPoint { p: *p, color: vectorcraft_color::Color::BLACK, opacity: 1.0, handles: *handles }).collect();
+    let points = pts.iter().map(|(p, handles)| MeshPoint::new(*p, vectorcraft_color::Color::BLACK, 1.0, *handles)).collect();
     let mesh = GradientMesh { rows: rows as u32, cols: cols as u32, points };
     envelope_upright(&mesh).is_some_and(|(r, c, read)| (r as usize, c as usize) == (rows, cols) && read == pts)
 }
@@ -216,7 +215,7 @@ fn split_to(pieces: &[CubicBez], n: usize) -> Option<Vec<CubicBez>> {
 }
 
 /// The grid a top object with outline `path` and corners `corners` is written with: its edge runs
-/// through the outline's anchors clockwise from the top left corner, one grid edge to a segment,
+/// through the outline's anchors in corner order from the top left corner, one grid edge to a segment,
 /// the points inside blending the sides. The top and bottom sides need as many grid edges as each
 /// other, as do the left and right sides, so where one side of a pair has fewer segments than the
 /// other, its segments are split ([`split_to`]) without changing its shape. `None` where that
@@ -225,7 +224,7 @@ fn split_to(pieces: &[CubicBez], n: usize) -> Option<Vec<CubicBez>> {
 fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize, usize, Vec<GridPoint>)> {
     let coons = Coons::from_top_object(path, corners)?;
     // The outline, as the patch takes it: the largest subpath.
-    let mut sp = path.subpaths.iter().filter(|s| s.anchors.len() >= 2).max_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))?.clone();
+    let mut sp = path.subpaths.get(top_object_subpath(path)?)?.clone();
     let count = sp.anchors.len();
     let empty = |i: usize| {
         let c = sp.segment(i);
@@ -240,14 +239,14 @@ fn top_object_grid(path: &PathData, corners: Option<[u32; 4]>) -> Option<(usize,
             gaps.clone().all(|g| g > 0) && gaps.sum::<usize>() == count
         }
     };
-    // Stored corners that fit keep the outline as drawn; otherwise it runs clockwise, and the
-    // corners are the anchors the patch's corners lie on.
-    let at = match corners.map(|c| c.map(|i| i as usize)).filter(fits) {
+    let (reversed, corners) = top_object_orientation(&sp, corners);
+    if reversed {
+        sp.reverse();
+    }
+    // Without fitting stored corners, find the anchors the patch's corners lie on.
+    let at = match corners {
         Some(c) => c,
         None => {
-            if sp.signed_area() < 0.0 {
-                sp.reverse();
-            }
             let find = |q: Point| sp.anchors.iter().position(|a| a.p.distance(q) <= 1e-9);
             let [tl, tr, br, bl] = coons.corners();
             let c = [find(tl)?, find(tr)?, find(br)?, find(bl)?];
@@ -375,7 +374,7 @@ impl Writer<'_> {
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
         let start = self.body.len();
-        let (state, gs, charges, bound) = (self.state, self.gs, self.charges(), self.bound.len());
+        let (state, gs, charges, bound, assets) = (self.state, self.gs, self.charges(), self.bound.len(), self.asset_order.len());
         let (outlined, texts, warnings) = (self.outlined, self.texts.written(), self.warnings.len());
         self.nest += 1;
         self.hidden += 1;
@@ -428,6 +427,7 @@ impl Writer<'_> {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             // The stories of the type in the lines taken out go with them.
             self.texts.take_back(texts);
             // The warnings of art written as its art again are that art's.
@@ -445,11 +445,13 @@ impl Writer<'_> {
     /// An envelope's contents, where type may be written as type ([`Self::text`]): `copied` when
     /// they are in its dictionary, where the reader reads a copy of each text object.
     fn contents(&mut self, content: &[Arc<Node>], copied: bool) {
-        let level = self.contents_level.replace((self.hidden, self.nest, copied));
+        let previous = self.contents_level;
+        let level = (self.hidden, self.nest);
         for c in content {
+            self.contents_level = Some(EnvelopeContents { level, copied, member: c.id });
             self.node(c);
         }
-        self.contents_level = level;
+        self.contents_level = previous;
     }
 
     /// An envelope's grid, when it has one, as a gray gradient mesh (`/Mesh X!` … `/End X!`): its
