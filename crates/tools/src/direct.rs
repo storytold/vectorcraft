@@ -1886,10 +1886,8 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     // press picker, so empty canvas does not require another full anchor walk.
     if hit.is_none()
         && tol > cx.pick_tol()
-        && hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol, ..cx.selection_hit_options() })
-            .and_then(|h| compound_part_hit(cx.doc, h.leaf, p, tol).or(Some(h.leaf)))
-            .and_then(at)
-            .is_some()
+        && hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol, ..cx.selection_hit_options() }).is_some()
+        && hit_handle(cx, p, tol).is_none()
     {
         return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }

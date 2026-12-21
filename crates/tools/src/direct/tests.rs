@@ -131,6 +131,48 @@ fn unselected_anchor_hover_reaches_the_click_radius() {
     }
 }
 
+#[test]
+fn expanded_hover_uses_a_lower_anchor_when_upper_art_has_no_nearby_anchor() {
+    let (mut d, id) = arch_doc();
+    let layer = d.layers[0].id;
+    let upper = d.alloc_id();
+    let path = PathData::single(craft_geom::SubPath::polyline(&[Point::new(99.75, 280.0), Point::new(99.75, 320.0)], false));
+    d.insert(Some(layer), 2, Node::path(upper, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    let p = Point::new(95.75, 300.0);
+    assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+    let wide = vectorcraft_doc::hit::HitOptions { tol: c.point_tol(), ..c.selection_hit_options() };
+    assert_eq!(hit_test(&d, p, wide).map(|h| h.leaf), Some(upper));
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(tool.hover_mark(&c), Some((id, Point::new(100.0, 300.0))));
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+}
+
+#[test]
+fn expanded_anchor_hover_yields_to_a_visible_direction_handle() {
+    let (mut d, _) = arch_doc();
+    let layer = d.layers[0].id;
+    let selected = d.alloc_id();
+    let p = Point::new(95.75, 300.0);
+    let mut path = craft_geom::SubPath::polyline(&[Point::new(150.0, 350.0), Point::new(180.0, 350.0)], false);
+    path.anchors[0].h_out = p;
+    d.insert(Some(layer), 2, Node::path(selected, PathData::single(path), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let selection = anchors_of(selected, &[(0, 0)]);
+    let paint = paint();
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+    assert!(hit_handle(&c, p, c.point_tol()).is_some());
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(tool.hover_mark(&c), None);
+    assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)), vec![Action::Begin("Reshape".into())]);
+}
+
 /// A press on a clip group's clipping path, where the art it clips lies over its edge, takes
 /// the clipping path's segment, so the mask can be reshaped on the canvas; inside the mask the
 /// art is taken, as before.
