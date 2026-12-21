@@ -1548,3 +1548,26 @@ fn a_saved_presets_rows_are_read_within_the_artboard_limit() {
     assert_eq!(rows(0), 0, "0 stays: columns in their place");
     assert_eq!(rows(12), 12, "more rows than artboards stay");
 }
+
+/// `file.newPresets` lists New Document's Clipboard preset, sized to the visual bounds of the copied
+/// objects, only while `newDocumentClipboardPreset` is on and the clipboard holds objects.
+#[test]
+fn the_clipboard_preset_is_listed_only_with_the_preference_and_copied_objects() {
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "newDocumentClipboardPreset", "value": true})).unwrap();
+    let listed = |s: &mut Session| s.execute("file.newPresets", &json!({})).unwrap().get("clipboard").cloned();
+    assert_eq!(listed(&mut s), None, "an empty clipboard lists no Clipboard preset");
+
+    s.execute("file.new", &json!({"preset": "Letter"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 300, "height": 500})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let bounds = s.clipboard.bounds().unwrap();
+    assert!(bounds.width() >= 300.0 && bounds.height() >= 500.0, "{bounds:?}");
+    let clipboard = listed(&mut s).expect("the copied rectangle gives a Clipboard preset");
+    assert_eq!((clipboard["width"].as_f64(), clipboard["height"].as_f64()), (Some(bounds.width()), Some(bounds.height())), "{clipboard}");
+    assert_eq!(clipboard["name"], "Custom", "file.new knows no preset by that name");
+
+    s.execute("prefs.set", &json!({"key": "newDocumentClipboardPreset", "value": false})).unwrap();
+    assert_eq!(listed(&mut s), None, "the preference off lists none");
+    assert!(crate::cmd::newdoc::clipboard_preset(&s).is_none());
+}

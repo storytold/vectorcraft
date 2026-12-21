@@ -1961,6 +1961,46 @@ fn pathfinder_past_its_budget_draws_the_source_art() {
     }
 }
 
+/// Baking a Pathfinder or Trap effect past its budget would drop it, so an evaluation that requires
+/// whole effects fails there, and only there.
+#[test]
+fn an_effect_on_a_group_past_its_budget_is_incomplete() {
+    for effect in ["pathfinder.divide", crate::trap::TRAP] {
+        let evaluate = |n: usize| crate::try_whole_effects(|| pathfinder_children(None, &crossing_bars(n, effect), None).is_some());
+        assert_eq!(evaluate(130), Err(crate::IncompleteEffect), "{effect}");
+        assert_eq!(evaluate(4), Ok(true), "{effect}");
+    }
+    let mut shape = crossing_bars(130, "pathfinder.divide");
+    shape.extras_mut().compound_shape = true;
+    assert_eq!(crate::try_whole_effects(|| pathfinder_children(None, &shape, None).is_some()), Err(crate::IncompleteEffect), "compound shape");
+}
+
+/// A Trap effect has a limit of its own, on the pairs of shapes near each other, which shapes that
+/// don't overlap can pass: it then adds no traps and is incomplete.
+#[test]
+fn a_trap_effect_with_too_many_near_shapes_is_incomplete() {
+    let squares = |n: usize| {
+        let children = (0..n)
+            .map(|i| {
+                let (x, y) = (20.0 * (i % 40) as f64, 20.0 * (i / 40) as f64);
+                let paint = Paint::solid(Color::gray(if i % 2 == 0 { 0.2 } else { 0.8 }));
+                let square = shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
+                Arc::new(Node::path(NodeId(100 + i as u64), square, Appearance::basic(paint, Paint::None, 0.0)))
+            })
+            .collect();
+        let mut g = Node::group(NodeId(10), children);
+        // Wide enough that every two of the squares are near each other.
+        let params = serde_json::json!({"thickness": 5000});
+        g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params, visible: true });
+        g
+    };
+    let evaluate = |n: usize| crate::try_whole_effects(|| pathfinder_children(None, &squares(n), None).map(|c| c.len()));
+    // 1,480 squares make 1,094,460 pairs, more than `MAX_NEAR_PAIRS`.
+    assert_eq!(evaluate(1_480), Err(crate::IncompleteEffect));
+    assert_eq!(pathfinder_children(None, &squares(1_480), None).map(|c| c.len()), Some(1_480));
+    assert!(evaluate(3).is_ok());
+}
+
 #[test]
 fn pathfinder_within_its_budget_still_divides() {
     // Each bar is cut into one piece per crossing plus the n pieces between and past them, so
