@@ -869,11 +869,20 @@ fn fresh_ids_in(
         seen.insert(n.id);
         renamed(old, n.id);
     }
+    let clip_paint = n.extras().clip_paint_bounds.is_some();
+    let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
+            let old = c.id;
             fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
+            if clip_paint && c.id != old {
+                child_ids.insert(old, c.id);
+            }
         }
     });
+    if let Some(bounds) = n.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+        bounds.rename(&child_ids);
+    }
     if masks.is_some()
         && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {

@@ -404,7 +404,10 @@ impl PressureProfile {
 
     /// The pressure at `t` (0..1), linear between samples; [`Self::MID`] without any.
     pub fn at(&self, t: f64) -> f64 {
-        let v = interpolated(&self.points, t).unwrap_or(Self::MID);
+        // Position quantization can put an interior sample on the final endpoint.
+        // The last reading is the actual end of the stroke.
+        let v = if t >= 1.0 { self.points.last().map(|point| point.1) } else { interpolated(&self.points, t) };
+        let v = v.unwrap_or(Self::MID);
         if v.is_finite() { v.clamp(0.0, 1.0) } else { Self::MID }
     }
 
@@ -415,6 +418,68 @@ impl PressureProfile {
         let pts: Vec<(f64, f64)> =
             samples.into_iter().filter(|(t, p)| t.is_finite() && p.is_finite()).map(|(t, p)| (t.clamp(0.0, 1.0), p.clamp(0.0, 1.0))).collect();
         simplified(pts, Self::TOLERANCE).map(|points| Self { points })
+    }
+
+    /// Smooth the pressure over a distance along the stroke, preserving the readings at its
+    /// two ends. The radius is a fraction of the stroke length. Integrate the linear segments
+    /// rather than averaging sample values, so an uneven pen event rate does not bias the width.
+    pub fn smoothed(&self, radius: f64) -> Self {
+        if !radius.is_finite() || radius <= 0.0 || self.points.len() < 3 {
+            return self.clone();
+        }
+        let radius = radius.min(1.0);
+        if radius < f64::EPSILON {
+            return self.clone();
+        }
+        let points = &self.points;
+        let mut area = Vec::with_capacity(points.len());
+        area.push(points[0].0 * points[0].1);
+        for pair in points.windows(2) {
+            let [(a, p), (b, q)] = pair else { continue };
+            let next = area.last().copied().unwrap_or_default() + (b - a) * (p + q) * 0.5;
+            area.push(next);
+        }
+        let integral = |t: f64| {
+            let i = points.partition_point(|&(at, _)| at <= t);
+            if i == 0 {
+                return t * points[0].1;
+            }
+            let (at, value) = points[i - 1];
+            let end = points.get(i).map_or(value, |&(next, after)| value + (after - value) * ((t - at) / (next - at)));
+            area[i - 1] + (t - at) * (value + end) * 0.5
+        };
+        // The window begins and ends on each knot at these positions. Sampling them preserves
+        // the transition around a narrow pressure peak as well as its smoothed centre.
+        let mut positions = vec![0.0, 1.0];
+        positions.extend(points.iter().flat_map(|&(t, _)| [t, (t - radius).max(0.0), (t + radius).min(1.0)]));
+        positions.sort_by(f64::total_cmp);
+        positions.dedup();
+        // Between window transitions the mean can curve. Sample interior positions before
+        // simplifying, including when the window is shortened near an endpoint.
+        let positions = positions
+            .windows(2)
+            .flat_map(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                [a, a + (b - a) * 0.25, a + (b - a) * 0.5, a + (b - a) * 0.75]
+            })
+            .chain(std::iter::once(1.0));
+        let values = positions.map(|t| {
+            if t == 0.0 || t == 1.0 {
+                return (t, self.at(t));
+            }
+            let left = (t - radius).max(0.0);
+            let right = (t + radius).min(1.0);
+            (t, (integral(right) - integral(left)) / (right - left))
+        });
+        let Some(mut smooth) = Self::from_samples(values) else { return self.clone() };
+        // Simplification quantizes recorded values; the actual two endpoint readings survive.
+        if let Some(first) = smooth.points.first_mut() {
+            first.1 = self.at(0.0);
+        }
+        if let Some(last) = smooth.points.last_mut() {
+            last.1 = self.at(1.0);
+        }
+        smooth
     }
 
     /// The pressure of a path `old_len` long (`old`; None: drawn without pressure) continued at its
@@ -907,6 +972,31 @@ mod tests {
         }
         assert_eq!(WidthProfile::lens().widest(), 1.0);
         assert_eq!(WidthProfile::default().widest(), 1.0);
+    }
+
+    #[test]
+    fn smoothing_pressure_preserves_ends_and_removes_a_narrow_peak() {
+        let profile = PressureProfile::from_samples([(0.0, 0.2), (0.49, 0.2), (0.5, 1.0), (0.51, 0.2), (1.0, 0.7)]).unwrap();
+        let smooth = profile.smoothed(0.1);
+        assert_eq!(smooth.at(0.0), profile.at(0.0));
+        assert_eq!(smooth.at(1.0), profile.at(1.0));
+        assert!(smooth.at(0.5) < 0.4);
+        assert_eq!(profile.smoothed(0.0), profile);
+    }
+
+    #[test]
+    fn smoothing_tracks_the_mean_between_knots_and_keeps_the_last_reading() {
+        let profile = PressureProfile::from_samples([(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)]).unwrap();
+        let smooth = profile.smoothed(0.3);
+        assert!((smooth.at(0.4) - 0.7333333333333333).abs() <= 0.012);
+        let profile = PressureProfile::from_samples([(0.0, 0.2), (0.9, 1.0), (1.0, 0.0)]).unwrap();
+        assert_eq!(profile.smoothed(0.09998).at(1.0), 0.0);
+        let remapped = PressureProfile::from_samples([(0.0, 0.2), (0.99998, 0.5), (1.0, 0.0)]).unwrap();
+        assert_eq!(remapped.at(1.0), 0.0);
+        let exact = PressureProfile { points: vec![(0.0, 0.123456), (0.5, 1.0), (1.0, 0.765432)] };
+        let smooth = exact.smoothed(0.3);
+        assert_eq!(smooth.at(0.0), exact.at(0.0));
+        assert_eq!(smooth.at(1.0), exact.at(1.0));
     }
 
     /// Widths read from a file may be absurd: the curve stays finite or falls back to the line.

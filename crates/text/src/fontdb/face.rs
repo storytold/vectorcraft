@@ -941,6 +941,16 @@ impl FontFace {
             .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
             .collect()
     }
+    /// Glyph IDs mapped only to supply characters of ligatures in a synthesized file font.
+    pub fn file_ligature_components(&self) -> Option<std::ops::Range<u32>> {
+        use skrifa::raw::TableProvider;
+        let face = self.skrifa()?;
+        let table = face.table_data(skrifa::Tag::new(crate::file_font::LIGATURE_COMPONENTS_TAG))?;
+        let &[first_hi, first_lo, end_hi, end_lo] = table.as_bytes() else { return None };
+        let first = u16::from_be_bytes([first_hi, first_lo]);
+        let end = u16::from_be_bytes([end_hi, end_lo]);
+        (first != 0 && first < end && end <= face.maxp().ok()?.num_glyphs()).then_some(u32::from(first)..u32::from(end))
+    }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {
         use skrifa::raw::TableProvider;

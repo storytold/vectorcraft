@@ -211,6 +211,8 @@ pub struct Renderer {
     /// a byte budget, and swept by frame, so the outlines of type that changes in every frame go
     /// within a few frames.
     char_strokes: FrameCache<StrokeKey, (std::sync::Weak<TextGeom>, Arc<BezPath>)>,
+    /// Expanded strokes of kept live-effect geometry, with a weak reference to the exact path.
+    effect_strokes: FrameCache<frame::EffectStrokeKey, (std::sync::Weak<BezPath>, Arc<BezPath>)>,
     /// The node being drawn on the plain-path fast path, or the path of brush art being drawn
     /// ([`Self::draw_brush_pieces`]): the owner of cached stroke outlines.
     cur: Option<Arc<Node>>,
