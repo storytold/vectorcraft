@@ -1647,6 +1647,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-font-cmap"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=46dbf9c0da54c0d14f25439297e54e6d9638e2bc#46dbf9c0da54c0d14f25439297e54e6d9638e2bc"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-font-color"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=46dbf9c0da54c0d14f25439297e54e6d9638e2bc#46dbf9c0da54c0d14f25439297e54e6d9638e2bc"
@@ -8906,6 +8914,7 @@ dependencies = [
  "craft-docpath",
  "craft-dwg",
  "craft-font-catalog",
+ "craft-font-cmap",
  "craft-font-color",
  "craft-font-features",
  "craft-font-store",
