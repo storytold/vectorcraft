@@ -29,6 +29,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Shows a handle at the center of a radial repeat that is the only selected object; drag it to move the circle the instances sit on.",
     ),
     (
+        "repeaterReleaseSelectsShapes",
+        "Object › Repeat › Release selects only a Repeater's shapes and leaves its boundary unselected. When off, Release selects the boundary too, or the group that holds the shapes and the boundary.",
+    ),
+    (
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
@@ -93,6 +97,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "easeArcEnds",
         "Open arcs with a slope between 0 and 100, or 0 and −100, leave their ends partly along the line between the ends, so they turn less sharply there and a thick stroke shows less of a hook. When off, each end leaves along its base axis.",
+    ),
+    (
+        "keepEllipseAnchorsLive",
+        "An ellipse drawn with more or fewer than 4 anchor points stays a live shape, so you can still cut it into a pie with its widgets or angles. When off, it is drawn as a plain path.",
     ),
     (
         "paintbrushClickDrawsDot",
@@ -397,6 +405,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "taskBarPaintPopover",
         "Open the Fill and Stroke color palette at the Contextual Task Bar. Off, the chips open the Swatches panel in its usual place.",
     ),
+    (
+        "swatchGroupFolders",
+        "The Swatches panel shows each color group as a folder; click a folder or press Enter on it to see its swatches, and Back to return. Off, every color group shows its swatches in the list, all groups at once.",
+    ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
     (
         "toolStripsInRow",
@@ -521,6 +533,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pdfTextAs",
         "The text of a PDF you open or embed comes in as editable type, or as outlines that look the same on a computer without its fonts.",
     ),
+    ("pdfTextAsForAi", "Use Import PDF Text As when importing the PDF pages of an AI file. Restored editing artwork keeps its editable type."),
     (
         "templatesFolder",
         "On the desktop, the folder New from Template… and Save as Template… start in; leave it blank for VectorCraft Templates in your documents folder.",

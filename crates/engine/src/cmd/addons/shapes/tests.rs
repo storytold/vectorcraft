@@ -67,7 +67,7 @@ fn default_shapes_do_not_alter_standard_documents() {
     let n = s.doc().unwrap().doc.node(ell_id).unwrap();
     assert!(n.extras().attrs.is_none());
     let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("expected live path") };
-    assert_eq!(**live, LiveShape::Ellipse { w: 80.0, h: 60.0, pie: (0.0, 360.0), xf: Affine::IDENTITY });
+    assert_eq!(**live, LiveShape::Ellipse { w: 80.0, h: 60.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 });
     assert_eq!(path, &shapes::ellipse(Rect::new(0.0, 0.0, 80.0, 60.0)));
 }
 

@@ -605,11 +605,16 @@ pub fn smooth_handles(rows: u32, cols: u32, points: &[Point]) -> Vec<[Vec2; 4]> 
     out
 }
 
+/// Whether `count` points form a nonempty mesh envelope grid of `rows` by `cols` patches.
+pub fn valid_envelope_grid_size(rows: u32, cols: u32, count: usize) -> bool {
+    rows != 0 && cols != 0 && grid_len(rows, cols) == Some(count)
+}
+
 /// A mesh envelope's grid (`rows`×`cols` patches, `points` and their `handles`; without handles
 /// the smooth ones, see [`smooth_handles`]) as a gradient mesh with black points: what the
 /// canvas draws and the Mesh tool and Direct Selection edit. `None` for a malformed grid.
 pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4]]) -> Option<GradientMesh> {
-    if rows == 0 || cols == 0 || grid_len(rows, cols) != Some(points.len()) {
+    if !valid_envelope_grid_size(rows, cols, points.len()) {
         return None;
     }
     let smooth;
