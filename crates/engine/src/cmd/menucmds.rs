@@ -667,10 +667,13 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     }
     let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
+        // The document before the transform, copies included, for the Repeater layout check below.
+        let before_extent = (objects && sc.repeater_extent && scales_change).then(|| vectorcraft_doc::Document::clone(d));
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
         let boxes: Vec<Option<Rect>> = targets.iter().map(|id| d.node(*id).and_then(|n| n.geometric_bounds_with(&symbols))).collect();
         let own: Vec<Option<Rect>> = targets.iter().map(|id| own_box(d, *id, &symbols)).collect();
+        let mut extent_targets = Vec::new();
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
             let own = own.unwrap_or(b);
@@ -708,6 +711,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let m = Affine::translate((k_mh, k_mv)) * about(o, frame.conjugate(scale));
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
+                if before_extent.is_some() && super::object::can_resize_repeater_extent(m) {
+                    extent_targets.push(*id);
+                }
                 if objects && !copy {
                     record(*id, m, sc);
                 }
@@ -715,6 +721,9 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             if objects {
                 super::object::keep_compound_aligned(d, *id, sc);
             }
+        }
+        if let Some(before) = &before_extent {
+            super::object::check_repeater_extent(d, before, &extent_targets, label)?;
         }
         Ok(targets)
     })?;

@@ -598,7 +598,14 @@ pub(crate) fn transform_anchors(
     };
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
     let ((guides, snapped), refreshed) = s.edit_reporting_snap(label, mesh_effect, |doc, live| {
+        // The document before the transform, for the Repeater layout check below.
+        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
         let snapped = transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
+        if let Some(before) = &before_extent {
+            let mut extent_targets = super::edit::outermost(before, sel.objects.clone());
+            extent_targets.retain(|id| !sel.anchors.contains_key(id));
+            super::object::check_repeater_extent(doc, before, &extent_targets, label)?;
+        }
         let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
         Ok((guides, snapped))
     })?;

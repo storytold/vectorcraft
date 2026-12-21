@@ -1120,6 +1120,122 @@ fn cells_and_copies(s: &mut Session) -> (f64, f64, u64) {
     (i["extentW"].as_f64().unwrap(), i["extentH"].as_f64().unwrap(), i["copies"].as_u64().unwrap())
 }
 
+/// A Repeater with Clipped Content off, of 0.5 point cells one point apart in its rows, in a strip
+/// 2,000 points tall, selected: the ids of its boundary and of the Repeater.
+fn thin_strip_repeater(s: &mut Session) -> (NodeId, NodeId) {
+    // The strip is 0.125 points wide in each row and crosses just the center column.
+    let boundary = id_of(&s.execute("path.create", &json!({"d": "M-2.0625 -1000 L-1.9375 -1000 L2.0625 1000 L1.9375 1000 Z"})).unwrap());
+    let square = rect(s, -0.5, -0.5, 1.0, 1.0);
+    select(s, &[boundary, square]);
+    let repeater = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 3.5, "spaceY": 0.5}),
+        )
+        .unwrap(),
+    );
+    (boundary, repeater)
+}
+
+#[test]
+fn resizing_a_grid_repeater_past_the_layout_work_limit_is_refused() {
+    let scale = json!({"sx": 100, "sy": 60000, "basis": "page"});
+    // The last case also selects an anchor of another path, so the Repeater transforms with that anchor.
+    for (command, mut params, anchor) in
+        [("object.scale", scale.clone(), false), ("object.transformEach", json!({"scaleV": 60000}), false), ("object.scale", scale, true)]
+    {
+        let mut s = session();
+        let other = rect(&mut s, 10.0, -0.5, 1.0, 1.0);
+        let (boundary, _) = thin_strip_repeater(&mut s);
+        s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": true})).unwrap();
+        if anchor {
+            s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+        }
+        let bounds = |s: &Session| s.doc().unwrap().doc.node(boundary).unwrap().geometric_bounds().unwrap();
+        let before = bounds(&s);
+        let (w, h, copies) = cells_and_copies(&mut s);
+        assert!(copies > 0);
+        let undo = undo_steps(&s);
+
+        // At a one point row step the stretch adds more rows than the work limit allows.
+        let error = s.execute(command, &params).unwrap_err();
+        assert!(error.to_string().contains("layout work limit"), "{command}: {error}");
+        assert_eq!(undo_steps(&s), undo);
+        assert_eq!(bounds(&s), before);
+        assert_eq!(cells_and_copies(&mut s), (w, h, copies));
+
+        params["repeaterExtent"] = json!(false);
+        s.execute(command, &params).unwrap();
+        let (scaled_w, scaled_h, scaled_copies) = cells_and_copies(&mut s);
+        assert!(bounds(&s).height() > before.height() && scaled_h > h);
+        assert_eq!((scaled_w, scaled_copies), (w, copies));
+    }
+}
+
+#[test]
+fn transform_each_checks_only_grid_repeaters_that_resize_their_boundaries() {
+    let transform = |enabled| {
+        let mut s = session();
+        let boundary = id_of(&s.execute("path.create", &json!({"d": "M-4 -4 L4 -4 L4 4 L-4 4 Z"})).unwrap());
+        let square = rect(&mut s, -0.5, -0.5, 1.0, 1.0);
+        select(&mut s, &[boundary, square]);
+        let repeater = id_of(
+            &s.execute(
+                "object.repeater.make",
+                &json!({"boundary": boundary.0, "clipped": false, "extentW": 0.5, "extentH": 0.5, "spaceX": 1.5, "spaceY": 1.5}),
+            )
+            .unwrap(),
+        );
+        assert!(cells_and_copies(&mut s).2 > 0);
+        s.execute("prefs.set", &json!({"key": "repeaterResizeChangesCount", "value": enabled})).unwrap();
+
+        // At the translated position, the scaled boundary is smaller than the spacing between floats.
+        s.execute("object.transformEach", &json!({"scaleH": 1e-18, "scaleV": 1e-18, "reflectX": true, "moveH": 1024, "moveV": 1024})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(repeater).unwrap().kind else { panic!("The object must be a Repeat.") };
+        assert!(!spec.repeater_fit_valid_with_doc(doc));
+        spec.clone()
+    };
+    assert_eq!(transform(false), transform(true));
+}
+
+#[test]
+fn resizing_a_grid_repeater_in_a_linked_opacity_mask_past_the_layout_work_limit_is_refused() {
+    let mut s = session();
+    let object = rect(&mut s, -1.0, -1.0, 2.0, 2.0);
+    let (_, repeater) = thin_strip_repeater(&mut s);
+    select(&mut s, &[object, repeater]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    select(&mut s, &[object]);
+
+    let mask_cells_and_copies = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let node = doc.node(object).unwrap();
+        assert!(matches!(node.kind, NodeKind::Path { .. }));
+        let mask = node.extras().mask.as_deref().unwrap();
+        assert!(mask.linked);
+        assert_eq!(mask.art.id, repeater);
+        let NodeKind::Repeat(spec) = &mask.art.kind else { panic!("The mask art must be a Repeat.") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("The mask art must be a Repeater.") };
+        let copies = spec.repeater_fit_count_with_doc(doc).unwrap();
+        (grid.extent_w, grid.extent_h, copies)
+    };
+    let (w, h, copies) = mask_cells_and_copies(&s);
+    assert!(copies > 0);
+    let undo = undo_steps(&s);
+    let mut scale = json!({"sx": 100, "sy": 60000, "basis": "page", "repeaterExtent": true});
+    let error = s.execute("object.scale", &scale).unwrap_err();
+    assert!(error.to_string().contains("layout work limit"), "{error}");
+    assert_eq!(undo_steps(&s), undo);
+    assert_eq!(mask_cells_and_copies(&s), (w, h, copies));
+
+    scale["repeaterExtent"] = json!(false);
+    s.execute("object.scale", &scale).unwrap();
+    let (scaled_w, scaled_h, scaled_copies) = mask_cells_and_copies(&s);
+    assert!(scaled_h > h);
+    assert_eq!((scaled_w, scaled_copies), (w, copies));
+}
+
 #[test]
 fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     let mut s = session();
