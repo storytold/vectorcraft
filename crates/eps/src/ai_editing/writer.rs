@@ -1664,7 +1664,7 @@ impl<'a> Writer<'a> {
 
     /// Type `n`: a text object stub naming its story in the text document ([`texts`]) when the
     /// text document can hold it, on the layers or in an envelope's contents, outside opacity
-    /// masks, pattern tiles and art cut to a clipping object; else its outlines
+    /// masks, pattern tiles, envelopes in symbols' art and art cut to a clipping object; else its outlines
     /// ([`Self::outlined_text`]). A frame of threaded area type names the story of its thread,
     /// which its first frame holds.
     fn text(&mut self, n: &Node, xy: Xy) {
@@ -1676,10 +1676,12 @@ impl<'a> Writer<'a> {
         // A symbol definition is read as self-contained, single-frame stories.
         let thread = (!self.in_symbol).then(|| doc.text_threads.iter().find(|th| th.contains(&n.id))).flatten();
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
-        // Type that can't be a stub is written as its outlines, which count their own objects.
+        // Type that can't be a stub is written as its outlines, which count their own objects. The
+        // reader doesn't open a symbol whose art holds an envelope of type: such type is written as
+        // its outlines, which writes the envelope as its art.
         if (self.hidden > 0 && contents.is_none())
             || self.clip.is_some()
-            || (self.in_symbol && !self.symbols_live)
+            || (self.in_symbol && (!self.symbols_live || contents.is_some()))
             || (thread.is_none() && !texts::holds(n, t, self.wraps_held.contains(&n.id)))
         {
             self.outlined += 1;
