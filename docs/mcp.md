@@ -11641,8 +11641,8 @@ or `edit.assignProfile`, a dimension keeps the CMYK values of colors that stay t
 edit the art it measures, or apply a style with those same colors. If you supply `options` to `dimension.update`,
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
 CMYK values. A changed color is converted through the active color settings, including an extension color changed
-while its lines are hidden. An explicit
-profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
+while its lines are hidden. Pasting or placing a dimension from RGB into a CMYK document saves the converted inks for colors other than black.
+An explicit profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
 time it is drawn, using the active color settings to convert its colors on that redraw. Dimensions drawn in RGB in
 a CMYK document are drawn again in CMYK through the opened document's profiles when it opens. A dimension whose
 recipe cannot be drawn when the document opens keeps the art it has.

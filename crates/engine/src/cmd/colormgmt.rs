@@ -21,6 +21,7 @@ use vectorcraft_color::cms::{self, ColorSettings, Intent, Model, Policy, ProofTa
 use vectorcraft_color::recolor::Neutral;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
+use vectorcraft_doc::dimension::DimensionInk;
 use vectorcraft_render::proof;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -657,14 +658,14 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
         return 0;
     }
     let conv = mode_converter(mode, intent, grays);
-    let changed = convert_colors(d, &conv);
+    let changed = convert_colors(d, &conv, false);
     convert_style_colors(d, &conv);
     changed
 }
 
 /// Every color of `d` that [`set_color_mode`] converts, converted with `conv` → how many colors of
 /// the art changed, as [`set_color_mode`] counts them.
-fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color) -> usize {
+fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> usize {
     for sw in d.swatches_iter_mut() {
         match &mut sw.paint {
             Paint::Solid { color, .. } => *color = conv(color),
@@ -701,7 +702,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
         .chain(patterns.flat_map(|p| &mut p.art))
     {
-        map_art_colors(Arc::make_mut(a), &mut count, conv, &brush_colors);
+        map_art_colors(Arc::make_mut(a), &mut count, conv, &brush_colors, initialize_dimension_inks);
     }
     // The reply counts the colors of the document's art only, not those of the graphic styles and brushes.
     let in_art = changed.get();
@@ -739,6 +740,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
                 },
                 conv,
                 &brush_colors,
+                initialize_dimension_inks,
             );
             if inks_changed {
                 brush_metadata_changed.set(true);
@@ -1050,7 +1052,7 @@ pub(crate) fn apply_open_policies_choosing(
             Color::Cmyk { .. } if cmyk_on => convert_profile_inks(&source, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
-        convert_colors(d, &conv);
+        convert_colors(d, &conv, false);
         convert_setting_colors(d, &conv);
         if bpc_skipped.get() {
             notes.push(CMYK_BPC_WARNING.into());
@@ -1067,8 +1069,8 @@ pub(crate) fn apply_open_policies_choosing(
 
 /// The colors of `d`'s art and resources ([`convert_colors`]) and of its character and paragraph
 /// styles, converted with `conv`; not its artboards' backgrounds or Document Setup's colors.
-pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color) {
-    convert_colors(d, conv);
+pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) {
+    convert_colors(d, conv, initialize_dimension_inks);
     convert_style_colors(d, conv);
 }
 
@@ -1082,12 +1084,12 @@ pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_
     let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
     let original_brushes = vectorcraft_brush::library(src);
     let layers = std::mem::take(&mut src.layers);
-    convert_art_and_style_colors(src, &conv);
+    convert_art_and_style_colors(src, &conv, true);
     src.layers = layers;
     let bases = global_bases(src);
     let brush_colors = brush_art_colors(&original_brushes);
     for n in nodes {
-        map_art_colors(n, &mut |c, link| mode_color(c, link, &bases, &conv), &conv, &brush_colors);
+        map_art_colors(n, &mut |c, link| mode_color(c, link, &bases, &conv), &conv, &brush_colors, true);
     }
 }
 
@@ -1230,11 +1232,14 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
     };
     // Which models the pasted colors use.
     let seen = std::cell::Cell::new((false, false));
-    let _ = clip.with_colors(&|c: &Color| {
-        let (rgb, cmyk) = seen.get();
-        seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
-        *c
-    });
+    let _ = clip.with_colors(
+        &|c: &Color| {
+            let (rgb, cmyk) = seen.get();
+            seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
+            *c
+        },
+        false,
+    );
     let (rgb, cmyk) = seen.get();
     out.retain(|m| if m.model == ColorMode::Rgb { rgb } else { cmyk });
     out
@@ -1295,7 +1300,7 @@ pub(crate) fn paste_profiles(
         };
         super::paint::stored_color(store.as_ref(), c)
     };
-    let mut converted = clip.with_colors(&conv);
+    let mut converted = clip.with_colors(&conv, store.is_some());
     if bpc_skipped.get()
         && let Some(line) = report.iter_mut().find(|line| line["model"] == "cmyk")
     {
@@ -1365,6 +1370,7 @@ fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
                 },
                 &|c| *c,
                 &BrushColors::new(),
+                false,
             );
         }
         by_name.entry(brush.name).or_insert(colors);
@@ -1380,9 +1386,10 @@ fn map_art_colors(
     f: &mut dyn FnMut(&Color, proof::Link) -> Color,
     convert_ink: &dyn Fn(&Color) -> Color,
     brush_colors: &BrushColors,
+    initialize_dimension_inks: bool,
 ) -> bool {
     proof::map_node_colors(n, f);
-    map_more_colors(n, f, convert_ink, brush_colors)
+    map_more_colors(n, f, convert_ink, brush_colors, initialize_dimension_inks)
 }
 
 /// Map effect colors, stroke brush keys, graph paints and label styles, and opacity mask art in
@@ -1392,6 +1399,7 @@ fn map_more_colors(
     f: &mut dyn FnMut(&Color, proof::Link) -> Color,
     convert_ink: &dyn Fn(&Color) -> Color,
     brush_colors: &BrushColors,
+    initialize_dimension_inks: bool,
 ) -> bool {
     map_effect_colors(&mut n.appearance, f);
     map_stroke_brush_keys(&mut n.appearance, f, brush_colors);
@@ -1402,8 +1410,14 @@ fn map_more_colors(
         }
         if let Some(d) = e.dimension.as_deref_mut() {
             let inks = &mut d.inks;
-            for ink in [&mut inks.line, &mut inks.extension, &mut inks.text] {
-                let converted = ink.filter(|kept| cmyk_ink(kept.color)).and_then(|mut kept| {
+            for (ink, option) in
+                [(&mut inks.line, d.options.line_color), (&mut inks.extension, d.options.extension_color), (&mut inks.text, d.options.text_color)]
+            {
+                let original = ink.filter(|kept| cmyk_ink(kept.color)).or_else(|| {
+                    (initialize_dimension_inks && option != [0, 0, 0])
+                        .then_some(DimensionInk { option, color: Color::rgb8(option[0], option[1], option[2]) })
+                });
+                let converted = original.and_then(|mut kept| {
                     kept.color = convert_ink(&kept.color);
                     cmyk_ink(kept.color).then_some(kept)
                 });
@@ -1412,12 +1426,12 @@ fn map_more_colors(
             }
         }
         if let Some(mask) = e.mask.as_deref_mut() {
-            inks_changed |= map_art_colors(Arc::make_mut(&mut mask.art), f, convert_ink, brush_colors);
+            inks_changed |= map_art_colors(Arc::make_mut(&mut mask.art), f, convert_ink, brush_colors, initialize_dimension_inks);
         }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut().filter(|c| !c.is_ruler_guide()) {
-            inks_changed |= map_more_colors(Arc::make_mut(c), f, convert_ink, brush_colors);
+            inks_changed |= map_more_colors(Arc::make_mut(c), f, convert_ink, brush_colors, initialize_dimension_inks);
         }
     }
     inks_changed
