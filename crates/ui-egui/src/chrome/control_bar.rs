@@ -121,7 +121,8 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         Row::new().show(ui, |ui, _| {
             Text::new(label).show(ui);
             for &(icon, tip, id, to) in buttons {
-                if IconButton::new(IconId::new(icon)).label(tip).show(ui).clicked() {
+                let enabled = id != "path.join" || crate::menus::enabled(app, id);
+                if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
                     run = Some((id, to.map_or_else(|| json!({}), |to| json!({ "to": to }))));
                 }
             }

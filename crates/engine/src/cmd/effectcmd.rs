@@ -99,7 +99,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Expand Appearance",
             ["Object"],
             None,
-            "{ids?|id?: [..], target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency, geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; the clipping path of a clip group or clipping layer expands to the region it clips to, with what it paints as art beside it (a plain path made a clipping path keeps its effects, and type that paints nothing and has only raster effects stays type), and one given on its own leaves the art it clips as it is; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex or when the pattern nesting limit prevents a complete render. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (a stroke outline was too complex to trim; an image in the art couldn't be decoded, as object.rasterize says; a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says; raster effects were left past the limits; or Expand Appearance skipped objects because a stroke was too complex to outline or the pattern nesting limit prevented a complete render), warningDetails? (the same warnings as separate strings), rasterLeft? (how many objects were left because of the raster limits)}",
+            "{ids?|id?: [..], target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency, geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; the clipping path of a clip group or clipping layer expands to the region it clips to, with what it paints as art beside it (a plain path made a clipping path keeps its effects, and type that paints nothing and has only raster effects stays type), and one given on its own leaves the art it clips as it is; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex, when the pattern nesting limit prevents a complete render, or when a geometry effect can't be applied in full: its result is too complex, a Transform effect can't make all its copies, its plug-in fails, is missing or is turned off, or a linked opacity mask can't take the effect. The object keeps its effects. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (a stroke outline was too complex to trim; an image in the art couldn't be decoded, as object.rasterize says; a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says; raster effects were left past the limits; or Expand Appearance skipped objects because a stroke was too complex to outline, the pattern nesting limit prevented a complete render or a geometry effect could not be applied in full), warningDetails? (the same warnings as separate strings), rasterLeft? (how many objects were left because of the raster limits)}",
             can_expand,
             expand_appearance
         ),
@@ -1490,14 +1490,18 @@ pub(super) const STROKE_TOO_COMPLEX: &str = "Expand Appearance: the stroke is to
 pub(crate) const PATTERNS_LEFT: &str =
     "Expand Appearance left some objects as they were because the pattern nesting limit prevented a complete render";
 pub(super) const PATTERN_NESTING_LIMIT: &str = "Expand Appearance: the pattern nesting limit prevented a complete render";
+/// The warning for objects skipped because a geometry effect could not be applied in full.
+pub(crate) const EFFECTS_LEFT: &str = "Expand Appearance left some objects as they were because a geometry effect could not be applied in full";
+/// Expand Appearance's error when nothing expands because a geometry effect could not be applied in full.
+pub(super) const EFFECT_INCOMPLETE: &str = "Expand Appearance: a geometry effect could not be applied in full";
 
 /// An image that would exceed the raster budget or a partial expansion that must be discarded.
 #[derive(Debug)]
 struct OverBudget;
 
 /// What one Expand Appearance has left of [`MAX_RASTER_IMAGES`] and [`MAX_RASTER_PIXELS`], and the
-/// objects it left as they are because of those limits, a failed stroke outline, or a pattern
-/// that could not be rendered.
+/// objects it left as they are because of those limits, a failed stroke outline, a pattern
+/// that could not be rendered, or a geometry effect that could not be applied in full.
 pub(crate) struct RasterBudget {
     images: u32,
     pixels: u64,
@@ -1505,32 +1509,42 @@ pub(crate) struct RasterBudget {
     /// Objects left as they are because a stroke was too complex to outline.
     pub(crate) strokes_left: usize,
     pub(crate) patterns_left: usize,
+    /// Objects left as they are because a geometry effect could not be applied in full.
+    pub(crate) effects_left: usize,
 }
 
 impl RasterBudget {
     pub(crate) fn new() -> Self {
-        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0 }
+        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0 }
     }
 
-    fn left_counts(&self) -> (usize, usize, usize) {
-        (self.left, self.strokes_left, self.patterns_left)
+    fn left_counts(&self) -> (usize, usize, usize, usize) {
+        (self.left, self.strokes_left, self.patterns_left, self.effects_left)
     }
 
     /// Count the unchanged parent once per reason in place of its discarded pieces.
-    fn leave_parent(&mut self, (raster, strokes, patterns): (usize, usize, usize)) {
+    fn leave_parent(&mut self, (raster, strokes, patterns, geometry): (usize, usize, usize, usize)) {
         self.left = raster + usize::from(self.left > raster);
         self.strokes_left = strokes + usize::from(self.strokes_left > strokes);
         self.patterns_left = patterns + usize::from(self.patterns_left > patterns);
+        self.effects_left = geometry + usize::from(self.effects_left > geometry);
     }
 
-    /// Evaluate an expansion that may bake live outlines or render pattern tiles.
+    /// Evaluate an expansion that may apply geometry effects, bake live outlines or render pattern
+    /// tiles. `None`, with the object counted once for each reason, when one of them is incomplete.
     fn try_complete<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> Option<T> {
         let before = vectorcraft_render::strict_pattern_nesting_failures();
-        let result = effects::try_live_outlines(|| evaluate(self));
+        let mut whole = true;
+        let result = effects::try_live_outlines(|| {
+            let result = effects::try_whole_effects(|| evaluate(self));
+            whole = result.is_ok();
+            result.ok()
+        });
         let incomplete_pattern = vectorcraft_render::strict_pattern_nesting_failures() != before;
         self.strokes_left += usize::from(result.is_err());
         self.patterns_left += usize::from(incomplete_pattern);
-        result.ok().filter(|_| !incomplete_pattern)
+        self.effects_left += usize::from(!whole);
+        result.ok().flatten().filter(|_| !incomplete_pattern)
     }
 
     /// Take an object's `images` of `pixels` each ([`rasterfx::raster_images`],
@@ -1792,7 +1806,8 @@ fn fresh_ids_listed(d: &mut Document, c: &mut Node, seen: &mut HashSet<NodeId>, 
 /// stroke becomes an object of its own (a stroke a path stroked by it alone, brushes as their art),
 /// geometry effects are baked, raster effects become an embedded image, and the object keeps its
 /// transparency. An object stays as it is, with what is inside it, if its raster effects' image
-/// would take `raster` past its limits or a stroke is too complex to outline.
+/// would take `raster` past its limits, a stroke is too complex to outline or a geometry effect
+/// could not be applied in full.
 pub(crate) fn expand_node(d: &mut Document, id: NodeId, brushes: &[vectorcraft_brush::Brush], out: &mut Vec<NodeId>, raster: &mut RasterBudget) {
     expand_node_except(d, id, brushes, &mut AppearanceSkip::default(), out, raster);
 }
@@ -1969,8 +1984,8 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 }
 
 /// [`expand_node`] of `n`, which need not be in `d`: `n` with its appearance expanded, `None` when
-/// there is nothing to expand or the object is left as it is because of a raster limit or a
-/// stroke outline failure. `raster` counts objects left for each of those reasons. `out` gets the
+/// there is nothing to expand or the object is left as it is because of a raster limit, a
+/// stroke outline failure or an incomplete geometry effect. `raster` counts objects left for each of those reasons. `out` gets the
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
 /// its own does. The objects `skip` lists are not expanded.
 fn expanded_node(
@@ -2127,8 +2142,8 @@ fn expanded_clipping(n: &Node, skip: &AppearanceSkip) -> Option<Node> {
 }
 
 /// Expand the object inside its Crop Marks group before assigning new ids to it and the marks.
-/// Leave the group uncommitted if a stroke could not be outlined or a partial expansion would
-/// change the seed of a remaining random Transform effect.
+/// Leave the group uncommitted if a stroke could not be outlined, a pattern or a geometry effect
+/// was incomplete, or a partial expansion would change the seed of a remaining random Transform effect.
 fn expand_crop_marks(
     d: &mut Document,
     mut group: Node,
@@ -2144,9 +2159,10 @@ fn expand_crop_marks(
     for (i, c) in group.children_mut().into_iter().flatten().enumerate() {
         let c = Arc::make_mut(c);
         if i == 0 {
-            let (left, strokes, patterns) = raster.left_counts();
+            let (left, strokes, patterns, geometry) = raster.left_counts();
             expanded = expand_in_place(d, c, brushes, skip, raster);
-            if raster.strokes_left > strokes || raster.patterns_left > patterns || (raster.left > left && has_seeded(c)) {
+            let partial = raster.strokes_left > strokes || raster.patterns_left > patterns || raster.effects_left > geometry;
+            if partial || (raster.left > left && has_seeded(c)) {
                 return Err(OverBudget);
             }
             fresh_ids_listed(d, c, &mut seen, &mut expanded, skip);
@@ -2597,6 +2613,9 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
             if raster.patterns_left > 0 {
                 return Err(EngineError::Other(PATTERN_NESTING_LIMIT.into()));
             }
+            if raster.effects_left > 0 {
+                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+            }
             if raster.left > 0 {
                 return Err(EngineError::Other(RASTER_EFFECTS_LEFT.into()));
             }
@@ -2614,6 +2633,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
         .chain((raster.left > 0).then_some(RASTER_EFFECTS_LEFT))
         .chain((raster.strokes_left > 0).then_some(STROKES_LEFT))
         .chain((raster.patterns_left > 0).then_some(PATTERNS_LEFT))
+        .chain((raster.effects_left > 0).then_some(EFFECTS_LEFT))
         .collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));

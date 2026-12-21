@@ -58,10 +58,11 @@ pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 /// encoders' notes go to `notes`, each once.
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<Vec<String>>>) -> Vec<CopyPart> {
     let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
-    let objects_limit = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
+    // The limit is a `u64`; where it does not fit a `usize`, no copy can reach it.
+    let app_max = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
     let mut parts = vec![
-        CopyPart::later(VECTORCRAFT_CLIP.mime, move || Some(private.to_private())),
-        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(objects_limit)),
+        CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
+        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
     let types = clip.flavour_types(svg, pdf, emf);
     // The SVG markup is made once, for the SVG and the text.

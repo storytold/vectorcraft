@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Document Presets",
             [],
             None,
-            "{category?: \"Recent\"|\"Saved\"|\"Mobile\"|\"Web\"|\"Print\"|\"Film & Video\"|\"Art & Illustration\"|\"Branding\"|\"Social\"} the New Document presets by category (Recent: the last sizes used; Saved: the user's presets) → {categories: [{name, presets: [{name, size: \"1920 × 1080 px\", width: pt, height: pt, units, orientation, artboards, artboardLayout: {layout, columns, rows? (a grid by column made with rows), spacing, rightToLeft}, bleed, backgroundContents, colorMode, rasterEffectsPpi, previewMode, alignNewObjectsToPixelGrid (on in the Mobile and Web presets)}]}]}; file.new {preset: name} starts from one",
+            "{category?: \"Recent\"|\"Saved\"|\"Mobile\"|\"Web\"|\"Print\"|\"Film & Video\"|\"Art & Illustration\"|\"Branding\"|\"Social\"} the New Document presets by category (Recent: the last sizes used; Saved: the user's presets) → {categories: [{name, presets: [{name, size: \"1920 × 1080 px\", width: pt, height: pt, units, orientation, artboards, artboardLayout: {layout, columns, rows? (a grid by column made with rows), spacing, rightToLeft}, bleed, backgroundContents, colorMode, rasterEffectsPpi, previewMode, alignNewObjectsToPixelGrid (on in the Mobile and Web presets)}]}], clipboard?: {name: \"Custom\", …the same fields}: New Document's Clipboard preset, as wide and tall as the visual bounds of the objects on the clipboard, in prefs unitsGeneral, listed only while prefs newDocumentClipboardPreset is on and the clipboard holds objects of a size file.new accepts}; file.new {preset: name} starts from a listed preset, and takes the clipboard settings as explicit settings (width, height, units), not by name",
             always,
             list
         ),
@@ -1053,7 +1053,31 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|n| json!({ "name": n, "presets": category(s, n).unwrap_or_default().iter().map(DocSettings::to_json).collect::<Vec<_>>() }))
         .collect();
-    Ok(json!({ "categories": categories }))
+    let mut out = json!({ "categories": categories });
+    if let Some(clipboard) = clipboard_preset(s) {
+        out["clipboard"] = clipboard.to_json();
+    }
+    Ok(out)
+}
+
+/// New Document's Clipboard preset while Preferences ▸ General ▸ New Document ▸ Offer a Clipboard
+/// Preset Sized to Copied Art (`newDocumentClipboardPreset`) is on: a Custom document as wide and
+/// tall as the visual bounds of the objects on the internal clipboard, in Preferences ▸ Units ▸
+/// General. None while the preference is off, while the clipboard holds no objects (nothing, or
+/// only artboards or guides), and when a side of the art is not one [`side_in_range`] accepts.
+pub fn clipboard_preset(s: &Session) -> Option<DocSettings> {
+    if !s.prefs.new_document_clipboard_preset {
+        return None;
+    }
+    let bounds = s.clipboard.bounds()?;
+    let (width, height) = (bounds.width(), bounds.height());
+    (side_in_range(width) && side_in_range(height)).then(|| DocSettings {
+        name: "Custom".into(),
+        width,
+        height,
+        units: s.default_units(),
+        ..DocSettings::default()
+    })
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
