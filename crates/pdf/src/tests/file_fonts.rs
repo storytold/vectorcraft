@@ -395,6 +395,15 @@ fn a_span_keeps_its_type_only_when_its_glyphs_draw_its_actual_text() {
     let text: Vec<String> = texts(&r.document).iter().map(|t| t.plain_text()).collect();
     assert_eq!(text, ["ab"], "the line whose span names an undrawn `b` is not live type");
     assert!(r.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", r.warnings);
+    let db = FontDb::global();
+    let outline = import_with_report(&longer, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let expected = glyph_boxes(db, &outline.document);
+    let actual = glyph_boxes(db, &r.document);
+    assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(actual.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1], "the conflicting line keeps its drawn glyph");
+    let (got, want) = (actual[1][0], expected[1][0]);
+    let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+    assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
 }
 
 /// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:
