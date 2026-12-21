@@ -2296,8 +2296,10 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     if t.is_empty() && blends.is_empty() {
         return Err(bad(C, "select paths or anchor points"));
     }
-    // Without its handles a path can have other bounds: a turned blend key keeps its placement.
-    holding(s, t.iter().map(|(id, _)| *id), |s| convert_points(s, &t, &blends, smooth))?;
+    // Without its handles a path or a blend's spine can have other bounds: a turned blend key that
+    // holds it keeps its placement.
+    let edited: Vec<NodeId> = t.iter().map(|(id, _)| *id).chain(blends.iter().copied()).collect();
+    holding(s, edited, |s| convert_points(s, &t, &blends, smooth))?;
     ok()
 }
 
