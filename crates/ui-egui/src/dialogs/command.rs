@@ -654,9 +654,9 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
-        // the shape past the canvas edge.
+        // the shape past the edge of the document's canvas (an infinite one is the largest).
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
-            Some(0.0..=vectorcraft_engine::MAX_COORD)
+            Some(0.0..=vectorcraft_doc::MAX_COORD_INFINITE)
         }
         ("object.path.cleanUp", "sliverWidth") | ("select.object.hairlineSlivers", "width") => Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE),
         _ => None,

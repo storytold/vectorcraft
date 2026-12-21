@@ -195,10 +195,7 @@ impl Ink {
         match *c {
             Color::Cmyk { c, m, y, k } => Color::cmyk(c, m, y, (k + amount).min(1.0)),
             Color::Gray { k } => Color::gray((k + amount).min(1.0)),
-            _ => {
-                let [r, g, b] = c.to_rgb();
-                Color::rgb((r - amount).max(0.0), (g - amount).max(0.0), (b - amount).max(0.0))
-            }
+            _ => Color::from_display_rgb(c.to_rgb().map(|v| (v - amount).max(0.0))),
         }
     }
 
@@ -1006,6 +1003,21 @@ pub fn display_inks(inks: [f32; 4]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shadow darkened from an RGB or Lab color shows that much less of each display channel,
+    /// also under a working RGB space other than sRGB.
+    #[test]
+    fn a_darkened_color_shows_as_worked_out_under_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+            for c in [Color::rgb(0.5, 0.3, 0.4), Color::lab(60.0, 30.0, 20.0)] {
+                let want = c.to_rgb().map(|v| (v - 0.2).max(0.0));
+                let got = Ink::darkened_color(&c, 0.2, false).to_rgb();
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{c:?}: {got:?}, not {want:?}");
+            }
+        });
+    }
 
     #[test]
     fn parallel_cmyk_conversion_matches_serial_with_and_without_alpha() {

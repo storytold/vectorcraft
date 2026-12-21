@@ -152,10 +152,11 @@ fn width_and_height_measurements_share_glyph_bounds() -> Result<(), String> {
         lookups.borrow_mut().push(glyph);
         glyph_bounds(&face, glyph)
     });
-    let placed = [(glyph, 0., 0., [0; 3]), (space, 500., 0., [0; 3]), (glyph, 800., 0., [0; 3])];
+    let placed =
+        [(glyph, 0., 0., Paint::solid(Color::BLACK)), (space, 500., 0., Paint::solid(Color::BLACK)), (glyph, 800., 0., Paint::solid(Color::BLACK))];
     assert!(reach(&placed[..2], &bounds).1 < reach(&placed, &bounds).1);
     assert_eq!(reach(&placed[..1], &bounds), reach(&placed[..2], &bounds), "a trailing space adds no width");
-    let unspaced = [placed[0], (glyph, 500., 0., [0; 3])];
+    let unspaced = [placed[0].clone(), (glyph, 500., 0., Paint::solid(Color::BLACK))];
     assert!(reach(&unspaced, &bounds).1 < reach(&placed, &bounds).1, "a space between glyphs adds width");
     let _ = line_metrics(&face, &placed, 24., &bounds);
     assert_eq!(*lookups.borrow(), [glyph, space], "each glyph's bounds are looked up once across the measurements");
@@ -406,7 +407,8 @@ fn positioned_marks_fit_below_the_label_and_inside_the_page() -> Result<(), Stri
     let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
     let base = face.glyph_index('A').ok_or("no base glyph")?;
     let mark = face.glyph_index('\u{301}').ok_or("no mark glyph")?;
-    let placed = [(base, 0., 0., [0; 3]), (mark, 0., 2000., [0; 3]), (mark, 0., -2000., [0; 3])];
+    let placed =
+        [(base, 0., 0., Paint::solid(Color::BLACK)), (mark, 0., 2000., Paint::solid(Color::BLACK)), (mark, 0., -2000., Paint::solid(Color::BLACK))];
     let caption = Caption { label: "72 pt", heading: Some("Sizes") };
     let mut pages = Pages::new("Proof");
     pages.label(MARGIN, MARGIN + TITLE_SIZE, "Proof", TITLE_SIZE, Pages::width())?;
@@ -501,7 +503,7 @@ fn outline_budget_counts_repeated_glyphs_across_sample_lines() -> Result<(), Str
     let mut pages = Pages::new("Proof");
     pages.remaining_outline_elements = 2 * pen.0.elements().len();
 
-    let placed = [(glyph, 0., 0., [0; 3]), (glyph, 500., 0., [0; 3])];
+    let placed = [(glyph, 0., 0., Paint::solid(Color::BLACK)), (glyph, 500., 0., Paint::solid(Color::BLACK))];
     let bounds = cache_bounds(|glyph| glyph_bounds(&face, glyph));
     pages.sample_line(&face, &placed, 24., 0., None, &bounds)?;
     let overflow = pages.sample_line(&face, &placed[..1], 24., 0., None, &bounds);

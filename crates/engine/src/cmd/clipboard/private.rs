@@ -85,7 +85,12 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
         };
         let side = serde_json::to_vec(&side).unwrap_or_default();
-        let options = vectorcraft_format::SaveOptions { compress: true, include_linked: true, ..Default::default() };
+        let options = vectorcraft_format::SaveOptions {
+            compress: true,
+            include_linked: true,
+            version: vectorcraft_format::version_for(&d),
+            ..Default::default()
+        };
         let doc = vectorcraft_format::save_with(&d, &options).unwrap_or_default();
         let mut out = Vec::with_capacity(HEADER + side.len() + doc.len());
         out.extend_from_slice(MAGIC);
@@ -216,6 +221,25 @@ mod tests {
         // A Windows read may return zero bytes past the data.
         bytes.extend([0; 16]);
         assert_eq!(Clipboard::from_private(&bytes).unwrap(), clip);
+    }
+
+    /// A copy holding an object past a standard canvas's limit keeps it through the private flavour;
+    /// a copy within the limit is written as version 5.
+    #[test]
+    fn a_copy_of_far_art_round_trips_through_the_private_flavour() {
+        let mut clip = copy();
+        let near = clip.to_private();
+        let far = [Point::new(9.0e8, 0.0), Point::new(9.0e8 + 10.0, 0.0), Point::new(9.0e8, 10.0)];
+        clip.nodes.push(Node::path(NodeId(3), PathData::single(SubPath::polyline(&far, true)), Default::default()));
+        let back = Clipboard::from_private(&clip.to_private()).unwrap();
+        assert_eq!(back.nodes.len(), 3, "the far path is kept");
+        assert_eq!(back, clip);
+        let version = |bytes: &[u8]| {
+            let side = u64::from_le_bytes(bytes[MAGIC.len() + 4..MAGIC.len() + 12].try_into().unwrap());
+            let doc = &bytes[HEADER + usize::try_from(side).unwrap()..];
+            vectorcraft_format::load_file(doc).unwrap().info.version
+        };
+        assert_eq!(version(&near), vectorcraft_format::LIVE_STAR_SINCE);
     }
 
     #[test]

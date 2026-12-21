@@ -1,6 +1,6 @@
 use super::*;
 use crate::testutil::*;
-use vectorcraft_doc::Selection;
+use vectorcraft_doc::{MAX_COORD, Selection};
 
 mod values;
 
@@ -226,6 +226,17 @@ fn anchors_at_the_points_keep_the_path_on_the_canvas() {
     let o = t.overlays(&cx);
     assert!(!o.iter().any(|o| matches!(o, Overlay::Path { .. })), "{o:?}");
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, points[2], Mods::default())), vec![]);
+}
+
+/// The canvas edge is the coordinate limit of the document the tool works on: a circle past a
+/// standard canvas is drawn on an infinite one.
+#[test]
+fn a_circle_past_the_standard_canvas_fits_an_infinite_one() {
+    let x = 3.0 * MAX_COORD;
+    let points = [Point::new(x, 0.0), Point::new(x + 100.0, 0.0)];
+    assert_eq!(circle_of(&points), None);
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(vectorcraft_doc::MAX_COORD_INFINITE);
+    assert_eq!(circle_of(&points), Some((Point::new(x + 50.0, 0.0), 50.0)));
 }
 
 /// With `dragThird` off, a click in reach of both placed points is on the nearer one: nearer the

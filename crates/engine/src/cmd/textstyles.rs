@@ -247,6 +247,8 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
         ("warichuGap", json!(v.warichu_gap)),
         ("warichuScale", json!(v.warichu_scale)),
         ("warichuAlign", json!(v.warichu_align)),
+        ("warichuCharsBefore", json!(v.warichu_chars_before)),
+        ("warichuCharsAfter", json!(v.warichu_chars_after)),
         ("akiLeft", json!(v.aki_left)),
         ("akiRight", json!(v.aki_right)),
         ("tsume", json!(v.tsume)),
@@ -648,6 +650,7 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                             "`kerningBefore` belongs to a line's first character, not to a character style (text.setRangeStyle sets it)",
                         ));
                     }
+                    CharStyle::check_whole_numbers(m).map_err(|e| bad(&c, e.message))?;
                     let mut st = with_attrs(&CharStyle::default(), m, &c)?;
                     let changed = |key: &str| m.contains_key(key) && kept.and_then(|k| k.get(key)) != m.get(key);
                     st.check_ranges(changed).map_err(|e| bad(&c, e.message))?;
@@ -1138,7 +1141,7 @@ fn unused(s: &mut Session, kind: Kind) -> Result<Value> {
 /// `paraStyle.new` takes, or whose name is empty, which are skipped. → (the styles, the names in
 /// `src` of those skipped)
 fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
-    const RANGED: [&str; 32] = [
+    const RANGED: [&str; 34] = [
         "size",
         "h_scale",
         "v_scale",
@@ -1156,6 +1159,8 @@ fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
         "tcyUpDown",
         "tcyLeftRight",
         "warichuLines",
+        "warichuCharsBefore",
+        "warichuCharsAfter",
         "warichuGap",
         "warichuScale",
         "stroke_width",

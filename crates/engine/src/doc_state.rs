@@ -1,5 +1,5 @@
 use super::error::{EngineError, Result};
-use super::history::{History, HistoryEntry, TransformAgain};
+use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
@@ -47,15 +47,23 @@ pub struct WindowView {
     /// View › Screen Mode: 0 Normal, 1 Full Screen Mode with Menu Bar, 2 Full Screen Mode, 3
     /// Presentation Mode (`view.screenMode`).
     pub screen_mode: u8,
+    /// The document's canvas, whose kind sets the zoom range ([`Self::camera_range`]).
+    pub canvas: vectorcraft_doc::CanvasKind,
 }
 
 impl WindowView {
-    /// The physical camera scale stays within these limits.
-    pub const ZOOM_RANGE: (f64, f64) = (0.0313, 640.0);
+    /// The physical camera scale of a standard canvas stays within these limits.
+    pub const ZOOM_RANGE: (f64, f64) = vectorcraft_doc::canvas::ZOOM_STANDARD;
+
+    /// The physical camera scale's limits for this window's canvas: [`Self::ZOOM_RANGE`] for a
+    /// standard canvas, wider for an infinite one.
+    pub fn camera_range(&self) -> (f64, f64) {
+        self.canvas.zoom_range()
+    }
 
     /// `zoom_range` returns this window's allowed displayed zoom ratios.
     pub fn zoom_range(&self) -> (f64, f64) {
-        let (min, max) = Self::ZOOM_RANGE;
+        let (min, max) = self.camera_range();
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
@@ -125,8 +133,6 @@ pub struct DocState {
     /// The forms Start Global Edit compared the selected object with
     /// ([`cmd::globaledit::FormCache`]). Not saved, not undoable.
     pub(crate) global_edit_forms: cmd::globaledit::FormCache,
-    /// What leaving symbol editing mode goes back to ([`cmd::symboledit`]).
-    pub(crate) symbol_edit_return: cmd::symboledit::Return,
     pub interaction: Option<Interaction>,
     /// Edits made while this is open are one undo step (a scrubbed numeric field).
     pub undo_group: Option<UndoGroup>,
@@ -586,6 +592,11 @@ impl SameContent {
 }
 
 impl DocState {
+    /// The document on the current history row, before any interaction preview.
+    pub fn history_document(&self) -> &Arc<Document> {
+        self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
+    }
+
     pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
         self.history_restores += 1;
         self.take_freed_svg_source_targets(previous_next_id);
@@ -658,7 +669,6 @@ impl DocState {
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
             global_edit_forms: Default::default(),
-            symbol_edit_return: Default::default(),
             interaction: None,
             undo_group: None,
             effect_step: None,
@@ -909,6 +919,7 @@ impl DocState {
         {
             it.doc = self.doc.clone();
         }
+        self.history.rebind_bookmarks(before.as_ptr(), &self.doc);
         self.unsaved_changes.replaced(before, &self.doc);
     }
     /// The document an undo step brings back for `start`, a document from before: the saved one
@@ -951,7 +962,7 @@ impl DocState {
                     slot => *slot = Some(paints),
                 }
                 e.recost_paints();
-                self.history.trim();
+                self.trim_history();
             }
             self.revision += 1;
         }
@@ -988,7 +999,8 @@ impl DocState {
     /// subject inference and clears any subject already kept by the group. The step keeps
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
     /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
-    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]).
+    /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]). When it enters
+    /// symbol editing, its original serial identifies the return to the saved redo steps.
     pub(crate) fn push_undo(
         &mut self,
         label: String,
@@ -1017,7 +1029,7 @@ impl DocState {
                     }
                 }
                 self.history.recost_last(&self.doc);
-                self.history.trim();
+                self.trim_history();
                 return;
             }
             g.first = Some(doc.clone());
@@ -1034,14 +1046,19 @@ impl DocState {
             None
         };
         let mut e = HistoryEntry::kept(group_label.unwrap_or(label), doc, selection, &self.doc);
+        let back = &mut self.history.symbol_edit_return;
+        if back.entry.is_none() && self.doc.symbol_edit.is_some() && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc)) {
+            back.entry = Some(e.serial());
+        }
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
         // A step named after an effect (Distort & Transform › Transform) keeps the effect's name.
         e.subject = subject.filter(|_| e.effect.is_none());
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
-        self.history.undo.push(e);
+        self.history.push_undo(e);
         let group_redo = self.undo_group.as_mut().map(|group| {
-            group.earlier_redo.extend(group.redo.drain(..).filter(|e| !e.group_redo));
+            group.redo.retain(|e| !e.group_redo);
+            group.earlier_redo.append(&mut group.redo);
             &mut group.redo
         });
         self.history.clear_redo(group_redo);
@@ -1051,7 +1068,16 @@ impl DocState {
         {
             group.undone_target = Some(target);
         }
-        self.history.trim();
+        self.trim_history();
+    }
+    /// Lets steps go while the history is over its step limit or memory budget, and the bookmarks
+    /// on states that nothing keeps within reach ([`crate::history::Holds`]).
+    pub fn trim_history(&mut self) {
+        self.history.trim(Holds::new(&self.doc, self.interaction.as_ref(), self.undo_group.as_ref()));
+    }
+    /// Removes the bookmarks on states that nothing keeps within reach ([`crate::history::Holds`]).
+    pub(crate) fn prune_bookmarks(&mut self) {
+        self.history.prune_bookmarks(Holds::new(&self.doc, self.interaction.as_ref(), self.undo_group.as_ref()));
     }
     /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
     /// whose snapshot something held a `Weak` to when a later interaction was canceled is still known.

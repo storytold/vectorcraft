@@ -1908,6 +1908,117 @@ fn keys_on_a_replaced_spine_are_hit_where_they_are_drawn() {
     }
 }
 
+/// The objects of a blend as the canvas shows them: a turned key, what a key holds, and the whole
+/// blend with its keys turned. Objects no blend moves come as they are stored.
+#[test]
+fn objects_of_a_blend_are_given_where_they_are_drawn() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let (blend, key, inside, last, plain, lead_id) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), lead.id);
+    let keys = vec![lead, Arc::new(Node::group(key, vec![bar(inside, 30.0)])), bar(last, 230.0)];
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+    d.insert(Some(l), 0, (*bar(plain, 100.0)).clone()).unwrap();
+    let is_at = |n: &Node, r: Rect| {
+        let b = n.geometric_bounds().unwrap();
+        assert!([b.x0 - r.x0, b.y0 - r.y0, b.x1 - r.x1, b.y1 - r.y1].iter().all(|off| off.abs() < 1e-6), "{b:?}, not {r:?}");
+    };
+    let first = Rect::new(5.0, 10.0, 15.0, 50.0);
+    is_at(&drawn_object(&d, key).unwrap(), first);
+    is_at(&drawn_object(&d, inside).unwrap(), first);
+    is_at(&drawn_object(&d, last).unwrap(), Rect::new(5.0, 210.0, 15.0, 250.0));
+    let whole = drawn_object(&d, blend).unwrap();
+    is_at(&whole.children().unwrap()[1], first);
+    for id in [plain, lead_id, l] {
+        assert_eq!(drawn_object(&d, id).unwrap().id, id);
+    }
+    assert!(matches!(drawn_object(&d, plain), Some(std::borrow::Cow::Borrowed(_))), "no copy of an object no blend moves");
+    assert!(drawn_object(&d, NodeId(9999)).is_none());
+    assert!(HeldKeys::of(&d, [plain, lead_id, blend]).is_empty(), "only turned keys are held");
+    assert!(!HeldKeys::of(&d, [inside]).is_empty());
+}
+
+/// [`walk_drawn`] visits every object where [`drawn_object`] and [`drawn_transform`] put it, also in
+/// a blend inside another blend's turned key and in one an envelope holds, and from an isolated
+/// object inside a key.
+#[test]
+fn a_walk_gives_objects_where_they_are_drawn() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let (key, bars) = (d.alloc_id(), [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()]);
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let nested_keys = vec![lead, bar(bars[0], 30.0), bar(bars[1], 230.0)];
+    let nested = Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: nested_keys, spec: Box::new(spec) }));
+    let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+    let keys = vec![lead, Arc::new(Node::group(key, vec![nested, bar(bars[2], 30.0)])), bar(bars[3], 230.0)];
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+    for envelope in [false, true] {
+        let (mut d, mut art) = (d.clone(), blend.clone());
+        if envelope {
+            let kind = crate::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            art = Node::new(
+                d.alloc_id(),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(art)],
+                    kind: Box::new(kind),
+                    fidelity: 100.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Box::new(craft_geom::Affine::IDENTITY),
+                },
+            );
+        }
+        d.insert(Some(l), 0, art).unwrap();
+        for (scope, expected) in [(None, &bars[..]), (Some(key), &bars[..3]), (Some(bars[1]), &bars[1..2]), (Some(NodeId(9999)), &bars[..0])] {
+            let (mut seen, mut ends) = (vec![], vec![]);
+            let every = |_: &Node| true;
+            walk_drawn(&d, scope, every, |n, drawn, m| {
+                assert_eq!(n.id, drawn.id);
+                assert_eq!(m, drawn_transform(&d, n.id), "{:?}", n.id);
+                seen.push(n.id);
+                if n.children().is_none() {
+                    assert!(*drawn == *drawn_object(&d, n.id).unwrap(), "{:?} from {scope:?}", n.id);
+                    ends.push(n.id);
+                }
+            });
+            ends.retain(|id| bars.contains(id));
+            assert_eq!(ends, expected);
+            assert_eq!(seen.first().copied(), scope.map_or(Some(l), |id| d.node(id).map(|n| n.id)));
+        }
+        for id in bars {
+            assert_ne!(drawn_transform(&d, id), craft_geom::Affine::IDENTITY, "{id:?}");
+        }
+    }
+}
+
+/// [`walk_drawn`] places a blend with turned keys only when it holds an object the caller reads.
+#[test]
+fn a_walk_places_only_the_blends_that_hold_what_it_reads() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |id, y: f64| Arc::new(Node::path(id, shapes::rectangle(Rect::new(-10.0, y - 5.0, 30.0, y + 5.0)), Appearance::default_art()));
+    let mut blends = vec![];
+    for _ in 0..2 {
+        let (lead, spec) = lead_and_turning_spec(d.alloc_id());
+        let (blend, first, last) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let keys = vec![lead, bar(first, 30.0), bar(last, 230.0)];
+        d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: keys, spec: Box::new(spec) })).unwrap();
+        blends.push((blend, first));
+    }
+    let placed = || crate::blend::PLACED_EVALUATED.with(std::cell::Cell::get);
+    let walked = |scope: Option<NodeId>, reads: NodeId| {
+        let (before, mut seen) = (placed(), vec![]);
+        walk_drawn(&d, scope, |n| n.id == reads, |n, _, _| seen.push(n.id));
+        (placed() - before, seen)
+    };
+    let [(one, first), (two, _)] = blends[..] else { panic!("two blends") };
+    assert_eq!(walked(None, one), (0, vec![one]));
+    assert_eq!(walked(Some(first), two), (0, vec![]));
+    assert_eq!(walked(None, first), (1, vec![first]));
+}
+
 /// Hit tests and transform lookups reuse the placement of turned keys until the blend changes.
 #[test]
 fn moving_over_a_blend_with_turned_keys_places_them_once_until_it_changes() {

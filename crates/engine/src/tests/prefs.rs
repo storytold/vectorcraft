@@ -728,6 +728,28 @@ fn low_latency_drawing_defaults_off_and_takes_only_a_boolean() {
     assert!(!s.prefs.low_latency_drawing);
 }
 
+/// File Handling › Show App Icon Instead of Artwork in File Explorer (#12974): off by default, for
+/// preference files written before it and for a malformed saved value, which leaves the other
+/// preferences as they are. It is a boolean only and is kept through a save/load round trip.
+#[test]
+fn explorer_app_icon_defaults_off_and_takes_only_a_boolean() {
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "explorerAppIcon"})).unwrap(), json!(false));
+    s.execute("prefs.set", &json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    for bad in [json!(1), json!(null), json!("on")] {
+        assert!(s.execute("prefs.set", &json!({"key": "explorerAppIcon", "value": bad})).is_err(), "{bad}");
+        assert!(s.prefs.explorer_app_icon);
+    }
+    let back: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(back.explorer_app_icon);
+    for saved in [json!({"keyboardIncrement": 4.0}), json!({"keyboardIncrement": 4.0, "explorerAppIcon": "yes"})] {
+        let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!((read.explorer_app_icon, read.keyboard_increment), (false, 4.0), "{saved}");
+    }
+    s.execute("prefs.reset", &json!({"category": "File Handling"})).unwrap();
+    assert!(!s.prefs.explorer_app_icon);
+}
+
 /// Performance › Linux Display Server (#1151): automatic by default, X11 by value or label, and
 /// anything else is an error that changes nothing.
 #[test]
