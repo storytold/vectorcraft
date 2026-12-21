@@ -300,6 +300,7 @@ impl Builder<'_> {
                 }
             }
         }
+        let painted = drawn.is_some();
         self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         let mut ink = outline;
         if let Some(line) = &mut self.text
@@ -307,6 +308,7 @@ impl Builder<'_> {
         {
             ink.apply_affine(m);
             line.ink.push(ink.bounding_box());
+            line.has_painted_ink |= painted;
         }
         true
     }

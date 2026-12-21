@@ -447,6 +447,25 @@ fn a_blank_glyph_under_actual_text_naming_a_letter_draws_nothing_in_a_kept_font(
     assert_eq!(path_ink(&report), None, "the blank glyph has no outline");
 }
 
+#[test]
+fn unpainted_replacement_glyphs_do_not_supply_ink() {
+    let bytes = kept_pdf("/Span << /ActualText (a) >> BDC ( ) Tj 3 Tr (a) Tj EMC");
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert!(texts(&report).is_empty(), "the visible artwork is blank");
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    assert_eq!(path_ink(&report), None);
+}
+
+#[test]
+fn a_leading_blank_does_not_move_the_first_painted_actual_text_character() {
+    let options = ImportOptions::default();
+    let reference = import_with_report(&kept_pdf("( ab) Tj"), &options).unwrap();
+    let tagged = import_with_report(&kept_pdf("/Span << /ActualText (ab) >> BDC ( ab) Tj EMC"), &options).unwrap();
+    assert_eq!(plain(&tagged), "ab");
+    let distance = (character_origin(&reference, 'a') - character_origin(&tagged, 'a')).hypot();
+    assert!(distance < 0.05, "the first painted glyph moved {distance} pt");
+}
+
 /// `TJ` adjustments between the glyphs of a span whose ActualText names their characters, in a
 /// font kept with the document, space the type as they do without the span: each character takes
 /// its own spacing.

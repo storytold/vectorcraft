@@ -833,7 +833,7 @@ impl<'p> Builder<'p> {
         // is kept as outlines too, so each glyph draws as the file does. That holds for a line
         // whose painted glyphs are all blank too (a space under ActualText naming a letter): its
         // outlines draw nothing, as the file does, where its type would draw the letter.
-        let blank = line.ink.is_empty() && glyphs.is_empty() && !line_type3;
+        let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
         if let Some((t, opacity, facts)) = line.finish() {
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
@@ -1724,12 +1724,14 @@ impl<'p> Builder<'p> {
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
+        let painted = drawn.is_some();
         self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
             line.ink.push(ink.bounding_box());
+            line.has_painted_ink |= painted;
         }
         true
     }
