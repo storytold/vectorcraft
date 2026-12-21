@@ -188,12 +188,12 @@ pub fn thread_ports(marks: &mut PortMarks, cx: &ToolContext) -> Vec<Overlay> {
     }
     for id in &cx.selection.objects {
         let Some(t) = ported(cx.doc, *id) else { continue };
-        let over = match marks.seen.remove(id) {
-            Some(((g, was), over)) if g == fonts && &was == t => over,
-            _ => vectorcraft_text::layout(FontDb::global(), t).overflow,
+        let entry = match marks.seen.remove(id) {
+            Some(((g, was), over)) if g == fonts && &was == t => ((g, was), over),
+            _ => ((fonts, t.clone()), vectorcraft_text::layout(FontDb::global(), t).overflow),
         };
-        ports(cx, *id, t, over, &mut o);
-        kept.insert(*id, ((fonts, t.clone()), over));
+        ports(cx, *id, t, entry.1, &mut o);
+        kept.insert(*id, entry);
     }
     marks.seen = kept;
     o
