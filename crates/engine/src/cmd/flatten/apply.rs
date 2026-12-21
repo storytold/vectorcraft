@@ -3318,7 +3318,7 @@ mod tests {
         let mut brush = brush;
         let BrushKind::Art(art) = &mut brush.kind else { unreachable!() };
         art.art.opacity = 1.0;
-        art.art.appearance = Appearance::basic(Paint::Pattern { pattern: "Inner tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+        art.art.appearance = Appearance::basic(Paint::Pattern { pattern: "Inner tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
         vectorcraft_brush::store(&mut d, &[brush]);
         assert!(symbol_art_shows_transparency(&d, &FlattenOptions::default()), "pattern paint from a brush tip reaches a translucent symbol");
         Arc::make_mut(&mut d.symbols[1].art).opacity = 1.0;
@@ -3338,13 +3338,13 @@ mod tests {
         let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
         let path = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(paint.clone(), Paint::None, 0.0));
         let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(path)], rule: FillRule::NonZero });
-        compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
         let id = compound.id;
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, compound).unwrap();
         let options = FlattenOptions::default();
         assert!(!symbol_art_shows_transparency(&d, &options), "compound members supply geometry, not pattern paint");
-        d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), paint.clone(), 0.0);
+        d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), paint.clone(), 0.0).into();
         assert!(!symbol_art_shows_transparency(&d, &options), "a zero-width stroke paints nothing");
         let style = CharStyle { fill: paint, ..Default::default() };
         let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", style))));
