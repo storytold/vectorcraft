@@ -1134,7 +1134,9 @@ fn normal_style_baseline_follows_mode_conversion_only_when_art_is_converted() {
         let id = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
         s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": convert})).unwrap();
         let original = first_run(&s, &id).fill;
-        if !convert {
+        if convert {
+            assert!(matches!(original, Paint::Solid { color: Color::Cmyk { .. }, .. }));
+        } else {
             assert_eq!(original, Paint::solid(Color::BLACK));
         }
         let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
