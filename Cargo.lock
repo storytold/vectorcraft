@@ -1629,6 +1629,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-font-cmap"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=56fbb719a63999d343ae590214bab7de69543740#56fbb719a63999d343ae590214bab7de69543740"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-font-color"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=56fbb719a63999d343ae590214bab7de69543740#56fbb719a63999d343ae590214bab7de69543740"
@@ -1669,6 +1677,15 @@ dependencies = [
  "log",
  "serde",
  "skrifa 0.47.0",
+]
+
+[[package]]
+name = "craft-font-metrics"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=56fbb719a63999d343ae590214bab7de69543740#56fbb719a63999d343ae590214bab7de69543740"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -8879,8 +8896,10 @@ dependencies = [
  "craft-docpath",
  "craft-dwg",
  "craft-font-catalog",
+ "craft-font-cmap",
  "craft-font-color",
  "craft-font-features",
+ "craft-font-metrics",
  "craft-font-store",
  "craft-geom",
  "craft-image-codecs",

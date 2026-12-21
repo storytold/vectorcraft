@@ -166,6 +166,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("radialRepeatCenterHandle", "General", "Repeat", "Show a Center Handle on Radial Repeats", bool),
     p!("selectSameTintPercent", "General", "Options", "Select Same Tint %", bool),
     p!("showHomeScreen", "General", "Options", "Show the Home Screen When No Documents Are Open", bool),
+    p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("alignOutsideEdges", "General", "Options", "Show Outside Edge Align Buttons", bool),

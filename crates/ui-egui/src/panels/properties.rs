@@ -476,7 +476,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(is_image, tl!("Concept to Vector"), crate::panels::concept_vector::OPEN);
     add(is_image, tl!("Mask"), "object.maskImage");
     // Remove Background at once with its defaults.
-    add(is_image, tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND);
+    let remove_background = crate::addons::image::REMOVE_BACKGROUND;
+    add(is_image && crate::menus::enabled(app, remove_background), tl!("Remove Background"), remove_background);
     let has_type = app
         .session
         .active()

@@ -16,7 +16,7 @@ use vectorcraft_doc::hit::{hit_test, walk_drawn};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind};
 
 use super::paint_owner;
-use crate::meshedit::{MeshEdit, grid_drawn_by, may_have_grid};
+use crate::meshedit::{EditPoints, MeshEdit};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -110,17 +110,17 @@ fn reaches_linked_page(cx: &ToolContext, poly: &[Point]) -> bool {
 
 /// The selection a closed loop `poly` (even-odd) makes, for the Lasso and the Polygonal Lasso:
 /// the anchor points inside it on every editable path a click can pick, and the gradient mesh
-/// points inside it, which `mesh` keeps picked, with their meshes. `add` (Shift) adds to the
+/// and envelope points inside it, which `mesh` keeps picked, with their meshes. `add` (Shift) adds to the
 /// selection and `sub` (Alt) subtracts from it. A loop that picks nothing and reaches a linked
 /// page also shows [`LINKED_PAGE`] in the status bar.
 pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point], add: bool, sub: bool) -> Vec<Action> {
     // Anchors inside the loop for every editable path the Lasso may pick.
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
-    let reads = |n: &Node| may_have_grid(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+    let reads = |n: &Node| EditPoints::may_be_on(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
     walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, m| {
-        if let Some(grid) = grid_drawn_by(n, m) {
-            inside.extend(grid.points.iter().enumerate().filter(|(_, q)| point_in_polygon(poly, q.p)).map(|(i, _)| (n.id, i)));
+        if let Some(points) = EditPoints::drawn_by(n, m) {
+            inside.extend(points.filter(|q| point_in_polygon(poly, q)).into_iter().map(|i| (n.id, i)));
         }
         if let Some(path) = drawn.path_data() {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
@@ -212,6 +212,9 @@ impl Tool for LassoTool {
     }
     fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
         Some(self.mesh.selection())
+    }
+    fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
+        self.mesh.keep(picked);
     }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).

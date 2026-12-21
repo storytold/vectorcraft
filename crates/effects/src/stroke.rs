@@ -33,6 +33,7 @@ use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile}
 
 pub(crate) use arrow::push_seg;
 pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
+pub(crate) use dash::MIN_ENTRY as MIN_DASH_ENTRY;
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use expand::expand;
 pub(crate) use gradient::gradient_meshes_reserving;

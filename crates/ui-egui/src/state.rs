@@ -669,6 +669,9 @@ pub struct UiState {
     /// A font collection picked for the Create Font window, awaiting explicit face selection.
     #[serde(skip)]
     pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
+    /// A picked font's immutable coverage browser, before any drawing is created.
+    #[serde(skip)]
+    pub(crate) font_import_coverage: Option<crate::font_studio::PendingFontCoverage>,
     /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
     #[serde(skip)]
     pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
@@ -1767,6 +1770,7 @@ impl Default for UiState {
             font_import_error: None,
             font_import_error_export: None,
             font_import_collection: None,
+            font_import_coverage: None,
             font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,
