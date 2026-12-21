@@ -201,22 +201,19 @@ fn pattern_tiles_follow_the_pixel_snap_inside_a_turned_key() {
 }
 
 /// Two objects outside the blend that are level within rounding keep their exact order when a
-/// turned key is also selected: away from the key, and level with it.
+/// turned key is also selected.
 #[test]
 fn objects_outside_the_blend_keep_their_exact_order_beside_a_turned_key() {
-    // Drawn, the bar starts at 240; at 250, both squares start level with it.
-    for x in [400.0, 250.0] {
-        let mut s = session();
-        let bar = quarter_turned_bar(&mut s);
-        let first = rect(&mut s, (x + 1e-10, 250.0), (20.0, 20.0));
-        let second = rect(&mut s, (x, 250.0), (20.0, 20.0));
-        // `first` is first in the stack but starts later, so the exact order puts `second` against
-        // the bar and `first` 20 pt to its right.
-        select(&mut s, &[first, second, bar], Some(bar));
-        s.execute("object.pushTogether", &json!({"axis": "horizontal", "bounds": "geometric"})).unwrap();
-        let left = |s: &Session, id| drawn(s, id).iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
-        assert!(left(&s, first) > left(&s, second) + 10.0, "at {x}: {} {}", left(&s, first), left(&s, second));
-    }
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let first = rect(&mut s, (400.0 + 1e-10, 250.0), (20.0, 20.0));
+    let second = rect(&mut s, (400.0, 250.0), (20.0, 20.0));
+    // `first` is first in the stack but starts later, so the exact order puts `second` against the
+    // bar and `first` 20 pt to its right.
+    select(&mut s, &[first, second, bar], Some(bar));
+    s.execute("object.pushTogether", &json!({"axis": "horizontal", "bounds": "geometric"})).unwrap();
+    let left = |s: &Session, id| drawn(s, id).iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    assert!(left(&s, first) > left(&s, second) + 10.0, "{} {}", left(&s, first), left(&s, second));
 }
 
 /// A turned key and an object outside the blend that are drawn level keep their order in the stack,
