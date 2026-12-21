@@ -158,6 +158,20 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/cloud.svg` | Lucide Icons and Contributors | https://lucide.dev (lucide-static v1.49.0; header kept in file) | ISC (`assets/icons/LICENSE-lucide.txt`) |  |
 | `assets/icons/combine.svg` | Lucide Icons and Contributors | https://lucide.dev (lucide-static v1.49.0; header kept in file) | ISC (`assets/icons/LICENSE-lucide.txt`) |  |
 | `assets/icons/copy.svg` | Lucide Icons and Contributors | https://lucide.dev (lucide-static v1.49.0; header kept in file) | ISC (`assets/icons/LICENSE-lucide.txt`) |  |
+| `assets/icons/dc-action-button-mode.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Button Mode (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-continue.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Continue Action (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-insert-select-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Insert Select Path (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-insert-stop.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Insert Stop (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-playback-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Playback Options (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-record.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Begin Recording (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-clear.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Clear Actions (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-delete.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Delete Action Sets (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-duplicate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Duplicate Action or Action Set (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-load.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Load Actions… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-replace.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Replace Actions… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Reset Actions (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-set-save.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Save Actions… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-action-stop.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Stop Playing/Recording (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-actions.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-add-points-crossings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Add Points at Crossings, on a custom toolbar |
 | `assets/icons/dc-al-bottom.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -196,12 +210,15 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-artboard-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-artboards.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-assign-profile.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Assign Profile…, on a custom toolbar |
+| `assets/icons/dc-attributes-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Attributes panel's Panel Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-auto-spell-check.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Spelling › Auto Spell Check, on a custom toolbar |
 | `assets/icons/dc-autosave.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Save Changes to File Automatically, on a custom toolbar |
 | `assets/icons/dc-average.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Average…, on a custom toolbar |
 | `assets/icons/dc-average-join.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Average & Join…, on a custom toolbar |
 | `assets/icons/dc-banner-grommets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Cutting Tools › Banner Hems and Grommets…, on a custom toolbar |
 | `assets/icons/dc-batch-trace-folder.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Document Tools › Batch Trace Folder, on a custom toolbar |
+| `assets/icons/dc-batch.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Actions panel's Batch… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-blend-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Blend Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-blend.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-blend-align-page.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | |
 | `assets/icons/dc-blend-align-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | |
@@ -220,13 +237,20 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-bounding-rectangle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Add Bounding Rectangle…, on a custom toolbar |
 | `assets/icons/dc-bring-forward.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Arrange › Bring Forward, on a custom toolbar |
 | `assets/icons/dc-bring-to-front.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Arrange › Bring to Front, on a custom toolbar |
+| `assets/icons/dc-brush-library-open.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Brush Libraries › Other Library…, on a custom toolbar |
+| `assets/icons/dc-brush-library-save.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Brush Libraries › Save Brushes…, on a custom toolbar |
 | `assets/icons/dc-brush-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Brush… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-brush-object-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Brushes panel's Options of Selected Object… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-brush-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Brushes panel's Brush Options… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-bullets-numbering.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Bullets and Numbering… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-cap-butt.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-cap-round.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-cap-square.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-cascade-windows.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Cascade, on a custom toolbar |
 | `assets/icons/dc-center-hide.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-center-show.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-char-style-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Character Style… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-char-style-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Character Style Options › Reset Panel (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-check-fold-lines.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Packaging Tools › Check Fold Lines, on a custom toolbar |
 | `assets/icons/dc-check-script.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Scripts › Check Script…, on a custom toolbar |
 | `assets/icons/dc-check-spelling.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Spelling › Check Spelling…, on a custom toolbar |
@@ -240,14 +264,20 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-clipping-mask-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Clipping Mask › Release, on a custom toolbar |
 | `assets/icons/dc-close-all.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Close All, on a custom toolbar |
 | `assets/icons/dc-close-document.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Close, on a custom toolbar |
+| `assets/icons/dc-collapse-panels.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Collapse Panels to Icons (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-collect-for-export.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Collect for Export (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-collect-multiple-assets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Collect for Export › As Multiple Assets, on a custom toolbar |
 | `assets/icons/dc-collect-single-asset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Collect for Export › As Single Asset, on a custom toolbar |
 | `assets/icons/dc-color-balance.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Adjust Color Balance…, on a custom toolbar |
 | `assets/icons/dc-color-group-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Color Group… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-color-group-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Swatches panel's Color Group Options… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-color-guide-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Color Guide panel's Color Guide Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-color-guide.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-color-mask.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Image Tools › Color Mask…, on a custom toolbar |
 | `assets/icons/dc-color-mask-apply.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Image Tools › Apply Color Mask, on a custom toolbar |
 | `assets/icons/dc-color-mask-remove.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Image Tools › Remove Color Mask, on a custom toolbar |
+| `assets/icons/dc-color-panel-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Color Panel Options (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-color-picker.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Color Picker… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-color-settings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Color Settings…, on a custom toolbar |
 | `assets/icons/dc-combine-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Artwork Cleanup › Combine Point Text, on a custom toolbar |
 | `assets/icons/dc-common-tangents.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Common Tangents…, on a custom toolbar |
@@ -256,25 +286,33 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-compound-shape.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Compound Shapes › Make Compound Shape, on a custom toolbar |
 | `assets/icons/dc-compound-shape-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Compound Shapes › Expand Compound Shape, on a custom toolbar |
 | `assets/icons/dc-compound-shape-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Compound Shapes › Release Compound Shape, on a custom toolbar |
+| `assets/icons/dc-concept-cancel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Cancel Concept to Vector (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-concept-generate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Generate Concept to Vector Styles (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-concept-to-vector.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Concept to Vector…, on a custom toolbar |
 | `assets/icons/dc-connector.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Connector toolbar icon |
+| `assets/icons/dc-consolidate-windows.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Consolidate All Windows, on a custom toolbar |
 | `assets/icons/dc-contour.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a solid rounded square inside four corner arcs, its offset outline); not derived from any other application's icon | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-control-bar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Control, on a custom toolbar |
 | `assets/icons/dc-convert-parametric.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Convert to Parametric Shape, on a custom toolbar |
 | `assets/icons/dc-convert-to-cmyk.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to CMYK, on a custom toolbar |
 | `assets/icons/dc-convert-to-grayscale.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to Grayscale, on a custom toolbar |
 | `assets/icons/dc-convert-to-rgb.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Convert to RGB, on a custom toolbar |
 | `assets/icons/dc-convert-to-shape.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Shape › Convert to Shape, on a custom toolbar |
 | `assets/icons/dc-corner-tool.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-corners.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Transform panel's Corners… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-crystallize.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-cube.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-curvature-circle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (an arch with the circle that touches it at its top, and that circle's center) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-custom-dictionary.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Custom Dictionary…, on a custom toolbar |
+| `assets/icons/dc-cut-dry-run.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Cut dialog's Dry Run (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-cutter.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Cut…, on a custom toolbar |
 | `assets/icons/dc-cycle-sizes.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (two stacked triangles, a panel's Cycle Display Sizes control) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-dash-align.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-dash-exact.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-deep-ungroup.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Artwork Cleanup › Deep Ungroup…, on a custom toolbar |
+| `assets/icons/dc-default-swatches.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Swatch Libraries › Default Swatches, on a custom toolbar |
 | `assets/icons/dc-deselect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Deselect, on a custom toolbar |
+| `assets/icons/dc-dialog-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reset (the open dialog) (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-dimension.svg` | Osama Amin | Original work, drawn for VectorCraft: a dimension line with arrowheads between two extension lines | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-dir-off.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-dir-on.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -293,6 +331,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-draw-behind.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-draw-inside.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-draw-normal.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-dxf-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | DXF Options Dialog (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-edit-original.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Original, on a custom toolbar |
 | `assets/icons/dc-edit-points-only.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Selection Tools › Edit Points Only…, on a custom toolbar |
 | `assets/icons/dc-edit-selection.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select › Edit Selection…, on a custom toolbar |
@@ -304,6 +343,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-envelope-reset-mesh.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Envelope Distort › Reset with Mesh…, on a custom toolbar |
 | `assets/icons/dc-envelope-reset-warp.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Envelope Distort › Reset with Warp…, on a custom toolbar |
 | `assets/icons/dc-envelope-top-object.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Envelope Distort › Make with Top Object, on a custom toolbar |
+| `assets/icons/dc-eps-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | EPS Options Dialog (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Expand…, on a custom toolbar |
 | `assets/icons/dc-expand-appearance.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Expand Appearance, on a custom toolbar |
 | `assets/icons/dc-expand-dashes.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Expand Dashes into Paths, on a custom toolbar |
@@ -314,11 +354,15 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-export-png.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Export As PNG…, on a custom toolbar |
 | `assets/icons/dc-export-selection.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export Selection…, on a custom toolbar |
 | `assets/icons/dc-export-svg.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Export › Export As SVG…, on a custom toolbar |
+| `assets/icons/dc-file-info-dialog.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File Info Dialog (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-file-info.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › File Info…, on a custom toolbar |
 | `assets/icons/dc-fill-area.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft: three crossing lines with the triangle they enclose filled | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-fill-none.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-fill-to-stroke.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Color Effects › Apply Fill to Stroke, on a custom toolbar |
 | `assets/icons/dc-filter.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-find-and-replace.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Find and Replace… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-find-fonts-in-folder.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Find Fonts in Folder… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-find-links-in-folder.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Find Linked Files in Folder… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-find-next.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Find Next, on a custom toolbar |
 | `assets/icons/dc-find-replace.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Find and Replace…, on a custom toolbar |
 | `assets/icons/dc-fit-artboard-to-art.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Artboards › Fit to Artwork Bounds, on a custom toolbar |
@@ -327,6 +371,9 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-flare.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-flatten-transparency.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Flatten Transparency…, on a custom toolbar |
 | `assets/icons/dc-flattener-presets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Transparency Flattener Presets…, on a custom toolbar |
+| `assets/icons/dc-flattener-preview.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Flattener Preview (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-float-all-in-windows.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Float All in Windows, on a custom toolbar |
+| `assets/icons/dc-float-in-window.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Float in Window, on a custom toolbar |
 | `assets/icons/dc-flood-fill-artboards.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Document Tools › Flood Fill Artboards…, on a custom toolbar |
 | `assets/icons/dc-fold-angle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Packaging Tools › Set Fold Angle…, on a custom toolbar |
 | `assets/icons/dc-fold-preview.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Packaging Tools › Fold Preview, on a custom toolbar |
@@ -384,6 +431,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-graph-stacked-column.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-graphic-style-break-link.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Break Link to Graphic Style (a Graphic Styles panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-graphic-style-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Graphic Style (a Graphic Styles panel command in the Command Palette), on a custom toolbar |
+| `assets/icons/dc-graphic-style-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Graphic Styles panel's Graphic Style Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-graphic-style-redefine.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Redefine Graphic Style (an Appearance panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-graphic-style-sort-by-name.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Sort by Name (a Graphic Styles panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-graphic-styles.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -394,9 +442,12 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-guide-horizontal.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a ruler down the left with a line across) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-guide-vertical.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a ruler along the top with a line down) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-help.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a question mark in a circle) | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-help-bar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Help Bar, on a custom toolbar |
 | `assets/icons/dc-hide-above.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Hide › All Artwork Above, on a custom toolbar |
 | `assets/icons/dc-hide-other-layers.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Hide › Other Layers, on a custom toolbar |
 | `assets/icons/dc-hide-unselected.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Hide › Unselected Artwork, on a custom toolbar |
+| `assets/icons/dc-hpgl-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | HP-GL Options Dialog (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-hyphenation.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Paragraph panel's Hyphenation… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-image-trace.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Image Trace › Make, on a custom toolbar |
 | `assets/icons/dc-image-trace-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Image Trace › Expand, on a custom toolbar |
 | `assets/icons/dc-image-trace-make-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Image Trace › Make and Expand, on a custom toolbar |
@@ -407,11 +458,13 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-intertwine-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Intertwine › Edit, on a custom toolbar |
 | `assets/icons/dc-intertwine-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Intertwine › Release, on a custom toolbar |
 | `assets/icons/dc-invert-colors.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Edit Colors › Invert Colors, on a custom toolbar |
+| `assets/icons/dc-javascript-files.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | SVG Interactivity panel's Link JavaScript Files… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-join-bevel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-join-miter.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-join-round.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-join-text.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Artwork Cleanup › Join Point Text, on a custom toolbar |
 | `assets/icons/dc-join.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-justification.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Paragraph panel's Justification… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-knife.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-lasso-enclosing.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-lasso-polygonal.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -419,16 +472,21 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-lasso.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-layer-clipping-mask.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Make/Release Clipping Mask (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layer-collect.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Collect in New Layer (a Layers panel command in the Command Palette), on a custom toolbar |
+| `assets/icons/dc-layer-delete.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Layers › Delete Selection (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-layer-duplicate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Duplicate Selection (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layer-flatten.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Flatten Artwork (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layer-locate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Locate Object (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layer-merge.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Merge Selected (a Layers panel command in the Command Palette), on a custom toolbar |
+| `assets/icons/dc-layer-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Layers panel's Options for Selection… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-layer-reverse.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reverse Order (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layer-select-highlighted.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Select Art of Highlighted Rows (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-layer-template.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Template (a Layers panel command in the Command Palette), on a custom toolbar |
+| `assets/icons/dc-layers-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Expand Layers Panel Rows (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-layers-filter.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Filter Layers Panel Rows (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-layers-hide-others.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Hide Others (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layers-lock-others.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Lock Others (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layers-outline-others.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Outline Others (a Layers panel command in the Command Palette), on a custom toolbar |
+| `assets/icons/dc-layers-panel-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Layers panel's Panel Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-layers-preview-all.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Preview All Layers (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layers-show-all.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Show All Layers (a Layers panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-layers-to-symbols.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Document Tools › Convert Layers to Symbols, on a custom toolbar |
@@ -443,6 +501,9 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-live-paint-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Live Paint › Release, on a custom toolbar |
 | `assets/icons/dc-live-select.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-live-select-classic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Live Paint Selection tool's 0.24 icon, shown by Tool Icons › Classic |
+| `assets/icons/dc-load-all-styles.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Load All Styles… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-load-char-styles.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Load Character Styles… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-load-para-styles.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Load Paragraph Styles… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-lock-above.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Lock › All Artwork Above, on a custom toolbar |
 | `assets/icons/dc-lock-other-layers.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Lock › Other Layers, on a custom toolbar |
 | `assets/icons/dc-mark-bounds.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Mark Bounds of Each…, on a custom toolbar |
@@ -466,6 +527,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-new-masks-inverted.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Opacity Masks Are Inverted (a Transparency panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-new-stroke.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-new-sublayer.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: a layer row with a new-item square nested under it | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-next-document.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Next Document (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-number-sequence.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Type Tools › Make Numbers Sequence…, on a custom toolbar |
 | `assets/icons/dc-object-mosaic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Create Object Mosaic…, on a custom toolbar |
 | `assets/icons/dc-objects-on-path.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft: three small squares along a curve | MIT OR Apache-2.0 |  |
@@ -489,6 +551,8 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-package.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Package…, on a custom toolbar |
 | `assets/icons/dc-page-isolated-blending.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Page Isolated Blending (a Transparency panel command in the Command Palette), on a custom toolbar |
 | `assets/icons/dc-page-knockout-group.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Page Knockout Group (a Transparency panel command in the Command Palette), on a custom toolbar |
+| `assets/icons/dc-panels-only.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Panels Except Tools and Control (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-panels-show.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Panels (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-para-bullets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft: three dots, each before a line | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-para-center.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-para-justify-all.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -555,6 +619,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-placement-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Placement Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-polar-grid.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-polygon.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-previous-document.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Previous Document (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-print-ink-fixes.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Color Effects › Print Ink Fixes…, on a custom toolbar |
 | `assets/icons/dc-print-preset-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Print Preset (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-print-presets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Print Presets…, on a custom toolbar |
@@ -566,6 +631,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-quick-actions-list.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | List Quick Actions (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-quick-actions-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Reset Quick Actions (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-quick-pen.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a line and a half circle with a dot at each point) | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-quick-pen-toolbar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Quick Pen Toolbar, on a custom toolbar |
 | `assets/icons/dc-random-fill-colors.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Color Effects › Randomize Fill Colors…, on a custom toolbar |
 | `assets/icons/dc-randomize-opacity.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Randomize Opacity…, on a custom toolbar |
 | `assets/icons/dc-raster-effects-settings.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Document Raster Effects Settings Dialog (a Command Palette command), on a custom toolbar |
@@ -611,6 +677,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-reverse.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-reverse-path.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Path › Reverse Path Direction, on a custom toolbar |
 | `assets/icons/dc-revert.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | File › Revert, on a custom toolbar |
+| `assets/icons/dc-rgb-percent.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Color panel's Toggle RGB Percent (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-rotate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-rotate-bounding-box.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Transform › Rotate Bounding Box…, on a custom toolbar |
 | `assets/icons/dc-rotate-view.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -715,15 +782,21 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-stroke-outside.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-stroke-to-fill.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Color Effects › Apply Stroke to Fill, on a custom toolbar |
 | `assets/icons/dc-stroke.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-style-library-open.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Graphic Style Libraries › Other Library…, on a custom toolbar |
+| `assets/icons/dc-style-library-save.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Graphic Style Libraries › Save Graphic Style Library…, on a custom toolbar |
 | `assets/icons/dc-swap.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-swap-objects.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Swap Objects, on a custom toolbar |
 | `assets/icons/dc-swap-objects-sizes.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Arrange Tools › Swap Objects and Sizes, on a custom toolbar |
 | `assets/icons/dc-swatch-global.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a square with a filled corner, a global process color) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-swatch-kinds.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-swatch-legend.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Color Effects › Create Swatch Legend…, on a custom toolbar |
+| `assets/icons/dc-swatch-library-open.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Swatch Libraries › Other Library…, on a custom toolbar |
+| `assets/icons/dc-swatch-library-save.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Swatch Libraries › Save Swatch Library…, on a custom toolbar |
 | `assets/icons/dc-swatch-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | New Swatch… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-swatch-process.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a square, a process color) | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-swatch-spot.svg` | VectorCraft contributors | Original work, drawn for VectorCraft (a dot in a ring, a spot color) | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-symbol-library-open.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Symbol Libraries › Other Library…, on a custom toolbar |
+| `assets/icons/dc-symbol-library-save.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Symbol Libraries › Save Symbols…, on a custom toolbar |
 | `assets/icons/dc-symbol-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Symbol Options… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-symbol-screener.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-symbol-scruncher.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -737,11 +810,21 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-tangent-circle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-tangent-circle-between.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Path Precision Tools › Tangent Circle…, on a custom toolbar |
 | `assets/icons/dc-target-contents.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Target Contents (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-task-bar.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Contextual Task Bar, on a custom toolbar |
 | `assets/icons/dc-tate-chu-yoko.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Tate-chu-yoko Settings… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-text-tweaker.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Plug-ins › Type Tools › Text Tweaker…, on a custom toolbar |
 | `assets/icons/dc-text-wrap.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Text Wrap › Make, on a custom toolbar |
 | `assets/icons/dc-text-wrap-release.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Text Wrap › Release, on a custom toolbar |
 | `assets/icons/dc-tile-edge-color.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Pattern › Tile Edge Color…, on a custom toolbar |
+| `assets/icons/dc-tile-windows.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Arrange › Tile, on a custom toolbar |
+| `assets/icons/dc-toolbar-advanced.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Advanced, on a custom toolbar |
+| `assets/icons/dc-toolbar-compact.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Compact Tools, on a custom toolbar |
+| `assets/icons/dc-toolbar-double-column.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Double Column, on a custom toolbar |
+| `assets/icons/dc-toolbar-duplicate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Duplicate Toolbar (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-toolbar-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit Toolbar (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-toolbar-manage.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Manage Toolbars…, on a custom toolbar |
+| `assets/icons/dc-toolbar-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › New Toolbar…, on a custom toolbar |
+| `assets/icons/dc-tools-panel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Tools, on a custom toolbar |
 | `assets/icons/dc-touch-type.svg` | VectorCraft contributors (designed by ham9zah) | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-tracing-presets.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit › Tracing Presets…, on a custom toolbar |
 | `assets/icons/dc-transform-each.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Transform › Transform Each…, on a custom toolbar |
@@ -779,6 +862,10 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-width-classic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Width tool's 0.24 icon, shown by Tool Icons › Classic |
 | `assets/icons/dc-width-profile.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-width.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
+| `assets/icons/dc-workspace-import.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Import Workspace… (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-workspace-manage.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Manage Workspaces…, on a custom toolbar |
+| `assets/icons/dc-workspace-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › New Workspace…, on a custom toolbar |
+| `assets/icons/dc-workspace-reset.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Reset Essentials, on a custom toolbar |
 | `assets/icons/dc-wrinkle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-zoom-large.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-zoom-small.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
@@ -895,6 +982,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `examples/ribbons.vectorcraft` | VectorCraft contributors | Original artwork built through the VectorCraft command API | MIT OR Apache-2.0 |  |
 | `examples/feature-sheet.vectorcraft` | VectorCraft contributors | Original artwork built through the VectorCraft command API | MIT OR Apache-2.0 |  |
 | `examples/perspective-city.vectorcraft` | VectorCraft contributors | Original artwork built through the VectorCraft command API | MIT OR Apache-2.0 |  |
+| `examples/plugin-fixture/check.py` | VectorCraft contributors | Original script written for VectorCraft; runs the bundled Desaturate plug-in through `vectorcraft-cli` | MIT OR Apache-2.0 |  |
 | `crates/engine/tests/fixtures/jpeg2000/checker.jp2` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | a 2 × 2 checker encoded with FFmpeg's JPEG 2000 encoder; SHA-256 `3de9c2bb5b8aaec241d939b795002a68eb3d50e41d51c43368000804ad3de057` |
 | `crates/engine/tests/fixtures/jpeg2000/checker-raw.j2k` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | a 2 × 2 checker encoded with FFmpeg's JPEG 2000 encoder; SHA-256 `76fa51ab8ccbc2534098b26b8e7fe16dd886e2b6298ba52d06a6b1bde9b61d9e` |
 | `crates/engine/tests/fixtures/jpeg2000/checker-300ppi.jp2` | VectorCraft contributors | Original test image authored for VectorCraft's tests | MIT OR Apache-2.0 | a 2 × 2 checker encoded with FFmpeg's JPEG 2000 encoder; SHA-256 `1b1aeed8975d3cdc832da6ecf5855852d07d0c490105121e61a8aefb31af009b` |

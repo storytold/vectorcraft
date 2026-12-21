@@ -1779,7 +1779,7 @@ fn load_path(path: &str) -> Result<(Plugin, Vec<u8>)> {
         };
         registry::read_js_package_bound(file, &allow, &opened).map_err(err)?
     } else {
-        let bound = |f: &std::fs::File| registry::opened_path(f).map_or(Ok(()), |real| opened(&real));
+        let bound = |f: &std::fs::File| registry::check_opened(&opened, f, file);
         crate::store::read_capped_checked(file, limits.max_module_bytes as u64, bound).map_err(EngineError::Other)?
     };
     Ok((Plugin::load(&bytes, limits).map_err(err)?.with_source(path), bytes))
@@ -2019,15 +2019,19 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
 
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
-/// checked is checked where it leads.
+/// checked is checked where it leads. A file the system fails to name is refused wherever reads
+/// are checked ([`crate::file_access::check_read_unnamed`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
-) -> impl Fn(&std::path::Path) -> std::result::Result<(), String> + Send + Sync + 'static {
-    move |real: &std::path::Path| {
-        #[cfg(unix)]
-        return scope.clone().run(|| crate::file_access::check_read_real(real));
-        #[cfg(not(unix))]
+) -> impl Fn(Option<&std::path::Path>) -> std::result::Result<(), String> + Send + Sync + 'static {
+    move |real: Option<&std::path::Path>| {
+        #[cfg(any(unix, windows))]
+        return scope.clone().run(|| match real {
+            Some(real) => crate::file_access::check_read_real(real),
+            None => crate::file_access::check_read_unnamed(),
+        });
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (&scope, real);
             Ok(())

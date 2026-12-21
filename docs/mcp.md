@@ -2885,7 +2885,10 @@ strokes, effects or a brush comes in as its drawn look (a group named after it).
 document, whole and editable: point type, area type (a story in several frames as threaded type) and type on a path,
 with its fonts, size, leading, tracking, scaling, baseline shift, fill and stroke (grey, RGB or CMYK), opacity, blend mode, alignment,
 indents and paragraph spacing. Where the text document can't say, type that shows is the page's, in its text object's
-place. Where a layer's or group's drawn look draws a copy of art with type, the import puts the page's type that
+place. A painted frame of such type comes in as a path behind it, except where a warning says its paint is left out (type
+that clips its group, or a frame nested too deep), and of the page's paths in that place only the page's drawing of the
+frame (the frame's outline within half a point, with its fill or its stroke) is left out. A page path too complex to
+compare with the frame is kept, with a warning. Where a layer's or group's drawn look draws a copy of art with type, the import puts the page's type that
 lies over that copy's other art into the copy's group, unless the file is past the import's text-object limits.
 A text object on a layer that shows and doesn't print keeps the type the text document makes for it, on that
 layer, even where the page doesn't draw it. A file whose editing data can't be decompressed or has symbols,
@@ -11331,8 +11334,12 @@ turns appearances into plain objects in one undo step: each visible fill becomes
 fill alone and each stroke a copy of the path stroked by that stroke alone, its weight, caps, joins, dashes, arrowheads,
 alignment and width profile kept as stroke attributes (a brushed stroke: its brush art), grouped in paint order
 under the object's id; each piece takes its fill's or stroke's opacity and blend mode, and the group keeps the
-object's transparency and opacity mask. Geometry effects are baked; raster effects become an embedded image at the
-document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
+object's transparency and opacity mask. Type, an image or a symbol instance that is hidden or locked in a selected
+group stays so as its art, except that the region of clipping type can lose its lock. A locked path whose Transform
+effect makes copies stays locked as its art, and the copies inside that art are unlocked. A locked path that becomes
+a group of its fills and strokes stays locked as that group, and the pieces inside it are unlocked. When a blur, feather or
+inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
+the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
 glow replaces the object with the image). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
 is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
@@ -14441,7 +14448,11 @@ control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK an
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
-default: on, a click away from a panel popped out of the icon column puts it away), `toolStripsInRow` (off by default:
+default: on, a click away from a panel popped out of the icon column puts it away), `swatchGroupFolders` (off by
+default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
+folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
+selects the group; on, each color group is a folder that a
+click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
 on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
@@ -19098,7 +19109,7 @@ below the Characters row on one path under the glyph paths, the others on one pa
 their opacity, blend mode, effects and stroke settings. Their gradients that are not placed are fixed to the type's
 layout box, as the canvas paints them, so one gradient spans every glyph. The group itself has no fills or strokes.
 It takes the type object's name, opacity, blend mode, Isolate Blending, Opacity & Mask Define Knockout Shape, opacity
-mask and effects. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
+mask and effects. Type that is hidden or locked in a selected group stays so as outlines. The effects (the object's own, which apply to the type as a whole) keep their order, settings and
 hidden state and stay live on the group; none of them is copied onto the glyph paths. Geometry effects on the group
 (Warp, Free Distort, Transform) move its placed gradients with the whole outline, as they do on the type, not with each
 glyph. Type on a perspective plane is outlined as it is drawn on the plane, also while Edit Text shows it flat, and the
@@ -19112,7 +19123,7 @@ them with the letters, and the other geometry effects do not bend them. In the c
 type also goes on clipping by its glyphs on the plane. Type with a visible 3D effect is drawn from its flat
 outlines and keeps those outlines and the live effect.
 Type without glyphs or frame paint is removed, except type that clips a group or layer. Clipping type without glyphs
-becomes an empty clipping path and goes on hiding the art. What clipping type paints becomes separate outlines: its fills
+becomes an empty clipping path and goes on hiding the art; the path is locked when the type was. What clipping type paints becomes separate outlines: its fills
 under the clipped art, its strokes over the clip group and its frame under the clip group. The frame is a path, or a
 group of that path with the type's effects when the type has any. The outlines that clip paint nothing.
 `object.expand` outlines type with this command, so Fill and Stroke expand those paths' gradients, patterns and strokes.
