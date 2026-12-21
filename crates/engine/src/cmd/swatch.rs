@@ -1072,6 +1072,7 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
     for (i, (stop, value)) in new.stops.iter_mut().zip(supplied).enumerate() {
         let Some((key, color, explicit_source)) = value else { continue };
         let relocated = !preserved[i]
+            && !explicit_source
             && occurrences.get_mut(&key).is_some_and(|count| {
                 if *count == 0 {
                     return false;
