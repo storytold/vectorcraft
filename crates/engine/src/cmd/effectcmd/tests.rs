@@ -920,6 +920,27 @@ fn expanding_transform_copies_of_a_locked_path_locks_only_the_art() {
     }
 }
 
+/// A locked object in a selected group whose shadow becomes an image under its art stays locked as
+/// the group of the image and the art, and the art in that group is unlocked.
+#[test]
+fn expanding_the_shadow_of_a_locked_object_locks_only_the_group() {
+    let (mut s, id) = session_with_rect();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "params": {}})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = true;
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let art = node(&s, id);
+    assert!(art.locked && art.appearance.effects.is_empty(), "{}", art.kind_label());
+    let members = art.children().unwrap();
+    assert!(members.iter().any(|c| matches!(c.kind, NodeKind::Image(_))), "the shadow is an image");
+    assert!(members.len() >= 2);
+    for c in members {
+        c.walk(&mut |c| assert!(!c.locked, "unlocking the group unlocks its art"));
+    }
+}
+
 /// Each copy is an object of its own (#5612).
 #[test]
 fn expand_transform_copies_makes_a_group_of_the_copies() {
