@@ -210,7 +210,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 FooterAction::new(IconId::new("list_checks"), tl!("Resume Recording All Command Types")),
                 FooterAction::new(IconId::new("save"), tl!("Save Selected as Action")).enabled(picked.is_some()),
                 if live.recording_paused {
-                    FooterAction::new(IconId::new("play"), tl!("Resume Recording"))
+                    FooterAction::new(IconId::new("circle"), tl!("Resume Recording"))
                 } else {
                     FooterAction::new(IconId::new("pause"), tl!("Pause Recording"))
                 },

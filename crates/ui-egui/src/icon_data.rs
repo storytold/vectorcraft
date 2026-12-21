@@ -121,6 +121,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-line", include_bytes!("../../../assets/icons/dc-line.svg")),
     ("dc-line-cut", include_bytes!("../../../assets/icons/dc-line-cut.svg")),
     ("dc-list-view", include_bytes!("../../../assets/icons/dc-list-view.svg")),
+    ("dc-live-action", include_bytes!("../../../assets/icons/dc-live-action.svg")),
     ("dc-live-bucket", include_bytes!("../../../assets/icons/dc-live-bucket.svg")),
     ("dc-live-bucket-classic", include_bytes!("../../../assets/icons/dc-live-bucket-classic.svg")),
     ("dc-live-select", include_bytes!("../../../assets/icons/dc-live-select.svg")),

@@ -380,7 +380,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("tabs", "Tabs", "align-horizontal-justify-start"),
     ("history", "History", "history"),
     ("actions", "Actions", "dc-actions"),
-    (crate::panels::live_action::ID, "Live Action", "automate"),
+    (crate::panels::live_action::ID, "Live Action", "dc-live-action"),
     ("info", "Info", "info"),
     ("docInfo", "Document Info", "dc-list-view"),
     ("navigator", "Navigator", "map"),
