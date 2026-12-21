@@ -69,6 +69,13 @@ fn timing_readout(app: &VectorcraftApp, render: &str, ui_name: &str) -> [String;
     [format!("{render} {:.1} ms", app.perf.render_ms), format!("{ui_name} {:.1} ms", app.perf.frame_ms), fps]
 }
 
+/// The navigator and its surrounding status slot share the reading of the artboard names.
+fn artboard_names_version(app: &VectorcraftApp, ctx: &egui::Context) -> u64 {
+    crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
+        app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
+    })
+}
+
 /// Sample at the status slot's turn. Clock repaint scheduling and crash-log acknowledgement
 /// happen in the body, so those passes must run it.
 pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
@@ -82,9 +89,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         let notes = status_notes(&app.ui);
         (status_message(app), (!notes.is_empty()).then(|| listed_notes(&app.ui, notes, MAX_LISTED_NOTES)))
     });
-    let artboards = crate::dock::inputs::derived(ctx, "status-artboard-names", app.session.active().map(|d| (d.uid, d.reverts, d.revision)), || {
-        app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
-    });
+    let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
         ctx,
         "status-slot",
@@ -209,8 +214,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
-        let artboards = st.map_or_else(Vec::new, |d| d.doc.artboards.iter().map(|a| a.name.as_str()).collect());
-        let navigator = ArtboardNavigator { cur: nav.cur, artboards, lang, picked: Outbox::new(&mut picks) };
+        let artboards = st.map_or(&[][..], |d| d.doc.artboards.as_slice());
+        let names_version = artboard_names_version(app, ui.ctx());
+        let navigator = ArtboardNavigator { cur: nav.cur, artboards, names_version, lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
@@ -378,7 +384,9 @@ struct ArtboardNavigator<'a> {
     cur: usize,
     /// The names of the active document's artboards, in order, which the navigator lists. Edits that leave them
     /// alone, such as the frames of a drag, replay the controls.
-    artboards: Vec<&'a str>,
+    #[memo_props(covered_by = "names_version", reason = "the artboard names and their order are sampled for this version")]
+    artboards: &'a [vectorcraft_doc::Artboard],
+    names_version: u64,
     #[memo_props(hash = "an interface language: an index into the languages offered")]
     lang: crate::i18n::Lang,
     /// What the controls chose in the pass.
@@ -435,7 +443,7 @@ fn show_artboards(p: &mut ArtboardNavigator<'_>, ui: &mut Ui) {
             p.picked.send(NavigationPick::Artboard(json!(to)));
         }
     }
-    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, name)| Entry::new(i, format!("{}  {}", i + 1, name))).collect();
+    let boards: Vec<Entry<usize>> = p.artboards.iter().enumerate().map(|(i, board)| Entry::new(i, format!("{}  {}", i + 1, board.name))).collect();
     let mut go = None;
     Field::new(tl!("Artboard")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
         // With no document the navigator shows a dash, as the info readout does.

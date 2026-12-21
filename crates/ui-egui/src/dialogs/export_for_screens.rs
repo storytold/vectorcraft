@@ -30,6 +30,7 @@
 //! name being typed to save a preset (absent when not saving).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, GesturePhase, IconId, ItemSource, Selection, SelectionChange};
@@ -146,7 +147,7 @@ pub(crate) fn saved_rows(saved: &Map<String, Value>) -> (Vec<Value>, Option<&str
 /// Open the dialog on its Assets tab with `checked` assets checked (every asset when `None`).
 pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
     open(app);
-    let shown: Vec<u64> = active_doc(app).map(|doc| picture_assets(doc).iter().map(|a| a.id).collect()).unwrap_or_default();
+    let shown: Vec<u64> = active_doc(app).map(|doc| picture_assets(doc).map(|a| a.id).collect()).unwrap_or_default();
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(dialog_id(KIND)) else { return };
@@ -167,7 +168,7 @@ pub(crate) fn open_assets(app: &mut VectorcraftApp, checked: Option<&[u64]>) {
 /// chosen instead.
 pub fn open(app: &mut VectorcraftApp) {
     let (n, saved, assets) = active_doc(app)
-        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), picture_assets(doc).iter().map(|a| a.id).collect::<Vec<_>>()))
+        .map(|doc| (doc.artboards.len(), doc.export_settings.clone(), picture_assets(doc).map(|a| a.id).collect::<Vec<_>>()))
         .unwrap_or_default();
     let get = |k: &str| saved.get(k).filter(|v| !v.is_null());
     let flag = |k: &str, default: bool| get(k).and_then(Value::as_bool).unwrap_or(default);
@@ -521,14 +522,14 @@ fn boards(n: usize, fields: &Map<String, Value>) -> Vec<bool> {
 
 /// The document's assets exported as pictures, in panel order: 3D assets export as mesh files from
 /// the Asset Export panel (`assets.export3D`).
-fn picture_assets(doc: &Document) -> Vec<&ExportAsset> {
-    doc.assets.iter().filter(|a| a.format_3d.is_none()).collect()
+fn picture_assets(doc: &Document) -> impl Iterator<Item = &ExportAsset> {
+    doc.assets.iter().filter(|a| a.format_3d.is_none())
 }
 
 /// The checked picture assets that are still in the document, in panel order.
 fn checked_assets(doc: Option<&Document>, fields: &Map<String, Value>) -> Vec<u64> {
-    let on: Vec<u64> = fields.get("assets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-    doc.map(|doc| picture_assets(doc).iter().map(|a| a.id).filter(|id| on.contains(id)).collect()).unwrap_or_default()
+    let on: HashSet<u64> = fields.get("assets").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    doc.map(|doc| picture_assets(doc).map(|a| a.id).filter(|id| on.contains(id)).collect()).unwrap_or_default()
 }
 
 /// Renames the artboard with id `board` to `text` (trimmed); an empty or unchanged name does nothing.
@@ -989,8 +990,9 @@ impl ExportForScreensDialog {
     fn asset_items(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let Some(shown) = &self.doc else { return };
         let (key, reverts, doc) = (shown.key, shown.reverts, &*shown.doc);
-        let assets = picture_assets(doc);
+        let assets: Vec<_> = picture_assets(doc).collect();
         let mut on = checked_assets(Some(doc), fields);
+        let checked_ids: HashSet<_> = on.iter().copied().collect();
         let items = Items(assets.iter().map(|a| (a.id, a.name.clone())).collect());
         let caption = |at: usize| items.0.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| {
@@ -998,7 +1000,7 @@ impl ExportForScreensDialog {
                 crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), doc, a, rect);
             }
         };
-        let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| on.contains(id));
+        let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| checked_ids.contains(id));
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
         let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
@@ -1009,6 +1011,7 @@ impl ExportForScreensDialog {
         if let Some((id, name)) = picks.renamed {
             self.rename = Some((self.renaming_in.take().unwrap_or((key.0, reverts)), Renamed::Asset(id), name));
         }
+        let toggled = !picks.toggled.is_empty();
         for id in picks.toggled {
             if on.contains(&id) {
                 on.retain(|a| *a != id);
@@ -1018,7 +1021,7 @@ impl ExportForScreensDialog {
         }
         // The grid reveals the asset once; the request is then spent.
         fields.remove("__scrollTo");
-        if on != checked_assets(Some(doc), fields) {
+        if toggled && on != checked_assets(Some(doc), fields) {
             fields.insert("assets".into(), json!(on));
         }
     }

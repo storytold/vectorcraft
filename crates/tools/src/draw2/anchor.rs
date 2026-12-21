@@ -365,6 +365,8 @@ impl NearestKey {
 pub struct AnchorTool {
     id: &'static str,
     state: State,
+    /// The visible direction handle under the pointer in the current document and view.
+    handle_hover: Option<crate::guides::HandleHover>,
     /// Smart guides of the handle being dragged, and what it snaps to.
     guides: Vec<Overlay>,
     snap: HandleSnap,
@@ -385,6 +387,16 @@ pub struct AnchorTool {
 }
 
 impl AnchorTool {
+    fn update_handle_hover(&mut self, cx: &ToolContext, p: Point) {
+        if matches!(self.state, State::Idle)
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some(q) = Self::hovered_handle(cx, p)
+        {
+            self.handle_hover = Some(crate::guides::HandleHover::new(cx, q));
+        }
+    }
+
     pub fn new(id: &str) -> Self {
         let id: &'static str = match id {
             "deleteAnchor" => "deleteAnchor",
@@ -395,6 +407,7 @@ impl AnchorTool {
         Self {
             id,
             state: State::Idle,
+            handle_hover: None,
             guides: vec![],
             snap: HandleSnap::default(),
             scissors_snap: DrawSnap::default(),
@@ -751,6 +764,26 @@ impl AnchorTool {
         target
     }
 
+    /// Only the handle that Anchor Point would actually edit gets the hover label. Avoid a full
+    /// path hit-test when the pointer is not near any shown handle.
+    pub(crate) fn hovered_handle(cx: &ToolContext, p: Point) -> Option<Point> {
+        let point = cx.point_tol();
+        let spines = crate::direct::selected_spines(cx);
+        if hit_handle_over(cx, p, point, || anchor_owners(cx)).is_none()
+            && !spines.iter().any(|(_, path)| Self::spine_handle(cx, path, p, point).is_some())
+        {
+            return None;
+        }
+        let (a, out) = match Self::press_target(cx, p) {
+            State::Handle { id, si, ai, out, .. } => (drawn::anchor(cx.doc, id, si, ai)?, out),
+            State::SpineHandle { id, ai, out, .. } => {
+                (spines.iter().find(|(blend, _)| *blend == id)?.1.subpaths.first()?.anchors.get(ai).copied()?, out)
+            }
+            _ => return None,
+        };
+        Some(if out { a.h_out } else { a.h_in })
+    }
+
     /// Unlike Direct Selection, Anchor Point has no remembered focus after a
     /// tool switch. Show the handles on selected blends so they stay editable.
     fn spine_overlays(cx: &ToolContext) -> Vec<Overlay> {
@@ -885,6 +918,7 @@ impl Tool for AnchorTool {
         if began { vec![Action::Cancel] } else { vec![] }
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         let p = ev.pos;
         if self.id == "scissors" && ev.mods.alt {
             self.clear_scissors_snap();
@@ -916,6 +950,10 @@ impl Tool for AnchorTool {
                 vec![]
             }
             ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
+            ("anchorPoint", PointerKind::Move) => {
+                self.update_handle_hover(cx, p);
+                vec![]
+            }
             ("anchorPoint", PointerKind::Down) => {
                 self.space_resume = None;
                 self.state = Self::press_target(cx, p);
@@ -1122,12 +1160,14 @@ impl Tool for AnchorTool {
         }
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.handle_hover = None;
         self.clear_scissors_snap();
     }
     fn wants_rehover(&self) -> bool {
         self.id == "scissors" && self.scissors_hover.is_some()
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.clear_scissors_snap();
         self.measure = None;
         let st = std::mem::replace(&mut self.state, State::Idle);
@@ -1150,6 +1190,11 @@ impl Tool for AnchorTool {
         }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
+        }
+        if matches!(self.state, State::Idle)
+            && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
+        {
+            out.push(label);
         }
         if self.id == "scissors"
             && let Some(h) = self.current_scissors_hover(cx)

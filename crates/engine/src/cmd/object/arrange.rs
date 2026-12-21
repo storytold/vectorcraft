@@ -259,6 +259,12 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 new_sel.push(c.id);
                 out.push(c);
             }
+            if let Some(parent) = d.parent_of(*id).and_then(|parent| d.node_mut(parent))
+                && let Some(bounds) = parent.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut())
+                && let Some(at) = bounds.paint.iter().position(|paint| paint == id)
+            {
+                bounds.paint.splice(at..=at, out.iter().map(|n| n.id));
+            }
             ungrouped.push((*id, out));
         }
         d.insert_beside(ungrouped, true)?;

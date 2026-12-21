@@ -4,7 +4,7 @@ use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
 use vectorcraft_render::effects::stroke::trim_key;
-use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
+use vectorcraft_tools::distort::perspective::widget::{WidgetOptions, WidgetPlace};
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::meshedit::MeshPointSelection;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
@@ -42,11 +42,21 @@ pub(crate) struct HoverKey {
     behind_armed: bool,
 }
 
+/// The handle a borrowed Direct Selection tool would take from the Pen at the last hover.
+#[derive(Clone, Copy)]
+pub(crate) struct BorrowedHandleHover {
+    key: HoverKey,
+    view: ViewInfo,
+    widget: WidgetOptions,
+    pointer: Point,
+    point: Point,
+}
+
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 
 /// View state the tools need from the frontend.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewInfo {
     pub zoom: f64,
     pub outline: bool,
@@ -377,6 +387,7 @@ impl Session {
         if hold_is_current && !self.pointer_held && !self.tool_editing() && self.lender.is_none() {
             self.lent_selection_override = Some(if current == "selection" { "directSelection" } else { "selection" });
             self.hover_lent = None;
+            self.borrowed_handle_hover = None;
         }
         Some(drawing)
     }
@@ -390,6 +401,7 @@ impl Session {
     pub fn clear_lent_selection_override(&mut self) {
         if self.lent_selection_override.take().is_some() {
             self.hover_lent = None;
+            self.borrowed_handle_hover = None;
         }
     }
 
@@ -1083,7 +1095,39 @@ impl Session {
     }
 
     fn pointer_now(&mut self, ev: &PointerEvent, view: ViewInfo) -> Result<Vec<UiRequest>> {
-        self.pointer_event(ev, view, true)
+        self.borrowed_handle_hover = None;
+        let result = self.pointer_event(ev, view, true);
+        if result.is_ok() {
+            self.note_borrowed_handle_hover(ev, view);
+        }
+        result
+    }
+
+    fn note_borrowed_handle_hover(&mut self, ev: &PointerEvent, view: ViewInfo) {
+        if self.tool.id() != "pen"
+            || ev.kind != PointerKind::Move
+            || !ev.mods.cmd
+            || ev.mods.space
+            || self.pointer_held
+            || self.tool_editing()
+            || self.lender.is_some()
+            || !self.prefs.anchor_path_labels
+            || !view.smart_guides
+            || view.pixel_preview
+            || self.lent_tool_at(ev.pos, &ev.mods, view) != Some("directSelection")
+        {
+            return;
+        }
+        let point = self.with_tool_cx(view, |_, cx| {
+            vectorcraft_tools::direct::DirectSelectionTool::new(false).hovered_handle(cx, ev.pos, Mods { cmd: false, ..ev.mods })
+        });
+        self.borrowed_handle_hover = point.map(|point| BorrowedHandleHover {
+            key: self.hover_key(&ev.mods),
+            view,
+            widget: self.prefs.perspective_widget,
+            pointer: ev.pos,
+            point,
+        });
     }
 
     /// The active document (its uid) and [`Session::history_steps`] while a press is held, until
@@ -1704,12 +1748,14 @@ impl Session {
 
     /// The pointer stopped hovering for the active tool ([`vectorcraft_tools::Tool::hover_ended`]).
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
+        self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
     }
 
     /// A press on the canvas went to the view tools and not to the active tool
     /// ([`vectorcraft_tools::Tool::press_elsewhere`]).
     pub fn tool_press_elsewhere(&mut self) {
+        self.borrowed_handle_hover = None;
         self.tool.press_elsewhere();
     }
 
@@ -1863,6 +1909,19 @@ impl Session {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
         let mut v = self.with_tool_cx(view, |t, cx| t.overlays(cx));
+        if let Some(hover) = self.borrowed_handle_hover
+            && hover.key == self.hover_key(&hover.key.mods)
+            && hover.view == view
+            && hover.widget == self.prefs.perspective_widget
+            && self.prefs.anchor_path_labels
+            && !self.pointer_held
+            && !self.tool_editing()
+            && self.lender.is_none()
+        {
+            v.retain(|o| !matches!(o, Overlay::Label { .. }));
+            let color = self.with_tool_cx(view, |_, cx| cx.smart_guide_color);
+            v.push(Overlay::Label { p: hover.point, text: "handle".into(), color });
+        }
         // The Type tools draw the ports of selected type themselves.
         if !matches!(self.tool.id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath") {
             let mut marks = std::mem::take(&mut self.port_marks);
@@ -1897,6 +1956,11 @@ impl Session {
     /// The pointer the active tool shows at `p`. With Cmd held, the pointer of the selection tool a
     /// press would borrow ([`Self::lend_selection_tool`]).
     pub fn cursor(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Cursor {
+        if self.borrowed_handle_hover.is_some_and(|hover| {
+            hover.key != self.hover_key(&mods) || hover.pointer != p || hover.view != view || hover.widget != self.prefs.perspective_widget
+        }) {
+            self.borrowed_handle_hover = None;
+        }
         self.note_cmd_held(&mods);
         // While an edit is computed, a Cmd press is held for the active tool, which shows it is busy.
         // Cmd pressed once a drag is under way lends nothing, so the tool keeps its pointer.
