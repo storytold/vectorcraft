@@ -366,16 +366,82 @@ fn which_lines_leave_the_tracking_after_their_last_character_out() {
     let mut vertical = centred("Wave");
     vertical.vertical = true;
     assert_eq!(trailing(&vertical), [0.0], "vertical type");
-    // Type on a path, centred: as wide as all its advances.
+    // Type on a path: its line runs along the path, and its alignment leaves the tracking out
+    // along it (`a_line_on_a_path_leaves_its_last_characters_tracking_out`).
     let mut on_path = centred("Wave");
-    let w = width(&on_path);
+    on_path.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(500.0)), start: 0.0, end: None };
+    assert_eq!(trailing(&on_path), [0.0], "type on a path");
+}
+
+/// A straight path `len` long, left to right along y = 50.
+fn straight_path(len: f64) -> kurbo::BezPath {
     let mut line = kurbo::BezPath::new();
     line.move_to((0.0, 50.0));
-    line.line_to((500.0, 50.0));
-    on_path.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
-    let lay = layout(db(), &on_path);
-    assert_eq!(lay.lines[0].trailing, 0.0, "type on a path");
-    assert!((lay.glyphs[0].origin.x - (500.0 - w) / 2.0).abs() < 1e-6, "{}", lay.glyphs[0].origin.x);
+    line.line_to((len, 50.0));
+    line
+}
+
+/// Centred and right-aligned type on a path is aligned along the path without the tracking after
+/// its last character, as point type is: the page of users' `.ai` files centres tracked path type
+/// so. The tracking stays in the last glyph's advance, a line that ends in a space keeps it, and
+/// what fits on the path is as before.
+#[test]
+fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    // 200/1000 of a 20 pt em.
+    let (st, after) = (CharStyle { tracking: 200.0, ..style(20.0) }, 4.0);
+    let on_path = |text: &str, len: f64, justify: Justify| {
+        let mut o = point(text, st.clone());
+        o.para.justify = justify;
+        o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(len)), start: 0.0, end: None };
+        layout(db(), &o)
+    };
+    let end = |l: &TextLayout| {
+        let last = l.glyphs.last().unwrap();
+        last.origin.x + last.advance
+    };
+    let w = width(&point("Wave", st.clone()));
+    assert!(near(on_path("Wave", 500.0, Justify::Left).glyphs[0].origin.x, 0.0), "left aligned, it starts at the path's start");
+    let centred = on_path("Wave", 500.0, Justify::Center);
+    assert!(
+        near(centred.glyphs[0].origin.x, (500.0 - (w - after)) / 2.0),
+        "centred from {}, not {}",
+        centred.glyphs[0].origin.x,
+        (500.0 - (w - after)) / 2.0
+    );
+    assert!(near(end(&centred) - centred.glyphs[0].origin.x, w), "the last glyph keeps its tracking");
+    let right = on_path("Wave", 500.0, Justify::Right);
+    assert!(near(end(&right) - after, 500.0), "right aligned, the last glyph ends {} past the path's end", end(&right) - after - 500.0);
+    // A line that ends in a space is aligned with all its advances.
+    let spaced = on_path("Wave ", 500.0, Justify::Center);
+    assert!(
+        near(spaced.glyphs[0].origin.x, (500.0 - width(&point("Wave ", st.clone()))) / 2.0),
+        "before a space, centred from {}",
+        spaced.glyphs[0].origin.x
+    );
+    // A path just as long as the line holds all of it, centred or right aligned; one shorter, by
+    // less than that tracking, doesn't.
+    for justify in [Justify::Center, Justify::Right] {
+        let fits = on_path("Wave", w, justify);
+        assert!(!fits.overflow && fits.glyphs.len() == 4, "{justify:?}: a path as long as the line holds it");
+        let short = on_path("Wave", w - after / 2.0, justify);
+        assert!(short.overflow && short.glyphs.len() == 3, "{justify:?}: a path shorter than the line doesn't hold it");
+        assert!(near(short.glyphs[0].origin.x, 0.0), "{justify:?}: what fits starts at the path's start, not {}", short.glyphs[0].origin.x);
+    }
+    // On an open path the last glyph stays on it, even with more tracking than its width.
+    let wide = CharStyle { tracking: 2000.0, ..style(20.0) };
+    let mut o = point("Wil", wide.clone());
+    o.para.justify = Justify::Right;
+    let w = width(&point("Wil", wide));
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(w + 50.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    let (l, prev) = (&lay.glyphs[2], &lay.glyphs[1]);
+    assert!(l.origin.x > prev.origin.x + prev.advance - 1e-6, "the l starts {} after the i's step", l.origin.x - prev.origin.x - prev.advance);
+    assert!(
+        l.origin.x + l.advance / 2.0 <= w + 50.0 + 1e-6,
+        "the l's step is centred {} past the path's end",
+        l.origin.x + l.advance / 2.0 - w - 50.0
+    );
 }
 
 /// Justification… Desired Glyph Scaling scales each glyph's advance with the tracking in it: an
