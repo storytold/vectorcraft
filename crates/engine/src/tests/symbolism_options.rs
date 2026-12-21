@@ -936,11 +936,81 @@ fn the_styler_refuses_a_style_without_a_fill() {
         refused(&mut s, "symbol.adjust", p, "graphic style `Black Outline` has no fill to apply");
     }
     assert_eq!(fills(&s, a), stain);
-    let r = adjust(
+    // Average with that style, or with none, moves the stained instance's amount toward the mean
+    // of it and an unstained one beside it, keeping its paint; an unknown name is still refused.
+    let b = dot(&mut s, 110.0, 150.0);
+    let average = |style: Value| json!({"tool": "style", "points": [[105, 150]], "radius": 40, "intensity": 10, "method": "average", "style": style});
+    refused(&mut s, "symbol.adjust", average(json!("No Such Style")), "unknown graphic style `No Such Style`");
+    for style in [json!("Black Outline"), Value::Null] {
+        let mut t = session();
+        let a = stained_dot(&mut t);
+        dot(&mut t, 110.0, 150.0);
+        assert!(adjust(&mut t, average(style.clone()))["count"].as_u64().unwrap() >= 1, "{style}");
+        let f = fills(&t, a);
+        assert_eq!(f.len(), 1, "{style}: {f:?}");
+        assert_eq!(f[0].0, stain[0].0, "{style}: the stain's paint stays");
+        assert!(f[0].1 < 1.0 && f[0].1 > 0.0, "{style}: toward the mean: {f:?}");
+    }
+    assert!(fills(&s, b).is_empty());
+}
+
+/// With no fill on any instance under the brush and no style, Average with the Styler has no
+/// paint to apply and leaves every instance as it is.
+#[test]
+fn average_with_the_styler_and_no_paint_changes_nothing() {
+    let mut s = session();
+    dot(&mut s, 100.0, 150.0);
+    dot(&mut s, 110.0, 150.0);
+    let before = state(&s);
+    let r = adjust(&mut s, json!({"tool": "style", "points": [[105, 150]], "radius": 40, "intensity": 10, "method": "average"}));
+    assert_eq!(r["count"], 0);
+    assert!(state(&s) == before);
+}
+
+/// Style: User Defined with no style chosen gives a sprayed instance no style, even when the
+/// document's first style after the default one has a fill: the User Defined stain stays.
+#[test]
+fn the_sprayer_without_a_chosen_style_keeps_the_stain() {
+    let mut s = session();
+    s.execute("graphicStyle.delete", &json!({"name": "Black Outline"})).unwrap();
+    assert!(!s.doc().unwrap().doc.graphic_styles[1].appearance.fill_paint().is_none(), "a style with a fill follows the default one");
+    let p = json!({"name": "Dot", "points": [[200, 150]], "radius": 4, "attributes": {"stain": "userDefined", "style": "userDefined"}, "color": "#0000ff"});
+    let set = NodeId(s.execute("symbol.spray", &p).unwrap()["id"].as_u64().unwrap());
+    let f = fills(&s, members(&s, set)[0]);
+    assert_eq!(f.len(), 1, "{f:?}");
+    let rgb = f[0].0.color().map(|c| c.to_rgb());
+    assert!(rgb.is_some_and(|[r, g, b]| r < 0.01 && g < 0.01 && b > 0.99), "the blue stain, not the style's fill: {f:?}");
+}
+
+/// Alt with the Symbol Styler and Method Random takes off each instance's own share of the style:
+/// from none to the User Defined amount, different from one instance to the next.
+#[test]
+fn random_alt_with_the_styler_reduces_each_instance_by_its_share() {
+    let mut s = session();
+    let ring: Vec<NodeId> = (0..6)
+        .map(|i| {
+            let a = f64::from(i) * std::f64::consts::TAU / 6.0;
+            dot(&mut s, 100.0 + 5.0 * a.cos(), 150.0 + 5.0 * a.sin())
+        })
+        .collect();
+    let sunshine = s.doc().unwrap().doc.graphic_styles.iter().find(|g| g.name == "Sunshine").unwrap().appearance.fill_paint();
+    adjust(&mut s, json!({"tool": "style", "points": [[100, 150]], "radius": 1000, "intensity": 10, "style": "Sunshine"}));
+    adjust(&mut s, json!({"tool": "style", "points": [[100, 150]], "radius": 1000, "intensity": 10, "style": "Sunshine"}));
+    adjust(
         &mut s,
-        json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 10, "style": "Black Outline", "method": "average"}),
+        json!({"tool": "style", "points": [[100, 150]], "radius": 10, "intensity": 10, "style": "Sunshine", "alt": true, "method": "random"}),
     );
-    assert_eq!(r["count"], 0, "one instance is already at the mean");
+    // Each instance is 5 pt from the point with a 10 pt brush: the User Defined amount is 0.5.
+    let amounts: Vec<f32> = ring
+        .iter()
+        .map(|a| {
+            let f = fills(&s, *a);
+            assert!(f.iter().all(|(p, _)| *p == sunshine), "{f:?}");
+            f.first().map_or(0.0, |(_, o)| *o)
+        })
+        .collect();
+    assert!(amounts.iter().all(|a| *a >= 0.5 - 1e-6 && *a <= 1.0 + 1e-6), "{amounts:?}");
+    assert!(amounts.iter().any(|a| (a - amounts[0]).abs() > 1e-6), "{amounts:?}");
 }
 
 /// Alt with the Symbol Styler leaves a stained instance that has no style as it is.

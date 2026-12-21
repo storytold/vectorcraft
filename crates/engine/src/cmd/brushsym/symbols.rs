@@ -1016,9 +1016,10 @@ fn style_paint(d: &Document, p: &Value) -> Option<Paint> {
 
 /// The fill of the graphic style the Symbol Styler applies: the style `style` names, which the
 /// Graphic Styles panel's selection sets. A name the document has no style for, or a value that is
-/// not a name, is an error. With `optional` (Average, which moves the amount each instance already
-/// has) no name, or a style without a fill, gives None; otherwise both are errors, since the
-/// instance's fill is the only part of a style an instance draws.
+/// neither a name nor null, is an error. With `optional` (Average, which moves the amount each
+/// instance already has) no name (left out or null), or a style without a fill, gives None;
+/// otherwise both are errors, since the instance's fill is the only part of a style an instance
+/// draws.
 fn chosen_style_fill(d: &Document, p: &Value, optional: bool, cmd: &str) -> Result<Option<Paint>> {
     let fill = match p.get("style") {
         None | Some(Value::Null) if optional => return Ok(None),
