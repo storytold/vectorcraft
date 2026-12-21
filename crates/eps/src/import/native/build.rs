@@ -2716,12 +2716,24 @@ struct FrameWork {
     skipped: bool,
 }
 
-/// A stroke's dashes as they draw: none for a solid stroke, an odd pattern given twice, with the
-/// offset within one period of the pattern.
+/// The longest dash pattern [`drawn_dashes`] cuts to its shortest repeat.
+const MAX_DASH_REPEAT: usize = 64;
+
+/// A stroke's dashes as they draw: none for a solid stroke, an odd pattern given twice and a pattern
+/// that repeats itself cut to its shortest repeat, with the offset within one period of the pattern.
 fn drawn_dashes(dash: Option<&vectorcraft_doc::Dash>) -> Option<(Vec<f64>, f64)> {
     let d = dash.filter(|d| d.is_dashed())?;
     let twice = d.pattern.len() % 2 == 1;
-    let pattern: Vec<f64> = d.pattern.iter().chain(d.pattern.iter().filter(|_| twice)).copied().collect();
+    let mut pattern: Vec<f64> = d.pattern.iter().chain(d.pattern.iter().filter(|_| twice)).copied().collect();
+    let len = pattern.len();
+    // Within the tolerance the comparison uses; patterns past `MAX_DASH_REPEAT` values are kept as
+    // written.
+    let repeats = |k: &usize| len.is_multiple_of(*k) && pattern.iter().zip(pattern.iter().skip(*k)).all(|(x, y)| (x - y).abs() <= 0.01);
+    if len <= MAX_DASH_REPEAT
+        && let Some(k) = (2..len).step_by(2).find(repeats)
+    {
+        pattern.truncate(k);
+    }
     let period: f64 = pattern.iter().sum();
     let offset = if period > 0.0 && d.offset.is_finite() { d.offset.rem_euclid(period) } else { d.offset };
     Some((pattern, offset))
