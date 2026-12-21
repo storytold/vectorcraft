@@ -2290,7 +2290,9 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
 fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     use crate::file_access::{AutomationRoots, ScopeHandle, confine};
     let base = crate::tests_links::Folder::new("plugin-opened-check");
-    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    // A path of a file in the folder outside the read root holds this name.
+    let away = "out-of-root";
+    let (inside, outside) = (base.0.join("in"), base.0.join(away));
     std::fs::create_dir_all(&inside).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let (inside, outside) = (std::fs::canonicalize(&inside).unwrap(), std::fs::canonicalize(&outside).unwrap());
@@ -2299,7 +2301,7 @@ fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
     let (a, b, unnamed) = std::thread::spawn(move || (check(Some(&a)), check(Some(&b)), check(None))).join().unwrap();
     assert_eq!(a, Ok(()));
-    assert!(b.as_ref().is_err_and(|e| e.ends_with(": b.wasm") && !e.contains(&*outside.to_string_lossy())), "{b:?}");
+    assert!(b.as_ref().is_err_and(|e| e.ends_with(": b.wasm") && !e.contains(away)), "{b:?}");
     assert!(unnamed.as_ref().is_err_and(|e| e.starts_with("automation path rejected")), "{unnamed:?}");
     let unconfined = crate::cmd::plugin::opened_check(ScopeHandle::capture_now());
     assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
@@ -2561,7 +2563,9 @@ fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
     }
     let id = "test.engine.retrylinked";
     let base = crate::tests_links::Folder::new("plugin-store-retry-linked");
-    let (store, outside) = (base.0.join("store"), base.0.join("out"));
+    // A path of a file in the folder outside the read root holds this name.
+    let away = "out-of-root";
+    let (store, outside) = (base.0.join("store"), base.0.join(away));
     std::fs::create_dir_all(&store).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     let stored = store.join(format!("{}.wasm", crate::store::file_stem(id)));
@@ -2587,8 +2591,6 @@ fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
     write(&elsewhere, &other_bytes);
     write(&newer, &other_bytes);
     std::fs::File::options().write(true).open(&newer).unwrap().set_modified(modified + std::time::Duration::from_secs(60)).unwrap();
-    // The system names the open file by its real path, which starts with this folder's real path.
-    let outside_text = json!(std::fs::canonicalize(&outside).unwrap().to_string_lossy()).to_string();
     let roots = AutomationRoots::new(&[&store], &[]).unwrap();
     let _unhook = Unhook { _lock: STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner()) };
     // A link with the same stamp is put in place before each open, then one with a newer stamp before the first open.
@@ -2613,7 +2615,7 @@ fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
         assert!(linked.load(Ordering::SeqCst), "the link was not put in place while the file loaded");
         let why = r["retried"][0]["error"].as_str().unwrap_or_default();
         assert!(why.starts_with("automation path rejected") && why.ends_with(&format!(": {name}")), "{r}");
-        assert!(!r.to_string().contains(outside_text.trim_matches('"')), "no path outside the root: {r}");
+        assert!(!r.to_string().contains(away), "no path outside the root: {r}");
         assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed through a link to a file outside the read root");
         let list = s.execute("plugin.list", &json!({})).unwrap();
         let failed = list["failed"].as_array().unwrap().iter().find(|row| row["file"] == file && row["from"] == "store").unwrap();
