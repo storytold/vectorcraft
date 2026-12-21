@@ -929,31 +929,7 @@ impl<'a> Printed<'a> {
         let brushed = vectorcraft_brush::has_brush(n);
         let graphics = shown_graphic_symbols(n);
         if (mask.is_some() || !patterns.is_empty() || brushed || !graphics.is_empty()) && areas.is_none_or(|a| !open || self.meets(n, a)) {
-            if let Some(m) = mask {
-                let own = std::mem::replace(&mut self.own, false);
-                self.node_contents(&m.art, None, true);
-                self.own = own;
-            }
-            let d = self.d;
-            for name in patterns {
-                if self.patterns.insert((name.to_string(), self.painting, self.mask_only, self.hidden == HiddenArtwork::Included))
-                    && let Some(p) = d.pattern(name)
-                {
-                    for art in &p.art {
-                        self.art(art);
-                    }
-                }
-            }
-            // The pieces its brushes draw along the path (art and pattern brushes leave type out).
-            if brushed {
-                for piece in vectorcraft_brush::node_pieces(d, n).unwrap_or_default() {
-                    self.art(&piece);
-                }
-            }
-            // The symbols its 3D effects draw on their faces.
-            for name in graphics {
-                self.symbol(&name);
-            }
+            self.drawn_art(n, mask.map(|m| &*m.art), &patterns, brushed, &graphics);
         }
         match &n.kind {
             NodeKind::Text(t) => {
@@ -1142,6 +1118,36 @@ impl<'a> Printed<'a> {
         }
         if let (Some(p), Some(owner)) = (&mut self.preflight, self.owner) {
             p.images.entry(id).or_insert(owner);
+        }
+    }
+
+    /// Adds the fonts of the art `n` draws besides its own shapes: its opacity mask, the patterns
+    /// it paints with, the pieces its brushes draw and the symbols its 3D effects draw.
+    fn drawn_art(&mut self, n: &Node, mask: Option<&Node>, patterns: &[&str], brushed: bool, graphics: &[String]) {
+        if let Some(m) = mask {
+            let own = std::mem::replace(&mut self.own, false);
+            self.node_contents(m, None, true);
+            self.own = own;
+        }
+        let d = self.d;
+        for &name in patterns {
+            if self.patterns.insert((name.to_string(), self.painting, self.mask_only, self.hidden == HiddenArtwork::Included))
+                && let Some(p) = d.pattern(name)
+            {
+                for art in &p.art {
+                    self.art(art);
+                }
+            }
+        }
+        // The pieces its brushes draw along the path (art and pattern brushes leave type out).
+        if brushed {
+            for piece in vectorcraft_brush::node_pieces(d, n).unwrap_or_default() {
+                self.art(&piece);
+            }
+        }
+        // The symbols its 3D effects draw on their faces.
+        for name in graphics {
+            self.symbol(name);
         }
     }
 
