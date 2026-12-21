@@ -618,11 +618,16 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
             GRAPHIC_SCALE_RANGE,
             (-360.0, 360.0),
         ];
+        let x_track = surface.width.clamp(1.0, GRAPHIC_MAX_OFFSET);
+        let y_track = surface.height.clamp(1.0, GRAPHIC_MAX_OFFSET);
+        let tracks = [(-x_track, x_track), (-y_track, y_track), (GRAPHIC_SCALE_RANGE.0, 400.0), (GRAPHIC_SCALE_RANGE.0, 400.0), bounds[4]];
         // X and Y are lengths in points; the scales are shares and the rotation an angle.
         let kinds = [None, None, Some(UnitKind::Percent), Some(UnitKind::Percent), Some(UnitKind::Degrees)];
         for i in 0..MAP_KEYS.len() {
-            let row =
-                Param::new(MAP_KEYS[i], labels[i], ParamKind::range(bounds[i].0, bounds[i].1, values[i], SliderScale::Linear)).on_set(set_map_value);
+            let (min, max) = tracks[i];
+            let row = Param::new(MAP_KEYS[i], labels[i], ParamKind::range(min, max, values[i], SliderScale::Linear))
+                .numeric_range(bounds[i].0..=bounds[i].1)
+                .on_set(set_map_value);
             rows.push(match kinds[i] {
                 Some(kind) => row.decimals(2).unit(kind),
                 None => as_length(row, lengths),

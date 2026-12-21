@@ -234,6 +234,11 @@ pub(crate) struct TextLine {
     /// glyph has its glyph's [`Slot`]; a space read from a gap and the other characters of a
     /// glyph of several have none.
     slots: Vec<Option<Slot>>,
+    /// Where the last ActualText replacement added to the line starts in [`slots`](Self::slots)
+    /// ([`place_actual`](Self::place_actual)).
+    actual_slot: Option<usize>,
+    /// First painted matches whose provisional slots came from blank or invisible glyphs.
+    actual_starts: Vec<(usize, usize)>,
     /// Per character: authored logical order must survive visual-to-logical reconstruction.
     authored: Vec<bool>,
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
@@ -278,6 +283,8 @@ pub(crate) struct TextLine {
     pub has_type3: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
+    /// At least one glyph has both a paint operation and an outline.
+    pub has_painted_ink: bool,
 }
 
 /// Where the file put a glyph: the glyph's index in the line, and its advance in the file's font
@@ -399,6 +406,8 @@ impl TextLine {
             last_start: 0,
             text_bytes: 0,
             slots: vec![],
+            actual_slot: None,
+            actual_starts: vec![],
             authored: vec![],
             filled: vec![],
             stroked: 0,
@@ -415,13 +424,51 @@ impl TextLine {
             file_font: false,
             has_type3: false,
             file_conflict: false,
+            has_painted_ink: false,
         }
+    }
+
+    /// The glyph just added draws the character at `index` (counted in characters) of the last
+    /// ActualText replacement added to the line: that character is placed where the file put the
+    /// glyph, as a mapped glyph's is, so spacing within the span (a `TJ` adjustment) is kept. Only
+    /// horizontal type places its characters one by one: on a vertical line, which records no
+    /// replacement start, this does nothing. The first match replaces the provisional slot if a
+    /// blank or invisible glyph took the replacement before the first painted character.
+    pub fn place_actual(&mut self, index: usize) {
+        let (Some(start), Some(glyph)) = (self.actual_slot, self.baseline.len().checked_sub(1)) else { return };
+        let Some(i) = start.checked_add(index) else { return };
+        match self.slots.get_mut(i) {
+            Some(slot @ None) => *slot = Some(Slot { glyph, advance: None }),
+            Some(Some(slot)) if slot.glyph != glyph => self.actual_starts.push((i, glyph)),
+            _ => {}
+        }
+    }
+
+    /// Use the first painted glyph's position on a straight line and return the advance before it.
+    fn apply_actual_starts(&mut self) -> f64 {
+        let mut advance = 0.0;
+        for (index, glyph) in std::mem::take(&mut self.actual_starts) {
+            if let Some(Some(slot)) = self.slots.get_mut(index) {
+                if index == 0
+                    && let (Some(before), Some(after)) = (self.baseline.get(slot.glyph), self.baseline.get(glyph))
+                {
+                    advance = (*after - *before).dot(self.at.dir);
+                }
+                slot.glyph = glyph;
+            }
+        }
+        advance
     }
 
     /// Horizontal type whose characters are all read glyph by glyph from the font's mappings (none
     /// from the file's own ActualText).
     pub fn mapped(&self) -> bool {
-        self.upright.is_none() && !self.column && !self.authored.contains(&true)
+        self.upright.is_none() && !self.column && !self.has_actual_text()
+    }
+
+    /// Whether the line holds replacement characters from an ActualText span.
+    pub fn has_actual_text(&self) -> bool {
+        self.authored.contains(&true)
     }
 
     /// The paint the last glyph is filled with.
@@ -596,6 +643,9 @@ impl TextLine {
         self.record_filled(look, at, content);
         self.text_bytes = self.text_bytes.saturating_add(text.len());
         if !pen {
+            if matches!(content, TextContent::Actual(_)) {
+                self.actual_slot = Some(self.slots.len());
+            }
             let one = text.chars().count() == 1 && !content.authored();
             self.slots.push(Some(Slot { glyph, advance: one.then_some(advance) }));
             self.slots.extend(text.chars().skip(1).map(|_| None));
@@ -923,6 +973,7 @@ impl TextLine {
         let mut facts = LineFacts { ink: std::mem::take(&mut self.ink), ..LineFacts::default() };
         // Turned along a curve: type on a path through the glyphs.
         let path = if self.curved() { self.baseline_path() } else { None };
+        let actual_advance = if path.is_none() && self.upright.is_none() { self.apply_actual_starts() } else { 0.0 };
         facts.wraps = path.is_none() && self.upright.is_none() && self.runs.last().is_some_and(|(.., t)| t.ends_with(' '));
         if !self.authored.last().copied().unwrap_or(false)
             && let Some((.., last)) = self.runs.last_mut()
@@ -1025,8 +1076,9 @@ impl TextLine {
             to_logical(&mut t, &self.authored);
         }
         let angle = self.at.dir.atan2();
+        let origin = self.at.origin + self.at.dir * actual_advance;
         // The glyphs' tops lean along the baseline (+x), up being -y in the type's own space.
-        t.xf = Affine::translate(self.at.origin.to_vec2()) * Affine::rotate(angle) * Affine::skew(-self.at.slant, 0.0);
+        t.xf = Affine::translate(origin.to_vec2()) * Affine::rotate(angle) * Affine::skew(-self.at.slant, 0.0);
         // How far along the line the file put each glyph: along the path through them (one curve
         // each), or along the baseline from the line's origin.
         let along: Vec<f64> = match &path {
@@ -1037,7 +1089,7 @@ impl TextLine {
                 }))
                 .take(self.baseline.len())
                 .collect(),
-            None => self.baseline.iter().map(|p| (*p - self.at.origin).dot(self.at.dir)).collect(),
+            None => self.baseline.iter().map(|p| (*p - origin).dot(self.at.dir)).collect(),
         };
         // Evenly spaced type on a path keeps its length along the path: the path runs through the
         // glyphs' origins, one curve each, to the end of the last glyph.
@@ -1055,7 +1107,7 @@ impl TextLine {
         };
         // A horizontal line is measured to its last glyph that isn't a space (the spaces after it
         // were dropped), a column to the end of its last glyph.
-        let length = (if t.vertical { self.next } else { self.visible } - self.at.origin).dot(start);
+        let length = (if t.vertical { self.next } else { self.visible } - origin).dot(start);
         if path.is_none() && !t.vertical {
             facts.length = length;
         }
