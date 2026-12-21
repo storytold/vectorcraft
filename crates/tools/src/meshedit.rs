@@ -454,9 +454,7 @@ impl MeshEdit {
             }
         }
         self.focus = self.picked.first().copied().filter(|_| self.picked.len() == 1);
-        let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
-        meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picked.range((id, 0)..=(id, usize::MAX)).next().is_some())).collect()
+        self.selection_results(inside)
     }
 
     /// A Lasso's picks: the points `inside` it are picked alone, or added to the picked points
@@ -480,9 +478,18 @@ impl MeshEdit {
         }
         self.click = None;
         self.focus = self.focus.filter(|f| self.picked.contains(f));
-        let mut meshes: Vec<NodeId> = inside.iter().map(|(id, _)| *id).collect();
-        meshes.dedup();
-        meshes.into_iter().map(|id| (id, self.picks(id))).collect()
+        self.selection_results(inside)
+    }
+
+    /// Report each contiguous run of the same mesh in the input order.
+    fn selection_results(&self, inside: &[(NodeId, usize)]) -> Vec<(NodeId, bool)> {
+        inside
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|run| {
+                let id = run[0].0;
+                (id, self.picks(id))
+            })
+            .collect()
     }
 
     /// Are any points of mesh `id` picked?
@@ -587,6 +594,21 @@ mod tests {
     use craft_geom::{Affine, Rect, Shape as _};
     use vectorcraft_doc::live::{EnvelopeOptions, grid_points};
     use vectorcraft_doc::{Document, Selection};
+
+    #[test]
+    fn selection_results_keep_contiguous_mesh_runs_in_input_order() {
+        let a = NodeId(1);
+        let b = NodeId(2);
+        let mut edit = MeshEdit::default();
+        assert_eq!(edit.marquee(&[(a, 0), (a, 1), (b, 0)], false), [(a, true), (b, true)]);
+        let interleaved = [(a, 0), (a, 1), (b, 0), (a, 2)];
+        let selected = [(a, true), (b, true), (a, true)];
+        assert_eq!(edit.marquee(&interleaved, false), selected);
+        edit.unfocus();
+        assert_eq!(edit.lasso(&interleaved, true, false), selected);
+        assert_eq!(edit.selection().len(), 4);
+        assert_eq!(edit.lasso(&interleaved, false, true), [(a, false), (b, false), (a, false)]);
+    }
 
     #[test]
     fn keep_restores_focus_when_picks_come_back() {

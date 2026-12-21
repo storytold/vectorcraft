@@ -175,7 +175,7 @@ fn a_saved_ellipse_keeps_its_anchor_count() {
     let file = std::env::temp_dir().join(format!("vc-live-ellipse-anchors-{}.vectorcraft", std::process::id()));
     s.execute("file.saveAs", &json!({"path": file})).unwrap();
     let mut s = Session::new();
-    let opened = s.execute("file.open", &json!({"path": file}));
+    let opened = s.execute("document.open", &json!({"path": file}));
     let _ = std::fs::remove_file(&file);
     opened.unwrap();
     let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
