@@ -709,9 +709,12 @@ fn red_square(d: &mut vectorcraft_doc::Document) -> vectorcraft_doc::Node {
     vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red)
 }
 
+/// Makes the art of a symbol in a document.
+type MakeArt<'a> = dyn Fn(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node + 'a;
+
 /// A session whose symbols are `symbols`, each a name and its art, and point type "HELLO" (48 pt)
 /// at (430, 400) with an inline graphic of the last one, raised by 80 pt, after its first letter.
-fn type_with_graphic(symbols: &[(&str, &dyn Fn(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node)]) -> (Session, NodeId) {
+fn type_with_graphic(symbols: &[(&str, &MakeArt<'_>)]) -> (Session, NodeId) {
     let mut s = persp_session().0;
     s.execute("edit.clear", &json!({})).unwrap();
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -854,7 +857,7 @@ fn reshaped_inline_graphics_hold_nested_art() {
     let red_fill = red_square(&mut Document::new(1.0, 1.0)).appearance.fill_paint();
     // How many inline graphics the type draws, those inside one another included, and how many red
     // squares.
-    let shown = |symbols: &[(&str, &dyn Fn(&mut Document) -> Node)]| {
+    let shown = |symbols: &[(&str, &MakeArt<'_>)]| {
         let (mut s, id) = type_with_graphic(symbols);
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 30}})).unwrap();
         let doc = s.doc().unwrap().doc.clone();
@@ -887,8 +890,8 @@ fn reshaped_inline_graphics_hold_nested_art() {
     // Inline graphics draw MAX_INLINE_DEPTH deep.
     let depth = vectorcraft_doc::MAX_INLINE_DEPTH;
     let names: Vec<String> = (0..depth + 2).map(|i| format!("S{i}")).collect();
-    let arts: Vec<Box<dyn Fn(&mut Document) -> Node>> = (0..names.len())
-        .map(|i| -> Box<dyn Fn(&mut Document) -> Node> {
+    let arts: Vec<Box<MakeArt<'_>>> = (0..names.len())
+        .map(|i| -> Box<MakeArt<'_>> {
             let below = i.checked_sub(1).map(|b| names[b].clone());
             Box::new(move |d| match &below {
                 Some(b) => showing(d, b),
@@ -897,8 +900,7 @@ fn reshaped_inline_graphics_hold_nested_art() {
         })
         .collect();
     for (symbols, reached) in [(depth as usize, true), (depth as usize + 1, false)] {
-        let chain: Vec<(&str, &dyn Fn(&mut Document) -> Node)> =
-            names.iter().map(String::as_str).zip(arts.iter().map(|a| &**a)).take(symbols).collect();
+        let chain: Vec<(&str, &MakeArt<'_>)> = names.iter().map(String::as_str).zip(arts.iter().map(|a| &**a)).take(symbols).collect();
         let (graphics, red) = shown(&chain);
         assert_eq!((graphics, red), (depth, usize::from(reached)), "{symbols} symbols");
     }
