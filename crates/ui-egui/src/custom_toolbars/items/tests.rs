@@ -4,6 +4,7 @@ use craft::behavior::{IconId, Mixed};
 use egui::{Key, Modifiers, vec2};
 use vectorcraft_engine::Session;
 
+use super::super::icons::{ICONS, NUMBERED};
 use super::*;
 use crate::VectorcraftApp;
 use crate::menus::Node;
@@ -422,22 +423,23 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     assert!(!items.items.iter().any(|item| fonts(&item)), "Type › Font is not");
 }
 
-/// Each icon in the table is one the app has (the command icon set's are drawings it holds, which
-/// this test leaves unregistered), stands for a command a toolbar can hold, and is no other's in the
-/// table.
+/// Each icon in the tables is one the app has (the command icon set's are drawings it holds, which
+/// this test leaves unregistered), stands for a command a toolbar can hold (a numbered family's
+/// first result), and is no other's in the tables.
 #[test]
 fn the_icons_are_the_apps() {
     crate::icons::register();
     let lazy = |name: &str| super::super::icons::COMMAND_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| String::from_utf8_lossy(svg));
     let mut seen = HashSet::new();
-    for (id, name) in ICONS {
-        assert!(can_hold(id), "{id}");
+    let numbered = NUMBERED.iter().map(|(family, name)| (format!("{family}1"), *name));
+    for (id, name) in ICONS.iter().map(|(id, name)| (id.to_string(), *name)).chain(numbered) {
+        assert!(can_hold(&id), "{id}");
         match lazy(name) {
             Some(svg) => assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{id}: {name} does not draw"),
             None => assert!(craft::ui::primitives::has_icon(&IconId::new(name)), "{id}: no icon {name}"),
         }
-        assert!(seen.insert(*name), "{name} is used twice");
-        assert_eq!(icon(id, ToolIcons::Current), Some(*name));
+        assert!(seen.insert(name), "{name} is used twice");
+        assert_eq!(icon(&id, ToolIcons::Current), Some(name));
     }
     assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
@@ -448,4 +450,23 @@ fn the_icons_are_the_apps() {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
     }
+}
+
+/// Every numbered Open Recent File result shows the family's icon, which is in the command icon set
+/// (what `register_for` checks). The family's id alone, a number from 0 or with a leading zero, a
+/// number followed by other text, and a number past the last result show none. Home's icon is the
+/// catalog's, not the set's.
+#[test]
+fn numbered_results_show_their_familys_icon() {
+    for id in ["file.openRecent1", "file.openRecent9", "file.openRecent30"] {
+        assert!(can_hold(id), "{id}");
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-open-recent"), "{id}");
+        assert!(super::super::icons::uses_command_icon(id), "{id}");
+    }
+    for id in ["file.openRecent", "file.openRecent0", "file.openRecent01", "file.openRecent1x", "file.openRecent-1", "file.openRecent31"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!super::super::icons::uses_command_icon(id), "{id}");
+    }
+    assert_eq!(icon("app.home", ToolIcons::Current), Some("home"));
+    assert!(!super::super::icons::uses_command_icon("app.home"));
 }
