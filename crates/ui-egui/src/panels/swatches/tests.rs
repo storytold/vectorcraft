@@ -289,17 +289,19 @@ fn the_footer_acts_on_the_panels_selection() {
     }
 }
 
-/// A click on a color group's folder selects and opens the group. Delete Swatch in the footer then
-/// asks first, and OK deletes the group with its swatches in one undo step that Undo takes back.
+/// A click on a color group's folder row selects the group and leaves every swatch in view, the group's own and the
+/// rest. Delete Swatch in the footer then asks first, and OK deletes the group with its swatches in one undo step that
+/// Undo takes back.
 #[test]
-fn a_click_on_a_color_group_folder_selects_it_for_delete_swatch() {
+fn a_click_on_a_color_group_header_selects_it_for_delete_swatch() {
     use crate::tests::panel_harness::Panel;
 
     let key = crate::dialogs::confirm::KIND;
     let mut panel = Panel::new(app(), show);
     panel.click("Brights, 5 presets");
-    assert_eq!(selected(&panel.app()), ["Brights"], "the folder selects its group");
-    assert!(panel.shows("Bright Red, #ff1d25"), "the group opens");
+    assert_eq!(selected(&panel.app()), ["Brights"], "the header selects its group");
+    assert!(panel.shows("Bright Red, #ff1d25"), "the group's swatches stay in view");
+    assert!(panel.shows("Red, #ed1c24") && !panel.shows("Back"), "the click opens no folder: the other swatches stay in view");
     assert!(panel.enabled("Delete Swatch"));
     let before = doc(&panel.app());
     let undo = undo_steps(&panel.app());
@@ -316,6 +318,30 @@ fn a_click_on_a_color_group_folder_selects_it_for_delete_swatch() {
     assert_eq!((d.swatch_groups, d.swatches), (before.swatch_groups, before.swatches), "Undo restores the group and its swatches");
 }
 
+/// By default the swatches of two color groups and the ungrouped swatches show together in grid and list views, and
+/// a swatch of each group can be picked without opening anything.
+#[test]
+fn every_color_group_shows_its_swatches_at_once_by_default() {
+    use crate::tests::panel_harness::Panel;
+    use egui::Modifiers;
+
+    for view in [View::MediumThumb, View::SmallList] {
+        let mut app = app();
+        app.ui.swatches_view = view;
+        app.run("swatch.newGroup", json!({"name": "Second"})).unwrap();
+        app.run("swatch.new", json!({"name": "Second Cyan", "color": "#00ffff", "group": "Second"})).unwrap();
+        app.run("swatch.new", json!({"name": "Navy", "color": "#000080", "group": "Second"})).unwrap();
+        let mut panel = Panel::new(app, show);
+        for row in ["Red, #ed1c24", "Brights, 5 presets", "Bright Red, #ff1d25", "Second, 2 presets", "Second Cyan, #00ffff"] {
+            assert!(panel.shows(row), "{view:?}: {row} is in view");
+        }
+        panel.click("Bright Red, #ff1d25");
+        panel.click_with("Second Cyan, #00ffff", Modifiers::COMMAND);
+        assert_eq!(selected(&panel.app()), ["Bright Red", "Second Cyan"], "{view:?}: swatches of two groups are picked together");
+        assert!(!panel.shows("Back"), "{view:?}");
+    }
+}
+
 #[test]
 fn a_swatch_folder_opens_on_click_or_enter_and_back_restores_the_root() {
     use crate::tests::panel_harness::Panel;
@@ -323,6 +349,7 @@ fn a_swatch_folder_opens_on_click_or_enter_and_back_restores_the_root() {
 
     for view in [View::MediumThumb, View::SmallList] {
         let mut app = app();
+        app.session.prefs.swatch_group_folders = true;
         app.ui.swatches_view = view;
         let before = undo_steps(&app);
         let mut panel = Panel::new(app, show);
@@ -364,7 +391,9 @@ fn the_three_thumbnail_views_draw_three_swatch_sizes() {
 fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
     use crate::tests::panel_harness::Panel;
 
-    let mut panel = Panel::new(app(), |app, ui| super::super::popup_view::show(app, ui, popover));
+    let mut app = app();
+    app.session.prefs.swatch_group_folders = true;
+    let mut panel = Panel::new(app, |app, ui| super::super::popup_view::show(app, ui, popover));
     panel.click("Brights, 5 presets");
     assert!(panel.shows("Bright Red, #ff1d25"));
     panel.app().run("swatch.renameGroup", json!({"group": "Brights", "name": "Vivid"})).unwrap();
@@ -377,19 +406,75 @@ fn a_parked_swatch_popover_follows_rename_and_leaves_a_removed_group() {
     assert!(!panel.shows("Back") && panel.shows("Vivid, 0 presets"));
 }
 
+/// Dropping an ungrouped swatch onto a color group moves it inside that group in both layouts.
 #[test]
 fn dropping_an_ungrouped_swatch_onto_a_folder_moves_it_into_that_group() {
     use crate::tests::panel_harness::Panel;
 
-    for view in [View::MediumThumb, View::SmallList] {
-        let mut app = app();
-        app.ui.swatches_view = view;
-        let mut panel = Panel::new(app, show);
-        let undo = undo_steps(&panel.app());
-        panel.drag("Red, #ed1c24", "Brights, 5 presets", egui::Modifiers::NONE);
-        assert_eq!(names_of(&panel.app(), Some("Brights")).last().map(String::as_str), Some("Red"), "{view:?}");
-        assert_eq!(undo_steps(&panel.app()), undo + 1);
+    for folders in [false, true] {
+        for view in [View::MediumThumb, View::SmallList] {
+            let mut app = app();
+            app.session.prefs.swatch_group_folders = folders;
+            app.ui.swatches_view = view;
+            let mut panel = Panel::new(app, show);
+            let undo = undo_steps(&panel.app());
+            let before = names_of(&panel.app(), Some("Brights"));
+            panel.drag("Red, #ed1c24", "Brights, 5 presets", egui::Modifiers::NONE);
+            let mut after = names_of(&panel.app(), Some("Brights"));
+            if folders {
+                assert_eq!(after.last().map(String::as_str), Some("Red"), "folders, {view:?}");
+            }
+            let moved =
+                after.iter().position(|swatch| swatch == "Red").unwrap_or_else(|| panic!("Red is in Brights with folders {folders}, {view:?}"));
+            after.remove(moved);
+            assert_eq!(after, before, "the other swatches keep their order with folders {folders}, {view:?}");
+            assert!(!names_of(&panel.app(), None).iter().any(|swatch| swatch == "Red"));
+            assert_eq!(undo_steps(&panel.app()), undo + 1);
+        }
     }
+}
+
+/// Turning Open Swatch Color Groups as Folders off while a folder is open closes the folder and shows every color
+/// group inline again.
+#[test]
+fn turning_the_folder_preference_off_closes_an_open_folder() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.session.prefs.swatch_group_folders = true;
+    let mut panel = Panel::new(app, show);
+    panel.click("Brights, 5 presets");
+    assert!(panel.shows("Back") && !panel.shows("Red, #ed1c24"), "the folder opens with the preference on");
+    panel.app().session.prefs.swatch_group_folders = false;
+    panel.frame();
+    assert!(!panel.shows("Back"), "Back goes away");
+    assert!(panel.shows("Red, #ed1c24") && panel.shows("Bright Red, #ff1d25"), "the ungrouped and grouped swatches show together");
+    assert!(panel.app().ui.swatches_panel.navigation.open.is_none(), "no folder stays open behind the inline list");
+}
+
+/// With the preference off, no color group counts as open (New Swatch and a drop below the list use it), and the
+/// next pass closes the folder parked for a popover too, so turning the preference on again opens no folder.
+#[test]
+fn the_folder_preference_off_leaves_no_open_group_anywhere() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.session.prefs.swatch_group_folders = true;
+    let st = app.session.active().expect("a document");
+    let folder =
+        OpenGroup { document: (st.uid, st.reverts), name: "Brights".into(), root_filter: String::new(), root_focus: None, take_focus: false };
+    app.ui.swatches_panel.navigation.open = Some(folder.clone());
+    app.ui.popup_views.swatches.navigation.open = Some(folder);
+    assert_eq!(open_group_name(&app), Some("Brights"), "with the preference on, the open folder counts");
+    app.session.prefs.swatch_group_folders = false;
+    assert_eq!(open_group_name(&app), None, "with it off, no folder counts as open");
+
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.app().ui.popup_views.swatches.navigation.open.is_none(), "the parked folder closes");
+    panel.app().session.prefs.swatch_group_folders = true;
+    panel.frame();
+    assert!(!panel.shows("Back") && panel.shows("Brights, 5 presets"), "turning it on again opens no folder");
 }
 
 /// Delete and Backspace on the keyboard delete what the panel selects after asking, each delete in one undo step: an
@@ -410,10 +495,8 @@ fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
 
     let undo = undo_steps(&panel.app());
     panel.click("Empty, 0 presets");
-    assert_eq!(selected(&panel.app()), ["Empty"], "an empty group's folder selects it");
+    assert_eq!(selected(&panel.app()), ["Empty"], "an empty group's header selects it");
     assert!(panel.enabled("Delete Swatch"));
-    panel.click("Back");
-    panel.focus("Empty, 0 presets");
     panel.key(Key::Delete, Modifiers::NONE);
     assert!(dialog_open(&panel.app(), key), "Delete asks first");
     assert!(doc(&panel.app()).swatch_groups.iter().any(|g| g.name == "Empty"), "nothing is deleted before OK");
@@ -424,7 +507,6 @@ fn the_delete_keys_delete_selected_color_groups_and_swatches_after_asking() {
     let undo = undo_steps(&panel.app());
     panel.click("Brights, 5 presets");
     panel.click_with("Bright Red, #ff1d25", Modifiers::COMMAND);
-    panel.click("Back");
     panel.click_with("Red, #ed1c24", Modifiers::COMMAND);
     assert_eq!(selected(&panel.app()), ["Brights", "Bright Red", "Red"]);
     panel.key(Key::Backspace, Modifiers::NONE);
