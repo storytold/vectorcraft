@@ -23,6 +23,8 @@ pub(super) struct ActualText {
     non_whitespace_end: usize,
     /// How far into [`Self::replacement`] (in bytes) the span's glyphs have drawn.
     drawn: usize,
+    /// How many characters the matching scan has consumed, including skipped whitespace.
+    drawn_chars: usize,
     /// A painted glyph with ink in the owner's span did not match the replacement.
     mismatched: bool,
     /// The owner's span has a painted glyph in a font kept with the document.
@@ -44,6 +46,7 @@ impl ActualText {
             self.replacement.clear();
             self.non_whitespace_end = 0;
             self.drawn = 0;
+            self.drawn_chars = 0;
             self.mismatched = false;
             self.kept = false;
         }
@@ -76,6 +79,7 @@ impl ActualText {
         self.replacement.clone_from(&text);
         self.non_whitespace_end = text.trim_end().len();
         self.drawn = 0;
+        self.drawn_chars = 0;
         self.mismatched = false;
         self.kept = false;
         self.pending = Some(text);
@@ -108,7 +112,9 @@ impl ActualText {
             self.mismatched = true;
             return false;
         }
-        self.drawn += rest.len() - next.len() + own.len();
+        let consumed = rest.len() - next.len() + own.len();
+        self.drawn += consumed;
+        self.drawn_chars += rest[..consumed].chars().count();
         true
     }
 
@@ -245,13 +251,19 @@ impl Builder<'_> {
                     (_, Some(_)) => conflict = !outline.elements().is_empty(),
                     (None, None) => {}
                 }
-                if outline.elements().is_empty() {
+                let matched = if outline.elements().is_empty() {
                     self.actual.note_blank();
+                    false
                 } else {
-                    conflict |= !self.actual.draws(own);
-                }
+                    let matched = self.actual.draws(own);
+                    conflict |= !matched;
+                    matched
+                };
                 if let Some(line) = &mut self.text {
                     line.file_conflict |= conflict;
+                    if vx.is_none() && matched && !conflict {
+                        line.record_actual_slot(self.actual.drawn_chars - 1, advance);
+                    }
                 }
             }
         }

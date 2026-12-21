@@ -318,18 +318,24 @@ fn a_line_kept_as_outlines_for_another_glyph_names_the_glyph_conflict() {
 /// draws the glyph, and wraps a later use for other characters, or a cluster of glyphs for one
 /// stretch of text, in a span with those characters as its ActualText.
 fn tagged_pdf(lines: &[(f32, &str, &str, &[std::ops::Range<usize>])]) -> Vec<u8> {
+    tagged_pdf_with_spacing(lines, |_, _| 0.0)
+}
+
+fn tagged_pdf_with_spacing(lines: &[(f32, &str, &str, &[std::ops::Range<usize>])], extra_advance: impl Fn(usize, usize) -> f32) -> Vec<u8> {
     let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
     let mut pdf = krilla::Document::new();
     let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
     let mut s = page.surface();
     let font = Font::new(uninstalled_serif().into(), 0).unwrap();
-    for &(y, glyphs, text, ranges) in lines {
+    for (line, &(y, glyphs, text, ranges)) in lines.iter().enumerate() {
         let glyphs: Vec<KrillaGlyph> = glyphs
             .chars()
             .zip(ranges)
-            .map(|(c, r)| {
+            .enumerate()
+            .map(|(index, (c, r))| {
                 let g = face.glyph_for(c);
-                KrillaGlyph::new(GlyphId::new(g), (face.advance(g) / face.units_per_em()) as f32, 0.0, 0.0, 0.0, r.clone(), None)
+                let advance = (face.advance(g) / face.units_per_em()) as f32 + extra_advance(line, index);
+                KrillaGlyph::new(GlyphId::new(g), advance, 0.0, 0.0, 0.0, r.clone(), None)
             })
             .collect();
         s.draw_glyphs(KPoint::from_xy(20.0, y), &glyphs, font.clone(), text, 30.0, false);
@@ -418,6 +424,35 @@ fn an_actual_text_ligature_keeps_its_outline_when_the_file_font_has_no_mapping()
     assert_eq!(expected[2].len(), 2);
     assert_eq!(actual[2].len(), expected[2].len(), "the ActualText line keeps its ligature as one glyph");
     for (got, want) in actual[2].iter().zip(&expected[2]) {
+        let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
+    }
+}
+
+#[test]
+fn actual_text_keeps_blank_ink_and_nonstandard_spacing_in_a_file_font() {
+    let lines = [
+        (40.0, "abc ", "abc ", &[0..1, 1..2, 2..3, 3..4][..]),
+        (100.0, " ", "b", std::slice::from_ref(&(0..1))),
+        (160.0, "abc", "abc", &[0..3, 0..3, 0..3]),
+    ];
+    let bytes = tagged_pdf_with_spacing(&lines, |line, glyph| match (line, glyph) {
+        (2, 0) => 0.18,
+        (2, 1) => -0.07,
+        _ => 0.0,
+    });
+    let outline = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let imported = import(&bytes);
+    let db = FontDb::global();
+    let expected = glyph_boxes(db, &outline.document);
+    let actual = glyph_boxes(db, &imported.document);
+    assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+    assert_eq!(actual.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+    assert!(imported.warnings.iter().any(|warning| warning == CONFLICTING_GLYPHS_NOTE));
+    let editable_lines: usize =
+        texts(&imported.document).iter().map(|text| text.plain_text().lines().filter(|line| line.trim() == "abc").count()).sum();
+    assert_eq!(editable_lines, 2);
+    for (got, want) in actual[1].iter().zip(&expected[1]) {
         let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
         assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
     }

@@ -832,7 +832,7 @@ impl<'p> Builder<'p> {
         let mut outlined = false;
         // A line with a glyph the file's font can't keep (another glyph for the same character)
         // is kept as outlines too, so each glyph draws as the file does.
-        let conflict = line_conflict && can_outline;
+        let conflict = line_conflict && !line_type3 && (can_outline || line.horizontal());
         if let Some((t, opacity, facts)) = line.finish() {
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
