@@ -488,6 +488,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("automatically", "Automatically"), ("manually", "Manually"), ("askWhenModified", "Ask When Modified")])
     ),
     p!("pdfTextAs", "File Handling", "Files", "Import PDF Text As", choice(&[("text", "Editable"), ("outlines", "Outlines")])),
+    p!("pdfTextAsForAi", "File Handling", "Files", "Apply PDF Text Preference to AI Files", bool),
     // Clipboard Handling
     p!("copyAsSvg", "Clipboard Handling", "On Copy", "Include SVG Code", bool),
     p!("copyAsPdf", "Clipboard Handling", "On Copy", "Include PDF", bool),
