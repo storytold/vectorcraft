@@ -9,6 +9,8 @@ their original partners. Preview, reset and confirmation use all tab values,
 and existing hosted automation can set inactive tab fields under the existing
 field validation rules. Tab translations use the original title as their key,
 including in command dialogs.
+The Appearance panel keeps a single list of effect parameters with one field
+per row and ungrouped fields before the foldable sections.
 
 The 64 ungrouped parameter limit applies to each original tab including shared
 ungrouped rows, and the aggregate 256 parameter and 64 KiB manifest limits

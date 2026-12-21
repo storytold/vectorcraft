@@ -1136,9 +1136,8 @@ and display the original flat list of parameters using their existing group layo
 For compatibility with those hosts, keep the older aggregate limit of 64 ungrouped parameters and omit
 `translations.tabs` on hosts whose translation validator predates it.
 
-The filter, live-effect and exporter dialogs use all of these keys. The Appearance panel's editor of a plug-in effect's
-parameters uses `label`, `unit`, `help`, `visibleWhen` and `widget`, and lists the parameters without sections or
-help buttons.
+The filter, live-effect and exporter dialogs use all of these keys. The Appearance panel lists the parameters of a
+plug-in effect one per row and places ungrouped fields before the grouped sections.
 Dialogs and menus show plug-in text with control and bidirectional characters escaped (`\u{202E}`).
 
 #### Translations

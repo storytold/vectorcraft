@@ -100,6 +100,16 @@ fn labels_units_sections_text_and_lists_come_from_the_manifest() {
 }
 
 #[test]
+fn an_inline_plugin_editor_keeps_ungrouped_fields_outside_sections() {
+    let manifest = r#"{"id":"test.ui.fields.inline","name":"Inline","version":"1","kind":"effect","params":{
+        "inside":{"type":"bool","default":true,"group":"Detail","tab":"First"},
+        "outside":{"type":"bool","default":false,"tab":"Second"}}}"#;
+    let parsed = vectorcraft_plugins::manifest::Manifest::parse(manifest.as_bytes()).unwrap();
+    let rows = super::form::plugin_params(&parsed, &Map::new());
+    assert_eq!(rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(), ["outside", "section:Detail", "inside"]);
+}
+
+#[test]
 fn a_slider_widget_makes_a_whole_number_range_row_of_an_int_parameter() {
     use craft::ui::patterns::form_dialogs::ParamKind;
     let manifest = r#"{"id":"test.ui.fields.slider","name":"Slide","version":"1","kind":"filter","params":{
