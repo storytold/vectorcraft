@@ -137,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             outline_stroke
         ),
@@ -1986,6 +1986,9 @@ pub(crate) fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, ble
 /// The error reported when a stroke's outline cannot be completed.
 pub(crate) const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
 
+/// The error reported when a stroked path's geometry effect could not be applied in full.
+const OUTLINE_EFFECT_INCOMPLETE: &str = "Outline Stroke: a geometry effect could not be applied in full";
+
 const NO_STROKED_PATHS: &str = "Outline Stroke: no stroked paths selected";
 
 /// Expand can have no remaining strokes after its earlier stages. Other outline errors must propagate.
@@ -2245,9 +2248,17 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
 
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
 /// how many paths changed).
-/// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
+/// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
+/// applied in full. On error, earlier replacements stay in place. Call this inside an edit that
+/// rolls back.
 pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_brush::Brush], root: NodeId) -> Result<(NodeId, usize)> {
-    replace_leaves(d, root, |d, l| if matches!(l.kind, NodeKind::Text(_)) { Ok(None) } else { try_outline_strokes(d, brushes, l) })
+    replace_leaves(d, root, |d, l| {
+        if matches!(l.kind, NodeKind::Text(_)) {
+            return Ok(None);
+        }
+        vectorcraft_render::effects::try_whole_effects(|| try_outline_strokes(d, brushes, l))
+            .map_err(|_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into()))?
+    })
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it).

@@ -175,8 +175,14 @@ impl BrushCache {
 /// instances measured by their art from `symbols`, with the brushed strokes in that art. A path
 /// whose live-effect plug-ins paint their pieces leaves that room past each piece
 /// ([`crate::fx::painted_cull_bounds`]). A group or layer leaves that room past each of its
-/// members, as the renderer measures a group by its members (`Renderer::bounds_of`).
+/// members, as the renderer measures a group by its members (`Renderer::bounds_of`). Hidden art is
+/// measured as [`crate::fx::measuring_left_out`] measures it.
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n))
+}
+
+/// [`cull_bounds`] of `n`, measured as its visibility asks.
+fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     // In Outline view an object is drawn, so measured, without its effects.
     let plain = {
         let _mode = crate::placed_document::enter_layer(n);
