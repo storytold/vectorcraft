@@ -1006,6 +1006,11 @@ impl Tool for ObjectsOnPathTool {
         "objectsOnPath"
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+        self.pointer = None;
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         let released_away = ev.kind == PointerKind::Up && self.held_at != Some(p);
@@ -1084,12 +1089,12 @@ impl Tool for ObjectsOnPathTool {
                 vec![]
             }
             PointerKind::Up => {
+                self.hover = None;
                 let click = self.press.take().filter(|press| press.click_eligible && press.start.distance(p) < cx.tol(3.0));
                 let Some(AttachPress { start, .. }) = click else {
                     return vec![];
                 };
                 let Some((path, _)) = target(cx, start) else { return vec![unattached_status(cx, start)] };
-                self.hover = None;
                 let mut out =
                     vec![Action::Exec("object.objectsOnPath.attach".into(), json!({ "path": path.0, "pivot": self.pivot, "rotate": self.rotate }))];
                 out.extend([SELECT_OBJECTS, CLICK_PATH].map(|m| Action::ClearStatus(m.into())));
@@ -1246,6 +1251,15 @@ mod tests {
         assert_eq!(t.cursor(&cx, Point::new(200.0, 500.0), Mods::default()), Cursor::Arrow, "away from paths");
         t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         assert_eq!(t.overlays(&cx).len(), 1, "the path is highlighted");
+        t.hover_ended(&cx);
+        assert!(t.overlays(&cx).is_empty(), "leaving the canvas removes target and widget hover feedback");
+        t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
+        assert_eq!(t.overlays(&cx).len(), 1, "the highlight returns on reentry");
+        t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
+        t.pointer(&cx, &ev(PointerKind::Drag, on.x, on.y + 20.0));
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, on.x, on.y + 20.0)).is_empty());
+        assert!(t.overlays(&cx).is_empty(), "non-attaching release removes the old highlight");
+        t.pointer(&cx, &ev(PointerKind::Move, on.x, on.y));
         t.pointer(&cx, &ev(PointerKind::Down, on.x, on.y));
         t.pointer(&cx, &ev(PointerKind::Drag, on.x + 1.0, on.y));
         let acts = t.pointer(&cx, &ev(PointerKind::Up, on.x, on.y));
