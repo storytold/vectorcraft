@@ -1063,7 +1063,14 @@ impl Renderer {
         };
         let address = |a: &Arc<Node>| Arc::as_ptr(a) as usize;
         let patterns = hash(&mut |h| doc.patterns.iter().for_each(|p| crate::pattern::hash_tiling(p, h)));
-        let symbols = hash(&mut |h| doc.symbols.iter().for_each(|s| (&s.name, address(&s.art)).hash(h)));
+        let symbols = hash(&mut |h| {
+            for s in &doc.symbols {
+                (&s.name, address(&s.art)).hash(h);
+                // The 9-slice guides and natural size that place the art.
+                doc.symbol_nine_slice(&s.name).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
+                doc.symbol_natural_xf(&s.name).as_coeffs().map(f64::to_bits).hash(h);
+            }
+        });
         let images = hash(&mut |h| {
             for (key, blob) in &doc.images {
                 (key, Arc::as_ptr(&blob.bytes) as usize, blob.proxy.as_ref().map(|p| Arc::as_ptr(p) as usize)).hash(h);

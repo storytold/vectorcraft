@@ -774,6 +774,62 @@ fn type_in_perspective_copies_as_drawn_on_its_plane() {
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Type on a perspective plane that holds an inline graphic pastes with the graphic's art among its
+/// outlines, on the plane.
+#[test]
+fn type_in_perspective_copies_with_its_inline_graphics_on_the_plane() {
+    let (mut s, _, text) = in_perspective();
+    let count = |n: &Node| {
+        let mut paths = 0;
+        n.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Image(_)), "{:?}", c.kind);
+            paths += usize::from(matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        });
+        paths
+    };
+    let copied = |s: &crate::Session| round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0.nodes.remove(0);
+    let letters = count(&copied(&s));
+    // Raised above the letters, so the graphic is part of the outlines' bounds.
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+    let want = drawn_on_plane(&s, text);
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    assert!(clip.symbols.iter().any(|sym| sym.name == "Box"), "the symbol the graphic shows goes with the type");
+    let back = copied(&s);
+    assert_eq!(count(&back), letters + 1);
+    assert_bounds_near(back.geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
+#[test]
+fn incomplete_projected_type_is_rejected_as_a_vector_fallback() {
+    let (mut s, _, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let n = doc.node(text).unwrap();
+    assert!(super::write::on_plane(doc, n).is_some());
+    let mut left = 0;
+    let refused = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        assert!(super::write::on_plane(doc, n).is_none(), "the projected letters are an incomplete fallback");
+        ((), 0)
+    });
+    assert!(refused.is_none(), "the placement limit was reached");
+}
+
+/// Type on a perspective plane with an inline graphic of a symbol that holds an instance of itself
+/// copies without writing that instance's art again and again.
+#[test]
+fn projected_type_with_a_graphic_that_shows_itself_copies() {
+    let (mut s, _, text) = in_perspective();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let itself = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::translate((12.0, 0.0)) });
+    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(itself)]));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Loop".into(), art, dynamic: false });
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Loop"})).unwrap();
+    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false));
+    assert_eq!(back.nodes.len(), 1);
+}
+
 /// Type and a symbol instance on a perspective plane with an effect of their own paste as a picture
 /// of them drawn on the plane, which Object › Expand would outline off it.
 #[test]

@@ -1345,8 +1345,8 @@ pub(super) fn carried(n: &Node, carry: &effects::Carry) -> Option<Arc<Node>> {
     })
 }
 
-/// Add to `out` the ids of the live type in `n`, its members and the art of the symbols its
-/// instances show, and return the object to draw for `n` in Outline view. Generated art (an
+/// Add to `out` the ids of the live type in `n`, its members and the art of the symbols that its
+/// instances and the inline graphics of its type show, and return the object to draw for `n` in Outline view. Generated art (an
 /// Intertwine group's copies, a symbol's art) can give live type and a group of type converted to
 /// outlines the same id. The groups of converted type in `n` and its members that share an id
 /// with live type are then marked as converted type ([`vectorcraft_doc::NodeExtras::converted_type`])
@@ -1365,7 +1365,7 @@ pub(crate) fn outline_type_art(symbols: &SymbolBoxes<'_>, n: &Arc<Node>, out: &m
     };
     match shown {
         Some(s) => {
-            ids.seen.insert(s.name.as_str());
+            ids.seen.insert(s.name.as_str(), 0);
             type_ids(symbols, &s.art, false, &mut ids);
         }
         None => type_ids(symbols, n, false, &mut ids),
@@ -1415,23 +1415,37 @@ struct TypeIds<'a> {
     /// Groups of type converted to outlines ([`vectorcraft_doc::NodeExtras::type_outlines`]) in
     /// the object and its members.
     outlined: std::collections::HashSet<vectorcraft_doc::NodeId>,
-    /// Groups of type converted to outlines in the art of the symbols the object's instances show.
+    /// Groups of type converted to outlines in the art of the symbols that the object's instances
+    /// and the inline graphics of its type show.
     outlined_in_symbols: std::collections::HashSet<vectorcraft_doc::NodeId>,
-    /// The symbols whose art has been read: each is read once.
-    seen: std::collections::HashSet<&'a str>,
+    /// The symbols whose art has been read, with the fewest symbols' art the walk was inside when
+    /// it read each: a symbol is read again only when the walk reaches it inside fewer, where the
+    /// depth limit leaves more of its art to read.
+    seen: std::collections::HashMap<&'a str, usize>,
+    /// How many symbols' art the walk is inside: it reads no deeper than
+    /// [`vectorcraft_doc::depth::MAX_DEPTH`].
+    depth: usize,
 }
 
 /// Add the ids of `n` to `ids`, `in_symbol` when `n` is in a symbol's art.
 fn type_ids<'a>(symbols: &SymbolBoxes<'a>, n: &Node, in_symbol: bool, ids: &mut TypeIds<'a>) {
-    match &n.kind {
-        NodeKind::Text(_) => ids.live.push(n.id),
-        NodeKind::SymbolInstance { symbol, .. } => {
-            if let Some(s) = symbols.symbol(symbol)
-                && ids.seen.insert(s.name.as_str())
-            {
-                type_ids(symbols, &s.art, true, ids);
-            }
+    let shown = |symbol: &str, ids: &mut TypeIds<'a>| {
+        if ids.depth < vectorcraft_doc::depth::MAX_DEPTH
+            && let Some(s) = symbols.symbol(symbol)
+            && ids.seen.get(s.name.as_str()).is_none_or(|&read_at| ids.depth < read_at)
+        {
+            ids.seen.insert(s.name.as_str(), ids.depth);
+            ids.depth += 1;
+            type_ids(symbols, &s.art, true, ids);
+            ids.depth -= 1;
         }
+    };
+    match &n.kind {
+        NodeKind::Text(t) => {
+            ids.live.push(n.id);
+            t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| shown(&i.symbol, ids));
+        }
+        NodeKind::SymbolInstance { symbol, .. } => shown(symbol, ids),
         _ => {
             if n.extras().type_outlines {
                 if in_symbol { &mut ids.outlined_in_symbols } else { &mut ids.outlined }.insert(n.id);
@@ -1449,6 +1463,40 @@ mod tests {
     use crate::RenderOptions;
     use vectorcraft_color::Color;
     use vectorcraft_doc::{Document, color::BlendMode};
+
+    /// Outline view reads the type in symbols nested as deep as symbols draw, and no deeper.
+    #[test]
+    fn outline_type_ids_stop_at_the_symbol_depth_limit() {
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        let depth = vectorcraft_doc::depth::MAX_DEPTH;
+        for (levels, read) in [(depth, true), (depth + 1, false)] {
+            let mut d = Document::new(100.0, 100.0);
+            let text = d.alloc_id();
+            let t = TextObject::point(craft_geom::Point::new(10.0, 50.0), "A", CharStyle::default());
+            let mut art = Node::new(text, NodeKind::Text(Box::new(t)));
+            // Symbol S0 holds the type; each symbol after it holds an instance of the one before.
+            for i in 0..=levels {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("S{i}"), art: Arc::new(art) });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: craft_geom::Affine::IDENTITY });
+                art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+            }
+            let top = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("S{levels}"), xf: craft_geom::Affine::IDENTITY }));
+            let mut out = vec![];
+            outline_type_art(&d.symbol_boxes(), &top, &mut out);
+            assert_eq!(out.contains(&text), read, "{levels} levels");
+            if read {
+                continue;
+            }
+            // S2 is reached first at the limit, where its art is not read, then directly.
+            let mut instance =
+                |name: String| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: craft_geom::Affine::IDENTITY }));
+            let members = vec![instance(format!("S{levels}")), instance("S2".into())];
+            let both = Arc::new(Node::group(d.alloc_id(), members));
+            let mut out = vec![];
+            outline_type_art(&d.symbol_boxes(), &both, &mut out);
+            assert!(out.contains(&text), "a symbol reached again nearer the top is read");
+        }
+    }
 
     /// The node a path is painted from hides a Transform effect left out past the effect budget,
     /// so the drop shadow before it is drawn with its own offset and blur, as the art stays.

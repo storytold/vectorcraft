@@ -210,9 +210,8 @@ impl<'a> Writer<'a> {
                     node.requires = own.into_iter().map(String::from).collect();
                 }
             }
-            // Type and symbol instances on a perspective plane show as they are drawn there. Type
-            // with inline graphics, which the outlines there leave out, keeps the text fallback.
-            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) && !own.contains(&needs::INLINE_ART) => {
+            // Type and symbol instances on a perspective plane show as they are drawn there.
+            Mode::Full if n.projection().is_some() && (text || !own.is_empty()) => {
                 node.fallback = self.on_plane_fallback(n, node.transform, &own);
                 if node.fallback.is_some() {
                     node.requires = own.into_iter().map(String::from).collect();
@@ -610,9 +609,9 @@ impl<'a> Writer<'a> {
 
     /// The fallback of type or a symbol instance `n` on a perspective plane, in the space
     /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
-    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`) and the core
-    /// carries every member as it is; otherwise a PNG of `n` as drawn, which Object › Expand would
-    /// outline off the plane, or the node's flat fallback when the PNG cannot be made.
+    /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`), the projected
+    /// art is complete, and the core carries every member as it is. Otherwise use a PNG of `n`
+    /// as drawn, or the node's flat fallback when the PNG cannot be made.
     fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
         let to_local = match transform {
             Some(xf) if invertible(xf) => xf.inverse(),
@@ -620,7 +619,14 @@ impl<'a> Writer<'a> {
             None => Affine::IDENTITY,
         };
         let plain = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK].contains(f));
-        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten()
+        // A symbol instance left in the art (a missing symbol, or one that holds an instance of
+        // itself) was not drawn on the plane.
+        let unresolved = |art: &Node| {
+            let mut found = false;
+            art.walk(&mut |c| found |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+            found
+        };
+        if let Some(drawn) = plain.then(|| on_plane(&self.doc, n)).flatten().filter(|d| !unresolved(d))
             && let Some((local, _)) = own_space(&drawn, transform)
         {
             let mut lost = Vec::new();
@@ -692,23 +698,22 @@ pub(super) fn own_space(n: &Node, transform: Option<Affine>) -> Option<(Node, f6
 }
 
 /// Type or a symbol instance `n` of `doc` on a perspective plane, without its own effects, as the
-/// exporters draw it there ([`vectorcraft_render::effects::reshape`]): its outlines or art
-/// projected onto the plane. The node keeps its effects (and lists them in its `requires`) as it
-/// does for flat type and instances. A group with `n`'s transparency and opacity mask; `None` when
-/// `n` is not on a plane, when `doc` lacks the symbol of an instance, and for type with inline
-/// graphics, which the outlines leave out.
+/// exporters draw it there ([`vectorcraft_render::effects::reshape_with_complete_inlines`]):
+/// its outlines, with its inline graphics, or its art projected onto the plane. The node keeps its
+/// effects (and lists them in its `requires`) as it does for flat type and instances. A group with `n`'s transparency and
+/// opacity mask. Returns `None` off a plane, for a missing symbol instance, or when a placement
+/// limit leaves inline artwork out.
 pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     n.projection()?;
     let art = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
             Some(doc.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n))?)
         }
-        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => return None,
         _ => None,
     };
     let mut plain = n.clone();
     plain.appearance.effects.clear();
-    vectorcraft_render::effects::reshape(Some(doc), &plain, art.as_ref())
+    vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref())
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

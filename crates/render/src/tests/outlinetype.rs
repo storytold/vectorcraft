@@ -259,6 +259,53 @@ fn outline_view_leaves_inline_graphics_of_type_with_effects_hollow() {
     assert!(square.iter().all(|&(x, y)| white(outline.pixel(x, y))), "the inline graphic is hollow");
 }
 
+/// Type drawn through a projection fills its characters, and those of type in the art of its inline
+/// graphic, in Outline view, as it fills live type, and leaves the paths of the graphic hollow.
+#[test]
+fn outline_view_draws_inline_graphics_of_projected_type_hollow() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let interior = deep_inside(&outlined_h());
+    let page = |outline: bool, typed: bool| {
+        let mut d = Document::new(f64::from(SIDE), f64::from(SIDE));
+        let art = if typed {
+            text(&mut d)
+        } else {
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, -10.0, 10.0, 0.0)), black)
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let mut t = live_h();
+        let style = t.runs[0].style.clone();
+        let graphic = vectorcraft_doc::text::InlineArt { scale: 0.5, ..vectorcraft_doc::text::InlineArt::new("S") };
+        t.runs.push(vectorcraft_doc::text::TextRun::inline(graphic, style));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        // The projection keeps every point where it is.
+        let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+        plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(plane));
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        d.resolve_inline_art();
+        let opts = RenderOptions { outline, background: Some([255; 4]), ..Default::default() };
+        Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, &opts)
+    };
+    let x_from = interior.iter().map(|p| p.0).max().unwrap_or(SIDE) + 8;
+    for typed in [false, true] {
+        let preview = page(false, typed);
+        let inside = |x: u32, y: u32| x < SIDE && y < SIDE && dark(preview.pixel(x, y));
+        // The stems of the graphic's characters are thinner than the square.
+        let edge = if typed { 1 } else { 2 };
+        let graphic: Vec<(u32, u32)> = (edge..SIDE)
+            .flat_map(|y| (x_from..SIDE).map(move |x| (x, y)))
+            .filter(|&(x, y)| (x - edge..=x + edge).all(|xx| inside(xx, y)) && (y - edge..=y + edge).all(|yy| inside(x, yy)))
+            .collect();
+        assert!(interior.len() > 50 && graphic.len() > 20, "{} and {} pixels, typed {typed}", interior.len(), graphic.len());
+        let outline = page(true, typed);
+        assert!(interior.iter().all(|&(x, y)| dark(outline.pixel(x, y))), "the type is filled, typed {typed}");
+        let drawn = if typed { dark } else { white };
+        assert!(graphic.iter().all(|&(x, y)| drawn(outline.pixel(x, y))), "typed {typed}");
+    }
+}
+
 /// An envelope fills its live characters and leaves neighboring paths hollow.
 #[test]
 fn outline_view_fills_live_type_in_an_envelope() {

@@ -931,6 +931,14 @@ impl Renderer {
             self.outline_type = false;
             return;
         }
+        // The inline graphics among them draw hollow, as they do in live type, with the type in
+        // their art filled.
+        if self.outline_type && n.extras().inline_art {
+            self.outline_type = false;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = true;
+            return;
+        }
         self.draw_layer_node(ctx, f, n);
     }
 

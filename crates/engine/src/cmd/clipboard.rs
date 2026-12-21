@@ -491,6 +491,11 @@ impl Clipboard {
         }
         d.layers = vec![Arc::new(layer)];
         d.fix_next_id();
+        // Symbol instances and inline graphics are placed with their symbols' natural sizes and
+        // 9-slice guides.
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
         d
     }
 
