@@ -1844,6 +1844,26 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
     assert_eq!(d.graphic_styles, Document::new(1.0, 1.0).graphic_styles, "{warnings:?}");
 }
 
+#[test]
+fn a_graphic_style_with_a_pattern_stroke_comes_in_with_it_or_with_a_note() {
+    // GUARDS: a graphic style's pattern stroke left the style out, and one whose stroke isn't read
+    // (here a gradient before the pattern) was left out without the pattern styles' note.
+    use vectorcraft_color::Paint;
+    let tile = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P";
+    let styled = |name: &str, paint: &str| stroke_art_style(name, 2.0, "").replace("0 0 0 0 0 0 1 XA", paint);
+    let styles = format!(
+        "%AI9_BeginArtStyles\n{}{}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Dotted)\n(Blended)\n%AI9_EndArtStyleList\n",
+        styled("Dotted", pattern),
+        styled("Blended", &format!("(G) 0 0 0 0 1 0 0 1 0 0 Bg\n{pattern}"))
+    );
+    let (d, warnings, _) = crate::layered_ai(&private(&native(&format!("{tile}{styles}"))), pdf_part(10.0, 86.0), vec![], false, true, 1.0).unwrap();
+    let dotted = d.graphic_style("Dotted").unwrap_or_else(|| panic!("{warnings:?}"));
+    assert!(matches!(dotted.appearance.stroke_paint(), Paint::Pattern { .. }), "{:?}", dotted.appearance);
+    assert!(d.graphic_style("Blended").is_none(), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with(crate::import::GRAPHIC_STYLE_LOOK_UNREAD) && w.contains("`Blended`")), "{warnings:?}");
+}
+
 /// A style that paints with a pattern whose tile uses Ink at half tint.
 fn fallback_pattern_with_spot(page: Document, other: &str, stroke: bool) -> Document {
     let tile = "%AI3_BeginPattern: (Ink Tile)\n(Ink Tile) 0 0 4 4\n%_0 0 1 0 (Ink) 0.5 0 Xx\n\

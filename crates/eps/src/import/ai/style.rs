@@ -221,6 +221,8 @@ pub(super) struct ArtStyle {
     pub simple_pattern: Option<StyleItem>,
     /// Its simple fill is a pattern and is not explicitly disabled, even when conversion fails.
     pub simple_pattern_fill: bool,
+    /// A stroke it turns on paints with a pattern (`P`), even when that stroke isn't read.
+    pub pattern_stroke: bool,
     /// A style that is one paint, when that paint is a colour with a swatch (a spot ink or a
     /// global process colour, `x`, `Xx`, `Xk`; Registration): the paint at its tint, linked to the
     /// swatch, with the named colour that makes the swatch (none for Registration). Only when the
@@ -2016,6 +2018,7 @@ fn style(filters: &[Filter]) -> ArtStyle {
             },
         }
     }
+    st.pattern_stroke = filters.iter().any(|f| f.paints.0 && f.stroke_pattern.is_some());
     st.pathfinder = st.effects.iter().any(|e| is_pathfinder(&e.id));
     // A group's Pathfinder effects are drawn before its other effects: one listed after another
     // effect keeps the drawn look.
