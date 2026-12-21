@@ -10792,6 +10792,13 @@ Without a `name`, `object.pattern.edit` edits the pattern that fills or strokes 
 `object.repeat.mirror` return the error "no such object id N", and change nothing, when an `ids` entry names no object,
 even when the other entries name objects.
 
+Object › Repeat › Nest Repeat › Radial, Grid or Mirror wraps the selected live repeat in another live repeat,
+without an intermediate group. It selects the outer repeat, while the inner repeat and its source remain editable.
+The corresponding commands take `nest: true` to make a new outer repeat instead of switching the selected repeat's
+kind. With `nest` omitted or false, the command switches the selected repeat only when `ids` is omitted. Passing
+explicit `ids` creates a new repeat around those objects, including an existing repeat. The nested actions follow
+Open Repeat Options After Making a Repeat just like the ordinary menu actions.
+
 `object.repeater.make` makes a Repeater from two or more outermost objects (`ids`, else the selection).
 `boundary` names one of those objects, a path or compound path that the copies fill. When omitted, only the
 outermost objects given are candidates. The command chooses the path or compound path with the largest geometric
@@ -14439,14 +14446,14 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   no named brush is applied; with a named brush the click still draws nothing. A gesture whose pointer stays within
   one screen pixel of the press, so that it adds no stroke sample, counts as a click. Drags, and Pencil clicks, draw as before. Off, a Paintbrush click draws nothing.
 - `repeatOptionsOnMake` (General › Repeat › Open Repeat Options After Making a Repeat, off by default): on, Object ›
-  Repeat › Radial, Grid and Mirror, chosen in the app without params, make the repeat and then open Repeat Options on
+  Repeat › Radial, Grid and Mirror (including the Nest Repeat submenu), make the repeat and then open Repeat Options on
   it, and their menu labels end in "…". After a standalone make, OK applies changed values as a second undo step;
   inside an open undo group, they join the group's step. Cancel also undoes a standalone make while its document
   is active, the make is still the last edit, and no undo group or interaction is open. If the history step changed
   after a standalone make (another edit or an Undo), an undo group or interaction is in progress, or
   Stop Playing/Recording has put the make in an Action, Cancel leaves the document as it is and the status bar explains why. After File › Revert, Cancel only closes the dialog. An edit a tool
   is still computing (a Shape Builder merge) is applied first and counts as a later edit. A make inside an open undo group joins the group's step and stays
-  on Cancel. A dialog opened in place of this one keeps the make. Calls with params, and `object.repeat.radial`,
+  on Cancel. A dialog opened in place of this one keeps the make. Other calls with params, and `object.repeat.radial`,
   `object.repeat.grid` and `object.repeat.mirror` sent to the engine, make the repeat only. Off, the menu items make
   the repeat only. With no command run between the make and Cancel, Cancel takes the make and its Undo out of the
   journal, and so out of an Action being recorded, and removes the make from the redo stack. A selection change or
