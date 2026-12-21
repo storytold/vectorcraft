@@ -266,7 +266,7 @@ impl Node {
 
     /// Whether this is a clip group or clip layer that shows no art ([`Node::shows_art`]), whatever
     /// its own visibility.
-    fn is_clip_without_art(&self) -> bool {
+    pub(crate) fn is_clip_without_art(&self) -> bool {
         matches!(self.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) && !self.shows_drawn_art()
     }
 

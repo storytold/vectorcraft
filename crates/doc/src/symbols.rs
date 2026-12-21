@@ -51,8 +51,12 @@ pub(crate) type SymbolNames = HashMap<String, usize>;
 /// A symbol's art measured in symbol space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ArtBox {
-    /// The art's geometric bounds.
+    /// The geometric bounds of what the art draws: the art without its hidden members, or all of
+    /// it when nothing in it is drawn ([`SymbolBoxes::drawn_art`]).
     pub(crate) geometric: Rect,
+    /// The geometric bounds of all of the art, hidden members included: the box that the symbol's
+    /// 9-slice guides cut ([`SymbolBoxes::art_bounds`]).
+    pub(crate) frame: Rect,
     /// Nested placements or rotated or reflected Repeat copies need outline measurement even for a translation.
     has_transformed_placements: bool,
     /// The art or a nested symbol rebuilds Repeat layout or live corners under scaling.
@@ -140,6 +144,12 @@ pub struct SymbolBoxes<'a> {
     /// Cleared in boxes made by [`Self::without_art_strokes`], and set while symbol art is
     /// measured ([`Self::art_strokes`]).
     art_strokes: Cell<bool>,
+    /// Set while the frame of symbol art is measured ([`Self::measuring_frames`]): instances are
+    /// then measured by their art's frame, hidden objects included.
+    frames: Cell<bool>,
+    /// The art of each symbol as instances draw it, pruned so far ([`Self::drawn_art`]), by symbol
+    /// name.
+    drawn: RefCell<HashMap<String, Arc<Node>>>,
     /// The effect reaches measured so far, by whether they are Outline view's
     /// ([`Self::outline_reach`]) or not ([`Self::effects_reach`]), symbol name, and the bits of the
     /// linear part of the transform that places the art.
@@ -344,6 +354,8 @@ impl Document {
             exact_geometry: false,
             brush_art: Cell::new(false),
             art_strokes: Cell::new(true),
+            frames: Cell::new(false),
+            drawn: RefCell::default(),
             reaches: RefCell::default(),
             holders: Cell::new(0),
             farthest: RefCell::default(),
@@ -559,7 +571,8 @@ impl<'a> SymbolBoxes<'a> {
         let b = cached.unwrap_or_else(|| {
             #[cfg(test)]
             ART_BOXES_MEASURED.with(|c| c.set(c.get() + 1));
-            let b = self.measure_art(name, |art| self.in_art(|| art_box(art, self))).flatten();
+            let b =
+                self.measure_art(name, |art| self.in_art(|| self.with_frames(false, || art_box(art, &self.drawn_art(name, art), self)))).flatten();
             self.measured.borrow_mut().insert(name.to_string(), b);
             b
         });
@@ -598,19 +611,23 @@ impl<'a> SymbolBoxes<'a> {
         self.runs.get()
     }
 
-    /// The geometric box of the art of the symbol named `name` in symbol space, with the instances
-    /// in the art measured by their own art boxes. `None` when [`Self::art`] is `None`: instances of
-    /// the symbol are then measured by [`SYMBOL_SQUARE`].
+    /// The geometric box of the art of the symbol named `name` in symbol space, hidden objects
+    /// included, with the instances in the art measured by their own art boxes: the box the
+    /// symbol's 9-slice guides cut. Instances are measured by what the art draws, without its
+    /// hidden objects. `None` when [`Self::art`] is `None`: instances of the symbol are then
+    /// measured by [`SYMBOL_SQUARE`].
     pub fn art_bounds(&self, name: &str) -> Option<Rect> {
-        self.art(name).map(|a| a.geometric)
+        self.art(name).map(|a| a.frame)
     }
 
     /// Measure the symbol's transformed artwork when its axes are oblique to the measuring axes
     /// or an exact query cannot use its cached box because of nested placements or live geometry that rebuilds.
     /// Reuse measurements for nested placements. A full cache leaves later measurements
     /// uncached. The separate work limit can fall back to art boxes on very complex drawings.
+    /// Returns `None` while measuring frames so that [`Self::placed_art_box`] uses the full frame,
+    /// including hidden objects.
     pub(crate) fn placed_geometric(&self, name: &str, xf: Affine) -> Option<Rect> {
-        if self.quick.get() {
+        if self.quick.get() || self.frames.get() {
             return None;
         }
         let [a, b, c, d, ..] = xf.as_coeffs();
@@ -677,13 +694,15 @@ impl<'a> SymbolBoxes<'a> {
             let measured = self
                 .measure_art(name, |art| {
                     self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
-                    let shown = crate::symbol_overrides::dynamic_art(art, inst);
+                    // Overrides use member positions in the whole art, and slicing uses its bounds.
+                    let art = crate::symbol_overrides::dynamic_art(art, inst);
                     // The pieces of art placed through 9-slice guides are charged too.
-                    let placed = self.doc.place_symbol_art_reserving(name, &shown, linear, |most| self.charge_geometric_work(most).is_some());
+                    let placed = self.doc.place_symbol_art_reserving(name, &art, linear, |most| self.charge_geometric_work(most).is_some());
                     let Some(placed) = placed else {
                         self.mark_preview_work_limit();
                         return None;
                     };
+                    let placed = pruned_drawn_art(&placed).unwrap_or(placed);
                     // Brush reach is added by the outer instance.
                     let brush = self.brush_art.replace(false);
                     let visual = placed.bounds_in_frame(self, axes, true);
@@ -718,13 +737,19 @@ impl<'a> SymbolBoxes<'a> {
         Some(bounds.unwrap_or_else(|| self.placement_bounds_estimate(name, art, xf, frame, strokes.then_some(1.0))))
     }
 
-    /// The art's geometric box placed by `xf` and measured in `frame`. With `strokes`, the scale of
+    /// The art's geometric box placed by `xf` and measured in `frame`, also placed through the
+    /// symbol's 9-slice guides when it is smaller than the art's frame
+    /// ([`Self::placed_art_box`]). With `strokes`, the scale of
     /// the art's strokes ([`Node::art_stroke_scale`]), the box is grown by how far paint in the
     /// placed art can reach ([`ArtBox::placed_reach`]).
     // An estimate can miss an edge when placement rebuilds live layout. Exact callers
     // reject it using the work-limit status.
     pub(crate) fn placement_bounds_estimate(&self, name: &str, art: ArtBox, xf: Affine, frame: Affine, strokes: Option<f64>) -> Rect {
         let mut bounds = (frame * xf).transform_rect_bbox(art.geometric);
+        // Art that hides objects can draw in a cell of its 9-slice guides that keeps its size.
+        if art.geometric != art.frame && self.slice_map(name, xf).is_some() {
+            bounds = bounds.union(frame.transform_rect_bbox(self.placed_art_box(name, art, xf)));
+        }
         if let Some(k) = strokes {
             if let Some(map) = self.slice_map(name, xf) {
                 bounds = bounds.union(frame.transform_rect_bbox(map.placement_bounds(art.geometric)));
@@ -768,14 +793,18 @@ impl<'a> SymbolBoxes<'a> {
         bounds.map(|rect| rect + (frame * Point::new(e, f)).to_vec2())
     }
 
-    fn measure_placed_art(&self, name: &str, art: &Node, xf: Affine, axes: Affine, visual: bool) -> Option<Rect> {
-        self.charge_geometric_work(placement_work(art, self.measures_exact_geometry(), true, self.exact_geometry))?;
-        if visual {
-            self.measure_rebuilt_visual(name, art, xf, axes)
+    fn measure_placed_art(&self, name: &str, art: &Arc<Node>, xf: Affine, axes: Affine, visual: bool) -> Option<Rect> {
+        // Art that hides objects can draw in a cell of its 9-slice guides that keeps its size, so
+        // its geometric box is measured through the guides too.
+        let map = (visual || self.art(name).is_some_and(|a| a.geometric != a.frame)).then(|| self.slice_map(name, xf)).flatten();
+        let art = if map.is_some() { Arc::clone(art) } else { self.drawn_art(name, art) };
+        self.charge_geometric_work(placement_work(&art, self.measures_exact_geometry(), true, self.exact_geometry))?;
+        if visual || map.is_some() {
+            self.measure_rebuilt(&art, map, xf, axes, visual)
         } else if axes == Affine::IDENTITY {
             art.bounds_in(self, xf, false)
         } else {
-            transformed(art, xf).bounds_in_frame(self, axes, false)
+            transformed(&art, xf).bounds_in_frame(self, axes, false)
         }
     }
 
@@ -1202,23 +1231,30 @@ impl<'a> SymbolBoxes<'a> {
     /// opacity masks included. `None` when the art is not placed.
     fn place_and_count(&self, name: &str, xf: Affine, most: u64) -> Option<(Option<Rect>, u64)> {
         self.measure_art(name, |art| {
-            let art = self.place_for_measurement(name, art, xf, most)?;
-            Some((self.in_art(|| art.visual(Some(self))), art.count_with_masks() as u64))
+            let (art, placed) = self.place_for_measurement(name, art, xf, most)?;
+            Some((self.in_art(|| art.visual(Some(self))), placed))
         })
         .flatten()
     }
 
-    fn place_for_measurement(&self, name: &str, art: &Node, xf: Affine, most: u64) -> Option<Node> {
-        match self.slice_map(name, xf) {
-            Some(m) if self.in_art(|| m.most_placed_with(art, self)) > most => None,
-            Some(m) => Some(self.in_art(|| m.place_with(art, self))),
-            None => Some(transformed(art, xf)),
-        }
+    fn place_for_measurement(&self, name: &str, art: &Arc<Node>, xf: Affine, most: u64) -> Option<(Node, u64)> {
+        let map = self.slice_map(name, xf);
+        let placed = match map {
+            Some(m) if self.in_art(|| m.most_placed_with(art, self)) > most => return None,
+            Some(m) => self.in_art(|| m.place_with(art, self)),
+            None => transformed(&self.drawn_art(name, art), xf),
+        };
+        // Charge for all the pieces placement created, including those removed before measuring.
+        let count = placed.count_with_masks() as u64;
+        let drawn = if map.is_some() { pruned_drawn_art(&placed).unwrap_or(placed) } else { placed };
+        Some((drawn, count))
     }
 
-    fn measure_rebuilt_visual(&self, name: &str, art: &Node, xf: Affine, axes: Affine) -> Option<Rect> {
+    /// The box in `axes` of `art` placed by `xf`, or through the 9-slice guides in `map` and then
+    /// without its hidden members: its geometric box, with `visual` grown to its visual box.
+    fn measure_rebuilt(&self, art: &Node, map: Option<NineSliceMap>, xf: Affine, axes: Affine, visual: bool) -> Option<Rect> {
         let placed;
-        let art = match self.slice_map(name, xf) {
+        let art = match map {
             Some(map) => {
                 let most = self.in_art(|| map.most_placed_with(art, self));
                 if most > MAX_SYMBOL_NODES {
@@ -1228,7 +1264,8 @@ impl<'a> SymbolBoxes<'a> {
                 // Reserve the expanded tree before copying it into the cells. Its Repeat nodes
                 // may themselves generate copies during measurement.
                 self.charge_geometric_work(most)?;
-                placed = self.in_art(|| map.place_with(art, self));
+                let whole = self.in_art(|| map.place_with(art, self));
+                placed = pruned_drawn_art(&whole).unwrap_or(whole);
                 self.charge_geometric_work(placement_work(&placed, self.measures_exact_geometry(), false, self.exact_geometry))?;
                 &placed
             }
@@ -1241,8 +1278,12 @@ impl<'a> SymbolBoxes<'a> {
         };
         // Keep exact measurement enabled for nested placements. Brush reach is added by the outer instance.
         let brush = self.brush_art.replace(false);
-        let visual = art.bounds_in_frame(self, axes, true);
-        let bounds = if self.geometric_work_limit_hit() { None } else { craft_geom::union_opt(visual, art.bounds_in_frame(self, axes, false)) };
+        let bounds = if visual {
+            let visual = art.bounds_in_frame(self, axes, true);
+            if self.geometric_work_limit_hit() { None } else { craft_geom::union_opt(visual, art.bounds_in_frame(self, axes, false)) }
+        } else {
+            art.bounds_in_frame(self, axes, false)
+        };
         self.brush_art.set(brush);
         bounds
     }
@@ -1258,6 +1299,59 @@ impl<'a> SymbolBoxes<'a> {
     /// Runs `f` as symbol art is measured: instances measured by their art boxes alone, with the
     /// strokes in their art, and without [`Self::scaled_brush_pad`], which the instance that shows the
     /// art adds once.
+    fn with_frames<R>(&self, on: bool, f: impl FnOnce() -> R) -> R {
+        let was = self.frames.replace(on);
+        let r = f();
+        self.frames.set(was);
+        r
+    }
+
+    /// Runs `f` with the instances it measures measured by the frames of their art
+    /// ([`ArtBox::frame`]) instead of what their art draws: the frame of art that holds an instance
+    /// is the box its 9-slice guides cut whatever the instance's art hides.
+    fn measuring_frames<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.with_frames(true, f)
+    }
+
+    /// The geometric box of an instance of the symbol named `name`, whose art box is `art`,
+    /// placed by `xf`: [`ArtBox::frame`] while [`Self::measuring_frames`] runs, otherwise
+    /// [`ArtBox::geometric`]. When that box is smaller than the frame of art with 9-slice guides,
+    /// the art the guides place is measured, since the guides place some objects whole by the
+    /// cell of their center. Quick boxes, and boxes past the work limit, take the box's corners
+    /// placed by the guides ([`NineSliceMap::map_point`]) and the box placed by every cell
+    /// ([`NineSliceMap::placement_bounds`]).
+    pub(crate) fn placed_art_box(&self, name: &str, art: ArtBox, xf: Affine) -> Rect {
+        let r = if self.frames.get() { art.frame } else { art.geometric };
+        match (r != art.frame).then(|| self.slice_map(name, xf)).flatten() {
+            Some(map) => {
+                if !self.quick.get()
+                    && let Some(bounds) = self.measure_placement(name, xf, Affine::IDENTITY, false)
+                    && !self.geometric_work_limit_hit()
+                {
+                    return bounds;
+                }
+                let corners =
+                    [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| map.map_point(p));
+                let placed = corners[1..].iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p));
+                placed.union(map.placement_bounds(r))
+            }
+            None => xf.transform_rect_bbox(r),
+        }
+    }
+
+    /// The art `art` of the symbol named `name` as instances draw it, without its hidden members
+    /// ([`without_hidden_members`]). `art` itself when it has none to leave out, and when nothing
+    /// in it is drawn: transformed measurements then measure its outlines. Each symbol's art is
+    /// pruned once for these boxes.
+    fn drawn_art(&self, name: &str, art: &Arc<Node>) -> Arc<Node> {
+        if let Some(shown) = self.drawn.borrow().get(name) {
+            return Arc::clone(shown);
+        }
+        let shown = pruned_drawn_art(art).map_or_else(|| Arc::clone(art), Arc::new);
+        self.drawn.borrow_mut().insert(name.to_string(), Arc::clone(&shown));
+        shown
+    }
+
     fn in_art<R>(&self, f: impl FnOnce() -> R) -> R {
         let pad = self.brush_art.replace(false);
         let strokes = self.art_strokes.replace(true);
@@ -1439,15 +1533,86 @@ fn unclipped_reach(n: &Node, symbols: &SymbolBoxes) -> Option<(Option<Rect>, f64
     }
 }
 
-/// Measures symbol art `art`, with the instances in it measured by `symbols`.
-fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
-    let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
-    let geometric = art.geometric(Some(symbols)).filter(finite)?;
-    let visual = art.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
-    let reach = crate::live::max_outset(std::slice::from_ref(art), Some(symbols));
-    let char_reach = crate::live::max_char_reach(art, symbols);
-    let mut effects = false;
+/// `n` without its hidden members ([`without_hidden_members`]): `None` when it has none to leave
+/// out, or when what is left has no geometric box.
+fn pruned_drawn_art(n: &Node) -> Option<Node> {
+    without_hidden_members(n, false).filter(|pruned| pruned.geometric_bounds().is_some())
+}
+
+/// `n` without the hidden members of its groups, layers and intertwines at every depth, which the
+/// canvas does not draw, and without the clip groups and clip layers left drawing nothing
+/// ([`Node::is_clip_without_art`]) unless `n` or an ancestor, which `painted` says, paints its
+/// members along their shapes. A clip group's clipping path and the first member of a Live Shape
+/// or Image Trace object (its stored shape or source image) stay. `None` when nothing changes.
+fn without_hidden_members(n: &Node, painted: bool) -> Option<Node> {
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
+        return None;
+    }
+    let children = n.children()?;
+    let painted = painted || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members());
+    let kept = usize::from(n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some());
+    let mut changed = false;
+    let mut members = Vec::with_capacity(children.len());
+    for (i, c) in children.iter().enumerate() {
+        if i >= kept && !c.visible {
+            changed = true;
+            continue;
+        }
+        let pruned = without_hidden_members(c, painted);
+        if i >= kept && !painted && pruned.as_ref().unwrap_or(c).is_clip_without_art() {
+            changed = true;
+        } else {
+            changed |= pruned.is_some();
+            members.push(pruned.map_or_else(|| Arc::clone(c), Arc::new));
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = n.clone();
+    *out.children_mut()? = members;
+    Some(out)
+}
+
+/// [`ArtBox::brush`] of `art`: the widest stroke of the objects in it with a visible brushed
+/// stroke, their type paths' included, and of the brushed strokes in the art of the symbols its
+/// instances show, times each instance's [`Node::art_stroke_scale`]. `None` when nothing in it
+/// has one.
+fn widest_brush(art: &Node, symbols: &SymbolBoxes) -> Option<f64> {
     let mut brush: Option<f64> = None;
+    art.walk(&mut |n| {
+        let type_path = match &n.kind {
+            NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
+            _ => None,
+        };
+        for ap in std::iter::once(&*n.appearance).chain(type_path) {
+            let strokes = || ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
+            if strokes().any(|s| s.visible && s.brush.is_some()) {
+                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
+            }
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && let Some(w) = symbols.art(symbol).and_then(|nested| nested.brush).map(|w| w * n.art_stroke_scale())
+        {
+            brush = Some(brush.map_or(w, |b| b.max(w)));
+        }
+    });
+    brush
+}
+
+/// Measures symbol art `art`, with the instances in it measured by `symbols`: its art box and the
+/// reach and brushes of its paint from `shown`, what it draws ([`SymbolBoxes::drawn_art`]), and
+/// its frame and the kinds of objects and effects in it from all of it. The frame measures the
+/// instances in the art by their own frames.
+fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
+    let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
+    let frame = symbols.measuring_frames(|| art.geometric(Some(symbols))).filter(finite)?;
+    let geometric = shown.geometric(Some(symbols)).filter(finite).unwrap_or(frame);
+    let visual = shown.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
+    let reach = crate::live::max_outset(std::slice::from_ref(shown), Some(symbols));
+    let char_reach = crate::live::max_char_reach(shown, symbols);
+    let brush = widest_brush(shown, symbols);
+    let mut effects = false;
     let mut sliced = false;
     let mut has_transformed_placements = false;
     let mut rebuilds_when_scaled = false;
@@ -1478,10 +1643,6 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
         for ap in std::iter::once(&*n.appearance).chain(type_path) {
             let mut own = ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects().iter()));
             effects |= own.any(|e| e.visible);
-            let strokes = || ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
-            if strokes().any(|s| s.visible && s.brush.is_some()) {
-                brush = Some(strokes().fold(brush.unwrap_or(0.0), |w, s| w.max(s.width)));
-            }
         }
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             sliced |= symbols.doc.symbol_nine_slice(symbol).is_some();
@@ -1489,9 +1650,6 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
             if let Some(nested) = symbols.art(symbol) {
                 scales_art_strokes |= nested.scales_art_strokes;
                 effects |= nested.effects;
-                if let Some(w) = nested.brush.map(|w| w * n.art_stroke_scale()) {
-                    brush = Some(brush.map_or(w, |b| b.max(w)));
-                }
                 sliced |= nested.sliced;
                 let [a, b, c, d, ..] = xf.as_coeffs();
                 let linear = [a, b, c, d];
@@ -1515,6 +1673,7 @@ fn art_box(art: &Arc<Node>, symbols: &SymbolBoxes) -> Option<ArtBox> {
     }
     Some(ArtBox {
         geometric,
+        frame,
         has_transformed_placements,
         rebuilds_when_scaled,
         minimum_uniform_scale: uniform_minimum,
@@ -2870,5 +3029,307 @@ mod tests {
         assert_eq!(kept, 0);
         let first = art_boxes_measured(|| drop(hit::hit_test(&docs[0], p, HitOptions::default())));
         assert!(first > 0);
+    }
+
+    /// Whether the sides of `a` and `b` are within 1e-6 of each other.
+    fn near(a: Rect, b: Rect) -> bool {
+        [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 1e-6)
+    }
+
+    /// `n`, hidden.
+    fn hidden(mut n: Node) -> Node {
+        n.visible = false;
+        n
+    }
+
+    #[test]
+    fn instances_are_measured_without_the_hidden_objects_of_their_art() {
+        let mut d = Document::new(200.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 2.0);
+        let far = hidden(rect(&mut d, Rect::new(30.0, 0.0, 40.0, 10.0), 2.0));
+        let below = hidden(rect(&mut d, Rect::new(0.0, 30.0, 10.0, 40.0), 0.0));
+        let nested = Node::group(d.alloc_id(), vec![Arc::new(below)]);
+        symbol(&mut d, "Partly hidden", vec![shown.clone(), far, nested]);
+        symbol(&mut d, "Shown", vec![shown]);
+        // The 9-slice guides still cut the whole art.
+        let frame = d.symbol_boxes().art_bounds("Partly hidden").unwrap();
+        assert!(near(frame, Rect::new(0.0, 0.0, 40.0, 40.0)), "{frame:?}");
+        for xf in [Affine::translate((100.0, 50.0)), Affine::translate((100.0, 50.0)) * Affine::rotate(0.5) * Affine::scale(2.0)] {
+            let partly = instance(&mut d, "Partly hidden", xf);
+            let only = instance(&mut d, "Shown", xf);
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry(), d.symbol_boxes().quick()] {
+                let (g, expected) = (partly.geometric_bounds_with(&boxes).unwrap(), only.geometric_bounds_with(&boxes).unwrap());
+                assert!(near(g, expected), "{xf:?}: geometric {g:?}, drawn {expected:?}");
+                let (v, expected) = (partly.visual_bounds_with(&boxes).unwrap(), only.visual_bounds_with(&boxes).unwrap());
+                assert!(near(v, expected), "{xf:?}: visual {v:?}, drawn {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_symbol_with_only_hidden_objects_keeps_its_art_box() {
+        let mut d = Document::new(200.0, 200.0);
+        let art = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Hidden", vec![art]);
+        let n = instance(&mut d, "Hidden", Affine::translate((10.0, 10.0)));
+        let b = n.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(near(b, Rect::new(10.0, 10.0, 50.0, 20.0)), "{b:?}");
+    }
+
+    #[test]
+    fn a_rotated_symbol_with_only_hidden_objects_keeps_its_outline_bounds() {
+        let mut d = Document::new(200.0, 200.0);
+        let points = [Point::ZERO, Point::new(100.0, 100.0), Point::new(99.0, 100.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let sliver = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        symbol(&mut d, "Hidden sliver", vec![hidden(sliver)]);
+        let turn = Affine::rotate(-std::f64::consts::FRAC_PI_4);
+        let placed = instance(&mut d, "Hidden sliver", turn);
+        let bounds = placed.geometric_bounds_with(&d.symbol_boxes().with_exact_geometry()).unwrap();
+        assert!(bounds.height() < 5.0 && bounds.width() > 100.0, "{bounds:?}");
+    }
+
+    #[test]
+    fn a_hidden_clipping_path_in_symbol_art_still_bounds_the_instance() {
+        let mut d = Document::new(200.0, 200.0);
+        let mask = hidden(rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0));
+        let content = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), 0.0);
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        symbol(&mut d, "Clipped", vec![clip]);
+        let n = instance(&mut d, "Clipped", Affine::IDENTITY);
+        let b = n.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(near(b, Rect::new(0.0, 0.0, 10.0, 10.0)), "{b:?}");
+    }
+
+    #[test]
+    fn a_clip_group_without_drawn_art_does_not_widen_the_instance_box() {
+        let mut d = Document::new(200.0, 200.0);
+        let shown = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let far = Rect::new(100.0, 0.0, 110.0, 10.0);
+        for (name, paint, expected) in [("Empty clip", Paint::None, shown), ("Painted clip", Paint::solid(Color::BLACK), shown.union(far))] {
+            let rect_shown = rect(&mut d, shown, 0.0);
+            let mask = Node::path(d.alloc_id(), shapes::rectangle(far), Appearance::basic(paint, Paint::None, 0.0));
+            let content = hidden(rect(&mut d, far, 0.0));
+            let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+            symbol(&mut d, name, vec![rect_shown, clip]);
+            let n = instance(&mut d, name, Affine::IDENTITY);
+            let boxes = d.symbol_boxes();
+            let (g, v) = (n.geometric_bounds_with(&boxes).unwrap(), n.visual_bounds_with(&boxes).unwrap());
+            assert!(near(g, expected) && near(v, expected), "{name}: geometric {g:?}, visual {v:?}, drawn {expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_clip_group_without_drawn_art_supplies_a_shape_for_an_ancestor_stroke() {
+        let mut d = Document::new(200.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        let far = Rect::new(100.0, 0.0, 110.0, 10.0);
+        let mask = Node::path(d.alloc_id(), shapes::rectangle(far), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let content = hidden(rect(&mut d, far, 0.0));
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(content)], clip: true });
+        let nested = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        let mut painted = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(nested)]);
+        painted.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+        symbol(&mut d, "Stroked group", vec![painted.clone()]);
+        let placed = instance(&mut d, "Stroked group", Affine::IDENTITY);
+        let boxes = d.symbol_boxes();
+        let expected = painted.visual_bounds_with(&boxes).unwrap();
+        let bounds = placed.visual_bounds_with(&boxes).unwrap();
+        assert!(expected.x1 > far.x1 && near(bounds, expected), "visual {bounds:?}, expected {expected:?}");
+    }
+
+    #[test]
+    fn hidden_objects_of_sliced_art_keep_the_guides_where_the_whole_art_puts_them() {
+        // The guides lie a quarter of the whole art, 10 pt, in from its sides, so the outer cells
+        // keep their size: 3 times as wide, the right cell is drawn at x 110 to 120, and three
+        // quarters as wide, at x 20 to 30. Turned, the left cell turns with the instance.
+        let left = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let right = Rect::new(30.0, 0.0, 40.0, 10.0);
+        let wide = Affine::scale_non_uniform(3.0, 1.0);
+        let turn = Affine::rotate(0.5);
+        let cases = [
+            (left, right, wide, left),
+            (right, left, Affine::scale_non_uniform(0.75, 1.0), Rect::new(20.0, 0.0, 30.0, 10.0)),
+            (left, right, turn * wide, turn.transform_rect_bbox(left)),
+        ];
+        for (shown, hidden_part, xf, expected) in cases {
+            let mut d = Document::new(400.0, 200.0);
+            let art = vec![rect(&mut d, shown, 0.0), hidden(rect(&mut d, hidden_part, 0.0))];
+            symbol(&mut d, "Sliced", art);
+            d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+            let n = instance(&mut d, "Sliced", xf);
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+                let (g, v) = (n.geometric_bounds_with(&boxes).unwrap(), n.visual_bounds_with(&boxes).unwrap());
+                assert!(near(g, expected) && near(v, expected), "{xf:?}: geometric {g:?}, visual {v:?}, drawn {expected:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_across_a_guide_of_sliced_art_that_hides_objects_stays_in_the_box() {
+        // The guides place the bar's instance whole by the middle cell, which stretches it.
+        let mut d = Document::new(400.0, 200.0);
+        let bar = rect(&mut d, Rect::new(5.0, 0.0, 25.0, 10.0), 0.0);
+        symbol(&mut d, "Bar", vec![bar]);
+        let inner = instance(&mut d, "Bar", Affine::IDENTITY);
+        let far = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Sliced", vec![inner, far]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let n = instance(&mut d, "Sliced", xf);
+        let art = d.symbols.iter().find(|s| s.name == "Sliced").map(|s| Arc::clone(&s.art)).unwrap();
+        let placed = d.place_symbol_art("Sliced", &art, xf).unwrap();
+        let boxes = d.symbol_boxes();
+        let instances = placed.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::SymbolInstance { .. }));
+        let drawn = instances.fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(&boxes)));
+        let drawn = drawn.unwrap();
+        assert!(drawn.x0 < 0.0, "the bar is stretched past the frame's left edge: {drawn:?}");
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+            for b in [n.geometric_bounds_with(&boxes).unwrap(), n.visual_bounds_with(&boxes).unwrap()] {
+                assert_eq!(b.union(drawn.inflate(-1e-6, -1e-6)), b, "{b:?} holds {drawn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_instance_in_one_edge_cell_of_sliced_art_that_hides_objects_keeps_its_box() {
+        let mut d = Document::new(400.0, 200.0);
+        let edge = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let tile = rect(&mut d, edge, 0.0);
+        symbol(&mut d, "Tile", vec![tile]);
+        let inner = instance(&mut d, "Tile", Affine::IDENTITY);
+        let far = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Sliced", vec![inner, far]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let n = instance(&mut d, "Sliced", xf);
+        let art = d.symbols.iter().find(|s| s.name == "Sliced").map(|s| Arc::clone(&s.art)).unwrap();
+        let placed = d.place_symbol_art("Sliced", &art, xf).unwrap();
+        let inner = placed.children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::SymbolInstance { .. })).unwrap();
+        let expected = inner.geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(near(expected, edge), "placed instance {expected:?}");
+
+        for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+            let (g, v) = (n.geometric_bounds_with(&boxes).unwrap(), n.visual_bounds_with(&boxes).unwrap());
+            assert!(near(g, expected) && near(v, expected), "geometric {g:?}, visual {v:?}, drawn {expected:?}");
+        }
+
+        let quick = d.symbol_boxes().quick();
+        let limited = d.symbol_boxes();
+        limited.geometric_work.set(Some(0));
+        for boxes in [&quick, &limited] {
+            let g = n.geometric_bounds_with(boxes).unwrap();
+            assert!(g.x1 > expected.x1 && g.union(expected) == g, "estimate {g:?}, drawn {expected:?}");
+        }
+        assert_eq!(quick.geometric_work.get(), Some(MAX_SYMBOL_NODES));
+        assert!(limited.geometric_work_limit_hit());
+
+        let boxes = d.symbol_boxes();
+        let frame = boxes.art_bounds("Sliced").unwrap();
+        let g = boxes.measuring_frames(|| n.geometric_bounds_with(&boxes)).unwrap();
+        assert!(near(g, xf.transform_rect_bbox(frame)), "{g:?}, frame {frame:?}");
+        assert_eq!(boxes.geometric_work.get(), Some(MAX_SYMBOL_NODES));
+    }
+
+    #[test]
+    fn the_frame_of_art_that_holds_an_instance_takes_in_the_hidden_objects_of_its_art() {
+        let mut d = Document::new(200.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        let far = hidden(rect(&mut d, Rect::new(30.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Inner", vec![shown, far]);
+        let inner = instance(&mut d, "Inner", Affine::IDENTITY);
+        symbol(&mut d, "Outer", vec![inner]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+        let boxes = d.symbol_boxes();
+        let frame = boxes.art_bounds("Outer").unwrap();
+        assert!(near(frame, Rect::new(0.0, 0.0, 40.0, 10.0)), "{frame:?}");
+        let drawn = boxes.art("Outer").unwrap().geometric;
+        assert!(near(drawn, Rect::new(0.0, 0.0, 10.0, 10.0)), "{drawn:?}");
+    }
+
+    #[test]
+    fn hidden_brushed_strokes_give_an_instance_no_brush_room() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut brushed = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 4.0);
+        if let Some(stroke) = brushed.appearance.stroke_mut() {
+            stroke.brush = Some("Pen".into());
+        }
+        let plain = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        symbol(&mut d, "Hidden brush", vec![plain.clone(), hidden(brushed.clone())]);
+        symbol(&mut d, "Shown brush", vec![plain, brushed]);
+        let boxes = d.symbol_boxes();
+        assert_eq!(boxes.brush_width("Hidden brush"), None);
+        assert_eq!(boxes.brush_width("Shown brush"), Some(4.0));
+    }
+
+    #[test]
+    fn overrides_find_their_objects_in_art_with_hidden_objects_before_them() {
+        let mut d = Document::new(200.0, 200.0);
+        let first = hidden(rect(&mut d, Rect::new(60.0, 0.0, 70.0, 10.0), 0.0));
+        let unpainted = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 10.0);
+        let second = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), unpainted);
+        symbol(&mut d, "Dynamic", vec![first, second]);
+        d.symbols.iter_mut().filter(|s| s.name == "Dynamic").for_each(|s| s.dynamic = true);
+        let stroked = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 10.0);
+        symbol(&mut d, "Stroked", vec![stroked]);
+        let mut n = instance(&mut d, "Dynamic", Affine::IDENTITY);
+        n.extras_mut().symbol_overrides =
+            vec![crate::SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        n.scale_art_strokes(2.0);
+        let mut expected = instance(&mut d, "Stroked", Affine::IDENTITY);
+        expected.scale_art_strokes(2.0);
+        let (b, expected) = (n.visual_bounds_with(&d.symbol_boxes()).unwrap(), expected.visual_bounds_with(&d.symbol_boxes()).unwrap());
+        assert!(near(b, expected), "{b:?} vs {expected:?}");
+    }
+
+    #[test]
+    fn the_frame_of_art_that_holds_a_rotated_instance_includes_its_hidden_objects() {
+        let mut d = Document::new(200.0, 200.0);
+        let shown = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), 0.0);
+        let far = hidden(rect(&mut d, Rect::new(30.0, 0.0, 40.0, 10.0), 0.0));
+        symbol(&mut d, "Inner", vec![shown, far]);
+        let turn = Affine::rotate(0.5);
+        let inner = instance(&mut d, "Inner", turn);
+        symbol(&mut d, "Outer", vec![inner.clone()]);
+        d.set_symbol_nine_slice("Outer", Some(crate::SymbolNineSlice::default()));
+
+        let expected = turn.transform_rect_bbox(Rect::new(0.0, 0.0, 40.0, 10.0));
+        let boxes = d.symbol_boxes().with_exact_geometry();
+        for boxes in [&d.symbol_boxes(), &boxes] {
+            let frame = boxes.art_bounds("Outer").unwrap();
+            assert!(near(frame, expected), "outer frame {frame:?}, expected {expected:?}");
+        }
+
+        let frame = boxes.measuring_frames(|| inner.geometric_bounds_with(&boxes)).unwrap();
+        assert!(near(frame, expected), "inner frame {frame:?}, expected {expected:?}");
+    }
+
+    #[test]
+    fn a_hidden_intertwine_member_still_splits_the_art_at_slice_guides() {
+        let mut d = Document::new(400.0, 200.0);
+        // The guides are 10 points from each edge. The visible member's geometry fits in the
+        // top left cell, but its stroke reaches past the guides.
+        let shown = rect(&mut d, Rect::new(3.0, 3.0, 9.0, 9.0), 4.0);
+        let far = hidden(rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), 0.0));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(shown), Arc::new(far)] });
+        symbol(&mut d, "Sliced", vec![intertwine]);
+        d.set_symbol_nine_slice("Sliced", Some(crate::SymbolNineSlice::default()));
+
+        let xf = Affine::scale_non_uniform(3.0, 1.0);
+        let mut n = instance(&mut d, "Sliced", xf);
+        for scale in [1.0, 2.0] {
+            n.scale_art_strokes(scale);
+            let art = crate::symbol_overrides::dynamic_art(&d.symbols[0].art, &n);
+            let placed = d.place_symbol_art("Sliced", &art, xf).unwrap();
+            let cells = placed.children().unwrap()[0].children().unwrap();
+            assert!(cells.len() > 1 && cells.iter().all(|cell| cell.clips()), "the intertwine splits into clipped cells");
+            let drawn = without_hidden_members(&placed, false).unwrap();
+
+            for boxes in [d.symbol_boxes(), d.symbol_boxes().with_exact_geometry()] {
+                let expected = drawn.visual_bounds_with(&boxes).unwrap();
+                let actual = n.visual_bounds_with(&boxes).unwrap();
+                assert!(near(actual, expected), "stroke scale {scale}: visual {actual:?}, drawn {expected:?}");
+            }
+        }
     }
 }
