@@ -83,7 +83,8 @@ pub(crate) fn prepare_noting(
     output.losses.extend(losses);
     if bitmap {
         let failed = vectorcraft_render::decode_failures();
-        let (out, lowest) = bitmap_document(cmd, &printed, set, rich_black)?;
+        let (out, resolutions) = bitmap_document(cmd, &printed, set, rich_black)?;
+        let lowest = lowest_printed_resolution(&printed, &out, set, resolutions);
         if vectorcraft_render::decode_failures() > failed {
             // The areas come from the bitmap document that prints.
             let pages = vectorcraft_pdf::preview(&out, set).ok().map(|pv| super::print::areas(&pv));
@@ -775,16 +776,40 @@ pub(crate) fn bitmap_notes(cmd: &str, doc: &Document, set: &PrintSettings) -> Re
     let printed = vectorcraft_pdf::printed_document(doc, set);
     let regions = vectorcraft_pdf::print_regions(&printed, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, &printed);
-    let lowest = regions
+    let resolutions = regions
         .iter()
         .map(|(_, r)| (outset(*r, bleed), placed_scale(&printed, set, *r)))
         .filter(|(area, _)| vectorcraft_pdf::prints_art_in(&printed, *area))
         .map(|(area, placed)| {
             let (x, y) = bitmap_scale(area, asked, placed);
-            (x / placed.0).min(y / placed.1) * 72.0
-        })
-        .reduce(f64::min);
+            (area, (x / placed.0).min(y / placed.1) * 72.0)
+        });
+    let lowest = lowest_printed_resolution(&printed, &printed, set, resolutions);
     Ok(capped_note(set, lowest).into_iter().collect())
+}
+
+/// The lowest capped resolution among regions with artwork on a selected sheet.
+fn lowest_printed_resolution(
+    source: &Document,
+    laid_out: &Document,
+    set: &PrintSettings,
+    resolutions: impl IntoIterator<Item = (Rect, f64)>,
+) -> Option<f64> {
+    let asked = set.advanced.bitmap_resolution;
+    let mut capped = resolutions.into_iter().filter(|(_, ppi)| asked > 0.0 && ppi.is_finite() && *ppi < asked - 1e-6).peekable();
+    capped.peek()?;
+    let pages = vectorcraft_pdf::preview(laid_out, set).ok().map(|pv| super::print::areas(&pv));
+    capped
+        .filter(|(area, _)| {
+            pages.as_ref().is_none_or(|pages| {
+                pages.iter().any(|page| {
+                    let intersection = area.intersect(*page);
+                    intersection.area() > 0.0 && vectorcraft_pdf::prints_art_in(source, intersection)
+                })
+            })
+        })
+        .map(|(_, ppi)| ppi)
+        .reduce(f64::min)
 }
 
 /// The options Print as Bitmap draws `doc` with.
@@ -844,9 +869,8 @@ fn bitmap_draws_undecoded(cmd: &str, doc: &Document, set: &PrintSettings, rich_b
 
 /// `doc` (as it prints) with its art replaced by one image of each printed region (an artboard
 /// with its bleed, or all the art), at [`bitmap_ppi`] within [`bitmap_scale`]'s limits; regions
-/// where nothing is drawn get none. Also the lowest resolution an image prints at (ppi), `None`
-/// without images.
-fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Option<f64>)> {
+/// where nothing is drawn get none. Also the region and resolution of each image (ppi).
+fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: bool) -> Result<(Document, Vec<(Rect, f64)>)> {
     let regions = vectorcraft_pdf::print_regions(doc, set).map_err(|e| pdf_error(cmd, e))?;
     let bleed = vectorcraft_pdf::page_bleed(&set.bleed, doc);
     let ppi = bitmap_ppi(doc, set);
@@ -856,7 +880,7 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     let mut out = doc.clone();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut images = vec![];
-    let mut lowest: Option<f64> = None;
+    let mut resolutions = vec![];
     for (_, r) in regions {
         let area = outset(r, bleed);
         let placed = placed_scale(doc, set, r);
@@ -878,12 +902,39 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
         let image = ImageObject { key, width: img.width, height: img.height, xf, link: None, placement: Default::default(), pixels: None };
         images.push(Arc::new(Node::new(out.alloc_id(), NodeKind::Image(Box::new(image)))));
         let printed_ppi = (scale.0 / placed.0).min(scale.1 / placed.1) * 72.0;
-        lowest = Some(lowest.map_or(printed_ppi, |l| l.min(printed_ppi)));
+        resolutions.push((area, printed_ppi));
     }
     let mut layer = Node::layer(out.alloc_id(), "Bitmap", LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = images;
     }
     out.layers = vec![Arc::new(layer)];
-    Ok((out, lowest))
+    Ok((out, resolutions))
+}
+
+#[cfg(test)]
+#[test]
+fn bitmap_resolution_note_only_counts_art_on_selected_tiles() {
+    use serde_json::json;
+
+    let mut session = crate::Session::new();
+    session.execute("file.new", &json!({"width": 9000, "height": 2})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 8990, "y": 0, "width": 10, "height": 2})).unwrap();
+    let settings = json!({
+        "scaling": "tileFull", "autoRotate": false,
+        "advanced": {"printAsBitmap": true, "bitmapResolution": 600}
+    });
+    let all = session.execute("print.preview", &json!({"settings": settings})).unwrap();
+    let last_tile = all["tiles"][0]["tiles"].as_array().unwrap().len();
+    assert!(last_tile > 1);
+    for (tile, expected) in [(1, false), (last_tile, true)] {
+        let mut settings = settings.clone();
+        settings["tileRange"] = json!(tile.to_string());
+        for command in ["print.preview", "file.print"] {
+            let result = session.execute(command, &json!({"settings": settings})).unwrap();
+            let capped =
+                result["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().starts_with("Print as Bitmap prints at"));
+            assert_eq!(capped, expected, "{command}, tile {tile}");
+        }
+    }
 }

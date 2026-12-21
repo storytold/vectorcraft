@@ -5391,6 +5391,10 @@ fn an_unselected_filter_reads_the_document_context_it_asks_for() {
     assert_eq!(installed["context"], json!(["settings", "artboards", "layers", "swatches"]));
     let swatches = run(&mut s, "swatch.list", json!({}))["swatches"].clone();
     assert!(s.doc().unwrap().selection.objects.is_empty());
+    let assigned = run(&mut s, "edit.assignProfile", json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB}));
+    let with_profile = FilterRun::prepare(&s, &json!({"id": id})).unwrap().params_json()["_context"]["document"]["settings"]["colorProfiles"].clone();
+    assert_eq!(with_profile, assigned);
+    run(&mut s, "edit.assignProfile", json!({"rgb": null}));
     let given = FilterRun::prepare(&s, &json!({"id": id})).unwrap().params_json()["_context"]["document"].clone();
     let st = s.doc().unwrap();
     let d = &st.doc;

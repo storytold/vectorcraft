@@ -1,5 +1,25 @@
 # Hosting VectorCraft's web build in a page
 
+## Document fonts beside the web build
+
+Serve an optional `fonts/manifest.txt` beside the web app. Each line lists a font in
+craft-fonts manifest format, or its short form `family | style | fonts/file.ttf`.
+For example:
+
+```text
+My Family | Regular | fonts/MyFamily-Regular.ttf
+My Family | Bold | fonts/MyFamily-Bold.otf
+```
+
+The full manifest can include the SHA-256 field to verify the file. Paths are relative
+to the app and stay inside its `fonts/` directory. TTF, OTF, TTC and OTC files are
+supported. Font collections need only one download even when several faces are listed.
+
+The fonts load in the background after the app starts and become available in its
+document font menus and existing text as they arrive. The optional manifest is limited
+to 256 KiB and 256 distinct files, with a 64 MiB per-file limit and a 256 MiB total
+download budget per app session. A failed file is skipped.
+
 A page can run VectorCraft's web build and act as its file system: it opens files in the app, and
 it stores what the app saves and exports, which would otherwise be browser downloads. The
 messages are the contract every Craft app's web build speaks, from

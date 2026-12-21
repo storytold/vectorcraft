@@ -2,7 +2,9 @@
 //! a TrueType font built from the glyphs a file drew, each with the outline and advance the file
 //! gave it, for the character it shows. Built from outlines, it is the same whatever the file's
 //! font program was (Type 1, CFF or TrueType, simple or CID-keyed): CFF's cubic curves become
-//! quadratic ones within a quarter of a thousandth of an em.
+//! quadratic ones within a quarter of a thousandth of an em. A glyph the file drew for several
+//! characters (a ligature) goes in with a ligature substitution, so the type draws it where the
+//! file did and stays editable text.
 
 use kurbo::{BezPath, PathEl, Shape};
 use write_fonts::FontBuilder;
@@ -38,6 +40,23 @@ pub struct FileGlyph {
     pub advance: f64,
 }
 
+/// A glyph a file drew for several characters (a ligature such as `fi`): the characters it stands
+/// for in logical order, its outline (thousandths of an em, y up) and its advance (thousandths of
+/// an em). A font built with it draws it wherever those characters follow one another.
+#[derive(Clone, Debug)]
+pub struct FileLigature {
+    pub text: String,
+    pub outline: BezPath,
+    pub advance: f64,
+}
+
+/// The most characters a [`FileLigature`] stands for: a longer one is left out (its characters take
+/// their own glyphs).
+pub const MAX_LIGATURE_CHARS: usize = 16;
+/// The most bytes of ligatures, as estimated, in one subtable of the font's `GSUB`: well inside
+/// the 16-bit offsets of its sets and their ligatures.
+const LIGATURE_SUBTABLE_BYTES: usize = 30_000;
+
 /// What a font built from a file's glyphs is called and how it is set.
 #[derive(Clone, Debug, Default)]
 pub struct FileFontInfo {
@@ -57,18 +76,21 @@ pub struct FileFontInfo {
 /// named and set as `info` says. A glyph whose outline can't be written is left out: its character
 /// takes the substitute. `None` when no glyph can be written.
 pub fn build_file_font(info: &FileFontInfo, glyphs: &[FileGlyph]) -> Option<Vec<u8>> {
-    build_merged_file_font(info, &[], glyphs)
+    build_merged_file_font(info, &[], glyphs, &[])
 }
 
 /// The `name` table's first font-specific name id: each other PostScript name of a font built from
 /// several of a file's fonts is stored from it on ([`crate::FontFace::merged_postscript_names`]).
 pub(crate) const MERGED_NAME_ID: u16 = 256;
+/// The first and exclusive last glyph IDs of the empty ligature components.
+pub(crate) const LIGATURE_COMPONENTS_TAG: &[u8; 4] = b"VCLG";
 /// The most other PostScript names stored with a font built from several of a file's fonts.
 pub const MAX_MERGED_NAMES: usize = 16;
 
 /// [`build_file_font`] of `glyphs` from several of a file's fonts: the one `info` names and those of
-/// PostScript names `others` (at most [`MAX_MERGED_NAMES`] are stored).
-pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[FileGlyph]) -> Option<Vec<u8>> {
+/// PostScript names `others` (at most [`MAX_MERGED_NAMES`] are stored), with the file's `ligatures`
+/// ([`ligature_glyphs`]).
+pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[FileGlyph], ligatures: &[FileLigature]) -> Option<Vec<u8>> {
     let mut seen = std::collections::HashSet::new();
     let mut made: Vec<(char, Glyph, u16)> = vec![];
     for g in glyphs {
@@ -79,16 +101,17 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
             continue;
         }
         let Some(glyph) = glyph(&g.outline) else { continue };
-        let advance = (g.advance * SCALE).round();
-        let advance = if advance.is_finite() { advance.clamp(0.0, f64::from(u16::MAX)) as u16 } else { 0 };
         seen.insert(g.ch);
-        made.push((g.ch, glyph, advance));
+        made.push((g.ch, glyph, font_advance(g.advance)));
     }
+    let standalone = made.len();
+    let drawn: std::collections::HashSet<char> = glyphs.iter().map(|g| g.ch).collect();
+    let ligatures = ligature_glyphs(&mut made, &drawn, ligatures);
     if made.is_empty() {
         return None;
     }
     let notdef = (Glyph::Empty, FILE_FONT_UPEM / 2);
-    let all = std::iter::once((&notdef.0, notdef.1)).chain(made.iter().map(|(_, g, a)| (g, *a)));
+    let all = std::iter::once((&notdef.0, notdef.1)).chain(made.iter().map(|(_, g, a)| (g, *a))).chain(ligatures.iter().map(|(_, g, a)| (g, *a)));
     let mut glyf = GlyfLocaBuilder::new();
     let mut metrics = vec![];
     let mut bounds: Option<Bbox> = None;
@@ -201,7 +224,7 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
         s_cap_height: Some(0),
         us_default_char: Some(0),
         us_break_char: Some(32),
-        us_max_context: Some(1),
+        us_max_context: Some(ligatures.iter().map(|(chars, ..)| u16::try_from(chars.len()).unwrap_or(u16::MAX)).fold(1, u16::max)),
         ..Os2::default()
     };
     let post = Post {
@@ -228,13 +251,131 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
     b.add_table(&post).ok()?;
     b.add_table(&glyf).ok()?;
     b.add_table(&loca).ok()?;
+    if let Some(gsub) = ligature_table(&made, &ligatures)
+        && b.add_table(&gsub).is_err()
+    {
+        // Ligatures that can't be written leave the rest of the font as it would be without them.
+        return build_merged_file_font(info, &others, glyphs, &[]);
+    }
+    if standalone != made.len() {
+        let first = u16::try_from(standalone + 1).ok()?.to_be_bytes();
+        let end = u16::try_from(made.len() + 1).ok()?.to_be_bytes();
+        b.add_raw(Tag::new(LIGATURE_COMPONENTS_TAG), vec![first[0], first[1], end[0], end[1]]);
+    }
     b.add_raw(Tag::new(b"name"), name);
     Some(b.build())
+}
+
+/// `advance` (thousandths of an em) in font units: 0 when it isn't a number.
+fn font_advance(advance: f64) -> u16 {
+    let advance = (advance * SCALE).round();
+    if advance.is_finite() { advance.clamp(0.0, f64::from(u16::MAX)) as u16 } else { 0 }
+}
+
+/// The glyphs of `ligatures` (the first of each text) that a font of the characters `made` can
+/// draw: each with its characters, its glyph and its advance (font units). A ligature is left out
+/// when it stands for fewer than two or more than [`MAX_LIGATURE_CHARS`] characters, holds a
+/// control character, its outline can't be written, or a character of it that the file drew
+/// (`drawn`) has no glyph in the font (an outline that can't be written). A character the file
+/// drew only inside ligatures gets an empty glyph in `made`, so that the font maps it and the
+/// ligature can form; while ligatures are on, it does not draw alone in the file's text. The
+/// font's glyph count, ligatures included, stays within [`MAX_FILE_GLYPHS`].
+fn ligature_glyphs(
+    made: &mut Vec<(char, Glyph, u16)>,
+    drawn: &std::collections::HashSet<char>,
+    ligatures: &[FileLigature],
+) -> Vec<(Vec<char>, Glyph, u16)> {
+    let mut out: Vec<(Vec<char>, Glyph, u16)> = vec![];
+    let mut mapped: std::collections::HashSet<char> = made.iter().map(|(c, ..)| *c).collect();
+    let mut texts = std::collections::HashSet::new();
+    for l in ligatures {
+        let chars: Vec<char> = l.text.chars().collect();
+        if chars.len() < 2 || chars.len() > MAX_LIGATURE_CHARS || chars.iter().any(|c| c.is_control()) || texts.contains(&chars) {
+            continue;
+        }
+        let mut missing: Vec<char> = chars.iter().copied().filter(|c| !mapped.contains(c)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.iter().any(|c| drawn.contains(c)) || made.len() + out.len() + missing.len() + 1 > MAX_FILE_GLYPHS {
+            continue;
+        }
+        let Some(glyph) = glyph(&l.outline) else { continue };
+        mapped.extend(missing.iter().copied());
+        made.extend(missing.into_iter().map(|c| (c, Glyph::Empty, 0)));
+        texts.insert(chars.clone());
+        out.push((chars, glyph, font_advance(l.advance)));
+    }
+    out
+}
+
+/// A `GSUB` table that draws each of `ligatures` (as [`ligature_glyphs`] gives them, numbered after
+/// `made`, the font's other glyphs, and `.notdef`) for its characters. Standard ligatures (`liga`)
+/// apply by default. A separate discretionary lookup (`dlig`) lets imported text preserve the
+/// boundary between adjacent ligatures. Each lookup tries the longest ligatures first.
+fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u16)]) -> Option<write_fonts::tables::gsub::Gsub> {
+    use write_fonts::tables::gsub::{Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup, SubstitutionLookupList};
+    use write_fonts::tables::layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, Script, ScriptList, ScriptRecord};
+    use write_fonts::types::GlyphId16;
+    let index: std::collections::HashMap<char, usize> = made.iter().enumerate().map(|(i, (c, ..))| (*c, i + 1)).collect();
+    let gid = |c: char| index.get(&c).and_then(|i| u16::try_from(*i).ok()).map(GlyphId16::new);
+    // Each ligature: its first glyph, the rest of its characters' glyphs and its own glyph, by first
+    // glyph and then longest first.
+    let mut all: Vec<(GlyphId16, Vec<GlyphId16>, GlyphId16)> = vec![];
+    for (i, (chars, ..)) in ligatures.iter().enumerate() {
+        let Some(glyphs) = chars.iter().map(|c| gid(*c)).collect::<Option<Vec<_>>>() else { continue };
+        let Some((first, rest)) = glyphs.split_first() else { continue };
+        let Ok(id) = u16::try_from(made.len() + 1 + i) else { continue };
+        all.push((*first, rest.to_vec(), GlyphId16::new(id)));
+    }
+    if all.is_empty() {
+        return None;
+    }
+    all.sort_by_key(|(first, rest, _)| (*first, std::cmp::Reverse(rest.len())));
+    // Subtables of at most about LIGATURE_SUBTABLE_BYTES each, whose offsets fit in 16 bits; a
+    // first glyph's ligatures may go on into the next, which the lookup tries when none of the
+    // first's matched.
+    let mut subtables: Vec<std::collections::BTreeMap<GlyphId16, Vec<Ligature>>> = vec![];
+    let mut bytes = usize::MAX;
+    for (first, rest, id) in all {
+        let size = 8 + 2 * rest.len();
+        let set = subtables.last().is_some_and(|s| s.contains_key(&first));
+        let size = if set { size } else { size + 6 };
+        if bytes.saturating_add(size) > LIGATURE_SUBTABLE_BYTES {
+            subtables.push(Default::default());
+            bytes = 0;
+        }
+        bytes += size;
+        if let Some(s) = subtables.last_mut() {
+            s.entry(first).or_default().push(Ligature::new(id, rest));
+        }
+    }
+    let subtables = subtables
+        .into_iter()
+        .map(|s| {
+            let coverage = s.keys().copied().collect();
+            LigatureSubstFormat1::new(coverage, s.into_values().map(LigatureSet::new).collect())
+        })
+        .collect();
+    let lookup = SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables));
+    let script = Script::new(Some(LangSys::new(vec![0, 1])), vec![]);
+    Some(Gsub::new(
+        ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script)]),
+        FeatureList::new(vec![
+            FeatureRecord::new(Tag::new(b"dlig"), Feature::new(None, vec![1])),
+            FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0])),
+        ]),
+        SubstitutionLookupList::new(vec![lookup.clone(), lookup]),
+    ))
 }
 
 /// The largest coordinate of a glyph outline read from a file, in the file's units (thousandths of
 /// an em). Far past any glyph; a curve control point beyond it leaves the glyph out.
 const MAX_INPUT: f64 = 1e6;
+
+/// Whether the outline can be written into a font built from file glyphs.
+pub fn can_write_file_glyph(outline: &BezPath) -> bool {
+    glyph(outline).is_some()
+}
 
 /// `outline` (thousandths of an em, y up) as a TrueType glyph in font units: its cubic curves as
 /// quadratic ones, its contours that draw nothing (a lone point) left out. `Glyph::Empty` for a
@@ -338,6 +479,7 @@ pub(crate) fn name_table(records: &[(u16, &str)]) -> Option<Vec<u8>> {
 mod tests {
     use kurbo::{Affine, Rect};
     use skrifa::MetadataProvider;
+    use vectorcraft_doc::CharStyle;
 
     use super::*;
     use crate::FontDb;
@@ -466,6 +608,105 @@ mod tests {
         assert!(build_file_font(&info(), &[]).is_none());
         // Bytes that aren't a font are kept by no one.
         assert!(db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, b"not a font".to_vec())).is_none());
+    }
+
+    /// A box glyph `width` thousandths of an em wide and as tall as `height`, for `ch`.
+    fn boxed(ch: char, width: f64, height: f64) -> FileGlyph {
+        FileGlyph { ch, outline: Rect::new(0.0, 0.0, width, height).to_path(0.1), advance: width + 50.0 }
+    }
+
+    /// The glyphs (glyph id, byte offset of its characters, advance in thousandths of an em) that
+    /// `text` lays out in a font built from `glyphs` and `ligatures`, kept with the type as a file's.
+    fn laid_out(glyphs: &[FileGlyph], ligatures: &[FileLigature], text: &str, style: CharStyle) -> Vec<(u32, usize, f64)> {
+        use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, TextObject};
+        let bytes = build_merged_file_font(&info(), &[], glyphs, ligatures).unwrap();
+        let blob = ImageBlob::new(FILE_FONT_MIME, bytes);
+        let db = FontDb::with_font_dirs(vec![]);
+        let style = CharStyle { font_family: "Kept Serif".into(), font_style: "Regular".into(), size: 1000.0, ..style };
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, style);
+        t.file_fonts =
+            Some(Box::new(FileFonts::new(vec![FileFont { family: "Kept Serif".into(), style: "Regular".into(), key: "kept".into() }], text)));
+        assert!(db.bind_file_fonts(&mut t, |_| Some(&blob)));
+        let lay = crate::layout(&db, &t);
+        assert!(lay.glyphs.iter().all(|g| db.is_file_font(g.font_id)), "{text}: every glyph from the kept font");
+        lay.glyphs.iter().map(|g| (g.gid, g.byte, (g.advance * 10.0).round() / 10.0)).collect()
+    }
+
+    fn fi() -> FileLigature {
+        FileLigature { text: "fi".into(), outline: Rect::new(0.0, 0.0, 520.0, 700.0).to_path(0.1), advance: 570.0 }
+    }
+
+    /// A glyph the file drew for `fi` is drawn wherever `f` and `i` follow one another, with the
+    /// file's width, as one glyph for both characters; the letters still draw alone elsewhere.
+    #[test]
+    fn a_files_ligature_glyph_draws_for_its_characters() {
+        let letters = [boxed('f', 300.0, 700.0), boxed('i', 200.0, 600.0), boxed('l', 200.0, 700.0)];
+        let got = laid_out(&letters, &[fi()], "filif", CharStyle::default());
+        let advances: Vec<f64> = got.iter().map(|g| g.2).collect();
+        assert_eq!(advances, [570.0, 250.0, 250.0, 350.0], "fi is one glyph of the file's width, i then f two: {got:?}");
+        assert_eq!((got[0].1, got[1].1), (0, 2), "the ligature covers f and i: {got:?}");
+        assert_ne!(got[0].0, got[3].0, "the ligature is not the f glyph");
+        // Letterspaced type sets ligatures apart, as with an installed font.
+        let apart = laid_out(&letters, &[fi()], "fil", CharStyle { tracking: 200.0, ..CharStyle::default() });
+        assert_eq!(apart.len(), 3, "{apart:?}");
+    }
+
+    /// Longer ligatures win over the shorter ones they start with (ffi over ff), and a character the
+    /// file drew only inside ligatures is mapped so the ligature forms.
+    #[test]
+    fn the_longest_ligature_forms_and_characters_drawn_only_in_ligatures_are_mapped() {
+        let ff = FileLigature { text: "ff".into(), outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 540.0 };
+        let ffi = FileLigature { text: "ffi".into(), outline: Rect::new(0.0, 0.0, 700.0, 700.0).to_path(0.1), advance: 760.0 };
+        // No glyph of its own for `f`: the file drew it only in ligatures.
+        let letters = [boxed('o', 400.0, 500.0), boxed('i', 200.0, 600.0)];
+        let got = laid_out(&letters, &[ff, ffi], "offioff", CharStyle::default());
+        let advances: Vec<f64> = got.iter().map(|g| g.2).collect();
+        assert_eq!(advances, [450.0, 760.0, 450.0, 540.0], "{got:?}");
+        let bytes = build_merged_file_font(&info(), &[], &letters, &[fi()]).unwrap();
+        let db = FontDb::with_font_dirs(vec![]);
+        let face = db.keep_file_font(&vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, bytes)).unwrap();
+        assert!(face.covers('f'), "f is mapped to form fi");
+        assert!(db.outline(&face, face.glyph_for('f')).elements().is_empty(), "with no ink of its own");
+    }
+
+    /// Ligatures that can't go in are left out and the rest of the font still builds: one of a
+    /// single character, one longer than the limit, one with a control character, a second glyph
+    /// for a text already kept, one whose outline can't be written, and one with a letter the file
+    /// drew whose own glyph couldn't be written.
+    #[test]
+    fn ligatures_that_cannot_go_in_are_left_out() {
+        let shape = |w: f64| Rect::new(0.0, 0.0, w, 700.0).to_path(0.1);
+        let mut nan = BezPath::new();
+        nan.move_to((0.0, 0.0));
+        nan.line_to((f64::NAN, 10.0));
+        let mut bad_i = BezPath::new();
+        bad_i.move_to((0.0, 0.0));
+        bad_i.line_to((1e9, 0.0));
+        bad_i.line_to((0.0, 10.0));
+        let long: String = std::iter::repeat_n('a', MAX_LIGATURE_CHARS + 1).collect();
+        let letters = [boxed('a', 300.0, 500.0), boxed('b', 300.0, 500.0), FileGlyph { ch: 'i', outline: bad_i, advance: 250.0 }];
+        let ligatures = [
+            FileLigature { text: "a".into(), outline: shape(100.0), advance: 900.0 },
+            FileLigature { text: long, outline: shape(100.0), advance: 900.0 },
+            FileLigature { text: "a\u{7}".into(), outline: shape(100.0), advance: 900.0 },
+            FileLigature { text: "ab".into(), outline: shape(600.0), advance: 650.0 },
+            FileLigature { text: "ab".into(), outline: shape(100.0), advance: 900.0 },
+            FileLigature { text: "ba".into(), outline: nan, advance: 900.0 },
+            FileLigature { text: "ai".into(), outline: shape(100.0), advance: 900.0 },
+        ];
+        let got = |text: &str| laid_out(&letters, &ligatures, text, CharStyle::default()).iter().map(|g| g.2).collect::<Vec<_>>();
+        assert_eq!(got("ab"), [650.0], "the first glyph for ab");
+        assert_eq!(got("ba"), [350.0, 350.0], "an outline that can't be written");
+        assert_eq!(got("aa"), [350.0, 350.0]);
+        let bytes = build_merged_file_font(&info(), &[], &letters, &ligatures).unwrap();
+        let font = skrifa::FontRef::new(&bytes).unwrap();
+        use skrifa::raw::TableProvider;
+        // .notdef, a, b and the one ligature kept (i couldn't be written, so ai is left out).
+        assert_eq!(font.maxp().unwrap().num_glyphs(), 4);
+        assert_eq!(font.os2().unwrap().us_max_context(), Some(2));
+        // Without ligatures the font has no substitutions.
+        let plain = build_file_font(&info(), &letters).unwrap();
+        assert!(skrifa::FontRef::new(&plain).unwrap().gsub().is_err());
     }
 
     #[test]
