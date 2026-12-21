@@ -28,6 +28,7 @@ mod kerning_before;
 mod ligature_carets;
 mod path_joins;
 mod recently_added;
+mod regular_style;
 mod ruby;
 mod scripts;
 mod shape_plans;

@@ -4,7 +4,7 @@ use craft::font_catalog::{FaceInfo, Match, Source};
 use super::MetadataProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use super::PathBuf;
-use super::build::{instanced, style_distance, style_italic, style_weight};
+use super::build::{StyleAsked, instanced, rank_order, same_style, style_distance};
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
@@ -245,7 +245,7 @@ impl FontDb {
         let f = self.face(&family, &style)?;
         let m = if !f.family.eq_ignore_ascii_case(&family) {
             FontMatch::Missing
-        } else if norm(&f.style) == norm(&style) || f.keys.styles.contains(&norm(&style)) {
+        } else if same_style(&f.style, &style) || f.keys.styles.contains(&norm(&style)) {
             FontMatch::Exact
         } else {
             FontMatch::Style
@@ -369,11 +369,15 @@ impl FontDb {
         if found.as_ref().is_some_and(|f| norm(&f.style) == norm(style)) {
             return found;
         }
+        // A face of another name for the style (Book for Regular) is the one asked for unless an
+        // installed face has the name itself.
+        #[cfg(not(target_arch = "wasm32"))]
+        let stand_in = found.as_ref().is_some_and(|f| same_style(&f.style, style));
         // The family, or this style of it, is installed but not loaded yet. Looked for again
         // whether or not this call loaded it: another thread may have just done so (then this
         // load adds nothing, but the face is there).
         #[cfg(not(target_arch = "wasm32"))]
-        if found.is_none() || self.is_cataloged(family, style) {
+        if found.is_none() || self.is_cataloged(family, style, stand_in) {
             self.load_cataloged(family);
             if let Some(f) = self.find(family, style) {
                 return Some(f);
@@ -427,11 +431,12 @@ impl FontDb {
         let _ = family;
     }
 
-    /// Is `style` of `family` among the installed fonts?
+    /// Is `style` of `family` among the installed fonts: by its own name, or (unless `exact`)
+    /// another name for it ([`same_style`]: Book for Regular)?
     #[cfg(not(target_arch = "wasm32"))]
-    fn is_cataloged(&self, family: &str, style: &str) -> bool {
+    fn is_cataloged(&self, family: &str, style: &str, exact: bool) -> bool {
         let ns = norm(style);
-        self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
+        self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns || (!exact && same_style(&f.style, style)))
     }
 
     /// The loaded face with [`FontFace::id`] `id` (the face a laid-out glyph came from), an
@@ -608,8 +613,10 @@ impl FontDb {
         if let Some(f) = cands.iter().find(|f| f.keys.styles.contains(&ns)) {
             return Some((*f).clone());
         }
-        let (tw, ti) = (style_weight(style), style_italic(style));
-        cands.iter().min_by(|a, b| style_distance(a, tw, ti).total_cmp(&style_distance(b, tw, ti))).map(|f| (*f).clone())
+        // The nearest face: a family's regular face is often named otherwise (Book), and which of
+        // its faces loaded first doesn't decide between faces of the same weight.
+        let asked = StyleAsked::new(style);
+        cands.iter().min_by(|a, b| rank_order(&asked.face_rank(a), &asked.face_rank(b))).map(|f| (*f).clone())
     }
 
     /// [`fallback_for_style`](Self::fallback_for_style) for upright Regular text.

@@ -335,24 +335,25 @@ impl FontDb {
         v.into_iter().map(|t| t.2).collect()
     }
 
-    /// The style a style-less request gets for `family`: its face nearest Regular upright, by the
+    /// The style a style-less request gets for `family`: its face nearest an upright Regular of
+    /// normal width ([`super::build::StyleAsked`]), by the
     /// catalog's or the loaded faces' metadata. Unlike [`FontDb::face`] it reads no font files, so
     /// the closest styles of many families cost little.
     pub fn closest_style(&self, family: &str) -> Option<String> {
         let (family, _) = self.canonical(family, "");
         let family = family.as_str();
-        let mut best: Option<(f32, String)> = None;
-        let consider = |best: &mut Option<(f32, String)>, weight: f32, italic: bool, style: &str| {
-            let d = super::build::weight_distance(weight, italic, 400.0, false);
-            if best.as_ref().is_none_or(|(b, _)| d < *b) {
-                *best = Some((d, style.to_string()));
+        let asked = super::build::StyleAsked::new("");
+        let mut best: Option<(super::build::StyleRank, String)> = None;
+        let mut consider = |rank: super::build::StyleRank, style: &str| {
+            if best.as_ref().is_none_or(|(b, _)| super::build::rank_order(&rank, b).is_lt()) {
+                best = Some((rank, style.to_string()));
             }
         };
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
-            consider(&mut best, f.weight, f.italic, &f.style);
+            consider(asked.face_rank(f), &f.style);
         }
         for f in self.catalog().styles(family) {
-            consider(&mut best, f.weight, f.italic, &f.style);
+            consider(asked.rank(f.width, f.weight, f.italic, &f.style), &f.style);
         }
         best.map(|(_, style)| style)
     }

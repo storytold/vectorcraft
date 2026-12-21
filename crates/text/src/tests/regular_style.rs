@@ -1,0 +1,141 @@
+//! A family's regular face when no style or Regular is asked for: its upright face of normal width
+//! nearest weight 400, whatever it calls that face (DejaVu Sans calls it Book) and whichever of the
+//! family's faces loaded first (#13174).
+
+use write_fonts::FontBuilder;
+use write_fonts::types::Tag;
+
+use crate::test_fonts::name_table;
+use crate::*;
+
+const FAMILY: &str = "Widthtest Sans";
+
+/// The bundled Source Sans 3 Regular with the name records `records` (name ID, text) and the OS/2
+/// weight class `weight` and width class `width` (5 is normal, 4 semi-condensed).
+fn face(records: &[(u16, &str)], weight: u16, width: u16) -> Vec<u8> {
+    const BASE: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(BASE).expect("the bundled font parses");
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name_table(records).expect("a name table"));
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if builder.contains(tag) {
+            continue;
+        }
+        let mut data = font.table_data(r.tag()).expect("the table's data").as_bytes().to_vec();
+        if tag == Tag::new(b"OS/2") {
+            // usWeightClass at byte 4, usWidthClass at byte 6.
+            data[4..6].copy_from_slice(&weight.to_be_bytes());
+            data[6..8].copy_from_slice(&width.to_be_bytes());
+        }
+        builder.add_raw(tag, data);
+    }
+    builder.build()
+}
+
+/// The family's normal-width regular face, named Book as DejaVu Sans names it.
+fn book() -> Vec<u8> {
+    face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans"), (6, "WidthtestSans")], 400, 5)
+}
+
+/// Its condensed regular face: a family of its own by its legacy names, with the style Book there,
+/// and the Condensed style of the family by its typographic names, as DejaVu Sans Condensed is.
+fn condensed() -> Vec<u8> {
+    let records = [
+        (1, "Widthtest Sans Condensed"),
+        (2, "Book"),
+        (4, "Widthtest Sans Condensed"),
+        (6, "WidthtestSansCondensed"),
+        (16, FAMILY),
+        (17, "Condensed"),
+    ];
+    face(&records, 400, 4)
+}
+
+fn bold() -> Vec<u8> {
+    face(&[(1, FAMILY), (2, "Bold"), (4, "Widthtest Sans Bold"), (6, "WidthtestSans-Bold")], 700, 5)
+}
+
+/// A database of the bundled fonts and `faces`, added in that order.
+fn db(faces: &[fn() -> Vec<u8>]) -> FontDb {
+    let db = FontDb::with_font_dirs(vec![]);
+    for f in faces {
+        assert_eq!(db.add_font(f()), 1, "the test face loads");
+    }
+    db
+}
+
+/// The style of the face type set in `style` is drawn in, and how it matched.
+fn drawn(db: &FontDb, style: &str) -> (String, FontMatch) {
+    let (face, m) = db.resolve(FAMILY, style).expect("a face");
+    assert_eq!(face.family, FAMILY);
+    (face.style.clone(), m)
+}
+
+#[test]
+fn regular_type_takes_the_normal_width_face_whichever_loaded_first() {
+    for faces in [[condensed, book, bold], [book, condensed, bold], [bold, condensed, book]] {
+        let db = db(&faces);
+        for style in ["Regular", "", "Roman", "Normal", "Book"] {
+            assert_eq!(drawn(&db, style), ("Book".to_string(), FontMatch::Exact), "{style:?}");
+        }
+        assert_eq!(db.closest_style(FAMILY).as_deref(), Some("Book"), "a style-less request");
+        assert_eq!(drawn(&db, "Condensed"), ("Condensed".to_string(), FontMatch::Exact));
+        assert_eq!(drawn(&db, "Bold"), ("Bold".to_string(), FontMatch::Exact));
+    }
+}
+
+#[test]
+fn a_regular_face_named_book_is_no_substitute_for_regular() {
+    let db = db(&[book, bold]);
+    assert_eq!(drawn(&db, "Regular"), ("Book".to_string(), FontMatch::Exact));
+    // A style the family lacks is still a substitute.
+    assert_eq!(drawn(&db, "Black"), ("Bold".to_string(), FontMatch::Style));
+}
+
+/// The family's normal-width Light face.
+fn light() -> Vec<u8> {
+    face(&[(1, FAMILY), (2, "Light"), (4, "Widthtest Sans Light"), (6, "WidthtestSans-Light")], 300, 5)
+}
+
+#[test]
+fn without_a_regular_face_the_nearest_stands_in_and_is_reported() {
+    // A face of normal width before a condensed one, even of another weight.
+    assert_eq!(drawn(&db(&[condensed, light]), "Regular"), ("Light".to_string(), FontMatch::Style));
+    assert_eq!(drawn(&db(&[condensed]), "Regular"), ("Condensed".to_string(), FontMatch::Style));
+}
+
+/// Installed in a font folder, not added: found through the font catalog, as installed fonts are.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_installed_family_gives_regular_type_its_normal_width_face() {
+    let dir = std::env::temp_dir().join(format!("vc-regular-style-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    for (file, bytes) in [("WidthtestSans.ttf", book()), ("WidthtestSansCondensed.ttf", condensed()), ("WidthtestSans-Bold.ttf", bold())] {
+        std::fs::write(dir.join(file), bytes).expect("the test face is written");
+    }
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    assert_eq!(db.closest_style(FAMILY).as_deref(), Some("Book"), "before the family loads");
+    assert_eq!(drawn(&db, "Regular"), ("Book".to_string(), FontMatch::Exact));
+    assert_eq!(db.closest_style(FAMILY).as_deref(), Some("Book"), "once it is loaded");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A condensed bold face, a family of its own by its legacy names.
+fn condensed_bold() -> Vec<u8> {
+    let records = [
+        (1, "Widthtest Sans Condensed"),
+        (2, "Bold"),
+        (4, "Widthtest Sans Condensed Bold"),
+        (6, "WidthtestSansCondensed-Bold"),
+        (16, FAMILY),
+        (17, "Condensed Bold"),
+    ];
+    face(&records, 700, 4)
+}
+
+#[test]
+fn other_styles_still_go_by_weight_before_width() {
+    assert_eq!(drawn(&db(&[book, condensed_bold]), "Semibold"), ("Condensed Bold".to_string(), FontMatch::Style));
+}
