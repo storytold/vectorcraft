@@ -542,7 +542,11 @@ fn flattening_a_turned_key_leaves_its_anchors_in_place() {
             [at[0], at[at.len() - 1]]
         };
         let at = ends(&s);
-        assert_at(&at, &[Point::new(middle + 30.0, 500.0 - middle), Point::new(middle - 30.0, 500.0 - middle)], &format!("{command}: a quarter turn"));
+        assert_at(
+            &at,
+            &[Point::new(middle + 30.0, 500.0 - middle), Point::new(middle - 30.0, 500.0 - middle)],
+            &format!("{command}: a quarter turn"),
+        );
         s.execute("select.set", &json!({"ids": [arch.0]})).unwrap();
         let steps = undo_steps(&s);
         let mut p = params;
