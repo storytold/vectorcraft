@@ -2571,7 +2571,7 @@ fn unchanged_picker_ok_keeps_link_after_large_swatch_import_undo() {
     }
 }
 
-/// A form dialog's colour row draws an out-of-gamut color as it was picked over an RGB document and, once the document
+/// A form dialog's color row draws an out-of-gamut color as it was picked over an RGB document and, once the document
 /// turns CMYK, as its nearest CMYK color, keeping the picked value. A dialog of screen colors draws it as picked in
 /// both modes.
 #[test]

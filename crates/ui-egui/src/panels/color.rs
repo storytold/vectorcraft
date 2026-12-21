@@ -298,7 +298,7 @@ pub(crate) fn printable_display(cmyk: bool, shown: Srgba) -> Srgba {
     mapped
 }
 
-/// The drawn color of the colour rows of a dialog or panel over a CMYK document: each row draws
+/// The drawn color of the color rows of a dialog or panel over a CMYK document: each row draws
 /// [`printable_display`] of its color and keeps its value.
 pub(crate) static PRINTED_ROWS: LazyLock<DrawnColors> = LazyLock::new(|| Arc::new(|shown| printable_display(true, shown)));
 

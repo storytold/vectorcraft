@@ -24,7 +24,7 @@ pub(crate) struct EffectCx {
     pub editing: bool,
     /// The width over the height of the selection (Free Distort's box).
     pub aspect: f64,
-    /// The global swatches a Duotone tone can be: (name, colour, whether it is a spot ink).
+    /// The global swatches a Duotone tone can be: (name, color, whether it is a spot ink).
     pub swatches: Vec<(String, Color, bool)>,
 }
 

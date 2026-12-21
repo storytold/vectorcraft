@@ -261,7 +261,8 @@ pub(crate) struct ColorDialogs {
     pub saturate: Option<super::saturate::Open>,
     pub recolor: Option<super::recolor::Open>,
     pub pickers: Vec<Open>,
-    /// The opening, owner, owner activity, deciding color mode, and working color settings of each dialog's last mapping.
+    /// The opening, owner, owner activity, deciding color mode, and active and working color settings of each dialog's
+    /// last mapping.
     drawn_rows: Vec<DrawnRowsKey>,
 }
 
@@ -273,6 +274,7 @@ struct DrawnRowsKey {
     owner_is_active: bool,
     cmyk: bool,
     color_key: u64,
+    working_color_key: u64,
 }
 
 /// The proxy shows the default for new art when the active tool paints with its color.
@@ -383,8 +385,8 @@ pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
 /// from its color in `cells`, which lists the swatches of `view` one for one. Inks and grays keep
 /// their display colors. For screen or web colors, `cmyk` is false and all swatches draw raw. `inks`
-/// supplies the owning document's profiles when it is in the background. A pick takes the swatch's
-/// own color.
+/// supplies the owning document's profiles when it is in the background. The mapping changes only
+/// how the swatches draw: a pick takes the swatch's color in `cells`.
 fn drawn_in_print(
     dialog: ColorPickerDialog,
     cells: &PickerSwatches,
@@ -824,15 +826,20 @@ fn dialog_owners(app: &VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs
 /// Draws each dialog's printed color rows in the nearest printable colors of its owning document.
 /// Dialogs without a recorded owner follow the active document. Screen and web colors draw as picked.
 /// The rows keep their values, and their mappings are refreshed when the openings, ownership, owner activity,
-/// deciding color modes, or working color settings change.
+/// deciding color modes, or active or working color settings change.
 fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs, ctx: &egui::Context) {
+    let openings = dialogs.with(|h| h.openings());
+    if openings.is_empty() {
+        app.color_dialogs.drawn_rows.clear();
+        return;
+    }
     let owners = dialog_owners(app, dialogs);
     let color_key = color_key();
+    let working_color_key = vectorcraft_render::color_settings_key(&cms::working());
     let active = app.session.active();
     let find_owner = |uid| app.session.documents().iter().find(|st| st.uid == uid);
     let changed = dialogs.with(|h| {
-        let keys: Vec<_> = h
-            .openings()
+        let keys: Vec<_> = openings
             .into_iter()
             .map(|opening| {
                 let owner = owners.iter().find(|(id, _)| *id == opening.id).map(|(_, uid)| *uid);
@@ -842,7 +849,7 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
                     _ => active,
                 };
                 let cmyk = deciding.is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
-                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, color_key }
+                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, color_key, working_color_key }
             })
             .collect();
         if app.color_dialogs.drawn_rows == keys {

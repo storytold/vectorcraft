@@ -1169,7 +1169,7 @@ fn effect_editor<'r>(
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
     let params = editor_rows(app, e, &values);
     let fields = fields_of(&params, &values);
-    // An effect's colors print: over a CMYK document its colour rows draw the nearest printable color.
+    // An effect's colors print: over a CMYK document its color rows draw the nearest printable color.
     let cmyk = crate::panels::color::cmyk_document(app);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));

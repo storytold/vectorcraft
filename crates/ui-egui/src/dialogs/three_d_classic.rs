@@ -191,7 +191,7 @@ fn shading_color(fields: &DialogFields) -> Srgba {
     fields.text(SHADING_CUSTOM).filter(|s| s.len() == 7).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
 }
 
-/// The custom shading colour: a swatch button over the host's colour picker. The swatch draws the rows' drawn color.
+/// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
 fn shading_custom() -> Param {
     Param::custom(SHADING_CUSTOM, tl!("Color"), |ui, fields, cx: &mut CustomContext| {
         // The picker answers with a colour; the effect keeps text.
