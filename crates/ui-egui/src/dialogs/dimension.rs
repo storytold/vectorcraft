@@ -842,7 +842,10 @@ mod tests {
         host.with(|h| h.get_mut_by_id::<DimensionDialog>(id).unwrap().draft.precision = 4);
         app.borrow_mut().session.add_document(vectorcraft_doc::Document::new(200.0, 200.0), None);
         assert!(!save(&app, &host, fx.ctx(), id));
-        assert!(app.borrow().session.documents().iter().all(|state| state.doc.dimension_measurement.is_none()));
+        let app = app.borrow();
+        let documents = app.session.documents();
+        assert_eq!(documents.len(), 2);
+        assert!(documents.iter().all(|state| state.doc.dimension_measurement.is_none()));
     }
 
     #[test]
