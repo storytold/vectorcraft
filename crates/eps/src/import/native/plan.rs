@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::layers::closed_where_ends_meet;
 use super::slots::{
     Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
-    path_glyph_box, region_boxes, same_type, word_pieces, words,
+    path_glyph_box, private_use, region_boxes, same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind, Texts};
 
@@ -983,6 +983,10 @@ fn compare_page_type_measured(
     Some(PageComparison { left_out, unchecked: allocation_unchecked || !shares.unknown.is_empty(), flowed_paths })
 }
 
+/// Made type the line pass looks at: its slot, where it draws, its words as it shows them, how many
+/// pieces they have ([`word_pieces`]), and what their private-use characters stand for.
+type LooseType = (usize, LineBox, Vec<String>, usize, Vec<WordGlyphs>);
+
 /// Account for a line drawn as one piece only after the regular allocation has
 /// finished. A geometry-only retry cannot establish any word matches.
 fn match_page_lines(
@@ -1000,8 +1004,9 @@ fn match_page_lines(
     // [`shown_text`]), split at spaces as the page's words are ([`positioned_line_words`]): a private-use
     // character stays in its word on both sides ([`written_as`]). And how many pieces those words
     // have ([`word_pieces`]): a run of the page's words written as them has as many, each looked
-    // for among the words left when the run is taken.
-    let mut loose: Vec<(usize, LineBox, Vec<String>, usize)> = content
+    // for among the words left when the run is taken. And the glyph that draws each private-use
+    // character of its words ([`private_use_glyphs`]), a word's list a word.
+    let mut loose: Vec<LooseType> = content
         .iter()
         .enumerate()
         .filter_map(|(at, c)| match c {
@@ -1012,11 +1017,23 @@ fn match_page_lines(
                     let frame = shares.frames.get(&at).unwrap_or(t);
                     let chars = frame.runs.iter().fold(0usize, |n, r| n.saturating_add(r.text.len()));
                     budget = budget.checked_sub(chars.max(1))?;
-                    let placed = (frame.xf, single_line_box(frame)?);
+                    let (line, laid) = single_line_box(frame)?;
+                    let placed = (frame.xf, line);
                     let visible = shares.known.get(&at).map_or(chars, String::len);
                     let written: Vec<String> = shown_text(frame, visible).split_whitespace().map(str::to_string).collect();
                     let pieces = written.iter().map(|w| word_pieces(w).count().max(1)).fold(0usize, usize::saturating_add);
-                    Some((at, placed, written, pieces))
+                    // Capitals don't change a private-use character, so the shown words have the
+                    // text's private-use characters in the same order: each word takes as many of
+                    // them as it has, and one the text doesn't have is drawn by no known glyph.
+                    let text = frame.plain_text();
+                    let by_byte = private_use_glyphs(frame, &text, &laid);
+                    let mut drawn = text
+                        .char_indices()
+                        .take_while(|&(byte, _)| byte < visible)
+                        .filter(|&(_, c)| private_use(c))
+                        .map(|(byte, _)| by_byte.get(&byte).copied());
+                    let glyphs = written.iter().map(|w| w.chars().filter(|&c| private_use(c)).map(|_| drawn.next().flatten()).collect()).collect();
+                    Some((at, placed, written, pieces, glyphs))
                 }
                 _ => None,
             },
@@ -1049,7 +1066,7 @@ fn match_page_lines(
             ),
             _ => (chars, count),
         });
-        let matching = loose.iter().fold(0usize, |sum, (.., written, pieces)| {
+        let matching = loose.iter().fold(0usize, |sum, (.., written, pieces, _)| {
             sum.saturating_add(most.saturating_mul(written.len().max(1))).saturating_add(pieces.saturating_mul(words.len()))
         });
         let Some(rest) = budget.checked_sub(laying.saturating_add(matching)) else { continue };
@@ -1060,7 +1077,9 @@ fn match_page_lines(
         // after the earlier passes, identified by their source piece and byte.
         let mut remaining = words.iter().map(|(_, at)| (at.piece, at.byte)).peekable();
         let mut claimed = vec![];
-        let page = positioned_line_words(o, |piece, start, word| {
+        let mut page_glyphs = vec![];
+        let page = positioned_line_words(o, |piece, start, word, glyphs| {
+            page_glyphs.push(glyphs);
             let mut available = true;
             for part in word_pieces(word).filter(|part| !spelling(part).is_empty()) {
                 let byte = start + (part.as_ptr() as usize).saturating_sub(word.as_ptr() as usize);
@@ -1071,8 +1090,11 @@ fn match_page_lines(
         });
         let mut left: Vec<String> = words.iter().map(|(s, _)| s.clone()).collect();
         let mut takers = vec![];
-        for (i, (_, made, written, _)) in loose.iter().enumerate() {
-            if take_words_drawn_at(&page, &mut claimed, &mut left, written, *made) {
+        for (i, (_, made, written, _, glyphs)) in loose.iter().enumerate() {
+            // A private-use character is the same glyph on both sides only when the same glyph of
+            // the same face draws it ([`same_glyphs`]).
+            let same = |p: usize, w: usize| page_glyphs.get(p).zip(glyphs.get(w)).is_some_and(|(a, b)| same_glyphs(a, b));
+            if take_words_drawn_at(&page, &mut claimed, &mut left, written, *made, &same) {
                 takers.push(i);
             }
         }
@@ -1120,11 +1142,71 @@ fn turn(xf: Affine) -> f64 {
     b.atan2(a)
 }
 
-/// Where made type draws one line in its own space. An aggregate box for stacked or overflowing
-/// text does not establish that its words lie along the page's line.
-fn single_line_box(t: &vectorcraft_doc::TextObject) -> Option<Rect> {
+/// Where made type draws one line in its own space, with its layout. An aggregate box for stacked
+/// or overflowing text does not establish that its words lie along the page's line.
+fn single_line_box(t: &vectorcraft_doc::TextObject) -> Option<(Rect, vectorcraft_text::TextLayout)> {
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    (laid.lines.len() == 1 && !laid.overflow && !laid.glyphs.is_empty()).then_some(laid.bounds)
+    (laid.lines.len() == 1 && !laid.overflow && !laid.glyphs.is_empty()).then_some((laid.bounds, laid))
+}
+
+/// What a private-use character of a run stands for: the face of the font its run is set in
+/// ([`vectorcraft_text::FontFace::id`]), and the face and glyph id the layout draws it with (a
+/// face without the character falls back to another's glyph).
+type Glyph = (u32, u32, u32);
+
+/// What each private-use character of a word stands for, in turn ([`private_use_glyphs`]).
+type WordGlyphs = Vec<Option<Glyph>>;
+
+/// The glyph that draws each private-use character of `t` (whose text is `text`) as `laid` lays it
+/// out, by the byte the character starts at: the first glyph of the cluster that holds it, with the
+/// face of its run's own font, the one the file carries for the run or the one installed in the
+/// family and style it names. A private-use character means whatever glyph its run's font puts
+/// there, so the character alone doesn't say what is drawn ([`written_as`]); the run's font and the
+/// glyph do. A character whose run's font isn't there has none. Linear in the text and its glyphs.
+fn private_use_glyphs(t: &vectorcraft_doc::TextObject, text: &str, laid: &vectorcraft_text::TextLayout) -> std::collections::HashMap<usize, Glyph> {
+    let mut out = std::collections::HashMap::new();
+    if !text.chars().any(private_use) {
+        return out;
+    }
+    let db = vectorcraft_text::FontDb::global();
+    let carried = db.file_faces(t);
+    // Each family and style looked up once: a line may have a run per character.
+    let mut installed: Vec<(&str, &str, Option<u32>)> = vec![];
+    let mut own: Vec<Option<u32>> = Vec::with_capacity(t.runs.len());
+    for (i, r) in t.runs.iter().enumerate() {
+        let (family, style) = (r.style.font_family.as_str(), r.style.font_style.as_str());
+        let face = match carried.get(i).and_then(|f| f.as_ref().map(|f| f.id())) {
+            Some(id) => Some(id),
+            None => match installed.iter().find(|(f, s, _)| *f == family && *s == style) {
+                Some(&(.., id)) => id,
+                None => {
+                    let id = db.resolve(family, style).filter(|(_, m)| *m == vectorcraft_text::FontMatch::Exact).map(|(f, _)| f.id());
+                    installed.push((family, style, id));
+                    id
+                }
+            },
+        };
+        own.push(face);
+    }
+    for g in &laid.glyphs {
+        let Some(font) = own.get(g.run).copied().flatten() else { continue };
+        // A cluster of no bytes is the character it starts at.
+        let len = if g.len == 0 { text.get(g.byte..).and_then(|rest| rest.chars().next()).map_or(0, char::len_utf8) } else { g.len };
+        let Some(cluster) = text.get(g.byte..g.byte.saturating_add(len).min(text.len())) else { continue };
+        for (at, _) in cluster.char_indices().filter(|&(_, c)| private_use(c)) {
+            out.entry(g.byte + at).or_insert((font, g.font_id, g.gid));
+        }
+    }
+    out
+}
+
+/// Do a page word and a made word written the same ([`written_as`]) draw their private-use
+/// characters alike? Each is, on both sides and in turn, in a run set in the same font and drawn by
+/// the same glyph of the same face. The same character in two fonts may be two different glyphs
+/// (even where both fall back to one face that has it), and one whose run's font isn't there may
+/// be any: either keeps the page's word (and its loss note). A word without one does.
+fn same_glyphs(page: &[Option<Glyph>], made: &[Option<Glyph>]) -> bool {
+    page.len() == made.len() && page.iter().zip(made).all(|(a, b)| a.is_some() && a == b)
 }
 
 /// Can made type that draws at `made` take any word of the page's text object `o`
@@ -1196,7 +1278,7 @@ fn ligature_letters(c: char) -> Option<&'static str> {
 /// page draws it in its text space, in the order of its pieces: the glyphs' advances along each
 /// line, a line high. Nothing for a piece on a path or set vertically, whose words don't lie along
 /// a line this way.
-fn positioned_line_words(o: &[Arc<Node>], mut visit: impl FnMut(usize, usize, &str)) -> Vec<(String, LineBox)> {
+fn positioned_line_words(o: &[Arc<Node>], mut visit: impl FnMut(usize, usize, &str, WordGlyphs)) -> Vec<(String, LineBox)> {
     let mut out = vec![];
     for (piece, n) in o.iter().enumerate() {
         let NodeKind::Text(t) = &n.kind else { continue };
@@ -1223,9 +1305,11 @@ fn positioned_line_words(o: &[Arc<Node>], mut visit: impl FnMut(usize, usize, &s
             let r = Rect::new(g.origin.x, g.origin.y - size, g.origin.x + g.advance, g.origin.y + 0.25 * size);
             *place = Some(place.map_or(r, |p| p.union(r)));
         }
+        let by_byte = private_use_glyphs(t, &text, &layout);
         for (word, bytes, place) in words {
             if let Some(r) = place.filter(|r| r.is_finite()) {
-                visit(piece, bytes.start, word);
+                let glyphs = word.char_indices().filter(|&(_, c)| private_use(c)).map(|(at, _)| by_byte.get(&(bytes.start + at)).copied()).collect();
+                visit(piece, bytes.start, word, glyphs);
                 out.push((word.to_string(), (t.xf, r)));
             }
         }
@@ -1238,13 +1322,22 @@ fn positioned_line_words(o: &[Arc<Node>], mut visit: impl FnMut(usize, usize, &s
 /// where the page draws each, [`positioned_line_words`]) has them following one another, none of them one
 /// another text object took there (`claimed`, by the index of the page's word), each still left,
 /// written the same (case and marks too, a ligature Unicode gives the letters of standing for
-/// them, a private-use character for nothing but itself: [`written_as`]), running the way the made
+/// them, a private-use character for nothing but itself: [`written_as`], and then only where
+/// `same_glyphs`, given the index of the page's word and of the made word, says the same glyph
+/// draws it on both sides: [`same_glyphs`]), running the way the made
 /// type's lines run (within about a degree), and drawn in about the place `made` where the made
 /// type draws: it holds half of each word's box and the words half of it, or round them across the
 /// line as far as strokes reach.
 /// The boxes are compared square to the made type's lines, so on a slanted line they don't grow
 /// along it. Whether they were taken (and their places marked in `claimed`); nothing is otherwise.
-fn take_words_drawn_at(page: &[(String, LineBox)], claimed: &mut [bool], left: &mut Vec<String>, written: &[String], made: LineBox) -> bool {
+fn take_words_drawn_at(
+    page: &[(String, LineBox)],
+    claimed: &mut [bool],
+    left: &mut Vec<String>,
+    written: &[String],
+    made: LineBox,
+    same_glyphs: &dyn Fn(usize, usize) -> bool,
+) -> bool {
     if written.is_empty() || written.len() > page.len() || claimed.len() != page.len() {
         return false;
     }
@@ -1265,7 +1358,7 @@ fn take_words_drawn_at(page: &[(String, LineBox)], claimed: &mut [bool], left: &
         if claimed.get(places.clone()).is_none_or(|c| c.iter().any(|&c| c)) {
             continue;
         }
-        if !run.iter().zip(written).all(|((word, (xf, _)), w)| written_as(word, w) && same_way(*xf)) {
+        if !run.iter().zip(written).enumerate().all(|(i, ((word, (xf, _)), w))| written_as(word, w) && same_way(*xf) && same_glyphs(first + i, i)) {
             continue;
         }
         // Where the made type draws holds half of each word (so type stacked where the page sets
@@ -4821,7 +4914,7 @@ mod tests {
         assert_eq!(region, Some(want));
     }
     fn words_drawn(o: &[Arc<Node>]) -> Vec<(String, LineBox)> {
-        positioned_line_words(o, |_, _, _| {})
+        positioned_line_words(o, |_, _, _, _| {})
     }
 
     /// A made text object takes words of a piece only where they follow one another, are written
@@ -4836,7 +4929,7 @@ mod tests {
         let all = || (vec!["down".to_string(), "to".to_string(), "go".to_string(), "20".to_string()], vec![false; 4]);
         let take = |(left, claimed): &mut (Vec<String>, Vec<bool>), written: &[&str], x0: f64, x1: f64| {
             let written: Vec<String> = written.iter().map(|w| w.to_string()).collect();
-            take_words_drawn_at(&page, claimed, left, &written, level(Rect::new(x0, 0.0, x1, 14.0)))
+            take_words_drawn_at(&page, claimed, left, &written, level(Rect::new(x0, 0.0, x1, 14.0)), &|_, _| true)
         };
         let mut state = all();
         assert!(take(&mut state, &["TO", "GO"], 100.0, 145.0));
@@ -4875,7 +4968,7 @@ mod tests {
             let (mut left, mut claimed) = lig();
             let w = [written.to_string()];
             let made = level(Rect::new(x0, 0.0, x0 + 20.0, 14.0));
-            assert_eq!(take_words_drawn_at(&lig_page, &mut claimed, &mut left, &w, made), taken, "{written}");
+            assert_eq!(take_words_drawn_at(&lig_page, &mut claimed, &mut left, &w, made, &|_, _| true), taken, "{written}");
             let pieces = if x0 == 0.0 { 1 } else { 2 };
             assert_eq!(left.len(), if taken { 4 - pieces } else { 4 }, "{written}");
         }
@@ -4887,15 +4980,15 @@ mod tests {
             let (mut left, mut claimed) = all();
             let twenty = ["20".to_string()];
             let made = (Affine::rotate_about(turned, super::Point::new(310.0, 7.0)), Rect::new(300.0, 0.0, 320.0, 14.0));
-            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &twenty, made), "{turned}");
+            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &twenty, made, &|_, _| true), "{turned}");
         }
         // A line "A … A … B" with two "A"s stacked on the first: the second finds the first's place
         // taken, and doesn't take the other "A" from where the page draws it.
         let page = [word("A", 0.0), word("A", 100.0), word("B", 200.0)];
         let (mut left, mut claimed) = (vec!["a".to_string(), "a".to_string(), "b".to_string()], vec![false; 3]);
         let a = ["A".to_string()];
-        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &a, level(Rect::new(0.0, 0.0, 20.0, 14.0))));
-        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &a, level(Rect::new(0.0, 0.0, 20.0, 14.0))));
+        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &a, level(Rect::new(0.0, 0.0, 20.0, 14.0)), &|_, _| true));
+        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &a, level(Rect::new(0.0, 0.0, 20.0, 14.0)), &|_, _| true));
         assert_eq!((left, claimed), (vec!["a".to_string(), "b".to_string()], vec![true, false, false]));
         // A line "20 24 28" and a made "20" over "24" stacked on its start: the made type doesn't
         // draw the "24" where the page does, though it covers half of where the two draw. Set along
@@ -4907,17 +5000,20 @@ mod tests {
             let at = |w: &str, x: f64| (w.to_string(), (xf, Rect::new(x, 0.0, x + 14.0, 17.5)));
             let page = [at("20", 20.0), at("24", 42.0), at("28", 100.0)];
             let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
-            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(20.0, 0.0, 34.0, 31.5))), "{degrees}");
+            assert!(
+                !take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(20.0, 0.0, 34.0, 31.5)), &|_, _| true),
+                "{degrees}"
+            );
             // The same type placed by its own transform, its box at its origin, is the same place.
             let (mut left2, mut claimed2) = (left.clone(), claimed.clone());
             let own = (xf * Affine::translate((20.0, 0.0)), Rect::new(0.0, 0.0, 36.0, 17.5));
-            assert!(take_words_drawn_at(&page, &mut claimed2, &mut left2, &stacked, own), "{degrees}");
-            assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(20.0, 0.0, 56.0, 17.5))), "{degrees}");
+            assert!(take_words_drawn_at(&page, &mut claimed2, &mut left2, &stacked, own, &|_, _| true), "{degrees}");
+            assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(20.0, 0.0, 56.0, 17.5)), &|_, _| true), "{degrees}");
             // Narrow words close together, which boxes square to the page would let stacked type take.
             let at = |w: &str, x: f64| (w.to_string(), (xf, Rect::new(x, 0.0, x + 2.0, 10.0)));
             let page = [at("20", 0.0), at("24", 2.1), at("28", 20.0)];
             let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
-            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(0.0, 0.0, 2.0, 20.0))), "{degrees}");
+            assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, (xf, Rect::new(0.0, 0.0, 2.0, 20.0)), &|_, _| true), "{degrees}");
             assert_eq!(left.len(), 3);
         }
         // Nor does it draw a "24" set a point past its end: strokes reach round it across its line,
@@ -4928,8 +5024,8 @@ mod tests {
             ("28".to_string(), level(Rect::new(100.0, 0.0, 108.0, 10.0))),
         ];
         let (mut left, mut claimed) = (vec!["20".to_string(), "24".to_string(), "28".to_string()], vec![false; 3]);
-        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, level(Rect::new(20.0, 0.0, 28.0, 20.0))));
-        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, level(Rect::new(20.0, 0.0, 37.0, 10.0))));
+        assert!(!take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, level(Rect::new(20.0, 0.0, 28.0, 20.0)), &|_, _| true));
+        assert!(take_words_drawn_at(&page, &mut claimed, &mut left, &stacked, level(Rect::new(20.0, 0.0, 37.0, 10.0)), &|_, _| true));
     }
 
     /// The line pass looks only at the page's objects that a loose made type reaches and that are
@@ -5017,12 +5113,13 @@ mod tests {
             })
             .collect();
         assert_eq!(made.len(), 4);
+        let seen = |made: &[Content]| made.iter().filter(|c| matches!(c, Content::Made(_, _, true))).count();
         let partial = see_page_type(&mut made[..3], &[], &shown, Some(&[]));
         assert_eq!(partial.left_out, 1);
-        assert!(made.iter().all(|c| matches!(c, Content::Made(_, _, false))));
+        assert_eq!(seen(&made), 0, "a partial match marked made type as seen");
         let all = see_page_type(&mut made, &[], &shown, Some(&[]));
         assert_eq!(all.left_out, 0);
-        assert!(made.iter().all(|c| matches!(c, Content::Made(_, _, true))));
+        assert_eq!(seen(&made), 4);
     }
 
     /// Made type with a private-use character, which a page names a ligature glyph by, set along a
@@ -5051,6 +5148,38 @@ mod tests {
         let mut content = [made(2, top_box.x0, "Top"), made(3, word_box.x0, "Qual\u{E028}y")];
         assert_eq!(compare_page_type(&mut content, &mut vec![], &shown, Some(&[])).map(|r| r.left_out), Some(0), "the page's line keeps a loss note");
         assert_eq!(content.each_ref().map(|c| matches!(c, Content::Made(_, _, true))), [true; 2]);
+    }
+
+    /// The same private-use character in two fonts may be two different glyphs: made type that
+    /// writes the page's word with it, drawn where the page draws the word but in another font,
+    /// doesn't take it, and the page's line keeps its loss note. In the page's font it does.
+    #[test]
+    fn a_private_use_character_in_another_font_is_not_the_page_s_word() {
+        // GUARDS: the line pass compared private-use characters by code point only, so made type
+        // in another font took a page word whose glyph it may not draw.
+        let db = vectorcraft_text::FontDb::global();
+        let laid = |family: &str, at: Point, s: &str| {
+            let style = CharStyle { font_family: family.into(), font_style: "Regular".into(), size: 14.0, ..CharStyle::default() };
+            let mut t = TextObject::point(at, s, style);
+            t.cached_bounds = Some(vectorcraft_text::layout(db, &t).bounds);
+            t
+        };
+        let (sans, serif) = ("Source Sans 3", "Source Serif 4");
+        let at = Point::new(100.0, 100.0);
+        let line = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(laid(sans, at, &format!("Top{}Qual\u{E028}y", " ".repeat(20)))))));
+        let shown = [vec![line]];
+        let words = words_drawn(&shown[0]);
+        let [(_, (_, top_box)), (_, (_, word_box))] = words.as_slice() else { panic!("two positioned words: {words:?}") };
+        let made = |id, family: &str, x: f64, s: &str| {
+            let n = Node::new(NodeId(id), NodeKind::Text(Box::new(laid(family, Point::new(at.x + x, at.y), s))));
+            let region = n.visual_bounds();
+            Content::Made(Box::new(n), region, false)
+        };
+        for (family, left_out) in [(serif, 1), (sans, 0)] {
+            let mut content = [made(2, sans, top_box.x0, "Top"), made(3, family, word_box.x0, "Qual\u{E028}y")];
+            let compared = compare_page_type(&mut content, &mut vec![], &shown, Some(&[])).map(|r| r.left_out);
+            assert_eq!(compared, Some(left_out), "made word in {family}");
+        }
     }
 
     /// Taking a run of the page's words looks for each piece of them among the words left, and a
@@ -5172,12 +5301,12 @@ mod tests {
         let level = TextObject::point(at, "A LONG", style);
         let laid = vectorcraft_text::layout(db, &level);
         assert_eq!(laid.lines.len(), 1);
-        assert_eq!(single_line_box(&level), Some(laid.bounds));
+        assert_eq!(single_line_box(&level).map(|(r, _)| r), Some(laid.bounds));
         let combined = a.union(*long);
         let aggregate = Rect::new(combined.x0, combined.y0, combined.x1, combined.y1 + 7.0);
         let mut left = object_words(&shown[0]);
         let mut claimed = [false; 3];
-        assert!(take_words_drawn_at(&words, &mut claimed, &mut left, &["A".into(), "LONG".into()], (*xf, aggregate)));
+        assert!(take_words_drawn_at(&words, &mut claimed, &mut left, &["A".into(), "LONG".into()], (*xf, aggregate), &|_, _| true));
         assert_eq!(left, ["z"], "the aggregate box alone would claim the horizontal words");
 
         let node = |id, mut t: TextObject, bounds: Rect| {
