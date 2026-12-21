@@ -408,7 +408,7 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
         ColumnSpec::new(STATUS, label(tl!("Status")), ColumnWidth::Content),
         ColumnSpec::new(FORMAT, label(tl!("Format")), ColumnWidth::Content),
     ];
-    let source = keyed(&lines, |line| line.id).with_toggled(|id, column| *column == CHECK && on.contains(id));
+    let source = keyed(&lines, |line| line.id).with_toggled(|line, column| *column == CHECK && on.contains(&line.id));
     let out = Table::<u64>::new(label(tl!("Select by Link Status")), columns)
         .select(SelectMode::None)
         .empty(label(tl!("No images match.")))
