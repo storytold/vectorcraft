@@ -437,6 +437,9 @@ fn home_saved_template_activation_uses_the_saved_category() {
     let doc = &app.session.active().expect("the saved card makes a document").doc;
     let page = doc.artboards[0].rect;
     assert_eq!((page.width(), page.height(), doc.units, doc.color_mode), (saved.width, saved.height, saved.units, saved.color_mode));
+    let (_, params) = app.session.journal.iter().rev().find(|(command, _)| command == "file.new").expect("the saved card journals file.new");
+    assert_eq!(params["presetCategory"], "Saved");
+    assert_eq!(params["preset"], saved.name);
 }
 
 /// Where one frame of the whole window `size` big painted Home's title, after `events`.
