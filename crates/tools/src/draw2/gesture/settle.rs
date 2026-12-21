@@ -287,12 +287,15 @@ fn settle_last(pts: &mut Vec<(usize, Point)>, by: Settle, lower_bound: Option<us
     let Some(&(_, start)) = pts.get(from) else { return };
     let line = end - start;
     let len = line.hypot();
-    let moved = pts.split_off(from + 1);
+    let mut kept = from + 1;
     // The steps along the line, none so short beside its neighbors that the curve fitted through
     // the points would run past one of them and back.
     let gap = by.stretch * MIN_STEP;
     let mut along = 0.0;
-    for (i, p) in moved {
+    // Accepted projected points are written back no later than their original index, leaving the
+    // unread samples intact.
+    for read in from + 1..pts.len() {
+        let (i, p) = pts[read];
         let d = (p - start).dot(line) / len;
         if i != last && d >= along + gap && d <= len - gap {
             // The step to the end is at least a quarter of the one before it.
@@ -300,9 +303,11 @@ fn settle_last(pts: &mut Vec<(usize, Point)>, by: Settle, lower_bound: Option<us
                 break;
             }
             along = d;
-            pts.push((i, start + line * (d / len)));
+            pts[kept] = (i, start + line * (d / len));
+            kept += 1;
         }
     }
+    pts.truncate(kept);
     pts.push((last, end));
 }
 
