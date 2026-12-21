@@ -211,6 +211,7 @@ impl VectorcraftApp {
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
                 smooth_paths: None,
+                task_bar_members: Default::default(),
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
@@ -779,7 +780,6 @@ impl VectorcraftApp {
         if self.session.mark_missing_links_in_place() {
             ctx.request_repaint();
         }
-        crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
             || self.background.looking_up()
             || !self.opening.pending.is_empty()
@@ -806,6 +806,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::agents::sync(self, ctx);
         self.run_control(ctx);
+        crate::addons::select::link_status::refresh(self, now);
         // Plug-ins loading on other threads since launch install as their loads finish; until then
         // the host keeps coming back to look again, and once more when the last one installs, for
         // what waits for them. They install after the control requests are drained, so the frame

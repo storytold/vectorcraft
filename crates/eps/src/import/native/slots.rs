@@ -1,5 +1,6 @@
 use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
+use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
 pub(super) const TEXT_LEFT_OUT: &str = "text objects whose type couldn't be read from the file's text document or its page are left out";
@@ -330,7 +331,7 @@ pub(super) enum Content {
 }
 
 /// Does `n` have transparency of its own: an opacity below 100%, a blend mode or isolation?
-fn see_through(n: &Node) -> bool {
+pub(super) fn see_through(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate
 }
 
@@ -738,6 +739,13 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     }
     let mut gone: BTreeSet<usize> = BTreeSet::new();
     for (first, rest, gaps) in &joins {
+        let pieces: Vec<_> = [first]
+            .into_iter()
+            .chain(rest)
+            .filter_map(|j| parts.get(*j))
+            .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None })
+            .collect();
+        let Some(mut fonts) = joined_file_fonts(&pieces) else { continue };
         let mut runs: Vec<Vec<vectorcraft_doc::TextRun>> = [first]
             .into_iter()
             .chain(rest)
@@ -753,9 +761,14 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
             && let NodeKind::Text(t) = &mut node.kind
         {
             t.runs = runs.into_iter().flatten().collect();
+            if let Some(fonts) = &mut fonts {
+                fonts.text = vectorcraft_doc::text::text_hash(t.runs.iter().map(|r| r.text.as_str()));
+            }
+            t.file_fonts = fonts;
             // The layout cached for the first piece is not this text's.
             t.cached_bounds = None;
             t.cached_baselines.clear();
+            t.cached_ink = None;
         }
         gone.extend(rest);
     }
@@ -766,6 +779,48 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
         keep += 1;
         !gone.contains(&(keep - 1))
     });
+}
+
+/// A joined text can name only one file font for a family and style. Preserve the mappings and
+/// existing faces of the fragments that can be joined without changing the font of any run.
+/// A conflicting subset or a mixture of embedded and fallback text of one style stays in pieces.
+fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<Box<FileFonts>>> {
+    if pieces.iter().all(|piece| piece.file_fonts_in_use().is_empty()) {
+        return Some(None);
+    }
+    let mut styles = std::collections::BTreeMap::new();
+    let mut fonts: Vec<FileFont> = Vec::new();
+    let mut faces = std::collections::BTreeMap::<String, Arc<dyn vectorcraft_doc::text::FileFontFace>>::new();
+    for piece in pieces {
+        let in_use = piece.file_fonts_in_use();
+        for run in &piece.runs {
+            let style = (&run.style.font_family, &run.style.font_style);
+            let font = in_use.iter().find(|f| (&f.family, &f.style) == style);
+            if styles.insert(style, font).is_some_and(|previous| previous != font) {
+                return None;
+            }
+            if let Some(font) = font {
+                if !fonts.contains(font) {
+                    fonts.push(font.clone());
+                }
+                if let Some(face) = piece.file_fonts.as_ref().and_then(|f| f.face(&font.key)) {
+                    if faces.get(&font.key).is_some_and(|previous| previous.id() != face.id()) {
+                        return None;
+                    }
+                    faces.insert(font.key.clone(), face);
+                }
+            }
+        }
+    }
+    if fonts.len() > MAX_FILE_FONTS {
+        return None;
+    }
+    if fonts.is_empty() {
+        return Some(None);
+    }
+    let mut kept = FileFonts::new(fonts, "");
+    kept.bind(faces.into_iter().collect());
+    Some(Some(Box::new(kept)))
 }
 
 /// Do the regions of made type in the slots that `keep` takes cover most of `object`? A slot's

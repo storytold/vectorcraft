@@ -166,14 +166,21 @@ pub struct OutImage {
     pub name: Option<String>,
 }
 
-/// A top-level layer an importer returned: `{name, visible?, locked?, objects: [index…]}`.
+/// A layer an importer returned, with artwork and sublayers in paint order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutLayer {
     pub name: String,
     pub visible: bool,
     pub locked: bool,
-    /// Indexes into [`Imported::objects`], increasing: the layer's objects in paint order.
-    pub objects: Vec<usize>,
+    /// Members in paint order, including legacy `objects` indexes.
+    pub children: Vec<OutLayerChild>,
+}
+
+/// One member of an imported layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutLayerChild {
+    Object(usize),
+    Layer(OutLayer),
 }
 
 /// An artboard an importer returned: `{name, rect: [x, y, width, height]}`.
@@ -333,7 +340,7 @@ const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSiz
 const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name"];
 
 /// The keys a layer may have.
-const LAYER_KEYS: &[&str] = &["name", "visible", "locked", "objects"];
+const LAYER_KEYS: &[&str] = &["name", "visible", "locked", "objects", "children"];
 
 /// The keys an artboard may have.
 const ARTBOARD_KEYS: &[&str] = &["name", "rect"];
@@ -527,50 +534,82 @@ fn decode_image(v: &Value, at: &str) -> Result<OutImage> {
     Ok(OutImage { width: w as u32, height: h as u32, rgba, transform: transform(o, "transform", at)?, name: name(o, "name", false, at)? })
 }
 
-/// The `layers` of the output, for `count` objects: 1 to [`MAX_LAYERS`] layers, bottom first,
-/// each listing the indexes of its objects in increasing order, and every object in exactly one.
+/// Decode the ordered layer forest, sharing the object ownership and layer budget.
 fn decode_layers(v: &Value, count: usize) -> Result<Vec<OutLayer>> {
-    let key = "layers";
-    let list = entries(v, key, MAX_LAYERS)?;
-    let mut owner: Vec<bool> = vec![false; count];
-    let mut layers = Vec::with_capacity(list.len());
-    for (i, l) in list.iter().enumerate() {
-        let at = format!("layers[{i}]");
-        let o = l.as_object().ok_or_else(|| out_err(&at, format!("`{key}` must be an object")))?;
-        known_keys(o, LAYER_KEYS, &at)?;
-        let flag = |key: &str, default: bool| -> Result<bool> {
-            match o.get(key) {
-                None | Some(Value::Null) => Ok(default),
-                Some(v) => v.as_bool().ok_or_else(|| out_err(&at, format!("`{key}` must be true or false"))),
-            }
-        };
-        let wrong = || out_err(&at, format!("`objects` must list object indexes in increasing order, each below {count}"));
-        let indexes = match o.get("objects") {
-            None | Some(Value::Null) => &[][..],
-            Some(v) => v.as_array().ok_or_else(wrong)?.as_slice(),
-        };
-        let mut objects = Vec::with_capacity(indexes.len().min(count));
-        for v in indexes {
-            let k = v.as_u64().and_then(|k| usize::try_from(k).ok()).filter(|k| *k < count).ok_or_else(wrong)?;
-            if objects.last().is_some_and(|last| *last >= k) {
-                return Err(wrong());
-            }
-            if std::mem::replace(&mut owner[k], true) {
-                return Err(out_err(&at, format!("object {k} must be in exactly one layer")));
-            }
-            objects.push(k);
-        }
-        layers.push(OutLayer {
-            name: name(o, "name", true, &at)?.unwrap_or_default(),
-            visible: flag("visible", true)?,
-            locked: flag("locked", false)?,
-            objects,
-        });
-    }
+    let list = entries(v, "layers", MAX_LAYERS)?;
+    let mut owner = vec![false; count];
+    let mut remaining = MAX_LAYERS;
+    let layers =
+        list.iter().enumerate().map(|(i, l)| decode_layer(l, &format!("layers[{i}]"), 1, &mut remaining, &mut owner)).collect::<Result<Vec<_>>>()?;
     if let Some(k) = owner.iter().position(|owned| !owned) {
         return Err(out_err("layers", format!("object {k} must be in exactly one layer")));
     }
     Ok(layers)
+}
+
+fn decode_layer(v: &Value, at: &str, depth: usize, remaining: &mut usize, owner: &mut [bool]) -> Result<OutLayer> {
+    if depth > vectorcraft_doc::MAX_DEPTH {
+        return Err(out_err(at, format!("layers may be nested at most {} deep", vectorcraft_doc::MAX_DEPTH)));
+    }
+    if *remaining == 0 {
+        return Err(out_err(at, format!("at most {MAX_LAYERS} layers in total")));
+    }
+    *remaining -= 1;
+    let o = v.as_object().ok_or_else(|| out_err(at, "`layers` must be an object"))?;
+    known_keys(o, LAYER_KEYS, at)?;
+    let flag = |key: &str, default: bool| -> Result<bool> {
+        match o.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => v.as_bool().ok_or_else(|| out_err(at, format!("`{key}` must be true or false"))),
+        }
+    };
+    let count = owner.len();
+    let mut children = Vec::new();
+    if let Some(list) = o.get("children") {
+        if o.contains_key("objects") {
+            return Err(out_err(at, "`objects` and `children` cannot both be present"));
+        }
+        let list = list.as_array().ok_or_else(|| out_err(at, "`children` must be an array"))?;
+        for (i, v) in list.iter().enumerate() {
+            let child_at = format!("{at}.children[{i}]");
+            let child = if v.is_object() {
+                OutLayerChild::Layer(decode_layer(v, &child_at, depth + 1, remaining, owner)?)
+            } else {
+                let k = object_index(v, count).ok_or_else(|| out_err(&child_at, format!("expected a layer or object index below {count}")))?;
+                claim_object(owner, k, &child_at)?;
+                OutLayerChild::Object(k)
+            };
+            children.push(child);
+        }
+    } else {
+        let wrong = || out_err(at, format!("`objects` must list object indexes in increasing order, each below {count}"));
+        let indexes = match o.get("objects") {
+            None | Some(Value::Null) => &[][..],
+            Some(v) => v.as_array().ok_or_else(wrong)?.as_slice(),
+        };
+        let mut last = None;
+        for v in indexes {
+            let k = object_index(v, count).ok_or_else(wrong)?;
+            if last.is_some_and(|last| last >= k) {
+                return Err(wrong());
+            }
+            claim_object(owner, k, at)?;
+            children.push(OutLayerChild::Object(k));
+            last = Some(k);
+        }
+    }
+    Ok(OutLayer { name: name(o, "name", true, at)?.unwrap_or_default(), visible: flag("visible", true)?, locked: flag("locked", false)?, children })
+}
+
+fn object_index(v: &Value, count: usize) -> Option<usize> {
+    v.as_u64().and_then(|k| usize::try_from(k).ok()).filter(|k| *k < count)
+}
+
+fn claim_object(owner: &mut [bool], k: usize, at: &str) -> Result<()> {
+    if std::mem::replace(&mut owner[k], true) {
+        return Err(out_err(at, format!("object {k} must be in exactly one layer")));
+    }
+    Ok(())
 }
 
 /// The `artboards` of the output: 1 to [`MAX_ARTBOARDS`], each named once, their rectangles
@@ -724,8 +763,11 @@ mod tests {
         assert!(matches!(t.fill, Some(Paint::Solid { .. })));
         assert_eq!((im.width, im.height, im.rgba.as_slice()), (2, 1, &[255, 0, 0, 255, 0, 0, 255, 128][..]));
         assert!(p.path.is_some());
-        let layers: Vec<_> = out.layers.iter().map(|l| (l.name.as_str(), l.visible, l.locked, l.objects.clone())).collect();
-        assert_eq!(layers, [("Art", true, false, vec![1, 2]), ("Words", false, true, vec![0])]);
+        let layers: Vec<_> = out.layers.iter().map(|l| (l.name.as_str(), l.visible, l.locked, l.children.clone())).collect();
+        assert_eq!(
+            layers,
+            [("Art", true, false, vec![OutLayerChild::Object(1), OutLayerChild::Object(2)]), ("Words", false, true, vec![OutLayerChild::Object(0)])]
+        );
         let boards: Vec<_> = out.artboards.iter().map(|a| (a.name.as_str(), a.rect)).collect();
         assert_eq!(boards, [("Front", Rect::new(0.0, 0.0, 200.0, 100.0)), ("Back", Rect::new(220.0, 0.0, 420.0, 100.0))]);
         // Artboards alone are a blank document.
@@ -821,6 +863,77 @@ mod tests {
             let e = rich_with(edit).unwrap_err().to_string();
             assert!(e.contains(says), "{says}: {e}");
         }
+    }
+
+    #[test]
+    fn nested_layers_preserve_mixed_order_and_global_ownership() {
+        let layers = json!([
+            {"name": "Outer", "children": [2, {"name": "Inside", "visible": false, "locked": true,
+                "children": [0, {"name": "Empty", "objects": []}]}, 1]},
+            {"name": "Legacy", "objects": []}
+        ]);
+        let out = rich_with(|v| v["layers"] = layers.clone()).unwrap();
+        let [OutLayerChild::Object(2), OutLayerChild::Layer(inner), OutLayerChild::Object(1)] = out.layers[0].children.as_slice() else {
+            panic!("wrong mixed order")
+        };
+        assert_eq!((inner.name.as_str(), inner.visible, inner.locked), ("Inside", false, true));
+        let [OutLayerChild::Object(0), OutLayerChild::Layer(empty)] = inner.children.as_slice() else { panic!("wrong nested order") };
+        assert!(empty.children.is_empty() && out.layers[1].children.is_empty());
+
+        for bad in [
+            json!(2),
+            json!(3),
+            json!(-1),
+            json!(0.5),
+            json!(true),
+            json!("0"),
+            json!(null),
+            json!([]),
+            json!({"name": "Bad", "children": null}),
+            json!({"name": "Bad", "objects": null, "children": []}),
+            json!({"name": "Bad", "objects": [], "children": null}),
+            json!({"name": "Bad", "visible": 1}),
+            json!({"name": "Bad", "extra": true}),
+            json!({"children": []}),
+        ] {
+            let e = rich_with(|v| {
+                v["layers"] = layers.clone();
+                v["layers"][0]["children"][1]["children"][0] = bad;
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("layers[0].children[1].children[0]"), "{e}");
+        }
+        let e = rich_with(|v| {
+            v["layers"] = layers.clone();
+            v["layers"][1]["objects"] = json!([0]);
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("object 0 must be in exactly one layer"), "{e}");
+    }
+
+    #[test]
+    fn nested_layer_limits_apply_to_the_whole_forest() {
+        let branch = |n| json!({"name": "Branch", "children": vec![json!({"name": "Empty"}); n]});
+        let half = MAX_LAYERS / 2 - 1;
+        for extra in [0, 1] {
+            let output = json!({"objects": [], "layers": [branch(half), branch(half + extra)]});
+            let result = decode_with(output.to_string().as_bytes(), ALL);
+            if extra == 0 {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.unwrap_err().to_string().contains("layers in total"));
+            }
+        }
+        let mut layer = json!({"name": "Empty"});
+        for _ in 1..vectorcraft_doc::MAX_DEPTH {
+            layer = json!({"name": "Parent", "children": [layer]});
+        }
+        let output = |layer: Value| json!({"objects": [], "layers": [layer]}).to_string();
+        assert!(decode_with(output(layer.clone()).as_bytes(), ALL).is_ok());
+        let too_deep = output(json!({"name": "Parent", "children": [layer]}));
+        assert!(decode_with(too_deep.as_bytes(), ALL).unwrap_err().to_string().contains("nested at most"));
     }
 
     #[test]

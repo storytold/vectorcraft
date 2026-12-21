@@ -476,7 +476,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(is_image, tl!("Concept to Vector"), crate::panels::concept_vector::OPEN);
     add(is_image, tl!("Mask"), "object.maskImage");
     // Remove Background at once with its defaults.
-    add(is_image, tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND);
+    let remove_background = crate::addons::image::REMOVE_BACKGROUND;
+    add(is_image && crate::menus::enabled(app, remove_background), tl!("Remove Background"), remove_background);
     let has_type = app
         .session
         .active()
@@ -553,6 +554,12 @@ fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboard
     }
 }
 
+/// Whether a field, a dialog or the font menu previews an edit that can change what a type control outside the panels
+/// shows ([`selection_sections::previewing`]).
+pub(crate) fn previewing_type(app: &VectorcraftApp) -> bool {
+    selection_sections::previewing(app) || crate::font_menu::owns_preview(app)
+}
+
 mod appearance_section;
 mod artboard_sections;
 mod document_sections;
@@ -569,6 +576,7 @@ pub use tool_section::install_tool_draft_input;
 pub(crate) use tool_section::note_routed_text_input;
 pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
+pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;
 
 pub(crate) mod dynamic_text;

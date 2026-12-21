@@ -156,6 +156,24 @@ fn use_artboards_writes_the_central_file_beside_the_artboard_files() {
 }
 
 #[test]
+fn an_opacity_mask_in_a_symbol_instance_is_flattened() {
+    let mut s = session(200.0, 200.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let opts = json!({"previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
+    let w = warnings(&s.execute("document.exportEps", &opts).unwrap());
+    assert!(w.iter().any(|w| w.contains("flattened")), "the instance's mask is flattened: {w:?}");
+    assert!(!w.iter().any(|w| w.contains("written opaque")), "the instance's mask is not written opaque: {w:?}");
+}
+
+#[test]
 fn transparency_is_flattened_with_the_flattener_preset() {
     let mut s = session(200.0, 200.0, 1);
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();

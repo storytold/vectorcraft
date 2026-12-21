@@ -2095,6 +2095,27 @@ fn change_case_from_the_menu_follows_the_selected_characters_after_the_fonts_cha
     assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(c)]);
 }
 
+/// An action whose Change Case step names no type, as Insert Menu Item adds it, changes the
+/// characters the Type tool selects when it plays, also when the fonts moved them to another frame.
+#[test]
+fn an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change() {
+    use crate::panels::actions::tests_support::{action, push_set};
+
+    const FAMILY: &str = "Casefonts Action Sans";
+    if !crate::testing::in_own_process("menus::tests::an_action_changes_the_case_of_the_selected_characters_after_the_fonts_change") {
+        return;
+    }
+    let (mut app, frames, story) = story_before_its_font(FAMILY);
+    push_set(&mut app, "Case", vec![action("Capitals", &[("type.changeCase", json!({"case": "upper"}))])]);
+    let (at, word) = words_of(&app, frames[1]).pop().unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": frames[1], "anchor": at, "caret": at + word.len()}));
+    add_font_elsewhere(FAMILY);
+    app.run("ui.action.play", json!({"action": "Capitals"})).unwrap();
+    assert_eq!(joined(&app, &frames), story.replace(&word, &word.to_uppercase()), "only the selected word changes");
+    let now = case_text(&app, frames[2]).plain_text().find(&word.to_uppercase()).expect("the word flowed into the third frame");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(frames[2]), now, now + word.len())));
+}
+
 /// Type > Change Case changes nothing, and the status bar says why, when the fonts changed and the
 /// new layout splits the selected characters between two frames or flows them into a locked one.
 #[test]

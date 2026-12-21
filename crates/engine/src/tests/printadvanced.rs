@@ -194,6 +194,26 @@ fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
 }
 
 #[test]
+fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let saved = s.prefs.flattener_presets.clone();
+    let set = settings(json!({"advanced": {"flattenerPreset": "High Resolution"}}));
+    let o = crate::cmd::flatten::FlattenOptions::default();
+    assert!(crate::cmd::flatten::symbol_art_shows_transparency(doc(&s), &o));
+    let flat = crate::cmd::printadvanced::prepare("file.print", doc(&s), &set, &saved, false).unwrap().unwrap();
+    assert!(!crate::cmd::flatten::symbol_art_shows_transparency(&flat, &o), "the instance's mask is flattened");
+}
+
+#[test]
 fn print_as_bitmap_prints_an_image_of_each_artboard() {
     let (mut s, _) = session();
     s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 200, "height": 100})).unwrap();

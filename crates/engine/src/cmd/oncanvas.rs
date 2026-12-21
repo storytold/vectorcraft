@@ -2,7 +2,7 @@
 //! are those of the canvas, where a blend can draw a key turned or away from where it is stored
 //! ([`vectorcraft_doc::hit::drawn_transform`]).
 
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HeldKeys, drawn_transform};
 use vectorcraft_doc::live::{envelope_grid, warp_grid};
@@ -21,6 +21,18 @@ pub(crate) fn stored_offset(doc: &Document, id: NodeId, d: Vec2) -> Vec2 {
     if m == Affine::IDENTITY { d } else { offset(m.inverse(), d) }
 }
 
+/// Offset `d` on the canvas as an offset of where an object is stored that `m`
+/// ([`drawn_transform`]) takes to where it is drawn. One within the rounding of a turn is none.
+pub(crate) fn stored_move(m: Affine, d: Vec2) -> Vec2 {
+    if m == Affine::IDENTITY {
+        d
+    } else if d.hypot() <= SAME {
+        Vec2::ZERO
+    } else {
+        offset(m.inverse(), d)
+    }
+}
+
 /// Offset `d` turned and scaled by `m`.
 fn offset(m: Affine, d: Vec2) -> Vec2 {
     (m.with_translation(Vec2::ZERO) * d.to_point()).to_vec2()
@@ -30,16 +42,16 @@ fn offset(m: Affine, d: Vec2) -> Vec2 {
 /// put where it is drawn already is then exactly where it is stored, and the edit changes nothing.
 fn settled(n: &Node, q: Point) -> Point {
     let near = |at: &Point| at.distance(q) <= SAME;
-    let on_path = || n.anchor_path().and_then(|path| path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).find(near));
+    let on_anchors = |path: &PathData| path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).find(near);
+    let on_path = || n.anchor_path().and_then(|path| on_anchors(&path));
     let on_grid = |m: &GradientMesh| m.points.iter().flat_map(|pt| std::iter::once(pt.p).chain(pt.handles.iter().map(|h| pt.p + *h))).find(near);
     let on_mesh = || match &n.kind {
         NodeKind::Mesh(m) => on_grid(m),
         NodeKind::Envelope { kind, .. } => match &**kind {
-            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles),
-            EnvelopeKind::Warp { .. } => warp_grid(n),
-            EnvelopeKind::TopObject { .. } => None,
-        }
-        .and_then(|m| on_grid(&m)),
+            EnvelopeKind::Mesh { rows, cols, points, handles } => envelope_grid(*rows, *cols, points, handles).and_then(|m| on_grid(&m)),
+            EnvelopeKind::Warp { .. } => warp_grid(n).and_then(|m| on_grid(&m)),
+            EnvelopeKind::TopObject { path, .. } => on_anchors(path),
+        },
         _ => None,
     };
     on_path().or_else(on_mesh).unwrap_or(q)

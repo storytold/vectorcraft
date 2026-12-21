@@ -59,10 +59,11 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
-/// passes to Edit Symbol; the source box inferred by Free Distort; and the flag that keeps a screen
+/// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
+/// selected for Change Case; and the flag that keeps a screen
 /// export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 45] = [
+const REPLAY_ONLY: [(&str, &str); 46] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -107,6 +108,7 @@ const REPLAY_ONLY: [(&str, &str); 45] = [
     ("symbol.edit", "viewCenter"),
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
+    ("type.changeCase", "selectedText"),
     ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
 ];
 

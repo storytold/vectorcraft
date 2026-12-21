@@ -2659,6 +2659,44 @@ fn previewed_offset(actions: &[Action], cmd: &str) -> Vec2 {
     }
 }
 
+/// A marquee, the search for lone anchors and the list of a selected group's parts find what a
+/// turned blend key holds where it is drawn, and look the key up no more often for forty paths than
+/// for one.
+#[test]
+fn walks_read_a_turned_blend_key_as_often_whatever_it_holds() {
+    let lookups = |count: u32| {
+        let (d, group, rows, mesh) = doc_with_turned_rows(count);
+        let (none, p) = (Selection::default(), paint());
+        let c = cx(&d, &none, &p);
+        let read = || drawn::OBJECT_READS.get();
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 60.0, 125.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 140.0, 135.0));
+        let before = read();
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 140.0, 135.0));
+        let marquee = read() - before;
+        let mut items: Vec<Value> = rows.iter().map(|id| json!({"id": id.0, "anchors": [[0, 1]]})).collect();
+        items.push(json!({"id": mesh.0, "anchors": []}));
+        assert_eq!(a, [Action::Exec("select.anchorsMany".into(), json!({"items": items, "mode": "set"}))]);
+
+        let before = read();
+        assert!(lone_anchor_near(&c, Point::new(110.0, 80.0), 1.0, None), "the first path's, where it is drawn");
+        let lone = read() - before;
+        assert!(!lone_anchor_near(&c, Point::new(80.0, 90.0), 1.0, None), "where it is stored");
+
+        let mut s = Selection::default();
+        s.add(group);
+        let before = read();
+        let boxes = selected_part_boxes(&cx(&d, &s, &p));
+        let parts = read() - before;
+        assert_eq!(boxes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), rows.iter().rev().copied().collect::<Vec<_>>());
+        let first = boxes[boxes.len() - 1].1;
+        assert!((first.origin() - Point::new(110.0, 70.0)).hypot() < 1e-6 && (first.height() - 60.0).abs() < 1e-6, "{first:?}");
+        [marquee, lone, parts]
+    };
+    assert_eq!(lookups(40), lookups(1));
+}
+
 /// A press on a turned blend key's edge holds the drawn edge, the point that snaps.
 #[test]
 fn a_press_on_a_turned_blend_key_holds_its_drawn_edge() {

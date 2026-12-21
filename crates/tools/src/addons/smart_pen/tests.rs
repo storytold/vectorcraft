@@ -364,3 +364,23 @@ fn an_alt_drag_away_from_paths_selects_the_points_inside_a_marquee() {
     let acts = t.pointer(&cx, &ev(PointerKind::Up, 320.0, 150.0, Mods { shift: true, ..ALT }));
     assert_eq!(acts, [Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "toggle"}))]);
 }
+
+/// The marquee takes the points of a turned blend key where the blend draws them, not where they
+/// are stored.
+#[test]
+fn a_marquee_selects_the_points_of_a_turned_blend_key_where_they_are_drawn() {
+    let (d, _, rows, _) = crate::testutil::doc_with_turned_rows(1);
+    let (s, p) = (Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let marquee = |from: Point, to: Point| {
+        let mut t = SmartPenTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y, ALT));
+        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y, ALT));
+        t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y, ALT))
+    };
+    // The path's right end, stored at (130, 90), is drawn at (110, 130).
+    let drawn = marquee(Point::new(60.0, 125.0), Point::new(140.0, 135.0));
+    assert_eq!(drawn, [Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": rows[0].0, "anchors": [[0, 1]]}], "mode": "set"}))]);
+    let stored = marquee(Point::new(125.0, 60.0), Point::new(135.0, 95.0));
+    assert_eq!(stored, [Action::Exec("select.none".into(), json!({}))]);
+}
