@@ -27,6 +27,18 @@ fn front_rect(app: &mut VectorcraftApp) -> (Value, Value) {
     (back, front)
 }
 
+#[test]
+fn unchanged_quick_actions_share_the_list_until_art_changes() {
+    let mut app = new_app();
+    front_rect(&mut app);
+    let first = super::super::shown_quick_actions(&mut app);
+    let repeated = super::super::shown_quick_actions(&mut app);
+    assert!(std::sync::Arc::ptr_eq(&first, &repeated));
+    rect(&mut app, 100.0);
+    let changed = super::super::shown_quick_actions(&mut app);
+    assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+}
+
 /// Places a PDF of two rectangles and returns the folder that keeps the link available.
 fn place_pdf(app: &mut VectorcraftApp) -> crate::tests_folder::Folder {
     let mut source = new_app();
@@ -452,8 +464,7 @@ fn inline_symbol_needs_a_text_edit_and_a_symbol() {
     app.run(ADD, json!({"command": inline})).unwrap();
     // Call the listing directly so the command counter stays the same between calls.
     let lists_inline = |app: &mut VectorcraftApp| list(app).unwrap()["more"].as_array().unwrap().iter().any(|row| row["command"] == inline);
-    let pinned_enabled =
-        |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).into_iter().find(|action| action.id == inline).unwrap().enabled;
+    let pinned_enabled = |app: &mut VectorcraftApp| super::super::shown_quick_actions(app).iter().find(|action| action.id == inline).unwrap().enabled;
     assert!(!lists_inline(&mut app));
     assert!(!pinned_enabled(&mut app));
 
@@ -538,7 +549,8 @@ fn envelope_edit_labels_follow_the_edit_mode() {
         let listed = list(app).unwrap();
         let more = listed["more"].as_array().unwrap();
         assert!(more.iter().any(|row| row["command"] == edit && row["label"] == label), "{more:?}");
-        let button = super::super::shown_quick_actions(app).into_iter().find(|action| action.id == edit).unwrap();
+        let buttons = super::super::shown_quick_actions(app);
+        let button = buttons.iter().find(|action| action.id == edit).unwrap();
         assert_eq!(button.label, format!("Envelope Distort: {label}"));
     };
     check_labels(&mut app, "Edit Contents");

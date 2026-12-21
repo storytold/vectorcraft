@@ -1006,6 +1006,13 @@ impl LibraryKind for SymbolLibraries {
     }
     fn get(app: &VectorcraftApp, id: &str) -> Option<(String, Self::Lib)> {
         let (info, lib) = symbollib::library(&app.session, id)?;
+        let panel = library_panel::panel_id(Self::KIND, id);
+        if let Some(shown) = library_panel::cached_library::<Self>(&panel)
+            && shown.len() == lib.len()
+            && shown.first().is_none_or(|symbol| Arc::ptr_eq(&symbol.lib, &lib))
+        {
+            return Some((info.name, shown));
+        }
         let shown = (0..lib.len()).map(|index| LibSymbol { lib: lib.clone(), index }).collect();
         Some((info.name, Arc::new(shown)))
     }
@@ -1015,7 +1022,7 @@ impl LibraryKind for SymbolLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
     }
-    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    /// Compare the original library even if its wrapper was rebuilt.
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
         a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }

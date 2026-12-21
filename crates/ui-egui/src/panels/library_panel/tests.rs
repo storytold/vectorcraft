@@ -949,6 +949,21 @@ fn library_panel_builds_its_rows_once_per_library_and_language() {
 }
 
 #[test]
+fn a_stable_symbol_library_reuses_its_item_wrapper() {
+    use crate::panels::symbols::SymbolLibraries;
+    use vectorcraft_engine::cmd::symbollib;
+
+    let app = app();
+    let id = symbollib::BUILTIN[0].id;
+    let panel = panel_id(SymbolLibraries::KIND, id);
+    let (_, first) = SymbolLibraries::get(&app, id).expect("built-in library");
+    assert!(!first.is_empty());
+    let _ = built_rows::<SymbolLibraries>(&app.ui, &panel, id, &first);
+    let (_, second) = SymbolLibraries::get(&app, id).expect("same library");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+}
+
+#[test]
 fn a_stable_swatch_library_does_not_prepare_flat_rows_again() {
     use vectorcraft_color::{Color, Swatch, SwatchGroup};
 

@@ -5,6 +5,8 @@
 //! Everything reads `attributes.info` ([`vectorcraft_engine::Session::attributes_info`]) and acts
 //! through `attributes.set`, `path.reverse` and `path.setFillRule`.
 
+use std::sync::Arc;
+
 use craft::behavior::{IconId, Mixed, Value as Valued};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::Button;
@@ -97,7 +99,7 @@ pub(crate) type AttrKey = (u64, u64, usize, Option<NodeId>, Option<NodeId>);
 
 /// The panel's values and whether the targets hold paths (direction and fill rule apply),
 /// recomputed only when the document or the selection changes.
-fn info(app: &mut VectorcraftApp) -> (AttributesInfo, bool) {
+fn info(app: &mut VectorcraftApp) -> (Arc<AttributesInfo>, bool) {
     let Some(st) = app.session.active() else { return Default::default() };
     let sel = &st.selection.objects;
     let key: AttrKey = (st.uid, st.revision, sel.len(), sel.first().copied(), sel.last().copied());
@@ -111,7 +113,7 @@ fn info(app: &mut VectorcraftApp) -> (AttributesInfo, bool) {
     for n in info.ids.iter().filter_map(|id| st.doc.node(*id)) {
         n.walk(&mut |c| paths |= matches!(c.kind, NodeKind::Path { guide: false, .. }));
     }
-    let v = (info, paths);
+    let v = (Arc::new(info), paths);
     app.canvas.attributes_info = Some((key, v.clone()));
     v
 }
