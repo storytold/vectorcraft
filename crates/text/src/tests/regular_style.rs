@@ -8,11 +8,11 @@ use write_fonts::types::Tag;
 use crate::test_fonts::name_table;
 use crate::*;
 
-const FAMILY: &str = "Widthtest Sans";
+pub(crate) const FAMILY: &str = "Widthtest Sans";
 
 /// The bundled Source Sans 3 Regular with the name records `records` (name ID, text) and the OS/2
 /// weight class `weight` and width class `width` (5 is normal, 4 semi-condensed).
-fn face(records: &[(u16, &str)], weight: u16, width: u16) -> Vec<u8> {
+pub(crate) fn face(records: &[(u16, &str)], weight: u16, width: u16) -> Vec<u8> {
     const BASE: &[u8] = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).expect("the bundled font parses");
     let mut builder = FontBuilder::new();
@@ -76,8 +76,12 @@ fn drawn(db: &FontDb, style: &str) -> (String, FontMatch) {
 fn regular_type_takes_the_normal_width_face_whichever_loaded_first() {
     for faces in [[condensed, book, bold], [book, condensed, bold], [bold, condensed, book]] {
         let db = db(&faces);
-        for style in ["Regular", "", "Roman", "Normal", "Book"] {
+        for style in ["Regular", "", "Book"] {
             assert_eq!(drawn(&db, style), ("Book".to_string(), FontMatch::Exact), "{style:?}");
+        }
+        // Another name for a regular face takes the regular face too, as a substitute.
+        for style in ["Roman", "Normal"] {
+            assert_eq!(drawn(&db, style), ("Book".to_string(), FontMatch::Style), "{style:?}");
         }
         assert_eq!(db.closest_style(FAMILY).as_deref(), Some("Book"), "a style-less request");
         assert_eq!(drawn(&db, "Condensed"), ("Condensed".to_string(), FontMatch::Exact));
@@ -93,8 +97,20 @@ fn a_regular_face_named_book_is_no_substitute_for_regular() {
     assert_eq!(drawn(&db, "Black"), ("Bold".to_string(), FontMatch::Style));
 }
 
+/// Only that way round: a family can have a Book face apart from its Regular, so Book asked of a
+/// family with a Regular and no Book is a substitute.
+#[test]
+fn book_asked_of_a_family_without_one_is_a_substitute() {
+    fn regular() -> Vec<u8> {
+        face(&[(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, "WidthtestSans-Regular")], 400, 5)
+    }
+    let db = db(&[regular, bold]);
+    assert_eq!(drawn(&db, "Book"), ("Regular".to_string(), FontMatch::Style));
+    assert_eq!(drawn(&db, "Regular"), ("Regular".to_string(), FontMatch::Exact));
+}
+
 /// The family's normal-width Light face.
-fn light() -> Vec<u8> {
+pub(crate) fn light() -> Vec<u8> {
     face(&[(1, FAMILY), (2, "Light"), (4, "Widthtest Sans Light"), (6, "WidthtestSans-Light")], 300, 5)
 }
 
@@ -138,4 +154,23 @@ fn condensed_bold() -> Vec<u8> {
 #[test]
 fn other_styles_still_go_by_weight_before_width() {
     assert_eq!(drawn(&db(&[book, condensed_bold]), "Semibold"), ("Condensed Bold".to_string(), FontMatch::Style));
+}
+
+/// A condensed face of the family named Book, loaded, and its normal-width Regular installed but
+/// not loaded yet: type with no style is drawn in the Regular, the face Find Font names for it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_installed_nearer_face_wins_over_a_loaded_stand_in() {
+    let dir = std::env::temp_dir().join(format!("vc-regular-style-nearer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    let regular = face(&[(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, "WidthtestSans-Regular")], 400, 5);
+    std::fs::write(dir.join("WidthtestSans-Regular.ttf"), regular).expect("the test face is written");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+    assert_eq!(db.add_font(condensed_book), 1, "the test face loads");
+    let closest = db.closest_style(FAMILY);
+    assert_eq!(db.face(FAMILY, "").map(|f| f.style.clone()), closest.clone(), "the face drawn is the one Find Font names");
+    assert_eq!(closest.as_deref(), Some("Regular"));
+    let _ = std::fs::remove_dir_all(dir);
 }

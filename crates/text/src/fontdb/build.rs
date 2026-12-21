@@ -162,10 +162,13 @@ pub(super) fn is_regular_style(style: &str) -> bool {
     matches!(norm(style).as_str(), "" | "regular" | "book" | "roman" | "normal")
 }
 
-/// Whether the style names `a` and `b` name the same style: the same name once normalized, or
-/// both a regular face's name ([`is_regular_style`]).
-pub(super) fn same_style(a: &str, b: &str) -> bool {
-    norm(a) == norm(b) || (is_regular_style(a) && is_regular_style(b))
+/// Whether a face named `face` is the style `asked`: the same name once normalized, or, for no
+/// style or Regular, a regular face's other name ([`is_regular_style`]: Book). Only that way round:
+/// a family can have a Book face apart from its Regular, so Book asked of a family without one is
+/// a substitute.
+pub(super) fn answers_style(face: &str, asked: &str) -> bool {
+    let asked = norm(asked);
+    norm(face) == asked || (matches!(asked.as_str(), "" | "regular") && is_regular_style(face))
 }
 
 /// A loaded face's width in percent of normal, as the font catalog measures a cataloged face's: a
@@ -208,11 +211,11 @@ impl<'a> StyleAsked<'a> {
     /// `name`, is from the style. A regular face is asked for by width first, so a condensed face
     /// doesn't stand in for the family's face of normal width whatever its weight; other styles
     /// by [`weight_distance`] first, width breaking ties. Last, a face named for the style
-    /// ([`same_style`]: Book for Regular) before one that isn't.
+    /// ([`answers_style`]: Book for Regular) before one that isn't.
     pub(super) fn rank(&self, width: f32, weight: f32, italic: bool, name: &str) -> StyleRank {
         let (width, weight) = ((width - self.width).abs(), weight_distance(weight, italic, self.weight, self.italic));
         let (first, second) = if self.regular { (width, weight) } else { (weight, width) };
-        (first, second, !same_style(name, self.style))
+        (first, second, !answers_style(name, self.style))
     }
 
     /// [`Self::rank`] for a loaded face.
