@@ -1541,6 +1541,9 @@ fn clipping_marks_read_only_for_their_container_kind() {
             let children = copy.children().unwrap();
             assert_eq!(bounds.clip, children[0].id);
             assert_eq!(bounds.paint, vec![children[1].id]);
+            let read = || serde_json::from_value::<Node>(value.clone());
+            assert!(with_node_budget(5, read).is_ok(), "four objects and one paint reference");
+            assert!(with_node_budget(4, read).is_err(), "the paint reference counts against the budget");
         }
         value["clip_intersect"] = "invalid".into();
         assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");

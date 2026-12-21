@@ -9,6 +9,7 @@ use craft_geom::{Affine, Point};
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClipPaintBounds {
     pub clip: NodeId,
+    #[serde(deserialize_with = "super::wire::counted_list")]
     pub paint: Vec<NodeId>,
 }
 
