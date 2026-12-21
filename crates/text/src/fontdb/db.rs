@@ -360,9 +360,6 @@ impl FontDb {
     /// Add a user font (TTF/OTF/TTC bytes). Returns the number of faces added (0 if unparseable or
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
-        if cfg!(target_arch = "wasm32") {
-            return self.add_session_font(bytes).unwrap_or_default();
-        }
         self.add_font_from(bytes, None, None)
     }
 
