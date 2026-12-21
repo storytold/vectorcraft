@@ -2342,6 +2342,12 @@ fn separated(rgb: [u8; 3]) -> Color {
     active.convert(&Color::rgb8(rgb[0], rgb[1], rgb[2]), cms::Model::Cmyk, active.settings().intent)
 }
 
+fn separated_in(s: &Session, rgb: [u8; 3]) -> Result<Color, &'static str> {
+    let doc = s.doc().map_err(|_| "the test session has no active document")?;
+    let context = vectorcraft_engine::cmd::colormgmt::doc_cms(&doc.doc);
+    Ok(cms::with_active(context, || separated(rgb)))
+}
+
 /// Dimension edits retain unchanged inks and separate changed colors through the active settings,
 /// including extension colors changed while the lines are hidden.
 #[test]
@@ -2502,9 +2508,9 @@ fn a_dimension_keeps_its_inks_after_assign_profile_and_apply_to_all() -> Result<
     exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
     let (_, dim) = cmyk_dimension(&mut s);
     let drawn = dimension_inks(&s, dim)?;
-    let red = separated([255, 0, 0]);
-    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::DEVICE_CMYK}));
-    assert_ne!(separated([255, 0, 0]), red, "the assigned profile separates red into other inks");
+    let red = separated_in(&s, [255, 0, 0])?;
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK}));
+    assert_ne!(separated_in(&s, [255, 0, 0])?, red, "the assigned profile separates red into other inks");
     exec(&mut s, "dimension.update", json!({"ids": [dim.0], "options": dimension_options(4, [255, 0, 0])}));
     assert_eq!(dimension_inks(&s, dim)?, drawn, "a new precision keeps the inks");
 
@@ -2519,7 +2525,7 @@ fn a_dimension_keeps_its_inks_after_assign_profile_and_apply_to_all() -> Result<
     assert_ne!(other_inks.extension.unwrap().color, first_inks.extension.unwrap().color);
     let mut expected = dimension_inks(&s, other)?;
     let old_text = other_inks.text.unwrap().color;
-    let new_text = separated([0, 160, 0]);
+    let new_text = separated_in(&s, [0, 160, 0])?;
     assert_ne!(new_text, old_text);
     assert_ne!(new_text, first_inks.text.unwrap().color);
     assert!(expected.contains(&old_text));
@@ -2551,9 +2557,9 @@ fn an_rgb_dimension_in_an_old_cmyk_document_uses_its_assigned_profile() -> Resul
     let mut s = session();
     exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK}));
     let (_, dim) = cmyk_dimension(&mut s);
-    let before = separated([255, 0, 0]);
+    let before = separated_in(&s, [255, 0, 0])?;
     let mut old = (*s.doc().unwrap().doc).clone();
-    old.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
+    old.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
     let node = old.node_mut(dim).unwrap();
     node.extras_mut().dimension.as_deref_mut().unwrap().inks = Default::default();
     vectorcraft_doc::inks::map_node_colors(node, &mut |c, _| {
@@ -2562,7 +2568,7 @@ fn an_rgb_dimension_in_an_old_cmyk_document_uses_its_assigned_profile() -> Resul
     });
 
     s.add_document(old, None);
-    let red = separated([255, 0, 0]);
+    let red = separated_in(&s, [255, 0, 0])?;
     assert_ne!(red, before, "the assigned profile separates red into other inks");
     let drawn = dimension_inks(&s, dim)?;
     assert!(drawn.contains(&red) && !drawn.contains(&before), "{drawn:?}");
