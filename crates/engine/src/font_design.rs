@@ -1053,6 +1053,15 @@ mod tests {
             assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
             assert_eq!(face.glyph_hor_advance(alt), Some(525));
         }
+        // A fractional outline that survives nominal quantization must also survive at the
+        // narrow endpoint. Scaling the raw fractions first would collapse both x coordinates.
+        letters.named_glyphs.insert("A.alt".into(), (Rect::new(1.34, 0., 1.51, 700.).to_path(0.1), 700));
+        let bytes = compile_otf(&letters, "Narrow Variation Test", "")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let alt = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing narrow alternate")?;
+        assert!(face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).is_some());
+        assert!(face.glyph_bounding_box(alt).is_some_and(|bounds| bounds.x_max > bounds.x_min));
+
         let invalid = Features {
             variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],
             ..Default::default()

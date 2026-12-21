@@ -257,7 +257,8 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         glyphs.push(glyph);
     }
     for (name, (path, advance)) in &letters.named_glyphs {
-        let base = designs(path, *advance, enabled).map_err(|error| format!("{error}\n{name}"))?;
+        let (path, _) = crate::font_formats::positioned_cubic_outline(path, 0).map_err(|error| format!("{error}\n{name}"))?;
+        let base = designs(&path, *advance, enabled).map_err(|error| format!("{error}\n{name}"))?;
         let mut glyph = Glyph { outline: base[&0].commands()?, variations: Vec::new() };
         variations(plan, &base, None, &mut regions, &mut glyph)?;
         glyphs.push(glyph);
