@@ -293,7 +293,7 @@ impl StackDialog for InsertMenuItemDialog {
                     .selection(Bind::bound(&mut selection))
                     .sizing(Sizing::FillWidth)
                     .max_rows(8)
-                    .show_items(ui, &Listed(&listed), &mut |key, _| ListRow::new(listed.get(*key).map_or("", |row| row.shown.as_str())));
+                    .show_items(ui, &Listed(&listed), &mut |key, _| ListRow::new(listed.get(*key).map(|row| row.shown.clone()).unwrap_or_default()));
                 let chosen = selection.items.first().copied();
                 if chosen != selected
                     && let Some(row) = chosen.and_then(|at| listed.get(at))
