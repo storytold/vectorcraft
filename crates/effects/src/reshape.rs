@@ -1066,7 +1066,8 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// leaves the instance's art out. Each of these records a dropped graphic ([`INLINES_DROPPED`]).
 fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
-    let source = art.count_with_masks();
+    // A spent frame takes nothing more, so the art is not counted for it.
+    let source = if frame.take(0) { art.count_with_masks() } else { usize::MAX };
     if !frame.take(source as u64) || !vectorcraft_doc::live::reserve_placement_work(|| source) {
         INLINES_DROPPED.set(true);
         return None;
@@ -2485,8 +2486,9 @@ fn without_inlines(n: &mut Node) {
     }
 }
 
-/// The bounds that `measure` gives the letters of `art`, the outlines of type, without its inline
-/// graphics. `None` when it holds no inline graphic or nothing else that has bounds.
+/// The bounds that `measure` gives the letters of `art`, the outlines of type, and its painted
+/// frame, without its inline graphics. `None` when it holds no inline graphic or nothing else that
+/// has bounds.
 fn letter_bounds(art: &Node, measure: impl FnOnce(&Node) -> Option<Rect>) -> Option<Rect> {
     let mut holds = false;
     art.walk(&mut |n| holds |= is_inline_graphic(n));

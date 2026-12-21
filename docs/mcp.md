@@ -10510,8 +10510,8 @@ The canvas draws the art inside the type's transparency (its opacity and blend m
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
 where the layout puts it. The type's geometry effects and its perspective plane reshape the graphics with the letters,
-on the canvas and in exports. The effects take their reference box from the letters alone, or from the graphics when
-the type has no letters.
+on the canvas and in exports. The effects take their reference box from the letters and the type's painted frame,
+without the graphics, or from the graphics when the type has neither letters nor a painted frame.
 
 ## Flatten Transparency
 
