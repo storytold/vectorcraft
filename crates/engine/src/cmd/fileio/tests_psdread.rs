@@ -953,7 +953,13 @@ fn renaming_a_psd_image_plate_keeps_the_source_profile_and_equivalent() {
 #[test]
 fn embedding_a_reopened_psd_link_keeps_its_plate_rename() {
     let dir = vectorcraft_testkit::TempDir::new("embed-renamed-psd");
-    let path = write_file(&dir, "plates.psd", &spot_psd([127, 255]));
+    let file = |blue: [u8; 2]| {
+        let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+        let white = [255; 400];
+        let blue = blue.repeat(200);
+        psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&[&white, &white, &white, &white, &white, &blue]))
+    };
+    let path = write_file(&dir, "plates.psd", &file([127, 255]));
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
     let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
@@ -964,9 +970,8 @@ fn embedding_a_reopened_psd_link_keeps_its_plate_rename() {
             NodeKind::Image(im) => (im.key.clone(), im.link.clone().unwrap()),
             _ => panic!("a linked image"),
         };
-        let mut renamed = crate::cmd::links::rename_image_plates(&doc.images[&key], &names).unwrap().unwrap();
+        let renamed = crate::cmd::links::rename_image_plates(&doc.images[&key], &names).unwrap().unwrap();
         link.plate_names = names;
-        renamed = super::load::preview_with_dcs_key(renamed);
         let key = renamed.content_key();
         doc.images.insert(key.clone(), renamed);
         let NodeKind::Image(im) = &mut doc.node_mut(id).unwrap().kind else { panic!("a linked image") };
@@ -978,8 +983,8 @@ fn embedding_a_reopened_psd_link_keeps_its_plate_rename() {
 
     let saved = dir.join("placed.vectorcraft").to_string_lossy().into_owned();
     s.execute("prefs.set", &json!({"key":"updateLinks", "value":"askWhenModified"})).unwrap();
-    s.execute("document.save", &json!({"path": saved})).unwrap();
-    std::fs::write(&path, spot_psd([64, 0])).unwrap();
+    s.execute("document.save", &json!({"path": saved, "includeLinked":false, "pdfCompatible":false})).unwrap();
+    std::fs::write(&path, file([64, 0])).unwrap();
     s.execute("document.open", &json!({"path": saved})).unwrap();
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["preview"], true);
     let embedded = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
@@ -988,8 +993,8 @@ fn embedding_a_reopened_psd_link_keeps_its_plate_rename() {
     let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("an embedded image") };
     assert!(im.link.is_none());
     let held = d.image_blob(im).unwrap().separated().unwrap();
-    assert_eq!(held.coverage("TestBlue 2", &|_| true), [191, 255]);
-    assert_eq!(held.coverage("TestBlue", &|_| true), [0, 0]);
+    assert_eq!(held.coverage("TestBlue 2", &|_| true), [191, 255].repeat(200));
+    assert_eq!(held.coverage("TestBlue", &|_| true), [0; 400]);
 }
 
 #[test]
@@ -1019,7 +1024,7 @@ fn process_equivalents_are_mixed_in_the_spot_psds_embedded_profile() {
     let byte = |v: f32| (v * 255.0).round() as u8;
     let expected: Vec<_> = [document.display_rgb(&swatch), [0.0, 0.0, 1.0]]
         .into_iter()
-        .flat_map(|rgb| embedded.from_srgb(rgb, Intent::RelativeColorimetric).unwrap().into_iter().map(byte))
+        .flat_map(|rgb| embedded.from_srgb_with_bpc(rgb, Intent::RelativeColorimetric, document.settings().bpc).unwrap().into_iter().map(byte))
         .collect();
     let mut images = 0;
     back.visit_images(|_, im| {
