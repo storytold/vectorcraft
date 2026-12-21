@@ -1008,7 +1008,7 @@ fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, reserve: &impl Fn(usize) 
     let AppearanceItem::Stroke(st) = ap.items.remove(i) else { return Ok(None) };
     let Some(path) = piece.stroke_path() else { return Ok(None) };
     let path = PathData::from_bezpath(&path);
-    let region = crate::stroke::outline_region(&path, FillRule::NonZero, &st);
+    let region = crate::geometry::live_outline_region(&path, FillRule::NonZero, &st);
     if region.is_empty() {
         return Ok(None);
     }
@@ -1331,10 +1331,11 @@ fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, 
     }
 }
 
-/// Type `t` in a clip group's clipping path as its outlines ([`outline_text`]) with its
-/// visibility, or with geometry effects as a path of the region they give it, which is what
-/// [`crate::clip_outline`] clips by.
-pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
+/// Type `t` in a clipping path as the outlines used by container geometry effects, with glyphs
+/// and bars together in each run path and frame paint excluded, projected onto its plane when it
+/// has one, with `t`'s visibility. When the type's own geometry effects apply, the result is
+/// instead the path of the region they give it. `None` when `t` is not type or has no outlines.
+pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
     }
