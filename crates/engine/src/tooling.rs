@@ -650,12 +650,18 @@ impl Session {
         use vectorcraft_doc::dimension::DimensionOptions;
 
         let saved = self.prefs.tool_settings.get("dimension").and_then(|settings| settings.get("style"));
-        let mut style: DimensionOptions = saved.and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
-        if self.prefs.dimension_options_per_document
-            && let Some(measurement) = self.active().and_then(|state| state.doc.dimension_measurement.as_ref())
-        {
-            measurement.apply_to(&mut style);
-        }
+        let measurement =
+            self.active().and_then(|state| state.doc.dimension_measurement.as_ref()).filter(|_| self.prefs.dimension_options_per_document);
+        let with_measurement = |mut style: DimensionOptions| {
+            if let Some(measurement) = measurement {
+                measurement.apply_to(&mut style);
+            }
+            style
+        };
+        let saved = saved.and_then(|value| serde_json::from_value::<DimensionOptions>(value.clone()).ok()).unwrap_or_default();
+        // A style that is invalid after the document's measurement applies falls back to the defaults.
+        let style =
+            Some(with_measurement(saved)).filter(|style| style.validate().is_ok()).unwrap_or_else(|| with_measurement(DimensionOptions::default()));
         serde_json::json!(style)
     }
 
@@ -1210,6 +1216,10 @@ impl Session {
             // changes included: those stored values are put back too.
             if stored {
                 self.keep_tool_settings();
+            }
+            // The press-start style predates a Keep Dimension Tool Options change made during the press.
+            if id == "dimension" {
+                self.refresh_dimension_style();
             }
         }
         r.map(drop)
@@ -2254,7 +2264,20 @@ impl Session {
             && let Some(style) = values.get("style")
         {
             let options = vectorcraft_doc::dimension::DimensionOptions::from_params(style.clone())?;
-            self.save_dimension_measurement(&options).map_err(|e| e.to_string())?;
+            let measurement = vectorcraft_doc::dimension::DimensionMeasurement::from_options(&options);
+            // The document a cancel of the open interaction goes back to, or the one on show.
+            let changed = self.active().is_some_and(|st| {
+                let base = st.interaction.as_ref().map_or(&st.doc, |it| &it.doc);
+                base.dimension_measurement.as_ref() != Some(&measurement)
+            });
+            // An open tool gesture's cancel restores its snapshot, so the save stays out of it.
+            if changed {
+                self.outside_interaction("tool.setOption", p, |session| {
+                    session.save_dimension_measurement(&options)?;
+                    Ok(Value::Null)
+                })
+                .map_err(|e| e.to_string())?;
+            }
         }
         let result = self.set_tool_options(Some(id), &values);
         if id == "dimension" && self.prefs.dimension_options_per_document {
