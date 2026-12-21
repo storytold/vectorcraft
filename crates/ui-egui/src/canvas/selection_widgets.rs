@@ -113,6 +113,8 @@ struct ConnectorMarks {
     color: DataColor,
     ends: Vec<Pos2>,
     waypoints: Vec<Pos2>,
+    /// The waypoint the keyboard acts on.
+    active: Option<Pos2>,
     /// Where a new waypoint is offered.
     middles: Vec<Pos2>,
     /// Lines of the route a dragged end would give and of the signs where it would attach.
@@ -305,14 +307,27 @@ impl Layout {
 
     /// The handles of the selected smart connectors. While `drag` holds one, only the part it took is declared, under
     /// the key the press found, so the press keeps it as the route changes under the pointer.
-    pub(super) fn connectors(&mut self, cx: &ToolContext, view: &CanvasView, drag: Option<&connector_edit::ConnectorDrag>) {
+    pub(super) fn connectors(
+        &mut self,
+        cx: &ToolContext,
+        view: &CanvasView,
+        drag: Option<&connector_edit::ConnectorDrag>,
+        active: Option<(vectorcraft_doc::NodeId, usize)>,
+    ) {
         let at = |p: Point| view.to_screen(p);
         let all = connector_edit::Handles::of(cx);
         if all.is_empty() {
             return;
         }
-        let mut marks =
-            ConnectorMarks { color: doc_rgb(cx.smart_guide_color), ends: vec![], waypoints: vec![], middles: vec![], lines: vec![], dots: vec![] };
+        let mut marks = ConnectorMarks {
+            color: doc_rgb(cx.smart_guide_color),
+            ends: vec![],
+            waypoints: vec![],
+            active: None,
+            middles: vec![],
+            lines: vec![],
+            dots: vec![],
+        };
         let (grab, cross) = (tool_cursor(vectorcraft_tools::Cursor::Move), tool_cursor(vectorcraft_tools::Cursor::Crosshair));
         let flat = |path: &craft_geom::BezPath| {
             let mut lines: Vec<Vec<Pos2>> = vec![];
@@ -349,7 +364,12 @@ impl Layout {
                 }
                 match part {
                     connector_edit::Part::End(_) => marks.ends.push(c),
-                    connector_edit::Part::Waypoint(_) => marks.waypoints.push(c),
+                    connector_edit::Part::Waypoint(i) => {
+                        if active == Some((handles.id, i)) {
+                            marks.active = Some(c);
+                        }
+                        marks.waypoints.push(c);
+                    }
                     _ => marks.middles.push(c),
                 }
                 if drag.is_none() {
@@ -558,6 +578,9 @@ impl Component for SelectionWidgets {
                     draw.data_fill(&square, m.color);
                     draw.stroke(&square, StrokeWidth::Thin, style.halo);
                 }
+                if let Some(at) = m.active {
+                    draw.stroke(&PaintShape::Circle(at, r * 1.6), StrokeWidth::Medium, m.color);
+                }
                 for at in &m.middles {
                     for arm in [Vec2::new(r, 0.0), Vec2::new(0.0, r)] {
                         let bar = PaintShape::Path(vec![*at - arm, *at + arm]);
@@ -717,6 +740,17 @@ pub(super) fn end_hidden(app: &mut VectorcraftApp, held: &mut Option<Held>, layo
     }
 }
 
+/// Gives connector `id` the route after its own, in the order the options list them.
+pub(super) fn next_route(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId) {
+    use vectorcraft_doc::connector::Route;
+    const ORDER: [Route; 4] = [Route::Straight, Route::Curved, Route::Elbow, Route::Rounded];
+    let Some(route) = app.session.active().and_then(|st| st.doc.node(id)).and_then(|node| node.extras().connector).map(|c| c.route) else { return };
+    let next = ORDER[(ORDER.iter().position(|r| *r == route).map_or(0, |i| i + 1)) % ORDER.len()];
+    if let Err(e) = app.run("connector.set", serde_json::json!({"id": id, "route": next})) {
+        app.ui.status = e;
+    }
+}
+
 /// Which widgets `tool` and the app's view show. `tool` is the tool whose widgets the canvas shows
 /// ([`super::shown_tool`]): while Cmd is held, the selection tool a press borrows.
 pub(super) fn shown(app: &VectorcraftApp, tool: &str) -> Show {
@@ -756,10 +790,16 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     });
     // A selected smart connector shows its handles with the tools that select and with its own.
     let connectors = matches!(tool, "selection" | "directSelection" | vectorcraft_tools::connector::ID) && app.ui.view.edges;
+    let active = app.ui.connector_waypoint;
     let layout = app.session.with_tool_context(info, |cx| {
         let mut layout = Layout::of(cx, &space.view, visible, repeater_drag, radial_drag);
         if connectors {
-            layout.connectors(cx, &space.view, connector_drag);
+            layout.connectors(
+                cx,
+                &space.view,
+                connector_drag,
+                crate::shortcuts::connector_waypoint(cx.doc, cx.selection, active).map(|(id, index, _)| (id, index)),
+            );
         }
         layout
     });
@@ -781,7 +821,25 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         // The lent tool takes the press as a plain one, as the session lends it. A connector's handles are the same
         // with every tool, and read Cmd themselves.
         mods.cmd &= !lent || widget == Widget::Connector;
+        // The line of a connector that a click, not a drag, is released on.
+        let clicked = match (&held, g) {
+            (Some(Held { drag: Drag::Connector(drag), .. }), Gesture::Release(_)) if !drag.moved() => drag.line(),
+            _ => None,
+        };
         advance(app, &mut held, widget, g, mods);
+        if widget != Widget::Connector {
+            continue;
+        }
+        if let (Gesture::Press(_), Some(Held { drag: Drag::Connector(drag), .. })) = (g, &held) {
+            app.ui.connector_waypoint = drag.waypoint();
+        }
+        // A double click on a connector's line gives it the next route.
+        if let Some(id) = clicked
+            && !(mods.cmd || mods.alt || mods.shift)
+            && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))
+        {
+            next_route(app, id);
+        }
     }
     ui.data_mut(|d| {
         d.insert_temp(id, held);

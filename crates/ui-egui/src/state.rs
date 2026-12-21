@@ -931,6 +931,10 @@ pub struct UiState {
     /// selected ([`crate::shortcuts::escape`]). Not saved.
     #[serde(skip)]
     pub(crate) rotation_escape: Option<crate::shortcuts::RotationEscape>,
+    /// The smart connector and the index of its waypoint that was pressed last, which Delete removes and the arrow
+    /// keys move while that connector is what is selected. Not saved.
+    #[serde(skip)]
+    pub(crate) connector_waypoint: Option<(vectorcraft_doc::NodeId, usize)>,
     /// Window › Arrange › Tile: the open documents share the document area, one pane each, until
     /// Consolidate All Windows. Not saved: the reference app does not save windows with a document.
     #[serde(skip)]
@@ -1843,6 +1847,7 @@ impl Default for UiState {
             palette_toggled: false,
             screen_mode: 0,
             rotation_escape: None,
+            connector_waypoint: None,
             tiled: false,
             tile_layout: crate::canvas::TileLayout::Grid,
             floating: Vec::new(),

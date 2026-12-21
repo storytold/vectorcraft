@@ -2,4 +2,6 @@ Smart Connectors have waypoints: points the route passes through between its end
 
 A rounded elbow's corner radius is adjustable (`connector.set {radius}`, Corner Radius in the Properties panel), and a connector's arrowheads are drawn with their tips on its ends.
 
-Not done: removing a waypoint with Delete, nudging one with the arrow keys, and changing the route by double-clicking the line. The Pen and other path tools can still edit a connector's generated path, and the next reroute discards that edit.
+The waypoint pressed last is ringed: Delete removes it and the arrow keys move it by the keyboard increment (`connector.set {nudge}`), while its connector is what is selected. A double click on a connector's line gives it the next route.
+
+Not done: the Pen and other path tools can still edit a connector's generated path, and the next reroute discards that edit. The handles are drawn marks of the canvas's selection widgets and are not yet separate entries in the accessibility tree.

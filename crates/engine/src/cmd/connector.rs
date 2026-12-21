@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Smart Connector Options",
             [],
             None,
-            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|rounded, radius?: pt | null (the corner radius of a rounded route; null is the default), waypoints?: [[x, y], …] (the points one connector's route passes through in order; [] removes them), start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto, or {outline: {segment, t}}). An end that is not named keeps its attachment → {ids}",
+            "{id?: connector (default: the selected connectors), route?: straight|curved|elbow|rounded, radius?: pt | null (the corner radius of a rounded route; null is the default), waypoints?: [[x, y], …] (the points one connector's route passes through in order; [] removes them), nudge?: {index, dx, dy, big?, fine?} (moves one waypoint by the keyboard increment in the direction dx, dy; big is ten times and fine a tenth), start?: [x, y] | {object, port}, end?: [x, y] | {object, port}} changes the routing of connectors, or moves one connector's end to a free point or attaches it to a port (top, right, bottom, left, center, auto, or {outline: {segment, t}}). An end that is not named keeps its attachment → {ids}",
             has_doc,
             set
         ),
@@ -155,10 +155,26 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             Some(list.iter().map(|v| point(v).ok_or_else(|| bad(SET, "Each waypoint must be [x, y]"))).collect::<Result<Vec<Point>>>()?)
         }
     };
-    if route.is_none() && moved == [None, None] && radius.is_none() && waypoints.is_none() {
+    let nudge = match p.get("nudge") {
+        None => None,
+        Some(n) => {
+            let index = n.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+            let by = |key: &str| n.get(key).and_then(Value::as_f64).filter(|v| v.is_finite());
+            let (Some(index), Some(dx), Some(dy)) = (index, by("dx"), by("dy")) else {
+                return Err(bad(SET, "`nudge` must be {index, dx, dy}"));
+            };
+            if waypoints.is_some() {
+                return Err(bad(SET, "Give waypoints or a nudge, not both"));
+            }
+            let step =
+                crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(n, "big", false, SET)?, switch_or(n, "fine", false, SET)?);
+            Some((index, craft_geom::Vec2::new(dx * step, dy * step)))
+        }
+    };
+    if route.is_none() && moved == [None, None] && radius.is_none() && waypoints.is_none() && nudge.is_none() {
         return Err(bad(SET, "Give a route, a radius, waypoints, a start or an end to change"));
     }
-    if (moved != [None, None] || waypoints.is_some()) && ids.len() != 1 {
+    if (moved != [None, None] || waypoints.is_some() || nudge.is_some()) && ids.len() != 1 {
         return Err(bad(SET, "An end can be moved and waypoints set on one connector at a time"));
     }
     let changed = ids.clone();
@@ -172,7 +188,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut points = node.path_data().and_then(ends).ok_or_else(|| bad(SET, "The connector has no endpoints"))?;
                 connector.route = route.unwrap_or(connector.route);
                 connector.radius = radius.unwrap_or(connector.radius);
-                let waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
+                let mut waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
+                if let Some((index, by)) = nudge {
+                    *waypoints.get_mut(index).ok_or_else(|| bad(SET, "The connector has no waypoint at that index"))? += by;
+                }
                 for (i, end) in moved.into_iter().enumerate() {
                     let Some((binding, at)) = end else { continue };
                     *(if i == 0 { &mut connector.start } else { &mut connector.end }) = binding;
@@ -619,6 +638,15 @@ mod tests {
         // The connector moved with its shapes carries its waypoint once.
         session.execute("object.move", &json!({"ids": [left, right, id], "dx": 5.0, "dy": 5.0})).unwrap();
         assert!((waypoint(&mut session) - first - Vec2::new(5.0, 5.0)).hypot() < 1e-6);
+
+        // A nudge moves the waypoint in the direction given, further with `big`.
+        let before = waypoint(&mut session);
+        session.execute("connector.set", &json!({"id": id, "nudge": {"index": 0, "dx": 1, "dy": 0}})).unwrap();
+        let small = waypoint(&mut session) - before;
+        session.execute("connector.set", &json!({"id": id, "nudge": {"index": 0, "dx": 1, "dy": 0, "big": true}})).unwrap();
+        let big = waypoint(&mut session) - before - small;
+        assert!(small.x > 0.0 && small.y == 0.0 && big.x > small.x, "{small:?} {big:?}");
+        assert!(session.execute("connector.set", &json!({"id": id, "nudge": {"index": 4, "dx": 1, "dy": 0}})).is_err());
 
         session.execute("connector.set", &json!({"id": id, "waypoints": []})).unwrap();
         assert!(session.execute("connector.get", &query).unwrap()["waypoints"].as_array().unwrap().is_empty());

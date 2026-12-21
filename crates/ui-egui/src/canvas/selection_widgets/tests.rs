@@ -676,7 +676,7 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
         let (view, info) = (view(app), app.view_info());
         app.session.with_tool_context(info, |cx| {
             let mut layout = Layout::default();
-            layout.connectors(cx, &view, drag);
+            layout.connectors(cx, &view, drag, None);
             layout
         })
     };
@@ -704,4 +704,46 @@ fn a_selected_smart_connector_shows_its_own_handles_in_place_of_the_box_and_a_ha
     app.run("select.set", json!({"ids": [id, left]})).unwrap();
     assert!(connectors(&mut app, None).connector.is_none());
     assert!(crate::canvas::widgets::bounding_box(&mut app, "selection").is_some());
+}
+
+#[test]
+fn the_waypoint_pressed_last_takes_delete_and_the_arrow_keys_and_the_line_takes_the_next_route() {
+    let mut app = app();
+    let left = app.run("shape.rectangle", json!({"x": 40, "y": 60, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let right = app.run("shape.rectangle", json!({"x": 260, "y": 160, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let ends = json!({"start": {"object": left, "port": "auto"}, "end": {"object": right, "port": "auto"}, "route": "elbow"});
+    let id = app.run("connector.create", ends).unwrap()["id"].clone();
+    let node_id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    app.run("connector.set", json!({"id": id, "waypoints": [[150.0, 30.0]]})).unwrap();
+    let info = |app: &mut VectorcraftApp| app.run("connector.get", json!({"id": id})).unwrap();
+    let waypoint = |app: &mut VectorcraftApp| {
+        let w = info(app)["waypoints"][0].clone();
+        Point::new(w[0].as_f64().unwrap(), w[1].as_f64().unwrap())
+    };
+
+    // Nothing pressed yet: the arrow keys move the connector's selection as for any object, not a waypoint.
+    assert!(app.ui.connector_waypoint.is_none());
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Press(Point::new(150.0, 30.0)), Mods::default());
+    if let Some(Held { drag: Drag::Connector(drag), .. }) = &held {
+        app.ui.connector_waypoint = drag.waypoint();
+    }
+    advance(&mut app, &mut held, Widget::Connector, Gesture::Release(Point::new(150.0, 30.0)), Mods::default());
+    assert_eq!(app.ui.connector_waypoint, Some((node_id, 0)));
+
+    let before = waypoint(&mut app);
+    crate::shortcuts::nudge(&mut app, Vec2::new(1.0, 0.0), Default::default(), false);
+    let moved = waypoint(&mut app);
+    assert!(moved.x > before.x && moved.y == before.y, "the arrow key moves the waypoint: {before:?} to {moved:?}");
+
+    // Another object selected: the waypoint is no longer the keys' target.
+    app.run("select.set", json!({"ids": [left]})).unwrap();
+    crate::shortcuts::nudge(&mut app, Vec2::new(1.0, 0.0), Default::default(), false);
+    assert_eq!(waypoint(&mut app), moved);
+
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let route = info(&mut app)["route"].clone();
+    next_route(&mut app, node_id);
+    assert_ne!(info(&mut app)["route"], route);
+    assert_eq!(info(&mut app)["waypoints"].as_array().unwrap().len(), 1, "the next route keeps the waypoints");
 }

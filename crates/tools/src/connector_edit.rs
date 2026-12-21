@@ -184,6 +184,21 @@ impl ConnectorDrag {
         self.key
     }
 
+    /// The connector pressed and the waypoint the press holds, which the keyboard then acts on. An end holds none.
+    pub fn waypoint(&self) -> Option<(NodeId, usize)> {
+        (!matches!(self.part, Part::End(_))).then_some((self.id, self.index))
+    }
+
+    /// The connector whose line, not an end or a waypoint, the press is on.
+    pub fn line(&self) -> Option<NodeId> {
+        matches!(self.part, Part::Leg | Part::Middle(_)).then_some(self.id)
+    }
+
+    /// Whether the press has moved far enough to drag.
+    pub fn moved(&self) -> bool {
+        self.moved
+    }
+
     /// Where the pointer last was.
     pub fn at(&self) -> Point {
         self.at

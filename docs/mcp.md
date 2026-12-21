@@ -23838,7 +23838,9 @@ when drawing; with Alt it stays a free point, and with Shift a free end keeps to
 Dragging a plus sign, or anywhere on the line, adds a waypoint that the route then passes through; dragging a
 waypoint moves it, with Shift in 45° steps, and dropping it on the line between its neighbours removes it. A press
 with Cmd (Ctrl) that does not move adds a waypoint on the line or removes the waypoint pressed. Each drag is one
-undo step and Esc cancels it. A waypoint of an elbow sets where one leg runs. Waypoints stay where they are when
+undo step and Esc cancels it. The waypoint pressed last is ringed: Delete removes it and the arrow keys move it by
+the keyboard increment, with Shift ten times as far and Cmd a tenth (`connector.set {nudge: {index, dx, dy, big?,
+fine?}}`). A double click on the line gives the connector the next route. A waypoint of an elbow sets where one leg runs. Waypoints stay where they are when
 one attached object moves, and go along when both move alike or the connector is moved with them.
 
 A bound end follows its shape when it moves, scales, or rotates. Moving an end with

@@ -24,6 +24,9 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
 /// command runs as its menu item does.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    if matches!(fired.command.id.as_str(), "edit.clear" | "edit.delete") && !WindowHost::of(ctx).typing() && delete_connector_waypoint(app) {
+        return;
+    }
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
@@ -380,10 +383,51 @@ fn something_to_deselect(selection: &vectorcraft_doc::Selection) -> bool {
 /// An arrow nudge of the window or of a tool that left it. `direction` points the way of the arrow. In
 /// Presentation Mode Left and Right step the artboard and nothing moves; with only type selected, Alt steps the
 /// type's spacing; otherwise the selection moves (Shift ×10, Ctrl/Cmd ÷10, Alt copies, `patterns_only` moves pattern fills only).
+/// The waypoint `active` names, with its connector's waypoints, while that connector is what is selected.
+pub(crate) fn connector_waypoint(
+    doc: &vectorcraft_doc::Document,
+    selection: &vectorcraft_doc::Selection,
+    active: Option<(vectorcraft_doc::NodeId, usize)>,
+) -> Option<(vectorcraft_doc::NodeId, usize, Vec<craft_geom::Point>)> {
+    let (id, index) = active?;
+    if !selection.objects.contains(&id) || !vectorcraft_tools::connector_edit::only_connectors(doc, selection) {
+        return None;
+    }
+    let waypoints = &doc.node(id).filter(|node| node.extras().connector.is_some())?.extras().connector_waypoints;
+    (index < waypoints.len()).then(|| (id, index, waypoints.clone()))
+}
+
+/// Delete, while a connector's waypoint was pressed last and its connector is what is selected, removes that waypoint
+/// instead of the connector. Whether it did.
+fn delete_connector_waypoint(app: &mut VectorcraftApp) -> bool {
+    let active = app.ui.connector_waypoint;
+    let Some((id, index, mut waypoints)) = app.session.active().and_then(|st| connector_waypoint(&st.doc, &st.selection, active)) else {
+        return false;
+    };
+    waypoints.remove(index);
+    let list: Vec<[f64; 2]> = waypoints.iter().map(|w| [w.x, w.y]).collect();
+    app.ui.connector_waypoint = None;
+    if let Err(e) = app.run("connector.set", json!({"id": id, "waypoints": list})) {
+        app.ui.status = e;
+    }
+    true
+}
+
 pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods, patterns_only: bool) {
     if app.ui.screen_mode == 3 {
         if direction.x != 0.0 {
             presentation_step(app, direction.x > 0.0);
+        }
+        return;
+    }
+    // The arrow keys move the waypoint pressed last, not its whole connector.
+    let active = app.ui.connector_waypoint;
+    if !mods.alt
+        && let Some((id, index, _)) = app.session.active().and_then(|st| connector_waypoint(&st.doc, &st.selection, active))
+    {
+        let nudge = json!({"index": index, "dx": f64::from(direction.x), "dy": f64::from(direction.y), "big": mods.shift, "fine": mods.cmd});
+        if let Err(e) = app.run("connector.set", json!({"id": id, "nudge": nudge})) {
+            app.ui.status = e;
         }
         return;
     }
