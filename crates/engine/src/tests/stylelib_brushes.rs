@@ -389,7 +389,7 @@ fn adding_a_style_again_restores_its_missing_brush_in_one_step() {
     let library = loaded(&mut target, &old.to_string());
     run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [shape.0]}));
     let existing = doc(&target).graphic_style("Inked").unwrap().clone();
-    let dark_pixels = |s: &Session| render(s).chunks_exact(4).filter(|pixel| pixel[0] < 128).count();
+    let dark_pixels = |s: &Session| render(s).as_chunks::<4>().0.iter().filter(|pixel| pixel[0] < 128).count();
     let without = dark_pixels(&target);
     assert!(brush(&target, "Wide Nib").is_none());
     // An equivalent brush under another name does not satisfy the existing reference.
