@@ -1018,7 +1018,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // An AI file may advertise editing data that was not restored. Apply the opt-in
             // PDF default only after that restoration attempt, using the actual PDF glyphs.
             let fallback_text = recovery_opts.text_as_for(format.id, false);
-            if format.id == "ai" && editor_copy && !editing_data && !read.2 && fallback_text != text_as
+            if format.id == "ai"
+                && editor_copy
+                && !editing_data
+                && !read.2
+                && fallback_text != text_as
                 && let Ok(o) = &opened
             {
                 let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };

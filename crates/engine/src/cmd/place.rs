@@ -467,7 +467,8 @@ fn load_into(
         // carries neither an editor's copy of its art nor a VectorCraft document
         // ([`fileio::LoadOptions::text_as_for`]); the file read for that check is the one the page
         // is read from.
-        let opened = (opts.text_as_default.is_some_and(|t| t != opts.text_as) && (format.id == "pdf" || (format.id == "ai" && opts.text_as_default_for_ai)))
+        let opened = (opts.text_as_default.is_some_and(|t| t != opts.text_as)
+            && (format.id == "pdf" || (format.id == "ai" && opts.text_as_default_for_ai)))
             .then(|| vectorcraft_pdf::open_pdf(&src.bytes, opts.password.as_deref()).ok())
             .flatten();
         if let Some(o) = &opened {
@@ -713,7 +714,9 @@ pub(crate) fn pdf_art(
     // A PDF-compatible AI page can carry an editor's copy but still be imported from the page.
     // Honor the opt-in after deciding whether the placement restored editing artwork.
     let fallback_text = o.text_as_for("ai", false);
-    if !alone && o.text_as_default_for_ai && fallback_text != o.text_as
+    if !alone
+        && o.text_as_default_for_ai
+        && fallback_text != o.text_as
         && fileio::detect(src, bytes).is_some_and(|format| format.id == "ai")
         && let Some(opened) = opened
     {
