@@ -84,6 +84,29 @@ fn make_gives_a_small_source_a_cell_of_its_proportions() {
 }
 
 #[test]
+fn make_enlarges_a_default_grid_that_would_reach_the_copy_limit() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = rect(&mut s, 0.0, 0.0, 0.02, 1.0);
+    select(&mut s, &[boundary, source]);
+    let before = undo_steps(&s);
+
+    s.execute("object.repeater.make", &json!({"clipped": false})).unwrap();
+    assert_eq!(undo_steps(&s), before + 1);
+    let grid = info(&mut s);
+    assert_eq!((grid["extentW"].as_f64(), grid["extentH"].as_f64()), (Some(1.0), Some(1.0)));
+    assert_eq!((grid["spaceX"].as_f64(), grid["spaceY"].as_f64()), (Some(0.25), Some(0.25)));
+    let copies = grid["copies"].as_u64().unwrap() as usize;
+    assert!((1..vectorcraft_doc::repeater::MAX_REPEATER_CELLS).contains(&copies));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("object.repeater.make", &json!({"clipped": false, "spaceX": 0})).unwrap();
+    let grid = info(&mut s);
+    assert_eq!((grid["extentW"].as_f64(), grid["spaceX"].as_f64()), (Some(0.02), Some(0.0)));
+    assert_eq!(grid["copies"].as_u64(), Some(vectorcraft_doc::repeater::MAX_REPEATER_CELLS as u64));
+}
+
+#[test]
 fn make_refuses_what_it_cannot_build() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
