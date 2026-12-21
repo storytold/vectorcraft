@@ -987,17 +987,17 @@ impl Placing {
     /// How a Repeater places its copies, each scaled by up to `stretch`. The grid's angle alone
     /// moves the cells, not the artwork in them. In a turned grid a flip reflects the artwork
     /// across a turned line. Only a Grid layout flips its copies, and only a layout along guides
-    /// turns them with the guide.
+    /// turns them with the guide. Any layout turns them by a tone turn or a copy rotation.
     fn of_copies(grid: &RepeaterGrid, stretch: f64) -> Self {
         let f = &grid.flips;
-        // A tone turn in stretched grid axes stretches the copy unevenly.
-        let even = !tone_turns(grid) || grid.backdrop.tone_aspect == 1.0;
+        // A tone or copy turn in stretched grid axes stretches the copy unevenly.
+        let even = !turns_copies(grid) || grid.backdrop.tone_aspect == 1.0;
         let scaled = Self { even, ..Self::of(Affine::scale(stretch)) };
         if grid.geometry != RepeaterGeometry::Grid {
-            return if tone_turns(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
+            return if turns_copies(grid) || grid.path_options.rotate_by_path { scaled.turned(1.0) } else { scaled };
         }
         let (flips_x, flips_y) = (f.rows_horizontal || f.columns_horizontal, f.rows_vertical || f.columns_vertical);
-        if tone_turns(grid) || ((flips_x || flips_y) && grid.angle.rem_euclid(360.0) != 0.0) {
+        if turns_copies(grid) || ((flips_x || flips_y) && grid.angle.rem_euclid(360.0) != 0.0) {
             scaled.turned(1.0)
         } else {
             scaled.flipped(flips_x, flips_y)
@@ -1174,6 +1174,11 @@ fn turned_grid_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount
 fn finite_excess(nodes: &[Arc<Node>], placing: Placing, count: &NestedCount) -> (f64, f64) {
     let (x, y) = turned_grid_excess(nodes, placing, count);
     if x.is_finite() && y.is_finite() { (x, y) } else { (0.0, 0.0) }
+}
+
+/// Whether a Repeater's copy rotation or its backdrop can turn its copies.
+fn turns_copies(grid: &RepeaterGrid) -> bool {
+    grid.copy_turns() || tone_turns(grid)
 }
 
 /// Whether a Repeater's backdrop can turn its copies. Without a sample every cell reads as white,
@@ -2545,8 +2550,14 @@ impl RepeatSpec {
             self.repeated().iter().filter_map(|n| measured_node_bounds(n, Affine::IDENTITY, count, None, &interrupted)).reduce(|a, b| a.union(b));
         let diagonal = source.map(|b| b.width().hypot(b.height())).filter(|d| *d > 0.0)?;
         let tone_scale = if backdrop.scaling == BackdropMode::BackdropContent { backdrop.scale_min.max(backdrop.scale_max) / 100.0 } else { 1.0 };
-        let tone_stretch = if tone_turns(grid) { backdrop.tone_aspect.max(backdrop.tone_aspect.recip()) } else { 1.0 };
-        let share = content / 100.0 * tone_scale * tone_stretch;
+        // The stretch ratio bounds any tone turn in stretched axes. Recursion's tone turn is a
+        // plain rotation, so only the copy turn stretches its copies.
+        let stretch = if grid.geometry != RepeaterGeometry::Recursion && tone_turns(grid) {
+            backdrop.tone_aspect.max(backdrop.tone_aspect.recip())
+        } else {
+            grid.copy_stretch()
+        };
+        let share = content / 100.0 * tone_scale * stretch;
         Some(match cell {
             Some((w, h)) => (2.0 * share * w.max(h) / diagonal, share * 0.5 * w.hypot(h)),
             None => (share, share * diagonal * std::f64::consts::FRAC_1_SQRT_2),
@@ -2568,14 +2579,22 @@ impl RepeatSpec {
     }
 
     /// Enclose a Template's possible copies without laying them out again. A clipped Template
-    /// measures as its boundary. Unclipped copies are centered inside the boundary, and each one's
-    /// art lies within [`crate::repeater::template_copy_reach`] of its center.
+    /// measures as its boundary. Unclipped copies are centered inside the boundary. Their art lies
+    /// within a radius of [`crate::repeater::template_copy_reach`] times the copy turn's largest
+    /// stretch. Coordinates that overflow with that stretch keep the estimate without it.
     fn interrupted_template_bounds(&self, to_frame: Affine, outset: impl FnOnce() -> f64) -> Option<Rect> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         let bounds = self.clipping_bounds(grid)?;
-        let pad = if grid.clipped { 0.0 } else { crate::repeater::template_copy_reach(grid)? + outset() };
-        let estimate = to_frame.transform_rect_bbox(bounds.inflate(pad, pad));
-        estimate.is_finite().then_some(estimate)
+        if grid.clipped {
+            let estimate = to_frame.transform_rect_bbox(bounds);
+            return estimate.is_finite().then_some(estimate);
+        }
+        let reach = crate::repeater::template_copy_reach(grid)?;
+        let outset = outset();
+        [reach * grid.copy_stretch() + outset, reach + outset]
+            .into_iter()
+            .map(|pad| to_frame.transform_rect_bbox(bounds.inflate(pad, pad)))
+            .find(|estimate| estimate.is_finite())
     }
 
     /// Measure each immutable nested source once. The same walk supplies geometry to frame
@@ -3610,7 +3629,7 @@ mod tests {
 
     #[test]
     fn estimates_cover_mirrors_and_radials_in_unevenly_stretched_copies() {
-        // A tone turn in stretched grid axes scales each copy unevenly along slanted axes, so the
+        // A tone or copy turn in stretched grid axes scales each copy unevenly along slanted axes, so the
         // upright axis of a nested Mirror no longer lies along the copy's axes.
         let doc = Document::new(200.0, 200.0);
         let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row_of(sq(0.0, 0.0, 4.0), 5, false))));
@@ -3626,6 +3645,12 @@ mod tests {
                 (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, turn, aspect);
                 grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
                 assert_estimates_hold_the_copies(&doc, &outer, &case);
+
+                let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("expected a Repeater") };
+                grid.backdrop.rotate_by_tone = false;
+                grid.backdrop.sample = None;
+                grid.copy_rotation = turn;
+                assert_estimates_hold_the_copies(&doc, &outer, &format!("{case} with copy rotation"));
             }
         }
     }
@@ -3669,6 +3694,27 @@ mod tests {
         grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         let interrupted = stretched.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
         assert!(interrupted.is_finite() && interrupted.contains_rect(Rect::new(0.0, 0.0, 100.0, 100.0)), "{interrupted:?}");
+
+        // A tiny copy turn in extremely stretched axes shears the copies by a finite amount, and the estimate holds them.
+        for (geometry, rotate_by_tone) in [(RepeaterGeometry::Recursion, false), (RepeaterGeometry::Grid, false), (RepeaterGeometry::Recursion, true)]
+        {
+            let mut stretched = laid_out_as(geometry, sq(0.0, 0.0, 10.0));
+            let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("expected a Repeater") };
+            grid.copy_rotation = 1e-305;
+            grid.backdrop.tone_aspect = 1e308;
+            grid.backdrop.rotate_by_tone = rotate_by_tone;
+            if rotate_by_tone {
+                grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+            }
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let copies = stretched.expand(Some(&doc));
+            let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+            let interrupted = stretched.interrupted_repeater_bounds(Affine::IDENTITY, || 0.0, &NestedCount::new(Some(&doc))).unwrap();
+            assert!(
+                interrupted.is_finite() && interrupted.inflate(1e-9, 1e-9).contains_rect(drawn),
+                "{geometry:?}, rotate_by_tone={rotate_by_tone}: {interrupted:?} {drawn:?}"
+            );
+        }
     }
 
     #[test]
@@ -4464,6 +4510,33 @@ mod tests {
         assert!(estimate.inflate(1e-9, 1e-9).contains_rect(drawn), "{estimate:?} {drawn:?}");
         let interrupted = repeat.interrupted_template_bounds(Affine::IDENTITY, || 0.0).unwrap();
         assert!(interrupted.inflate(1e-9, 1e-9).contains_rect(drawn), "{interrupted:?} {drawn:?}");
+
+        // Copy turns can reach past the area's half diagonal, even with finite bounds at extreme stretches.
+        for (copy_rotation, tone_aspect) in [(90.0, 4.0), (1e-308, 1e308), (90.0, 1e80)] {
+            let mut repeat = repeat.clone();
+            let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+            grid.copy_rotation = copy_rotation;
+            grid.backdrop.tone_aspect = tone_aspect;
+            let copies = repeat.expand(Some(&doc));
+            let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&symbols)).reduce(|a, b| a.union(b)).unwrap();
+            let interrupted = repeat.interrupted_template_bounds(Affine::IDENTITY, || 0.0).unwrap();
+            assert!(interrupted.is_finite() && interrupted.inflate(1e-9, 1e-9).contains_rect(drawn), "{interrupted:?} {drawn:?}");
+        }
+
+        // Copies whose stretched reach overflows keep the original reach around the boundary.
+        let mut stretched = repeat.clone();
+        let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("a Repeater") };
+        grid.copy_rotation = 90.0;
+        grid.backdrop.tone_aspect = 1e308;
+        let interrupted = stretched.interrupted_template_bounds(Affine::IDENTITY, || 2.0).unwrap();
+        let RepeatKind::Repeater(grid) = &mut stretched.kind else { panic!("a Repeater") };
+        grid.copy_rotation = 0.0;
+        let unturned = stretched.interrupted_template_bounds(Affine::IDENTITY, || 2.0).unwrap();
+        assert_eq!(interrupted, unturned);
+        let boundary = Rect::new(0.0, 0.0, 30.0, 30.0);
+        for estimate in [interrupted, unturned] {
+            assert!(estimate.contains_rect(boundary) && estimate.width() > boundary.width() && estimate.height() > boundary.height());
+        }
 
         // A clipped Template still measures as its boundary.
         let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
@@ -5592,6 +5665,47 @@ mod tests {
         for (a, b) in actual.iter().zip(expected) {
             let (a, b) = (a.geometric_bounds().unwrap(), b.geometric_bounds().unwrap());
             assert!(a.origin().distance(b.origin()) < 1e-6 && (a.size().to_vec2() - b.size().to_vec2()).hypot() < 1e-6, "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn copy_rotation_follows_a_turn_mirror_or_uneven_scale_of_the_whole_repeater() {
+        // The turned triangle's bounds track the whole Repeater's turn, mirror or uneven scale.
+        let triangle = craft_geom::kurbo::BezPath::from_vec(vec![
+            craft_geom::kurbo::PathEl::MoveTo(Point::new(0.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(20.0, 0.0)),
+            craft_geom::kurbo::PathEl::LineTo(Point::new(0.0, 10.0)),
+            craft_geom::kurbo::PathEl::ClosePath,
+        ]);
+        let source = Arc::new(Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&triangle), Appearance::default()));
+        let boundary = Arc::new(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+        for xf in
+            [Affine::scale_non_uniform(-1.0, 1.0), Affine::scale_non_uniform(1.0, -1.0), Affine::rotate(0.7), Affine::scale_non_uniform(2.0, 1.0)]
+        {
+            let mut r = RepeatSpec::repeater(vec![source.clone()], boundary.clone());
+            if let RepeatKind::Repeater(g) = &mut r.kind {
+                g.clipped = false;
+                g.copy_rotation = 30.0;
+            }
+            let mut expected = r.expand(None);
+            assert!(expected.len() > 1, "{xf:?}");
+            for copy in &mut expected {
+                copy.transform(xf, false);
+            }
+            r.transform(xf, false);
+            r = serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            let actual = r.expand(None);
+            assert_eq!(actual.len(), expected.len(), "{xf:?}");
+            let bounds = |nodes: &[Node]| nodes.iter().map(|n| n.geometric_bounds().unwrap()).collect::<Vec<_>>();
+            let (mut actual, expected) = (bounds(&actual), bounds(&expected));
+            // A mirror reverses the order in which the rows are drawn, so each expected copy is matched
+            // with a copy at the same place.
+            for b in &expected {
+                let same = |a: &Rect| a.origin().distance(b.origin()) < 1e-6 && (a.size().to_vec2() - b.size().to_vec2()).hypot() < 1e-6;
+                let found = actual.iter().position(same);
+                assert!(found.is_some(), "{xf:?}: no copy matches {b:?} in {actual:?}");
+                actual.swap_remove(found.unwrap_or_default());
+            }
         }
     }
 }

@@ -26,7 +26,8 @@ pub struct RepeaterBackdrop {
     pub scale_max: f64,
     pub rotate_by_tone: bool,
     pub tone_rotation: f64,
-    /// Accumulated grid-axis stretch ratio for tone rotation.
+    /// Accumulated grid-axis stretch ratio around the copy turn in every layout and the tone turn
+    /// in Grid and guide layouts.
     pub tone_aspect: f64,
     pub colorizer: BackdropMode,
     /// A bounded RGB sampling of the boundary, saved for geometry and export consumers.
