@@ -157,6 +157,13 @@ too (on the web this is how plug-ins get in). A heavy filter asks before it is i
 ([below](#heavy-filters)). A plug-in that lists permissions asks for them before it is installed
 ([below](#permissions)).
 
+VectorCraft's parameter dialogs for filters, plug-in commands, generators, importers and exporters can save the
+current values as a named preset. The Preset control also applies, renames and deletes saved presets. Presets are
+stored in local VectorCraft preferences, separately for each plug-in dialog and each plug-in command. After an
+update, new parameters take their defaults and removed parameters are ignored. Presets with incompatible values
+remain available to rename or delete. A dialog that already declares a parameter named `preset` uses that field
+for the plug-in.
+
 ### Generators
 
 A plug-in of kind `generator` draws art from its parameters alone. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the

@@ -123,6 +123,33 @@ fn visible_when_shows_a_parameter_only_while_its_condition_holds() {
     remove(&mut h, id);
 }
 
+#[test]
+fn a_hosted_plug_in_dialog_applies_a_saved_parameter_preset() {
+    let id = "test.ui.fields.preset";
+    let mut h = harness(id);
+    let values = Map::from_iter([("pattern".into(), json!("dots"))]);
+    h.state_mut().ui.plugin_presets.entry(format!("plugin/{id}")).or_default().insert("Dots".into(), values);
+    // Reopen so the host builds the picker from the preferences.
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    h.run_steps(2);
+    assert_eq!(fields(h.state())["pattern"], "lines");
+    set(&mut h, "preset", json!("Dots")).unwrap();
+    assert_eq!(fields(h.state())["pattern"], "dots");
+    assert_eq!(fields(h.state())["preset"], "Dots");
+    remove(&mut h, id);
+}
+
+#[test]
+fn a_declared_preset_parameter_keeps_its_existing_field() {
+    let id = "test.ui.fields.preset_key";
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Preset Key","version":"1","kind":"filter","params":{{"preset":{{"type":"bool","default":false}}}}}}"#);
+    let mut h = harness_of(id, &manifest);
+    set(&mut h, "preset", json!(true)).unwrap();
+    assert_eq!(fields(h.state())["preset"], true);
+    remove(&mut h, id);
+}
+
 /// The URLs the last frame asked egui to open.
 fn opened(h: &Harness) -> Vec<String> {
     // PLAN: assumed `Harness::output()` gives the last frame's `FullOutput`.
