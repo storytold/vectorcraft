@@ -2071,18 +2071,6 @@ mod tests {
     use super::*;
     use craft::keymap::Scopes;
 
-    #[test]
-    fn builtin_shortcut_set_labels_follow_the_interface_language() {
-        let previous = crate::i18n::current();
-        let japanese = crate::i18n::Lang::from_code("ja").unwrap();
-        crate::i18n::set_current(japanese);
-        let labels = options().builtin_set_labels;
-        crate::i18n::set_current(previous);
-        assert_eq!(labels.get(PRESETS[0]).map(String::as_str), Some("VectorCraft の初期設定"));
-        assert_eq!(labels.get(PRESETS[1]).map(String::as_str), Some("クラシックの初期設定"));
-        assert_eq!(labels.len(), PRESETS.len(), "only built-in names are translated");
-    }
-
     /// Runs `f` again until no plug-in was installed or removed while it ran, and returns what it
     /// returned. Other tests install and remove plug-ins at any time, and each changes the Effect
     /// menu's rows.
@@ -3553,5 +3541,17 @@ mod tests {
         assert_eq!(group("ui.justification").as_deref(), Some("Window › Paragraph"));
         assert_eq!(group("ui.conceptVector.cancel").as_deref(), Some("Window › Concept to Vector"));
         assert_eq!(group("addon.pathtools.cornerRemove").as_deref(), Some("Object › Plug-ins › Path Precision Tools"));
+    }
+
+    #[test]
+    fn builtin_shortcut_set_labels_follow_the_interface_language() {
+        let previous = crate::i18n::current();
+        let japanese = crate::i18n::Lang::from_code("ja").unwrap();
+        crate::i18n::set_current(japanese);
+        let labels = options().builtin_set_labels;
+        crate::i18n::set_current(previous);
+        assert_eq!(labels.get(PRESETS[0]).map(String::as_str), Some("VectorCraft の初期設定"));
+        assert_eq!(labels.get(PRESETS[1]).map(String::as_str), Some("クラシックの初期設定"));
+        assert_eq!(labels.len(), PRESETS.len(), "only built-in names are translated");
     }
 }
