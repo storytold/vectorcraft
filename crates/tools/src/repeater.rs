@@ -312,7 +312,7 @@ impl Tool for RepeaterTool {
         match ev.kind {
             PointerKind::Move | PointerKind::Drag => {
                 self.dragged |= self.down.is_some_and(|start| start.distance(p) >= cx.tol(3.0));
-                self.hover = self.boundary_at(cx, p);
+                self.hover = if ev.kind == PointerKind::Move && self.down.is_none() { self.boundary_at(cx, p) } else { None };
                 vec![]
             }
             PointerKind::Down => {
@@ -692,7 +692,9 @@ mod tests {
         // Crossing the drag threshold permanently disqualifies this press, even after returning.
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 20.0, at.y));
+        assert!(t.overlays(&c).is_empty(), "a drag cannot pick a boundary and shows no outline");
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x, at.y));
+        assert!(t.overlays(&c).is_empty(), "returning over the boundary during the drag cannot restore the hover outline");
         assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y)).is_empty());
         assert!(t.overlays(&c).is_empty(), "a non-picking release clears the last drag outline");
         // A click on the selected shape itself, or on nothing, makes nothing.
