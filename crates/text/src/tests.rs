@@ -606,6 +606,10 @@ fn opposite_text_directions_have_two_caret_positions_at_their_boundary() {
     let (primary, _) = caret_position(&lay, boundary);
     let (alternate_top, alternate_bottom, rtl) = alternate_caret_position(&lay, boundary).expect("two different edges");
     assert!(rtl);
+    let space = lay.glyphs.iter().find(|g| g.len > 0 && g.byte + g.len == boundary).expect("preceding space");
+    let next = lay.glyphs.iter().find(|g| g.len > 0 && g.byte == boundary).expect("following Hebrew glyph");
+    assert!((alternate_top.x - (space.origin.x + space.advance)).abs() < 1e-6, "preceding trailing edge");
+    assert!((primary.x - (next.origin.x + next.advance)).abs() < 1e-6, "following leading edge");
     assert!((primary.x - alternate_top.x).abs() > 1.0);
     assert_eq!(alternate_top.x, alternate_bottom.x);
     assert!(alternate_top.y < alternate_bottom.y);
