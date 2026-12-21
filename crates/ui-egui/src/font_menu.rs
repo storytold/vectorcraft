@@ -261,7 +261,7 @@ fn sample_texts(selected: Option<&str>) -> Vec<SampleText<'_>> {
         .map(|text| SampleText::new("selected", tl!("Selected Text"), text))
         .into_iter()
         .chain([
-            SampleText::new("sample", tl!("Sample"), FALLBACK_SAMPLE),
+            SampleText::new("sample", tl!("Sample"), tl!("Sample")),
             SampleText::new("alphabet", tl!("Alphabet"), "Aa Bb Cc Dd Ee Ff"),
             SampleText::new("numbers", tl!("Numbers"), "0123456789"),
         ])
