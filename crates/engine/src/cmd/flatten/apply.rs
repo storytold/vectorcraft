@@ -2361,7 +2361,23 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         return false;
     }
     let mut scan = SymbolScan::new(doc, o, vectorcraft_doc::MAX_SYMBOL_NODES);
-    doc.layers.iter().any(|l| scan.draws_transparent_symbol(l))
+    if doc.layers.iter().any(|l| scan.draws_transparent_symbol(l)) {
+        return true;
+    }
+    // The ordinary tile check sees only stored children, not symbol definitions. Prepare
+    // tile artwork using the same shared expansion limit as the flattening plan, then check
+    // only patterns the drawing actually paints. Unused translucent symbols must not count.
+    let mut has_tile_instances = false;
+    for tile in doc.patterns.iter().flat_map(|p| &p.art) {
+        tile.walk(&mut |n| has_tile_instances |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    }
+    if !has_tile_instances {
+        return false;
+    }
+    let mut scratch = Scratch::new(doc.clone(), o.clone());
+    scratch.prepare_patterns();
+    scratch.refresh_image_alpha();
+    doc.layers.iter().any(|layer| shows_transparent_tiles(&scratch.doc, layer, &scratch.o))
 }
 
 /// The state of one [`symbol_art_shows_transparency`] scan.
@@ -3094,6 +3110,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flatten_preflight_finds_transparency_in_symbols_painted_by_pattern_tiles() {
+        let region = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(region.width(), region.height());
+        let mut tile_art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        tile_art.opacity = 0.5;
+        d.symbols.push(Symbol { name: "Tile art".into(), art: Arc::new(tile_art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tile art".into(), xf: Affine::IDENTITY });
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(instance)]));
+        let options = FlattenOptions::default();
+        assert!(!symbol_art_shows_transparency(&d, &options), "an unused pattern does not count");
+
+        let painted = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(region),
+            Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, painted).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "visible patterned art paints the translucent symbol");
+        assert!(flatten_document(&d, &options).unwrap().is_some(), "the flattened export changes the transparent pattern");
+        Arc::make_mut(&mut d.symbols[0].art).opacity = 1.0;
+        assert!(!symbol_art_shows_transparency(&d, &options), "an opaque symbol tile does not need flattening");
     }
 
     #[test]
