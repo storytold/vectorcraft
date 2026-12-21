@@ -163,7 +163,10 @@ to the target triple, so host build scripts aren't affected.
   that says where to find the app, with a ticked "Launch VectorCraft" box. The pages name the full
   version (`vectorcraft.en-us.wxl`). `package.ps1` draws the wizard's banner and side bitmaps from
   the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently, with the desktop
-  shortcut unless `INSTALLDESKTOPSHORTCUT=""` is passed. Building needs the WiX UI and Util
+  shortcut unless `INSTALLDESKTOPSHORTCUT=0` is passed. An update (the ArtCraft Launcher runs
+  `msiexec /passive` with no properties) keeps the desktop shortcut only if `VectorCraft.lnk` is
+  still on the desktop of the install's scope, so deleting it once keeps it away (#13157); a value
+  given on the command line wins. Building needs the WiX UI and Util
   extensions: `wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2`.
 - The ARM64 build is cross-compiled on the x64 runner. `.github/workflows/windows-arm64.yml`
   installs that MSI on a Windows 11 ARM64 runner, checks that both installed programs are ARM64,
