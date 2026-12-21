@@ -123,7 +123,12 @@ struct Raster {
 /// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined and
 /// the object reaches an output region (or `regions` is `None`), or when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool, regions: Option<&[Rect]>) -> Result<Plan> {
-    plan_noting(src, roots, o, render, regions, regions)
+    plan_noting(src, roots, o, render, regions, regions, false)
+}
+
+/// Plan placed Repeat sources without combining their copies across unselected artwork.
+pub(super) fn plan_placed_sources(src: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Plan> {
+    plan_noting(src, roots, o, true, None, None, true)
 }
 
 /// [`plan`], with images that couldn't be decoded noted where they are missing on `note_regions`
@@ -135,6 +140,7 @@ fn plan_noting(
     render: bool,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    preserve_source_order: bool,
 ) -> Result<Plan> {
     // Colorized images Preserve Overprints keeps, found among the objects themselves: art drawn
     // from elsewhere (symbols, placed documents) stays transparency.
@@ -167,7 +173,7 @@ fn plan_noting(
     let mut draw = render;
     loop {
         let (plan, backdrops) =
-            plan_keeping(src, roots, &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() }, draw, regions, note_regions)?;
+            plan_keeping(src, roots, &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() }, draw, regions, note_regions, preserve_source_order)?;
         let before = kept_colorize.len();
         for (n, extent) in backdrops.iter().filter_map(|(id, extent)| src.node(*id).map(|n| (n, *extent))) {
             n.walk(&mut |c| {
@@ -193,6 +199,7 @@ fn plan_keeping(
     render: bool,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
@@ -238,6 +245,9 @@ fn plan_keeping(
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
     let mut queue = groups(src, roots, &plain, &reaches, &see_through, o)?;
+    if preserve_source_order {
+        queue = split_placed_source_groups(src, roots, queue);
+    }
     queue.reverse();
     let mut backdrops = vec![];
     while let Some(g) = queue.pop() {
@@ -368,6 +378,28 @@ fn plan_keeping(
     }
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o)).collect();
     Ok((out, backdrops))
+}
+
+/// Consecutive selected siblings can be combined; crossing a gap or a parent boundary could
+/// raise part of an earlier Repeat copy above unrelated artwork.
+fn split_placed_source_groups(src: &Document, roots: &[NodeId], groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
+    let indexed = src.index_paths(roots.iter().copied());
+    let paths: Vec<_> = roots.iter().map(|id| indexed.get(id)).collect();
+    let mut runs = vec![0; roots.len()];
+    for i in 1..paths.len() {
+        let adjacent = paths[i - 1].zip(paths[i]).is_some_and(|(a, b)| {
+            a.split_last().zip(b.split_last()).is_some_and(|((x, p), (y, q))| p == q && x.checked_add(1) == Some(*y))
+        });
+        runs[i] = runs[i - 1] + usize::from(!adjacent);
+    }
+    let mut split = vec![];
+    for group in groups {
+        for run in group.chunk_by(|a, b| runs[*a] == runs[*b]) {
+            split.push(run.to_vec());
+        }
+    }
+    split.sort_by_key(|group| group[0]);
+    split
 }
 
 /// What the outline and overprint options do to one object without transparency, found in one
@@ -566,6 +598,11 @@ pub(super) fn place_selected_repeat_sources(
         if repeats.is_empty() {
             roots.sort_by_key(|id| d.index_path(*id));
             return Ok(roots);
+        }
+        // Repeating a text frame gives it several copies. A thread cannot refer to those
+        // independent copies as one frame, so do not silently detach or duplicate its story.
+        if d.text_threads.iter().flatten().filter_map(|id| source_repeat(d, *id)).any(|repeat| repeats.contains(&repeat)) {
+            return Err(EngineError::Other("Flatten Transparency: unthread the text in this Repeat before outlining its source".into()));
         }
         let mut by_repeat = std::collections::BTreeMap::<NodeId, Vec<NodeId>>::new();
         let mut remaining = vec![];
@@ -2262,7 +2299,7 @@ fn flatten_expanded_with(
         let children = l.children().map_or(&[][..], Vec::as_slice);
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
-    let plan = plan_noting(&d, &roots, o, true, regions, note_regions)?;
+    let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
@@ -3918,6 +3955,64 @@ mod tests {
             let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
             assert_eq!(diff, 0, "sibling opacity {opacity}");
         }
+    }
+
+    #[test]
+    fn flatten_overlapping_repeat_sources_keeps_unselected_paint_order() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let text = NodeId(s.execute("text.create", &json!({"x": 40, "y": 90, "text": "Hi", "size": 48})).unwrap()["id"].as_u64().unwrap());
+            s.edit("Translucent type", |d, _| {
+                d.node_mut(text).unwrap().opacity = 0.5;
+                Ok(())
+            }).unwrap();
+            let sibling = s.execute("shape.rectangle", &json!({"x": 45, "y": 56, "width": 18, "height": 40})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#00bd40"})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            s.execute("select.set", &json!({"ids": [text.0, sibling["id"]]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+            let repeat = s.execute("object.repeat.grid", &json!({"rows": 1, "cols": 2, "hSpacing": -24})).unwrap();
+            (s, NodeId(repeat["id"].as_u64().unwrap()), text)
+        };
+        let (mut reference, repeat, _) = fixture();
+        reference.execute("object.repeat.expand", &json!({"ids": [repeat.0]})).unwrap();
+        let mut copies = vec![];
+        reference.doc().unwrap().doc.node(repeat).unwrap().walk(&mut |node| {
+            if matches!(node.kind, NodeKind::Text(_)) { copies.push(node.id.0); }
+        });
+        assert_eq!(copies.len(), 2);
+        for id in copies {
+            reference.execute("object.flattenTransparency", &json!({"ids": [id], "textToOutlines": true})).unwrap();
+        }
+        let (mut actual, _, selected) = fixture();
+        actual.execute("object.flattenTransparency", &json!({"ids": [selected.0], "textToOutlines": true})).unwrap();
+        let region = Rect::new(0., 0., 300., 200.);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
+        let got = renderer.render_region(&actual.doc().unwrap().doc, region, 1., false);
+        assert_eq!(got.pixels, expected.pixels, "each selected copy remains below its unselected sibling");
+    }
+
+    #[test]
+    fn flatten_repeat_source_does_not_detach_an_unselected_thread() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        let story = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+        let first = s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 50, "height": 35}})).unwrap()["id"].as_u64().unwrap();
+        let second = s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 50, "height": 35})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 160, "y": 50, "text": "Selected", "size": 24})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [second, text]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        assert!(before.text_threads.iter().flatten().any(|id| id.0 == second));
+        let error = s.execute("object.flattenTransparency", &json!({"ids": [text], "textToOutlines": true})).unwrap_err();
+        assert!(error.to_string().contains("unthread the text"));
+        assert_eq!(s.doc().unwrap().doc, before, "the unrelated thread and its overset text stay intact");
     }
 
     #[test]

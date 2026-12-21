@@ -6,7 +6,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
-use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan};
+use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
 use super::{
@@ -352,10 +352,12 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
-            let planned = plan(d, &roots, &o, true, None)?;
+            let planned = plan_placed_sources(d, &roots, &o)?;
             warnings = planning_warnings();
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
-            (ids, vector, rasterized, expansion.into_linked())
+            let mut linked = expansion.into_linked();
+            linked.retain(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })));
+            (ids, vector, rasterized, linked)
         };
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
