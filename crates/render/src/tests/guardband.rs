@@ -46,6 +46,19 @@ fn blank(img: &Rendered) -> bool {
     img.pixels.as_chunks::<4>().0.iter().all(|[r, g, b, _]| *r > 250 && *g > 250 && *b > 250)
 }
 
+#[test]
+fn an_infinite_canvas_draws_a_large_solid_fill_at_maximum_zoom() {
+    use crate::kurbo::Shape as _;
+    let path = Rect::new(0.0, 0.0, 1_000_000.0, 1_000_000.0).to_path(0.1);
+    let mut doc = doc_with(&path, vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))]);
+    doc.canvas = vectorcraft_doc::CanvasKind::Infinite;
+    let center = 500_000.0;
+    let view = Affine::translate((50.0, 50.0)) * Affine::scale(100_000.0) * Affine::translate((-center, -center));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let rendered = Renderer::new().render(&doc, SIZE, SIZE, view, &opts);
+    assert!(inked(&rendered, 50, 50));
+}
+
 /// A horizontal line from x = -`reach` to `reach` at y = 0.
 fn line(reach: f64) -> BezPath {
     let mut bp = BezPath::new();
@@ -107,6 +120,26 @@ fn dashes_stay_in_place_as_the_view_pans() {
     assert!(!inked(&at_100, left, mid) && inked(&at_100, right, mid), "a gap, then a dash from x = 100");
     let at_103 = render(&mut r, &d, Point::new(103.0, 0.0), false);
     assert!(inked(&at_103, left, mid) && !inked(&at_103, right, mid), "a dash, then a gap from x = 103");
+}
+
+#[test]
+fn a_live_transformed_stroke_uses_the_visible_band_after_a_pan() {
+    let mut d = doc_with(&line(4000.0), vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 0.05))]);
+    let layer = d.layers[0].id;
+    std::sync::Arc::make_mut(&mut d.children_mut(Some(layer)).unwrap()[0]).appearance.effects.push(Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 20}),
+        visible: true,
+    });
+    let at = Point::new(100.0, 20.0);
+    assert!(cuts(&d, at, ZOOM) > 0, "the effected stroke is cut near the view");
+    let mut r = Renderer::new();
+    let first = render(&mut r, &d, at, false);
+    let mid = SIZE / 2;
+    assert!(inked(&first, 10, mid) && inked(&first, SIZE - 10, mid));
+    assert!(!inked(&first, mid, mid - 20) && !inked(&first, mid, mid + 20));
+    let next = Point::new(500.0, 20.0);
+    assert_eq!(render(&mut r, &d, next, false).pixels, first.pixels, "panning along the stroke preserves its placement");
 }
 
 /// A long plain stroke seen at one place, then at another past the guard band at the same zoom:

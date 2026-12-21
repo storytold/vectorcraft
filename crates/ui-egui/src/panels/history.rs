@@ -374,7 +374,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 Divider::horizontal().show(ui);
             }
-            let out = FooterBar::actions([FooterAction::new(IconId::new("new_file"), tl!("Create New Document from Current State"))]).show_footer(ui);
+            let action = FooterAction::new(IconId::new("new_file"), tl!("Create New Document from Current State"))
+                .enabled(crate::menus::enabled(app, "edit.newDocumentFromState"));
+            let out = FooterBar::actions([action]).show_footer(ui);
             if !ui.is_sizing_pass() {
                 new_document |= out.picked.is_some();
             }
@@ -977,6 +979,28 @@ mod tests {
         assert_eq!(st.doc.layers[0].children().unwrap().len(), 1, "the art of the selected state");
         assert!(st.is_dirty(), "the new document is unsaved");
         assert!(std::sync::Arc::ptr_eq(&app.session.documents()[0].doc, &source), "the source stays at that state");
+    }
+
+    #[test]
+    fn the_new_document_button_is_disabled_during_composition() {
+        let mut app = app_with_two_rectangles();
+        let id = app.run("text.create", json!({"x": 100, "y": 100, "text": "One"})).unwrap()["id"].clone();
+        app.run("tool.select", json!({"tool": "type"})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+        let view = app.view_info();
+        app.session.tool_preedit("xy", None, view).unwrap();
+        assert!(app.session.tool_composing());
+
+        let mut panel = Panel::new(app, show);
+        let button = "Create New Document from Current State";
+        assert!(!crate::menus::enabled(&panel.app(), "edit.newDocumentFromState"));
+        assert!(!panel.enabled(button));
+        crate::panels::character::end_typing(&mut panel.app());
+        panel.frame();
+        assert!(crate::menus::enabled(&panel.app(), "edit.newDocumentFromState"));
+        assert!(panel.enabled(button));
+        panel.click(button);
+        assert_eq!(panel.app().session.documents().len(), 2);
     }
 
     /// The bookmarks of the active document as (row, name, note).

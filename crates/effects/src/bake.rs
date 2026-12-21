@@ -699,7 +699,11 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
     // Transform effects only move stays type). The new pieces (results, outlines, copies, the
     // fills' and strokes' art) get ids of their own.
-    if let Some(m) = container_keeping_type(d, n).or_else(|| evaluate_container(Some(d), n)) {
+    let (keeping_type, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
+    if incomplete && keeping_type.is_some() {
+        crate::note_incomplete_effect();
+    }
+    if let Some(m) = keeping_type.or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
     }
     if let Some(m) = bake_distorted_repeater(d, n) {
@@ -865,11 +869,20 @@ fn fresh_ids_in(
         seen.insert(n.id);
         renamed(old, n.id);
     }
+    let clip_paint = n.extras().clip_paint_bounds.is_some();
+    let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
+            let old = c.id;
             fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
+            if clip_paint && c.id != old {
+                child_ids.insert(old, c.id);
+            }
         }
     });
+    if let Some(bounds) = n.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+        bounds.rename(&child_ids);
+    }
     if masks.is_some()
         && let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
     {
@@ -1091,13 +1104,14 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
 }
 
 /// A new path of `n`'s (its geometry `path`, filled under `rule`) painted by `item` alone, with
-/// none of `n`'s transparency.
+/// none of `n`'s transparency and without its lock (the group of the pieces keeps the lock).
 fn piece(d: &mut Document, n: &Node, path: PathData, rule: FillRule, item: AppearanceItem) -> Node {
     let id = d.alloc_id();
     let kind = path_kind(d, path, rule);
     let mut out = n.clone();
     out.id = id;
     out.name = None;
+    out.locked = false;
     out.appearance = Appearance { items: vec![item], ..Default::default() }.into();
     out.opacity = 1.0;
     out.blend = Default::default();

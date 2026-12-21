@@ -450,7 +450,14 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
     let new_layer_ok = !new_layer_unlisted(st, false, mods.command && !mods.alt);
     let new_sublayer_ok = !new_layer_unlisted(st, true, false);
     let layers_only = tree.layers_only();
-    let locate_ok = !layers_only || super::rows::locate_layer_listed(tree.doc(), tree.root());
+    let locate_ok = tree.selects_art() && (!layers_only || super::rows::locate_layer_listed(tree.doc(), tree.root()));
+    let rows = listed_highlighted_rows(st);
+    let delete_ok = if rows.is_empty() && st.selection.has_objects_or_guides() {
+        true
+    } else {
+        let targets = if rows.is_empty() { listed_current_layer(st).into_iter().collect() } else { rows };
+        !targets.is_empty() && st.doc.layers.iter().any(|layer| !targets.contains(&layer.id))
+    };
     let root = tree.root();
     let icon = |name: &'static str| IconSpec::svg(IconId::new(name));
     let document = document_hash((st.uid, st.reverts));
@@ -462,12 +469,13 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
     let (uid, reverts) = (st.uid, st.reverts);
     let actions = [
         FooterAction::new(icon("trash-2"), tl!("Delete Selection").to_string())
+            .enabled(delete_ok)
             .takes_drops_disabled(true)
             .accepts_drops(move |d: &LayersDrag<RowId>| own(d) && !d.layers().is_empty())
             .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
         FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
         FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
-        FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()),
+        FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()).enabled(vectorcraft_engine::cmd::can_toggle_layer_clip(st)),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),
     ];
