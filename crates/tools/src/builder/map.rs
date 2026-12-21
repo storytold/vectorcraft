@@ -99,7 +99,7 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        let (arr, report) = po::shape_builder_with_gap_report(&shapes, with_edges, gap);
+        let (arr, report) = po::shape_builder_with_mixed_lines(&shapes, with_edges, gap);
         Self::from_arrangement(shapes, gap, arr, report)
     }
 
@@ -139,7 +139,7 @@ impl BuilderMap {
         if shapes.is_empty() {
             return Self::default();
         }
-        match po::try_shape_builder_with_gap_report(&shapes, with_edges, gap) {
+        match po::try_shape_builder_with_mixed_lines(&shapes, with_edges, gap) {
             Ok((arr, report)) => Self::from_arrangement(shapes, gap, arr, report),
             Err(_) => {
                 GAP_SEARCHES.with(|n| n.set(n.get() + 1));
@@ -490,7 +490,8 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
         .map(|(i, sh)| {
             let input = inputs.get(i)?;
             let in_union = picked.iter().any(|r| r.sources.contains(&i));
-            if map.lines.iter().any(|(l, _)| l.key == i as u64) || (!in_union && cuts.is_empty()) {
+            let has_line_pieces = map.lines.iter().any(|(line, _)| line.key == i as u64);
+            if (has_line_pieces && !sh.path.subpaths.iter().any(|sp| sp.closed)) || (!in_union && cuts.is_empty()) {
                 return None;
             }
             let mut parts: Vec<PathData> = if in_union {
@@ -513,8 +514,20 @@ pub fn merge_geometry(map: &BuilderMap, touched: &Touched, gap: f64, inputs: &[M
                     })
                     .collect()
             } else {
-                vec![input.outline.clone().unwrap_or_else(|| sh.path.clone())]
+                let mut outline = input.outline.clone().unwrap_or_else(|| sh.path.clone());
+                if has_line_pieces {
+                    // The caller retains separately tracked open pieces.
+                    outline.subpaths.retain(|sp| sp.closed || input.fill_closes && po::encloses_area(sp));
+                }
+                vec![outline]
             };
+            if in_union && !has_line_pieces {
+                // The bounded fallback provides faces without split line pieces.
+                let open: Vec<_> = sh.path.subpaths.iter().filter(|sp| !sp.closed).cloned().collect();
+                if !open.is_empty() {
+                    parts.push(PathData::new(open));
+                }
+            }
             // Edges come back from the planar map within a few hundredths of the outlines they
             // follow, whatever else is selected.
             let cut_tol = outline_snap(&sh.path);
