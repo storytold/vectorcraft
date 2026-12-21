@@ -1552,10 +1552,8 @@ pub(super) fn clipped_ancestors(d: &Document, ids: impl IntoIterator<Item = Node
 
 pub(super) fn release_empty_clips(d: &mut Document, ids: BTreeSet<NodeId>) {
     for id in ids {
-        if let Some(n) = d.node_mut(id)
-            && n.children().is_some_and(|c| c.iter().all(|n| n.is_ruler_guide()))
-        {
-            n.set_clips(false);
+        if d.node(id).is_some_and(|n| n.children().is_some_and(|c| c.iter().all(|n| n.is_ruler_guide()))) {
+            super::object::release_clip(d, id);
         }
     }
 }
