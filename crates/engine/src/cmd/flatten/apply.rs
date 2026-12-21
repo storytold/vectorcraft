@@ -2367,17 +2367,38 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     // Walk only pattern tiles reached by the artwork or its symbol definitions. The same
     // symbol scan, memoized definitions and shared node budget apply inside those tiles.
     // Newly encountered pattern references are queued once, including nested patterns.
-    if scan.patterns_pending.is_empty() {
+    if scan.patterns_pending.is_empty() && scan.brushes_pending.is_empty() {
         return false;
     }
     let mut patterns = HashMap::new();
     for pattern in &doc.patterns {
         patterns.entry(pattern.name.as_str()).or_insert(pattern);
     }
-    while let Some(name) = scan.patterns_pending.pop() {
-        let Some(pattern) = patterns.get(name.as_str()) else { continue };
-        if pattern.art.iter().any(|tile| o.shows_transparency(doc, tile) || o.draws_see_through_image(tile) || scan.draws_transparent_symbol(tile)) {
-            return true;
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    loop {
+        if let Some(name) = scan.patterns_pending.pop() {
+            let Some(pattern) = patterns.get(name.as_str()) else { continue };
+            if pattern
+                .art
+                .iter()
+                .any(|tile| o.shows_transparency(doc, tile) || o.draws_see_through_image(tile) || scan.draws_transparent_symbol(tile))
+            {
+                return true;
+            }
+        } else if let Some(name) = scan.brushes_pending.pop() {
+            let Some(brush) = brushes.get(doc, &name) else { continue };
+            for art in brush.art() {
+                let count = art.count_with_masks() as u64;
+                if count > scan.nodes_left {
+                    return true;
+                }
+                scan.nodes_left -= count;
+                if scan.draws_transparent_symbol(art) {
+                    return true;
+                }
+            }
+        } else {
+            break;
         }
     }
 
@@ -2411,6 +2432,8 @@ struct SymbolScan<'a> {
     /// Pattern tiles encountered in the visible artwork and its symbol definitions.
     patterns_seen: HashSet<String>,
     patterns_pending: Vec<String>,
+    brushes_seen: HashSet<String>,
+    brushes_pending: Vec<String>,
     /// The enclosing symbols, to avoid recursive expansion and limit nesting depth.
     path: Vec<String>,
     /// How much more art the scan inspects on cache misses; art past it counts as possibly
@@ -2431,9 +2454,19 @@ impl<'a> SymbolScan<'a> {
             as_defined: HashMap::new(),
             patterns_seen: HashSet::new(),
             patterns_pending: vec![],
+            brushes_seen: HashSet::new(),
+            brushes_pending: vec![],
             path: vec![],
             nodes_left,
             cut: usize::MAX,
+        }
+    }
+
+    fn collect_pattern(&mut self, paint: &Paint) {
+        if let Paint::Pattern { pattern, .. } = paint
+            && self.patterns_seen.insert(pattern.clone())
+        {
+            self.patterns_pending.push(pattern.clone());
         }
     }
 
@@ -2444,14 +2477,32 @@ impl<'a> SymbolScan<'a> {
         }
         if !self.doc.patterns.is_empty() && !n.is_clipping_path() {
             for item in &n.appearance.items {
-                if item.visible()
-                    && !item.paint().is_none()
-                    && let Paint::Pattern { pattern, .. } = item.paint()
-                    && self.patterns_seen.insert(pattern.clone())
+                if !item.visible() || item.paint().is_none() || matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0) {
+                    continue;
+                }
+                self.collect_pattern(item.paint());
+                if let AppearanceItem::Stroke(s) = item
+                    && let Some(name) = &s.brush
+                    && self.brushes_seen.insert(name.clone())
                 {
-                    self.patterns_pending.push(pattern.clone());
+                    self.brushes_pending.push(name.clone());
                 }
             }
+            if let NodeKind::Text(t) = &n.kind {
+                for run in &t.runs {
+                    if run.text.is_empty() || run.inline.is_some() {
+                        continue;
+                    }
+                    self.collect_pattern(&run.style.fill);
+                    if run.style.stroke_width > 0.0 {
+                        self.collect_pattern(&run.style.stroke);
+                    }
+                }
+            }
+        }
+        // A compound paints its combined geometry with its own appearance, not its members' paints.
+        if matches!(n.kind, NodeKind::Compound { .. }) {
+            return false;
         }
         if self.path.len() >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             self.cut = 0;
@@ -3216,7 +3267,7 @@ mod tests {
             name: "Translucent tip".into(),
             kind: BrushKind::Art(ArtBrush { art: tip, width: 25.0, colorization: Colorization::None, ..Default::default() }),
         };
-        vectorcraft_brush::store(&mut d, &[brush]);
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&brush));
         let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
         appearance.stroke_mut().unwrap().brush = Some("Translucent tip".into());
         let art = Node::path(d.alloc_id(), shapes::line((3.0, 3.0).into(), (17.0, 3.0).into()), appearance);
@@ -3230,6 +3281,47 @@ mod tests {
         );
         d.insert(Some(d.layers[0].id), 0, painted).unwrap();
         assert!(symbol_art_shows_transparency(&d, &FlattenOptions::default()), "the brushed tile paints partially transparent artwork");
+
+        let mut inner = Node::path(d.alloc_id(), shapes::rectangle(region), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        inner.opacity = 0.5;
+        d.symbols.push(Symbol { name: "Inner art".into(), art: Arc::new(inner), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner art".into(), xf: Affine::IDENTITY });
+        d.patterns.push(PatternDef::new("Inner tile", vec![Arc::new(instance)]));
+        let mut brush = brush;
+        let BrushKind::Art(art) = &mut brush.kind else { unreachable!() };
+        art.art.opacity = 1.0;
+        art.art.appearance = Appearance::basic(Paint::Pattern { pattern: "Inner tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+        vectorcraft_brush::store(&mut d, &[brush]);
+        assert!(symbol_art_shows_transparency(&d, &FlattenOptions::default()), "pattern paint from a brush tip reaches a translucent symbol");
+        Arc::make_mut(&mut d.symbols[1].art).opacity = 1.0;
+        assert!(!symbol_art_shows_transparency(&d, &FlattenOptions::default()), "opaque brush pattern art does not need flattening");
+    }
+
+    #[test]
+    fn symbol_pattern_preflight_follows_visible_paints_only() {
+        use vectorcraft_doc::{CharStyle, TextObject};
+        let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(20.0, 20.0);
+        let mut tile = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        tile.opacity = 0.5;
+        d.symbols.push(Symbol { name: "Tile art".into(), art: Arc::new(tile), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tile art".into(), xf: Affine::IDENTITY });
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(instance)]));
+        let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        let path = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(path)], rule: FillRule::NonZero });
+        compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let id = compound.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, compound).unwrap();
+        let options = FlattenOptions::default();
+        assert!(!symbol_art_shows_transparency(&d, &options), "compound members supply geometry, not pattern paint");
+        d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), paint.clone(), 0.0);
+        assert!(!symbol_art_shows_transparency(&d, &options), "a zero-width stroke paints nothing");
+        let style = CharStyle { fill: paint, ..Default::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", style))));
+        d.insert(Some(layer), 1, text).unwrap();
+        assert!(symbol_art_shows_transparency(&d, &options), "a text run paints its pattern without an appearance item");
     }
 
     #[test]
