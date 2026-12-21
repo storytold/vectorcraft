@@ -563,6 +563,37 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     ask_open_many(app, request, Owner::Free, open_each_reporting)
 }
 
+/// Type › Add Font Files: choose font bytes using the browser's normal file picker.
+pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if !crate::io::is_web(app) {
+        return Err("Session font files are available in the web app.".into());
+    }
+    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("font", None, [("Font files", &["ttf", "otf", "ttc", "otc"][..])]) };
+    ask_open_many_or_contents(
+        app,
+        request,
+        Owner::Free,
+        |_, _| Err("The browser picker must supply font bytes.".into()),
+        |app, files| {
+            let mut added = 0usize;
+            let mut skipped = Vec::new();
+            for (name, bytes) in files {
+                match crate::session_fonts::add(&name, bytes) {
+                    Ok(count) => added += count,
+                    Err(error) => skipped.push(format!("{name}: {error}")),
+                }
+            }
+            let status = crate::i18n::tn(added as u64, "{n} font face added for this session", "{n} font faces added for this session");
+            let status = match skipped.first() {
+                None => status,
+                Some(reason) => format!("{status}; {} couldn't be added: {reason}", skipped.len()),
+            };
+            app.status(status);
+            Ok(json!({"added": added, "skipped": skipped}))
+        },
+    )
+}
+
 /// [`open_reporting`] for the one file of `paths` → its result; several are queued to open in
 /// turn ([`crate::opening::queue`]) → null, each failure reported for its own file.
 fn open_each_reporting(app: &mut VectorcraftApp, paths: Vec<String>) -> Result<Value, String> {

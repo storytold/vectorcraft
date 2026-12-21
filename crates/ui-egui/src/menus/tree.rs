@@ -547,6 +547,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Create Font…", "type.createFont"),
                 c("Find Font…", "type.findFont"),
+                c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
                 sub(

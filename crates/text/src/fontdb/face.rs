@@ -227,6 +227,7 @@ pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileSt
 pub(super) enum FontBytes {
     Static(&'static [u8]),
     Owned(Arc<Vec<u8>>),
+    Shared(Arc<[u8]>),
 }
 
 /// One loaded font face.
@@ -359,6 +360,7 @@ impl FontFace {
         match &self.bytes {
             FontBytes::Static(b) => b,
             FontBytes::Owned(v) => v.as_slice(),
+            FontBytes::Shared(b) => b,
         }
     }
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {

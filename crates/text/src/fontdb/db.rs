@@ -360,7 +360,45 @@ impl FontDb {
     /// Add a user font (TTF/OTF/TTC bytes). Returns the number of faces added (0 if unparseable or
     /// every face was already present).
     pub fn add_font(&self, bytes: Vec<u8>) -> usize {
+        if cfg!(target_arch = "wasm32") {
+            return self.add_session_font(bytes);
+        }
         self.add_font_from(bytes, None, None)
+    }
+
+    /// Add user-supplied bytes for this session to both the catalog used by font pickers and
+    /// the loaded faces used to draw documents. Both share the catalog's file data.
+    pub fn add_session_font(&self, bytes: Vec<u8>) -> usize {
+        let candidates = enumerate_faces(&bytes);
+        #[cfg(any(test, feature = "test-fonts"))]
+        let _change = (!candidates.is_empty()).then(crate::test_fonts::font_change);
+        let catalog = self.catalog();
+        let mut faces = self.write_faces();
+        let mut candidates = candidates;
+        candidates.retain(|(index, spec)| {
+            let version = skrifa::FontRef::from_index(&bytes, *index).ok().and_then(|font| name(&font, &[StringId::VERSION_STRING])).unwrap_or_default();
+            harfrust::FontRef::from_index(&bytes, *index).is_ok()
+                && !faces.iter().any(|face| {
+                    face.family.eq_ignore_ascii_case(&spec.family) && face.style.eq_ignore_ascii_case(&spec.style) && face.version == version
+                })
+        });
+        if candidates.is_empty() {
+            return 0;
+        }
+        let Ok(entries) = catalog.add_bytes(bytes, Source::User, &craft::font_catalog::Limits::default()) else { return 0 };
+        let Some(data) = entries.first().and_then(|entry| catalog.load(entry).ok()) else { return 0 };
+        let before = faces.len();
+        for (index, spec) in candidates {
+            if let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None) {
+                if !faces.iter().any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version) {
+                    faces.push(Arc::new(face));
+                }
+            }
+        }
+        let added = faces.len() - before;
+        drop(faces);
+        self.changed();
+        added
     }
 
     /// [`FontDb::add_font`] for the bytes of the file at `path` (when known), with the file's size
