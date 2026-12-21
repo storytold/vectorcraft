@@ -14751,6 +14751,9 @@ The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_ge
 default view) and to the mouse; they change what the tools show and how far a target pulls, and only Construction
 Guides change where a snapped point lands:
 
+- `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
+  points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. If an artboard
+  move or resize started with snapping off, start a new drag to use Smart Guides.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
