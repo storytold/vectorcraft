@@ -7024,12 +7024,16 @@ overrides selected anchors or guides. Every explicit id is validated before any 
 or unknown id leaves the document unchanged. An empty `ids` array does nothing. Layers themselves
 are kept, and selecting an ancestor together with its descendants deletes that subtree once.
 Without `ids`, direct-selected anchors or selected ruler guides retain their usual Clear behavior.
-Without `ids`, `points: [{id, index | points}…]` names anchors of top object envelopes' outlines to remove. Such an
-envelope keeps its other anchors and stays selected, while the rest of the selection is deleted in the same undo step.
+Without `ids`, `meshPoints: [{id, index | points}…]` names points of gradient meshes and envelopes to remove.
+`points` takes the same list format and only accepts outline anchors on top object envelopes. When both lists are omitted,
+Clear uses the points the active tool holds on selected meshes and envelopes. A saved step without a list clears those
+objects whole. An object named in a list stays selected, and the rest of the selection is cleared in the same undo step.
+A gradient mesh or a mesh or warp envelope loses the mesh lines through the points (see Picking several mesh points).
+A top object envelope loses the specified outline anchors (see Editing envelopes).
 Another subpath than the outline's largest is removed too when one anchor is left of it, and at least 3 anchors must be
-left in the largest one. By default the anchors are those picked with the active tool on a selected envelope. A selected
-envelope with none or all of its anchors picked is deleted whole, and so is each one in a saved step without `points`.
-`points` together with `ids` is an error, and so is an envelope in `points` that is inside a selected object.
+left in the largest one. With neither list supplied, Clear deletes a selected mesh or envelope whole when none or all of
+its points are picked. Clear accepts at most one of `ids`, `meshPoints`, and `points`. It rejects an object in either point
+list when the object is hidden, locked, or inside a selected object.
 With `ids`, `guides: true` also deletes the selected ruler guides. The command rejects a `guides` value that is not a
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
@@ -7294,8 +7298,8 @@ Edit](https://helpx.adobe.com/ph_fil/illustrator/how-to/global-editing-sensei.ht
 Select → Save Selection… keeps the selected objects under a name, in the document: `select.save {name?}` (default
 the first free "Selection N"; an existing name is replaced with the current selection; at most 25 per document,
 names up to 255 characters) → `{name}`, one undo step. `select.savedList` lists the names in menu order, and
-`select.recall {name}` selects those objects again, except the ones deleted since and the ones hidden, locked or
-outside the isolated group or layer (see Object selection) → `{count}`. Update Selection: `select.update {}`
+`select.recall {name}` selects those objects again and clears picked mesh points. It leaves out the objects deleted since
+and the ones hidden, locked, or outside the isolated group or layer (see Object selection) → `{count}`. Update Selection: `select.update {}`
 replaces the objects of the saved selection last recalled in the document with the selected objects → `{name}`,
 one undo step. The command is enabled while objects are selected and the document holds that saved selection,
 under its own name or a name `select.editSaved` gave it; Undo and Redo do not change which saved selection is
@@ -8449,22 +8453,23 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 8, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 9, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
-  an absent or false flag includes the step. Files with an `edit.clear` step whose `points` is a nonempty array
-  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 8 so older builds refuse
-  them instead of deleting the whole envelope. Other files with an action whose `automaticAlignTo` is true, or with an
+  an absent or false flag includes the step. Files with an `edit.clear` step that has `meshPoints`
+  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 9. Other files with an
+  `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
+  top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
   version 7. Other files with View menu steps use version 6, files with Select Path steps and no View menu step use
   version 5, files with Select Object steps and neither use version 4, files with stops and none
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 8, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 9, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -22641,7 +22646,8 @@ here). While the contents are edited, clicks hit the content where it sits undis
 it. A mesh envelope's points have bezier handles (`kind.handles`, offsets
 right/left/down/up; none stored means the smooth mesh through the points, as older files have):
 `object.envelope.setMeshPoint {id, index, x, y, handle?}` and `object.mesh.movePoint`, `object.mesh.addLine` and
-`object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each). On the canvas a selected envelope
+`object.mesh.deletePoint` edit them like a gradient mesh's (one undo step each), and are errors while the contents are
+edited. On the canvas a selected envelope
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
 adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
@@ -22709,7 +22715,9 @@ drag of mesh points or handles. `command.batch` keeps a drag in progress as its 
 
 The Mesh tool and Direct Selection pick mesh points on gradient meshes and mesh envelopes, and the anchors of a top
 object envelope's outline. A click picks one point
-(its handles show); Shift-click adds a point or takes a picked one away. Direct Selection's marquee picks the points
+(its handles show); Shift-click adds a point or takes a picked one away. A Mesh tool click on a point selects its mesh or
+envelope. Shift-click adds the object to the selection or removes it when its last point is unpicked. Dragging picked
+points across multiple meshes or envelopes keeps their objects selected. Direct Selection's marquee picks the points
 inside it (Shift toggles them) and selects their meshes, as does a Lasso loop round them (Shift adds, Alt takes
 away); its click on a gradient mesh's line picks the line's two
 ends, and a click inside a patch picks the four points around it. The picked points show filled. Dragging one of them
@@ -22718,7 +22726,22 @@ and the arrow keys nudge them by the keyboard increment. The active tool lists t
 (`tool.setOption {}` returns them as `meshPoints: [{id, index}…]`). Switching between the Mesh tool, Direct Selection,
 the Lasso, the Polygonal Lasso and the Eyedropper keeps them picked, and so does a Cmd/Ctrl-click with the selection
 tool one of them lends; any other tool, Group Selection included, drops them. A plain Lasso click away from the art
-(`select.none`) unpicks them. The Eyedropper's options list them too.
+(`select.none`) unpicks them, and so do the commands that find the objects to select, which select them whole:
+`select.all`, `select.allOnArtboard`, `select.inverse`, `select.nextAbove`, `select.nextBelow`, `select.same.*`,
+`select.object.*` and the others `select.reselect` repeats. The Eyedropper's options list them too.
+
+Delete (`edit.clear`) with points picked removes the row and the column of mesh lines through each of them and leaves
+the mesh or envelope selected, in one undo step: a point on an edge has one line to remove, and a warp becomes a mesh
+envelope. The help page linked in Editing envelopes describes deleting anchor points of an envelope's mesh grid this
+way. These are VectorCraft's own rules: a gradient mesh does the same; with every point
+picked, as when a 1×1 mesh has its four corners picked, Delete deletes the object; and otherwise a picked corner has no
+line to remove, so with only corners picked Delete is an error that changes nothing. An object named in `meshPoints`
+of `edit.clear` stays selected. An empty list, `meshPoints: []`, ignores picked mesh points and applies the usual Clear
+behavior to the selection, including direct-selected path anchors. With `keepJoined: true`, Clear removes the selected
+anchor and keeps the path joined. The `points` parameter only accepts anchors on top object envelopes. A call can
+supply `meshPoints` or `points`. Delete returns an error if a picked point index is outside the object's current mesh or
+outline. Delete also uses points held by the Eyedropper.
+
 While a selected, editable mesh has
 points picked, an Eyedropper click or Shift-click on an image or other art samples the color under the pointer into
 those points alone as `paint.sampleColor {color, stroke: false, ids}` with the meshes that have points picked: one undo
