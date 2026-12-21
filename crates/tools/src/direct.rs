@@ -332,6 +332,8 @@ pub struct DirectSelectionTool {
     /// The drag snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
     hover: Option<HoverPoint>,
+    /// A visible direction-handle tip that would take a press, with its view and revision.
+    handle_hover: Option<(Point, Option<ScreenFrame>, (u64, u64), bool)>,
     segment_hover: Option<SegmentEdit>,
     guide: GuideEdit,
     /// The already selected anchor the press landed on: a click (no drag) selects it alone, as a
@@ -420,6 +422,7 @@ impl DirectSelectionTool {
             partial_grid: None,
             snapped: false,
             hover: None,
+            handle_hover: None,
             segment_hover: None,
             guide: GuideEdit::default(),
             click: None,
@@ -1285,6 +1288,7 @@ impl Tool for DirectSelectionTool {
     /// The pointer hovers nothing for the tool.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
+        self.handle_hover = None;
         self.bracket_hover = None;
         self.segment_hover = None;
     }
@@ -1442,6 +1446,7 @@ impl Tool for DirectSelectionTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         self.bracket_hover = (ev.kind == PointerKind::Move).then_some(ev.pos);
         // The session takes Cmd/Ctrl off the press it lends the tool for, while the drags after it
         // still carry it.
@@ -1459,7 +1464,10 @@ impl Tool for DirectSelectionTool {
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
-                self.hover = if self.group || !cx.highlight_anchors {
+                if !self.group && cx.smart_guides && cx.anchor_path_labels {
+                    self.handle_hover = self.hovered_handle(cx, p, ev.mods).map(|q| (q, cx.screen, cx.revision, cx.handles_multiple));
+                }
+                self.hover = if self.group || !cx.highlight_anchors || self.handle_hover.is_some() {
                     None
                 } else {
                     self.hovered_point(cx, p, ev.mods).map(|(owner, point)| HoverPoint {
@@ -1754,6 +1762,23 @@ impl Tool for DirectSelectionTool {
                 if let Some(target) = self.segment_hover.filter(|_| matches!(self.state, State::Idle)).and_then(|target| target.overlay(cx)) {
                     out.push(target);
                 }
+                if cx.smart_guides
+                    && cx.anchor_path_labels
+                    && matches!(self.state, State::Idle)
+                    && let Some((p, screen, revision, multiple)) = self.handle_hover
+                    && screen == cx.screen
+                    && revision == cx.revision
+                    && multiple == cx.handles_multiple
+                    && !self.bracket_hover.is_some_and(|pointer| {
+                        if cx.plane_widget.is_none() {
+                            return false;
+                        }
+                        let grid = PerspectiveGrid::current(cx.doc);
+                        grid.visible && grid.widget_hit_cx(cx, pointer).is_some()
+                    })
+                {
+                    out.push(Overlay::Label { p, text: "handle".into(), color: cx.smart_guide_color });
+                }
                 out.extend(self.guide.overlays(cx));
                 out
             }
@@ -1945,6 +1970,20 @@ fn frame_overlays(cx: &ToolContext, selected: &[(NodeId, Vec<AnchorRef>)]) -> Ve
 }
 
 impl DirectSelectionTool {
+    /// The direction-handle tip a press at `p` takes, after controls with higher priority.
+    fn hovered_handle(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Point> {
+        let (id, si, ai, out) = hit_handle(cx, p, cx.point_tol())?;
+        if (mods.cmd && !self.keeps_cmd_press(cx, p, mods))
+            || self.press_comes_before_mesh_point(cx, p, mods)
+            || self.mesh.hit(cx, &cx.selection.objects, p).is_some()
+        {
+            return None;
+        }
+        let path = drawn::drawn_part(cx.doc, id, handle_path)?;
+        let anchor = path.subpaths.get(si)?.anchors.get(ai)?;
+        Some(if out { anchor.h_out } else { anchor.h_in })
+    }
+
     /// The mark to show now: none once the view or whether its owner is selected differs from when
     /// the point was picked. A visible Plane Switching Widget takes priority at the cached pointer
     /// position, even if it appears after the pointer comes to rest.
