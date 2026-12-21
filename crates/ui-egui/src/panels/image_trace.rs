@@ -135,7 +135,6 @@ pub(crate) type Preset = (String, Value, Value, bool);
 
 /// The presets as `imageTrace.presets` listed them at a revision of the saved presets, and the rows
 /// and select entries made from them.
-// PLAN: the contract's `revision` field is the key of the memo `app.canvas.trace_presets`; it is not kept twice.
 #[derive(Debug)]
 pub(crate) struct PresetList {
     pub(crate) presets: Vec<Preset>,
@@ -153,13 +152,12 @@ impl PresetList {
     }
 }
 
-/// Every preset, built-in then saved. `imageTrace.presets` runs once for each revision of the saved
-/// presets ([`vectorcraft_engine::Session::trace_presets_revision`]); the list is kept in
-/// `app.canvas`, which the panel, the Control bar, Properties and Edit → Tracing Presets share.
+/// Every preset, built-in then saved. The panel, Control bar, Properties and Edit → Tracing Presets
+/// share this cache. A language change rebuilds the translated built-in labels.
 pub(crate) fn presets(app: &mut VectorcraftApp) -> Arc<PresetList> {
-    let revision = app.session.trace_presets_revision();
+    let cache_key = (app.session.trace_presets_revision(), crate::i18n::current());
     if let Some((key, list)) = &app.canvas.trace_presets
-        && *key == revision
+        && *key == cache_key
     {
         return list.clone();
     }
@@ -173,7 +171,7 @@ pub(crate) fn presets(app: &mut VectorcraftApp) -> Arc<PresetList> {
         })
         .unwrap_or_default();
     let list = Arc::new(PresetList::new(presets));
-    app.canvas.trace_presets = Some((revision, list.clone()));
+    app.canvas.trace_presets = Some((cache_key, list.clone()));
     list
 }
 

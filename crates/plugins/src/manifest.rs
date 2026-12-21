@@ -944,7 +944,7 @@ impl Manifest {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if Event::parse(name).is_none() {
                 return Err(Error::Manifest(format!(
-                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed or document.changed"
+                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed, document.changed, document.activated or document.closed"
                 )));
             }
             if self.events.get(..i).is_some_and(|before| before.contains(name)) {

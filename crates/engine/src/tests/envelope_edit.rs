@@ -133,6 +133,19 @@ fn mesh_envelopes_refuse_an_index_or_count_that_is_not_a_whole_number() {
 }
 
 #[test]
+fn envelope_point_edits_refuse_non_boolean_independent() {
+    let mut s = session();
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let (_, w) = enveloped(&mut s, "object.envelope.makeWithWarp", json!({"style": "arch", "bend": 50}));
+    for (id, cmd) in [(e, "object.mesh.movePoint"), (e, "object.envelope.setMeshPoint"), (w, "object.envelope.setMeshPoint")] {
+        let before = (node(&s, id), undo_len(&s));
+        let err = s.execute(cmd, &json!({"id": id.0, "index": 0, "x": 150, "y": 120, "handle": 0, "independent": "yes"})).unwrap_err();
+        assert!(err.to_string().contains("`independent`"), "{cmd}: {err}");
+        assert_eq!((node(&s, id), undo_len(&s)), before);
+    }
+}
+
+#[test]
 fn mesh_handles_turn_with_the_envelope_and_round_trip() {
     let mut s = session();
     let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
@@ -272,7 +285,7 @@ fn an_edited_warp_saves_resets_releases_and_expands_as_edited() {
 
 /// An edit of a warp's points that fails (an index out of range, here on the second of two
 /// warps) changes neither warp and adds no undo step; a warp that no grid follows closely enough
-/// shows no points and is refused, and so is a top object envelope.
+/// shows no points and is refused.
 #[test]
 fn a_warp_point_edit_that_fails_changes_nothing() {
     let mut s = session();
@@ -382,6 +395,699 @@ fn direct_selection_drags_a_warps_point_and_escape_gives_it_back() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, corner.x + 20.0, corner.y + 10.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, corner.x + 20.0, corner.y + 10.0), v).unwrap();
     assert!(matches!(kind(&s, e), EnvelopeKind::Warp { .. }), "{:?}", kind(&s, e));
+}
+
+/// A 200×100 rectangle at (100, 100) in a top object envelope whose outline is the same box with
+/// an anchor (number 1) on its top side at x = 200; Direct Selection is the tool.
+fn in_top_object(s: &mut Session) -> NodeId {
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let top = id_of(&s.execute("path.create", &json!({"d": "M100 100 L200 100 L300 100 L300 200 L100 200 Z"})).unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    e
+}
+
+#[test]
+fn locked_and_hidden_top_object_envelopes_refuse_outline_edits() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("object.lock", &json!({"ids": [e.0]})).unwrap();
+    let before = (node(&s, e), undo_len(&s));
+    for (cmd, params) in [
+        ("object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": 100, "y": 100})),
+        ("object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": 110, "y": 100})),
+        ("object.mesh.movePoints", json!({"id": e.0, "points": [0], "dx": 10, "dy": 0})),
+        ("object.mesh.deletePoint", json!({"id": e.0, "index": 1})),
+        ("object.envelope.setMeshPoint", json!({"id": e.0, "index": 0, "x": 110, "y": 100})),
+        ("edit.clear", json!({"points": [{"id": e.0, "index": 1}]})),
+    ] {
+        let err = s.execute(cmd, &params).unwrap_err();
+        assert!(err.to_string().contains("the object is hidden or locked"), "{cmd}: {err}");
+        assert_eq!((node(&s, e), undo_len(&s)), before, "{cmd}");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    s.execute("object.hide", &json!({"ids": [e.0]})).unwrap();
+    let before = (node(&s, e), undo_len(&s));
+    let err = s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "x": 110, "y": 100})).unwrap_err();
+    assert!(err.to_string().contains("the object is hidden or locked"), "{err}");
+    assert_eq!((node(&s, e), undo_len(&s)), before);
+}
+
+/// A point of an envelope named by its id can't go past the canvas's coordinate range, selected or
+/// not: the command fails and changes nothing.
+#[test]
+fn unselected_envelope_points_cannot_move_past_the_canvas() {
+    for top_object in [true, false] {
+        let mut s = session();
+        let e = if top_object { in_top_object(&mut s) } else { enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1})).1 };
+        s.execute("select.none", &json!({})).unwrap();
+        let before = node(&s, e);
+        let (undo, redo) = (undo_len(&s), s.doc().unwrap().history.redo.len());
+        let x = -2.0 * MAX_COORD;
+        for (cmd, params) in [
+            ("object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": x, "y": 100})),
+            ("object.mesh.movePoints", json!({"id": e.0, "points": [0], "dx": x, "dy": 0})),
+            ("object.envelope.setMeshPoint", json!({"id": e.0, "index": 0, "x": x, "y": 100})),
+        ] {
+            assert!(s.doc().unwrap().selection.objects.is_empty());
+            let err = s.execute(cmd, &params).unwrap_err();
+            assert!(err.to_string().contains("coordinate out of range"), "{cmd}, top object {top_object}: {err}");
+            assert_eq!(node(&s, e), before, "{cmd}, top object {top_object}");
+            assert_eq!((undo_len(&s), s.doc().unwrap().history.redo.len()), (undo, redo), "{cmd}, top object {top_object}");
+        }
+    }
+}
+
+/// An interior point of a mesh leaves the mesh's bounds as they were, and can't go past the
+/// canvas's coordinate range either.
+#[test]
+fn unselected_interior_mesh_points_cannot_move_past_the_canvas() {
+    let mut s = session();
+    let (_, e) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 200, "height": 100})).unwrap());
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    for id in [e, a] {
+        let (before, n) = (node(&s, id), undo_len(&s));
+        for (cmd, handle) in [("object.mesh.movePoint", None), ("object.mesh.movePoint", Some(0)), ("object.envelope.setMeshPoint", Some(0))] {
+            if id == a && cmd == "object.envelope.setMeshPoint" {
+                continue;
+            }
+            let mut params = json!({"id": id.0, "index": 4, "x": -2.0 * MAX_COORD, "y": 150});
+            if let Some(h) = handle {
+                params["handle"] = json!(h);
+            }
+            let err = s.execute(cmd, &params).unwrap_err();
+            assert!(err.to_string().contains("coordinate out of range"), "{cmd}: {err}");
+            assert_eq!((node(&s, id), undo_len(&s)), (before.clone(), n));
+        }
+    }
+}
+
+/// Run `f` on the outline of top object envelope `e`, without a command.
+fn set_outline(s: &mut Session, e: NodeId, f: impl FnOnce(&mut craft_geom::PathData)) {
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(e).unwrap();
+    let NodeKind::Envelope { kind, .. } = &mut n.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { path, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    f(path);
+}
+
+/// A handle end of an outline can't go past the canvas's coordinate range, also where the curve
+/// it bends stays inside: not when it is placed, and not when its anchor moves.
+#[test]
+fn unselected_outline_handles_cannot_move_past_the_canvas() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let x = -2.0 * MAX_COORD;
+    let refused = |s: &mut Session, cmd: &str, params: Value| {
+        let (before, undo) = (node(s, e), undo_len(s));
+        let err = s.execute(cmd, &params).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "{cmd} {params}: {err}");
+        assert_eq!((node(s, e), undo_len(s)), (before, undo), "{cmd} {params}");
+    };
+    for cmd in ["object.mesh.movePoint", "object.envelope.setMeshPoint"] {
+        for handle in [0, 1] {
+            refused(&mut s, cmd, json!({"id": e.0, "index": 0, "handle": handle, "x": x, "y": 100, "independent": true}));
+        }
+    }
+    // A handle end inside the range, on its edge.
+    let edge = json!({"id": e.0, "index": 0, "handle": 0, "x": -MAX_COORD, "y": 100, "independent": true});
+    s.execute("object.mesh.movePoint", &edge).unwrap();
+    assert!(drawn(&s, e).x0 > -0.6 * MAX_COORD, "the curve stays well inside");
+    refused(&mut s, "object.mesh.movePoints", json!({"id": e.0, "points": [0], "dx": -1, "dy": 0}));
+    refused(&mut s, "object.mesh.movePoint", json!({"id": e.0, "index": 0, "x": 99, "y": 100}));
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [0], "dx": 1, "dy": 0})).unwrap();
+}
+
+/// On an infinite canvas the points of a mesh envelope and of an outline can go past the range of a
+/// standard one, up to the infinite canvas's own limit.
+#[test]
+fn envelope_points_follow_the_canvas_kinds_coordinate_limit() {
+    for top_object in [true, false] {
+        let mut s = session();
+        s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+        let e = if top_object { in_top_object(&mut s) } else { enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1})).1 };
+        s.execute("select.none", &json!({})).unwrap();
+        let to = |x: f64| json!({"id": e.0, "index": 0, "x": x, "y": 100});
+        s.execute("object.mesh.movePoint", &to(-2.0 * MAX_COORD)).unwrap_or_else(|err| panic!("top object {top_object}: {err}"));
+        let before = node(&s, e);
+        let err = s.execute("object.mesh.movePoint", &to(-1.5 * vectorcraft_doc::MAX_COORD_INFINITE)).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "top object {top_object}: {err}");
+        assert_eq!(node(&s, e), before, "top object {top_object}");
+    }
+}
+
+/// An outline can come with a handle end past the canvas's coordinate range, as a path can. Its
+/// other points can still be edited, and that handle can be put back inside.
+#[test]
+fn a_handle_that_was_past_the_canvas_does_not_lock_the_outline() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let x = -1.5 * MAX_COORD;
+    set_outline(&mut s, e, |path| path.anchor_mut(0, 0).unwrap().h_out = Point::new(x, 100.0));
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 3, "x": 320, "y": 210})).unwrap();
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [2], "dx": 5, "dy": 0})).unwrap();
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "handle": 1, "x": 90, "y": 150, "independent": true})).unwrap();
+    assert_eq!(outline(&s, e).anchors().next().unwrap().2.h_out, Point::new(x, 100.0));
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "handle": 0, "x": 120, "y": 90})).unwrap();
+    assert_eq!(outline(&s, e).anchors().next().unwrap().2.h_out, Point::new(120.0, 90.0));
+    // Removing anchor 1 makes anchor 4 number 3, and leaves its handle there. The small subpath
+    // before them goes with two of its anchors.
+    set_outline(&mut s, e, |path| {
+        path.anchor_mut(0, 4).unwrap().h_out = Point::new(x, 200.0);
+        let small = [(150.0, 150.0), (155.0, 150.0), (155.0, 155.0)].map(|p| craft_geom::Anchor::corner(Point::from(p)));
+        path.subpaths.insert(0, craft_geom::SubPath::new(small.to_vec(), true));
+    });
+    let points = [0, 1, 4].map(|i| json!({"id": e.0, "index": i}));
+    s.execute("edit.clear", &json!({ "points": points })).unwrap();
+    let path = outline(&s, e);
+    assert_eq!((path.subpaths.len(), path.anchor_count()), (1, 4));
+    assert_eq!(path.anchors().nth(3).unwrap().2.h_out, Point::new(x, 200.0));
+}
+
+/// Another handle can't be put where one past the canvas's coordinate range is, also when that one
+/// turns back inside with it, as the handles of a smooth anchor do.
+#[test]
+fn a_handle_cannot_take_the_place_of_one_past_the_canvas() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let far = Point::new(MAX_COORD + 50.0, 100.0);
+    set_outline(&mut s, e, |path| *path.anchor_mut(0, 0).unwrap() = craft_geom::Anchor::smooth(Point::new(100.0, 100.0), far));
+    set_outline(&mut s, e, |path| path.anchor_mut(0, 0).unwrap().h_in = Point::new(90.0, 100.0));
+    let before = node(&s, e);
+    for (index, handle) in [(0, 1), (3, 0)] {
+        let p = json!({"id": e.0, "index": index, "handle": handle, "x": far.x, "y": far.y});
+        let err = s.execute("object.mesh.movePoint", &p).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "{p}: {err}");
+        assert_eq!(node(&s, e), before, "{p}");
+    }
+}
+
+/// Removing an anchor refits its neighbors' handles, so a removal that leaves the outline past the
+/// canvas's coordinate range fails and changes nothing, for an envelope that isn't selected too.
+#[test]
+fn unselected_envelope_outline_removal_checks_the_canvas_range() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    // Move a surviving corner beyond the limit. Deleting anchor 1 on the top edge leaves it there.
+    set_outline(&mut s, e, |path| {
+        let a = path.anchor_mut(0, 3).unwrap();
+        a.translate(Vec2::new(0.0, 2.0 * MAX_COORD - a.p.y));
+    });
+    let before = node(&s, e);
+    let (undo, redo) = (undo_len(&s), s.doc().unwrap().history.redo.len());
+    for (cmd, params) in [("object.mesh.deletePoint", json!({"id": e.0, "index": 1})), ("edit.clear", json!({"points": [{"id": e.0, "index": 1}]}))] {
+        let err = s.execute(cmd, &params).unwrap_err();
+        assert!(err.to_string().contains("coordinate out of range"), "{cmd}: {err}");
+        assert_eq!(node(&s, e), before, "{cmd}");
+        assert!(s.doc().unwrap().selection.objects.is_empty(), "{cmd}");
+        assert_eq!((undo_len(&s), s.doc().unwrap().history.redo.len()), (undo, redo), "{cmd}");
+    }
+}
+
+/// The outline of top object envelope `e`.
+fn outline(s: &Session, e: NodeId) -> craft_geom::PathData {
+    match kind(s, e) {
+        EnvelopeKind::TopObject { path, .. } => path,
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Where the anchors of top object envelope `e`'s outline are.
+fn outline_points(s: &Session, e: NodeId) -> Vec<Point> {
+    outline(s, e).anchors().map(|(.., a)| a.p).collect()
+}
+
+/// The box of the distorted contents of envelope `e`, as drawn (with their 1 pt stroke).
+fn drawn(s: &Session, e: NodeId) -> craft_geom::Rect {
+    vectorcraft_render::effects::expanded_live_group(Some(&s.doc().unwrap().doc), &node(s, e)).geometric_bounds().unwrap()
+}
+
+/// Press at `from`, drag to `to` and release there with `mods`.
+fn drag(s: &mut Session, from: (f64, f64), to: (f64, f64), mods: vectorcraft_tools::Mods) {
+    for (kind, (x, y)) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+        let mut ev = PointerEvent::new(kind, x, y);
+        ev.mods = mods;
+        s.pointer(&ev, ViewInfo::default()).unwrap();
+    }
+}
+
+fn click(s: &mut Session, at: (f64, f64), shift: bool) {
+    let mods = vectorcraft_tools::Mods { shift, ..Default::default() };
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        let mut ev = PointerEvent::new(kind, at.0, at.1);
+        ev.mods = mods;
+        s.pointer(&ev, ViewInfo::default()).unwrap();
+    }
+}
+
+/// Direct Selection drags an anchor of a top object envelope's outline: the drawn contents follow,
+/// the envelope stays a top object envelope, and the drag is one undo step, or none for a drag
+/// that ends where it began. While the contents are edited a drag there leaves the outline's shape alone.
+#[test]
+fn direct_selection_reshapes_a_top_object_envelope() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let (before, n) = (node(&s, e), undo_len(&s));
+    let none = vectorcraft_tools::Mods::default();
+    assert!((drawn(&s, e).y0 - 100.0).abs() < 2.0);
+    drag(&mut s, (200.0, 100.0), (210.0, 60.0), none);
+    // The other anchors stay, which a drag of the whole envelope would move.
+    let points = [(100.0, 100.0), (210.0, 60.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)].map(Point::from);
+    assert_eq!(outline_points(&s, e), points);
+    assert!((drawn(&s, e).y0 - 60.0).abs() < 2.0, "{:?}", drawn(&s, e));
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, e), before);
+    drag(&mut s, (200.0, 100.0), (200.0, 100.0), none);
+    assert_eq!((node(&s, e), undo_len(&s)), (before.clone(), n), "nothing moved");
+
+    s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    let shape = |s: &Session| -> Vec<Vec2> {
+        let q = outline_points(s, e);
+        q.iter().map(|p| *p - q[0]).collect()
+    };
+    let before = shape(&s);
+    drag(&mut s, (200.0, 100.0), (210.0, 60.0), none);
+    assert_eq!(shape(&s), before, "the drag moves the art it presses, not an anchor");
+    let before = outline(&s, e);
+    for (cmd, p) in [
+        ("object.mesh.movePoint", json!({"id": e.0, "index": 1, "x": 0, "y": 0})),
+        ("object.envelope.setMeshPoint", json!({"id": e.0, "index": 1, "x": 0, "y": 0})),
+        ("object.mesh.movePoints", json!({"id": e.0, "points": [1], "dx": 5, "dy": 0})),
+        ("object.mesh.deletePoint", json!({"id": e.0, "index": 1})),
+        ("edit.clear", json!({"points": [{"id": e.0, "index": 1}]})),
+    ] {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains("Edit Contents")), "{cmd}: {r:?}");
+    }
+    assert_eq!(outline(&s, e), before);
+}
+
+/// Dragging a corner past other anchors keeps the contents' corner on it.
+#[test]
+fn a_dragged_corner_of_a_top_object_keeps_the_contents_corner() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    drag(&mut s, (100.0, 100.0), (190.0, 140.0), vectorcraft_tools::Mods::default());
+    let dragged = node(&s, e);
+    let map = EnvelopeMap::of(&dragged).unwrap();
+    assert!(map.at(0.0, 0.0).distance(Point::new(190.0, 140.0)) < 1e-6, "{:?}", map.at(0.0, 0.0));
+    assert!(map.at(1.0, 0.0).distance(Point::new(300.0, 100.0)) < 1e-6);
+}
+
+/// Shift-clicks and the marquee pick several anchors of an outline, which then move together in
+/// one undo step, by a drag and by the arrow keys' nudge.
+#[test]
+fn several_anchors_of_a_top_object_move_together() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let n = undo_len(&s);
+    click(&mut s, (200.0, 100.0), false);
+    click(&mut s, (300.0, 100.0), true);
+    drag(&mut s, (200.0, 100.0), (200.0, 80.0), vectorcraft_tools::Mods::default());
+    let at = |v: [(f64, f64); 5]| v.map(Point::from).to_vec();
+    assert_eq!(outline_points(&s, e), at([(100.0, 100.0), (200.0, 80.0), (300.0, 80.0), (300.0, 200.0), (100.0, 200.0)]));
+    assert_eq!(undo_len(&s), n + 1);
+    // The marquee round the bottom two.
+    drag(&mut s, (60.0, 180.0), (340.0, 230.0), vectorcraft_tools::Mods::default());
+    s.tool_key(vectorcraft_tools::ToolKey::Down, vectorcraft_tools::Mods::default(), ViewInfo::default()).unwrap();
+    let q = outline_points(&s, e);
+    assert_eq!((q[1], q[2]), (Point::new(200.0, 80.0), Point::new(300.0, 80.0)));
+    assert!(q[3].y > 200.0 && q[3].y == q[4].y, "{q:?}");
+    assert!(matches!(kind(&s, e), EnvelopeKind::TopObject { .. }));
+}
+
+/// A smooth anchor's handles turn together unless Alt is held; an outline's anchor has no up or
+/// down handle, and a bad index, handle or `independent` changes nothing.
+#[test]
+fn a_top_objects_handles_turn_together_unless_alt_is_held() {
+    let mut s = session();
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let top = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    let (i, top) = outline(&s, e).anchors().enumerate().find(|(_, (.., a))| a.p.y < 100.5).map(|(i, (.., a))| (i, *a)).unwrap();
+    click(&mut s, (top.p.x, top.p.y), false);
+    let to = (top.h_out.x, top.h_out.y - 20.0);
+    let moved = |s: &Session| *outline(s, e).anchors().nth(i).unwrap().2;
+    for alt in [false, true] {
+        drag(&mut s, (top.h_out.x, top.h_out.y), to, vectorcraft_tools::Mods { alt, ..Default::default() });
+        let q = moved(&s);
+        assert_eq!(q.h_out, Point::from(to), "alt {alt}");
+        assert_eq!(q.h_in == top.h_in, alt, "alt {alt}: {q:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(moved(&s), top);
+    }
+    let (before, n) = (node(&s, e), undo_len(&s));
+    for p in [
+        json!({"id": e.0, "index": 99, "x": 0, "y": 0}),
+        json!({"id": e.0, "index": i, "x": 0, "y": 0, "handle": 2}),
+        json!({"id": e.0, "index": i, "x": 0, "y": 0, "handle": 0, "independent": "yes"}),
+    ] {
+        for cmd in ["object.mesh.movePoint", "object.envelope.setMeshPoint"] {
+            assert!(matches!(s.execute(cmd, &p), Err(EngineError::BadParams { .. })), "{cmd} {p}");
+        }
+    }
+    // A handle and an anchor placed where they are.
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": i, "x": top.h_out.x, "y": top.h_out.y, "handle": 0})).unwrap();
+    s.execute("object.envelope.setMeshPoint", &json!({"id": e.0, "index": i, "x": top.p.x, "y": top.p.y})).unwrap();
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [i], "dx": 0, "dy": 0})).unwrap();
+    assert_eq!((node(&s, e), undo_len(&s)), (before, n));
+}
+
+/// The straight closing segment of an open outline has no handles to move.
+#[test]
+fn an_open_top_object_has_no_handles_on_its_closing_segment() {
+    let mut s = session();
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let top = id_of(&s.execute("path.create", &json!({"d": "M100 100 C150 100 250 100 300 100 L300 200 L100 200"})).unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    assert!(!outline(&s, e).subpaths[0].closed);
+    let (before, n) = (node(&s, e), undo_len(&s));
+    for cmd in ["object.mesh.movePoint", "object.envelope.setMeshPoint"] {
+        for (index, handle) in [(0, 1), (3, 0)] {
+            let r = s.execute(cmd, &json!({"id": e.0, "index": index, "handle": handle, "x": 120, "y": 80}));
+            assert!(matches!(r, Err(EngineError::BadParams { msg, .. }) if msg.contains("straight closing segment")));
+            assert_eq!((node(&s, e), undo_len(&s)), (before.clone(), n));
+        }
+    }
+    let first = outline(&s, e).subpaths[0].anchors[0];
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 0, "handle": 0, "x": 150, "y": 80})).unwrap();
+    let moved = outline(&s, e).subpaths[0].anchors[0];
+    assert_eq!(moved.h_out, Point::new(150.0, 80.0));
+    assert_eq!(moved.h_in, first.h_in);
+    assert_eq!(undo_len(&s), n + 1);
+}
+
+/// Delete with an anchor of an outline picked removes the anchor and keeps the envelope selected,
+/// in one undo step that the journal repeats; the anchors left are unpicked. Too few anchors left
+/// is an error that changes nothing, and with every anchor picked the envelope is deleted.
+#[test]
+fn delete_removes_the_picked_anchors_of_a_top_object() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let n = undo_len(&s);
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 1, "x": 200, "y": 50})).unwrap();
+    let bent = node(&s, e);
+    click(&mut s, (200.0, 50.0), false);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!(outline_points(&s, e), [(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)].map(Point::from));
+    assert!((drawn(&s, e).y0 - 100.0).abs() < 2.0, "{:?}", drawn(&s, e));
+    assert_eq!((undo_len(&s), &s.doc().unwrap().selection.objects), (n + 2, &vec![e]));
+    assert!(s.tool_mesh_points().is_none());
+    let (cmd, params) = s.journal.last().unwrap().clone();
+    assert_eq!((cmd.as_str(), &params["points"]), ("edit.clear", &json!([{"id": e.0, "points": [1]}])));
+    let after = node(&s, e);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(node(&s, e), bent);
+    s.execute(&cmd, &params).unwrap();
+    assert_eq!(node(&s, e), after, "the journal repeats it with nothing picked");
+
+    // Two of the four left: two anchors make no outline.
+    click(&mut s, (100.0, 100.0), false);
+    click(&mut s, (300.0, 100.0), true);
+    let n = undo_len(&s);
+    assert!(s.execute("edit.clear", &json!({})).is_err());
+    assert_eq!((node(&s, e), undo_len(&s)), (after, n));
+    click(&mut s, (300.0, 200.0), true);
+    click(&mut s, (100.0, 200.0), true);
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(e).is_none(), "every anchor picked");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.set_tool_option("meshPoints", &json!([]));
+    assert!(s.tool_mesh_points().is_none());
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(e).is_none());
+    let (cmd, params) = s.journal.last().unwrap().clone();
+    assert_eq!((cmd.as_str(), &params["points"]), ("edit.clear", &json!([])));
+    s.execute("edit.undo", &json!({})).unwrap();
+    click(&mut s, (100.0, 100.0), false);
+    assert!(s.tool_mesh_points().is_some_and(|p| p.contains(&(e, 0))));
+    s.execute(&cmd, &params).unwrap();
+    assert!(s.doc().unwrap().doc.node(e).is_none());
+}
+
+#[test]
+fn saved_clear_without_points_deletes_the_whole_envelope() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    click(&mut s, (100.0, 100.0), false);
+    assert!(s.tool_mesh_points().is_some_and(|p| p.contains(&(e, 0))));
+    s.replay("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(e).is_none());
+}
+
+#[test]
+fn delete_refuses_outline_picks_inside_a_selected_group() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap());
+    s.execute("select.set", &json!({"ids": [e.0, a.0]})).unwrap();
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let before = (node(&s, g), undo_len(&s));
+    let err = s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 1}]})).unwrap_err();
+    assert!(err.to_string().contains("`points` names an envelope inside a selected object"), "{err}");
+    assert_eq!((node(&s, g), undo_len(&s)), before);
+}
+
+/// An index past one envelope's outline fails the whole removal, the other envelope's included.
+#[test]
+fn delete_with_an_invalid_outline_index_changes_neither_envelope() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let f = in_top_object(&mut s);
+    s.execute("select.set", &json!({"ids": [e.0, f.0]})).unwrap();
+    let before = (node(&s, e), node(&s, f), undo_len(&s));
+    assert!(s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 1}, {"id": f.0, "index": 99999}]})).is_err());
+    assert_eq!((node(&s, e), node(&s, f), undo_len(&s)), before);
+}
+
+/// A point deleted or a line added by a command gives the points after it other numbers, so the
+/// tool's picked points of that object are unpicked, and those of another object stay picked.
+#[test]
+fn renumbered_points_of_an_object_are_unpicked() {
+    let mut s = session();
+    let (_, m) = enveloped(&mut s, "object.envelope.makeWithMesh", json!({"rows": 2, "cols": 2}));
+    let e = in_top_object(&mut s);
+    let picks = json!([{"id": m.0, "index": 8}, {"id": e.0, "index": 2}]);
+    for (cmd, p, left) in [
+        ("object.mesh.deletePoint", json!({"id": e.0, "index": 1}), m),
+        ("edit.undo", json!({}), m),
+        ("edit.redo", json!({}), m),
+        ("object.mesh.addLine", json!({"id": m.0, "x": 130, "y": 120}), e),
+        ("object.mesh.deletePoint", json!({"id": m.0, "index": 5}), e),
+    ] {
+        s.set_tool_option("meshPoints", &picks);
+        s.execute(cmd, &p).unwrap();
+        let picked = s.tool_mesh_points().unwrap();
+        assert!(picked.iter().all(|(id, _)| *id == left) && picked.len() == 1, "{picked:?}");
+    }
+
+    let g = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 100, "height": 100})).unwrap());
+    s.execute("object.mesh.create", &json!({"ids": [g.0], "rows": 1, "cols": 1})).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": g.0, "index": 0}, {"id": e.0, "index": 1}]));
+    let picked = s.tool_mesh_points().unwrap().clone();
+    let NodeKind::Mesh(before) = node(&s, g).kind else { panic!("expected a gradient mesh") };
+    let q = before.points[0].p;
+    s.execute("object.mesh.addLine", &json!({"id": g.0, "x": q.x, "y": q.y, "color": "#ff0000"})).unwrap();
+    let NodeKind::Mesh(after) = node(&s, g).kind else { panic!("expected a gradient mesh") };
+    assert_eq!((after.rows, after.cols), (before.rows, before.cols));
+    assert_ne!(after.points[0].color, before.points[0].color);
+    assert_eq!(s.tool_mesh_points(), Some(&picked));
+
+    // A batch that fails after its first step gives back the document and the picks.
+    let (before, add) = (node(&s, g), json!({"command": "object.mesh.addLine", "params": {"id": g.0, "x": 450, "y": 150}}));
+    let fails = json!({"commands": [add,{"command": "object.mesh.addLine", "params": {"id": g.0, "x": 900, "y": 900}}]});
+    assert!(s.execute("command.batch", &fails).is_err());
+    assert_eq!((node(&s, g), s.tool_mesh_points()), (before, Some(&picked)));
+    // Steps that work unpick the renumbered mesh alone.
+    s.execute("command.batch", &json!({"commands": [add]})).unwrap();
+    assert_eq!(s.tool_mesh_points().unwrap().iter().copied().collect::<Vec<_>>(), [(e, 1)]);
+}
+
+/// The Eyedropper returns held outline picks only while their point numbers still match.
+#[test]
+fn eyedropper_returns_only_valid_outline_picks() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let v = ViewInfo::default();
+    click(&mut s, (300.0, 100.0), false);
+    let picked = s.tool_mesh_points().unwrap().clone();
+    assert_eq!(picked.iter().copied().collect::<Vec<_>>(), [(e, 2)]);
+
+    s.select_tool("eyedropper", v).unwrap();
+    assert!(s.tool_mesh_points().is_none());
+    s.execute("object.move", &json!({"ids": [e.0], "dx": 10, "dy": 0})).unwrap();
+    s.select_tool("directSelection", v).unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&picked));
+
+    s.select_tool("eyedropper", v).unwrap();
+    let params = json!({"id": e.0, "index": 1});
+    s.begin_interaction("Delete Point").unwrap();
+    s.preview("object.mesh.deletePoint", &params).unwrap();
+    assert!(s.tool_options().get("meshPoints").is_none());
+    s.cancel_interaction().unwrap();
+    s.select_tool("directSelection", v).unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&picked));
+
+    s.select_tool("eyedropper", v).unwrap();
+    s.execute("object.mesh.deletePoint", &params).unwrap();
+    s.select_tool("directSelection", v).unwrap();
+    assert!(s.tool_mesh_points().is_none_or(|points| points.iter().all(|(id, _)| *id != e)));
+}
+
+/// A tool that lends its place while a key is held unpicks the anchors that got other numbers
+/// meanwhile, so it doesn't come back with other anchors picked.
+#[test]
+fn the_lending_tool_drops_renumbered_outline_picks() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    let v = ViewInfo::default();
+    click(&mut s, (300.0, 100.0), false);
+    let picked = s.tool_mesh_points().unwrap().clone();
+    s.select_tool("eyedropper", v).unwrap();
+    let lent = s.make_tool("selection");
+    s.lender = Some(std::mem::replace(&mut s.tool, lent));
+
+    s.execute("object.move", &json!({"ids": [e.0], "dx": 10, "dy": 0})).unwrap();
+    assert_eq!(s.lender.as_ref().unwrap().held_mesh_points(), Some(&picked));
+    s.execute("object.mesh.deletePoint", &json!({"id": e.0, "index": 1})).unwrap();
+    s.give_back_tool(v).unwrap();
+    s.select_tool("directSelection", v).unwrap();
+    assert!(s.tool_mesh_points().is_none_or(|points| points.iter().all(|(id, _)| *id != e)));
+}
+
+/// Canceling a preview that renumbered an outline's anchors gives back the picks it dropped, and
+/// keeping it leaves them dropped. An independent edit that renumbers the baseline leaves them dropped too.
+#[test]
+fn cancel_restores_points_unpicked_by_a_preview() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    click(&mut s, (200.0, 100.0), false);
+    let picked = s.tool_mesh_points().unwrap().clone();
+    assert_eq!(picked.len(), 1);
+    assert!(picked.contains(&(e, 1)));
+    let before = node(&s, e);
+    let params = json!({"id": e.0, "index": 1});
+
+    s.begin_interaction("Delete Point").unwrap();
+    s.preview("edit.clear", &json!({})).unwrap();
+    assert_eq!(outline(&s, e).anchor_count(), 4);
+    assert!(s.tool_mesh_points().is_none());
+    s.preview("edit.clear", &json!({})).unwrap();
+    assert_eq!(outline(&s, e).anchor_count(), 4);
+    assert!(s.tool_mesh_points().is_none());
+    s.cancel_interaction().unwrap();
+    assert_eq!(node(&s, e), before);
+    assert_eq!(s.tool_mesh_points(), Some(&picked));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![e]);
+
+    s.begin_interaction("Delete Point").unwrap();
+    s.preview("object.mesh.deletePoint", &params).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(outline(&s, e).anchor_count(), 4);
+    assert!(s.tool_mesh_points().is_none());
+
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    click(&mut s, (200.0, 100.0), false);
+    assert!(s.tool_mesh_points().is_some_and(|p| p.contains(&(e, 1))));
+    let n = undo_len(&s);
+    s.begin_interaction("Delete Point").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.mesh.deletePoint", &json!({"id": e.0, "index": 1})).unwrap();
+    assert_eq!(outline(&s, e).anchor_count(), 4);
+    assert!(s.tool_mesh_points().is_none());
+    s.execute("object.mesh.deletePoint", &json!({"id": e.0, "index": 0})).unwrap();
+    assert!(s.in_interaction());
+    s.cancel_interaction().unwrap();
+    assert_eq!(outline_points(&s, e), [(200.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)].map(Point::from));
+    assert_eq!(undo_len(&s), n + 1);
+    assert!(s.tool_mesh_points().is_none());
+}
+
+/// Delete takes the picked anchors of an outline, the direct-selected anchors of a path and an
+/// object selected whole in one undo step. `points` is refused with `ids` and for other objects.
+#[test]
+fn delete_takes_outline_anchors_with_the_rest_of_the_selection() {
+    let mut s = session();
+    let whole = id_of(&s.execute("shape.rectangle", &json!({"x": 400, "y": 100, "width": 50, "height": 50})).unwrap());
+    let line = id_of(&s.execute("path.create", &json!({"d": "M400 300 L450 300 L500 300"})).unwrap());
+    let e = in_top_object(&mut s);
+    let points = json!([{"id": e.0, "index": 1}]);
+    let bad =
+        [json!({"points": points, "ids": [e.0]}), json!({"points": [{"id": whole.0, "index": 0}]}), json!({"points": [{"id": e.0, "points": []}]})];
+    for p in bad {
+        assert!(s.execute("edit.clear", &p).is_err(), "{p}");
+    }
+    let start = s.doc().unwrap().doc.clone();
+    let n = undo_len(&s);
+    // Named with nothing selected, the anchor goes and its envelope is selected.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({"points": points})).unwrap();
+    assert_eq!((outline(&s, e).anchor_count(), s.doc().unwrap().selection.objects.clone()), (4, vec![e]));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, start);
+    s.execute("select.set", &json!({"ids": [whole.0, e.0]})).unwrap();
+    s.execute("edit.clear", &json!({"points": points})).unwrap();
+    assert!(s.doc().unwrap().doc.node(whole).is_none());
+    assert_eq!((outline(&s, e).anchor_count(), undo_len(&s)), (4, n + 1));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![e]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, start);
+
+    s.execute("select.set", &json!({"ids": [whole.0, e.0]})).unwrap();
+    s.execute("select.anchors", &json!({"id": line.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
+    s.execute("edit.clear", &json!({"points": points})).unwrap();
+    assert!(s.doc().unwrap().doc.node(whole).is_none());
+    assert_eq!((outline(&s, e).anchor_count(), undo_len(&s)), (4, n + 1));
+    assert!(s.doc().unwrap().selection.objects.contains(&e), "the envelope stays selected");
+    let d = &s.doc().unwrap().doc;
+    let rest = d.layers[0].children().unwrap().iter().filter_map(|c| c.path_data()).map(|p| p.anchor_count()).sum::<usize>();
+    assert_eq!(rest, 2, "the line lost its last anchor");
+}
+
+/// The Mesh tool drags an outline's anchor and Alt-click removes one; a click inside adds no line.
+/// An outside command that removes an anchor ends a drag in progress.
+#[test]
+fn the_mesh_tool_edits_a_top_objects_anchors() {
+    let mut s = session();
+    let e = in_top_object(&mut s);
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    drag(&mut s, (200.0, 100.0), (200.0, 70.0), vectorcraft_tools::Mods::default());
+    assert_eq!(outline_points(&s, e)[1], Point::new(200.0, 70.0));
+    let before = node(&s, e);
+    click(&mut s, (200.0, 150.0), false);
+    assert_eq!(node(&s, e), before, "no line through a top object");
+    // The drag's anchor numbers stop fitting the outline.
+    let v = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 200.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 320.0, 220.0), v).unwrap();
+    assert!(s.tool_mesh_points().unwrap().contains(&(e, 3)));
+    s.execute("object.mesh.deletePoint", &json!({"id": e.0, "index": 1})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 330.0, 230.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 330.0, 230.0), v).unwrap();
+    assert_eq!(outline_points(&s, e), [(100.0, 100.0), (300.0, 100.0), (300.0, 200.0), (100.0, 200.0)].map(Point::from));
+    assert!(s.tool_mesh_points().is_none_or(|picked| picked.iter().all(|(id, _)| *id != e)));
+    let alt = vectorcraft_tools::Mods { alt: true, ..Default::default() };
+    let n = undo_len(&s);
+    drag(&mut s, (300.0, 200.0), (300.0, 200.0), alt);
+    assert_eq!((outline(&s, e).anchor_count(), undo_len(&s)), (3, n + 1));
+    assert!(s.execute("object.mesh.deletePoint", &json!({"id": e.0, "index": 0})).is_err(), "three anchors are the fewest");
+    assert!(s.execute("object.mesh.deletePoint", &json!({"id": e.0, "index": 3})).is_err());
+    assert_eq!(undo_len(&s), n + 1);
 }
 
 #[test]

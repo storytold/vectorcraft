@@ -137,6 +137,8 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
 
     let mut app = app_with_doc();
+    let files = crate::tests_folder::Folder::new("home-edit-original");
+    let path = files.file("linked.png", b"linked image");
     let id = app
         .session
         .edit("Place linked image", |doc, _| {
@@ -145,7 +147,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
                 width: 1,
                 height: 1,
                 xf: craft_geom::Affine::scale(1.0),
-                link: Some(LinkInfo::new("linked.png")),
+                link: Some(LinkInfo::new(&path)),
                 placement: Default::default(),
                 pixels: None,
             };
@@ -155,6 +157,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
         })
         .unwrap();
     app.run("select.all", json!({})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 0.0);
 
     let params = json!({});
     let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);

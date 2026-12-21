@@ -32,6 +32,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "selectSameTintPercent",
         "Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.",
     ),
+    (
+        "newDocumentClipboardPreset",
+        "New Document lists a Clipboard preset the size of the art you copied, opens on it, and marks the presets smaller than that art.",
+    ),
     ("showHomeScreen", "Shows the Home screen when no document is open; off, the window stays empty until you click Home."),
     (
         "usePreviewBounds",
@@ -247,6 +251,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
     ("highlightAnchorsOnHover", "With the Direct Selection tool, the anchor under the pointer is highlighted."),
+    (
+        "highlightNearestScissorsCut",
+        "With the Scissors tool, the nearest point a click could cut is highlighted while you hover, even while the pointer is not on that point.",
+    ),
     (
         "showHandlesMultipleAnchors",
         "Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.",

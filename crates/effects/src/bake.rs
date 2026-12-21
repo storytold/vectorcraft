@@ -699,7 +699,11 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // Groups and layers: Pathfinder, geometry effects and their own fills and strokes (type that
     // Transform effects only move stays type). The new pieces (results, outlines, copies, the
     // fills' and strokes' art) get ids of their own.
-    if let Some(m) = container_keeping_type(d, n).or_else(|| evaluate_container(Some(d), n)) {
+    let (keeping_type, incomplete) = crate::trial_effects(|| container_keeping_type(d, n));
+    if incomplete && keeping_type.is_some() {
+        crate::note_incomplete_effect();
+    }
+    if let Some(m) = keeping_type.or_else(|| evaluate_container(Some(d), n)) {
         return Some(bake_pieces(d, m));
     }
     if let Some(m) = bake_distorted_repeater(d, n) {
