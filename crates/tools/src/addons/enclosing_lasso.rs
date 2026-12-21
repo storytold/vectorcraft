@@ -87,9 +87,7 @@ fn node_inside(n: &Node, symbols: &SymbolBoxes, region: &Region) -> bool {
     match &n.kind {
         NodeKind::Path { path, rule, .. } => path_inside(path, *rule, filled, region),
         NodeKind::Compound { rule, .. } => n.stroke_path().is_some_and(|path| path_inside(&PathData::from_bezpath(&path), *rule, filled, region)),
-        _ => {
-            n.geometric_bounds_with(symbols).is_some_and(|b| path_inside(&PathData::from_bezpath(&b.to_path(0.01)), FillRule::NonZero, true, region))
-        }
+        _ => bounds.is_some_and(|b| path_inside(&PathData::from_bezpath(&b.to_path(0.01)), FillRule::NonZero, true, region)),
     }
 }
 
