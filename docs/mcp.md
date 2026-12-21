@@ -4091,6 +4091,16 @@ refuse a negative or fractional number with
 `start` and `end` in `type.changeCase` must fall between characters: an offset inside a character is refused with
 `` `start` and `end` must not fall inside a character ``, and the text and the undo history stay as they were.
 
+Without `ids`, `id`, `start` and `end`, `type.changeCase` changes the characters the Type tool has selected and keeps
+them selected, or every frame of the story after Select All in threaded text. When the changed characters flow into a
+frame the Type tool cannot edit (hidden, locked or outside the isolated group), it leaves a caret in the frame they were
+in, at the side they flowed out of, so a later `type.changeCase` without targets changes the selected type objects. With
+no characters selected it changes the selected type objects. This also holds in a step of `command.batch` and in an action. The journal records the characters as
+`selectedText` (`{id, start, end}`, or `{ids}` for a whole story), which a replay of the journal reads, and the replay
+selects the frame the characters end up in. A `selectedText` of any other shape fails with
+`` `selectedText` must be {id, start, end} or {ids} ``, one naming an object that is not in the document fails as `ids`
+does, and either leaves the text as it is.
+
 A step can use an earlier step's result, in `run` as in the `command_batch` tool. A parameter string that is exactly
 `$N` or `$N.path` takes that value from the result of step `N` (counting from 0, in the order they ran; `run --in`'s
 open isn't a step), and `$last…` from the step before. A path goes into objects by key and arrays by index:
