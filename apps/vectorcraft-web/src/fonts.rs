@@ -206,11 +206,7 @@ async fn fetch_limited(url: &str, integrity: &str, timeout_ms: i32, limit: Optio
 }
 
 /// Account for each browser stream chunk before copying it into wasm memory.
-async fn read_limited(
-    response: web_sys::Response,
-    limit: usize,
-    received: &Cell<usize>,
-) -> Result<Vec<u8>, String> {
+async fn read_limited(response: web_sys::Response, limit: usize, received: &Cell<usize>) -> Result<Vec<u8>, String> {
     let stream = response.body().ok_or("empty font response")?;
     let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(|error| js(error.into()))?;
     let result = async {
