@@ -236,6 +236,8 @@ pub(crate) struct TextLine {
     slots: Vec<Option<Slot>>,
     /// Original ToUnicode text of a retained horizontal ligature, keyed by its glyph index.
     file_glyph_text: HashMap<usize, String>,
+    /// The first character slot of the ActualText replacement on this horizontal line.
+    actual_slot_start: Option<usize>,
     /// Per character: authored logical order must survive visual-to-logical reconstruction.
     authored: Vec<bool>,
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
@@ -403,6 +405,7 @@ impl TextLine {
             text_bytes: 0,
             slots: vec![],
             file_glyph_text: HashMap::new(),
+            actual_slot_start: None,
             authored: vec![],
             filled: vec![],
             stroked: 0,
@@ -425,7 +428,27 @@ impl TextLine {
     /// Horizontal type whose characters are all read glyph by glyph from the font's mappings (none
     /// from the file's own ActualText).
     pub fn mapped(&self) -> bool {
-        self.upright.is_none() && !self.column && !self.authored.contains(&true)
+        self.horizontal() && !self.authored.contains(&true)
+    }
+
+    pub fn horizontal(&self) -> bool {
+        self.upright.is_none() && !self.column
+    }
+
+    pub fn record_actual_slot(&mut self, character: usize, advance: f64) {
+        if let Some(start) = self.actual_slot_start
+            && let Some(glyph) = self.baseline.len().checked_sub(1)
+            && let Some(slot) = self.slots.get_mut(start + character)
+        {
+            if character == 0
+                && slot
+                    .and_then(|first| self.baseline.get(first.glyph))
+                    .is_some_and(|origin| (self.baseline[glyph] - *origin).hypot() > self.at.size * 1e-3)
+            {
+                self.file_conflict = true;
+            }
+            *slot = Some(Slot { glyph, advance: Some(advance), characters: 1 });
+        }
     }
 
     pub fn remember_file_glyph_text(&mut self, text: String) {
@@ -628,9 +651,12 @@ impl TextLine {
         self.record_filled(look, at, content);
         self.text_bytes = self.text_bytes.saturating_add(text.len());
         if !pen {
+            if matches!(content, TextContent::Actual(_)) {
+                self.actual_slot_start = Some(self.slots.len());
+            }
             let characters = text.chars().count();
             let one = characters == 1 && !content.authored();
-            self.slots.push(Some(Slot { glyph, advance: one.then_some(advance), characters }));
+            self.slots.push(Some(Slot { glyph, advance: one.then_some(advance), characters: if content.authored() { 1 } else { characters } }));
             self.slots.extend(std::iter::repeat_n(None, characters.saturating_sub(1)));
             self.authored.extend(text.chars().map(|_| content.authored()));
         }

@@ -223,14 +223,41 @@ fn two_glyphs_pdf() -> Vec<u8> {
 /// top) as `d` draws it: type laid out by `db` and outline paths, which an import may merge into
 /// one path for the page, so their subpaths are told apart by the line they lie on.
 fn glyph_ink(db: &FontDb, d: &Document) -> Vec<Rect> {
-    let mut lines: [Option<Rect>; 3] = [None; 3];
+    line_subpaths(db, d).into_iter().filter_map(|l| l.into_iter().reduce(|a, b| a.union(b))).collect()
+}
+
+/// The ink boxes of the separate glyphs on each of the page's three lines as `d` draws them (see
+/// [`glyph_ink`]), left to right. Subpaths whose boxes overlap belong to one glyph (a letter and its
+/// counters).
+fn glyph_boxes(db: &FontDb, d: &Document) -> Vec<Vec<Rect>> {
+    let overlaps = |a: &Rect, b: &Rect| a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+    line_subpaths(db, d)
+        .into_iter()
+        .filter(|l| !l.is_empty())
+        .map(|subpaths| {
+            let mut glyphs: Vec<Rect> = Vec::new();
+            for mut ink in subpaths {
+                while let Some(i) = glyphs.iter().position(|g| overlaps(g, &ink)) {
+                    ink = ink.union(glyphs.swap_remove(i));
+                }
+                glyphs.push(ink);
+            }
+            glyphs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+            glyphs
+        })
+        .collect()
+}
+
+/// The ink box of each subpath `d` draws, by the line of the page it lies on (see [`glyph_ink`]).
+fn line_subpaths(db: &FontDb, d: &Document) -> [Vec<Rect>; 3] {
+    let mut lines: [Vec<Rect>; 3] = Default::default();
     let mut add = |path: &kurbo::BezPath| {
         let mut start = 0;
         let els = path.elements();
         for end in (1..=els.len()).filter(|&e| e == els.len() || matches!(els[e], kurbo::PathEl::MoveTo(_))) {
             let ink = kurbo::BezPath::from_vec(els[start..end].to_vec()).bounding_box();
             let line = usize::from(ink.center().y > 70.0) + usize::from(ink.center().y > 130.0);
-            lines[line] = Some(lines[line].map_or(ink, |l| l.union(ink)));
+            lines[line].push(ink);
             start = end;
         }
     };
@@ -244,7 +271,7 @@ fn glyph_ink(db: &FontDb, d: &Document) -> Vec<Rect> {
             add(&path.to_bezpath());
         }
     });
-    lines.into_iter().flatten().collect()
+    lines
 }
 
 /// Two different glyphs of the embedded font that map to one character (a normal and an alternate
@@ -631,6 +658,152 @@ fn a_ligature_too_long_for_the_kept_font_keeps_its_line_as_outlines() {
     let report = import(&pdf.finish().unwrap());
     assert!(texts(&report.document).is_empty(), "the line is outlines");
     assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
+/// A page of lines in the embedded font, each `(y, glyphs, text, ranges)`: the glyphs of the
+/// characters `glyphs`, at `y` pt from the top, standing for `text`, glyph `i` for the bytes
+/// `ranges[i]` of it. The writer names a glyph's characters in the ToUnicode map the first time it
+/// draws the glyph, and wraps a later use for other characters, or a cluster of glyphs for one
+/// stretch of text, in a span with those characters as its ActualText.
+fn tagged_pdf(lines: &[(f32, &str, &str, &[std::ops::Range<usize>])]) -> Vec<u8> {
+    tagged_pdf_with_spacing(lines, |_, _| 0.0)
+}
+
+fn tagged_pdf_with_spacing(lines: &[(f32, &str, &str, &[std::ops::Range<usize>])], extra_advance: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    let face = FontDb::global().face("Source Serif 4", "Regular").unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+    let mut s = page.surface();
+    let font = Font::new(uninstalled_serif().into(), 0).unwrap();
+    for (line, &(y, glyphs, text, ranges)) in lines.iter().enumerate() {
+        let glyphs: Vec<KrillaGlyph> = glyphs
+            .chars()
+            .zip(ranges)
+            .enumerate()
+            .map(|(index, (c, r))| {
+                let g = face.glyph_for(c);
+                let advance = (face.advance(g) / face.units_per_em()) as f32 + extra_advance(line, index);
+                KrillaGlyph::new(GlyphId::new(g), advance, 0.0, 0.0, 0.0, r.clone(), None)
+            })
+            .collect();
+        s.draw_glyphs(KPoint::from_xy(20.0, y), &glyphs, font.clone(), text, 30.0, false);
+    }
+    s.finish();
+    page.finish();
+    pdf.finish().unwrap()
+}
+
+/// One glyph per character of a three-letter text.
+const EACH: &[std::ops::Range<usize>] = &[0..1, 1..2, 2..3];
+
+/// Capitals whose spans name lowercase letters (type set in All Caps, its text kept in lowercase),
+/// in a font the file carries whose lowercase letters are drawn too: the font kept with the document
+/// would draw that line with the lowercase glyphs, so the line comes in as the capitals' outlines,
+/// where the file draws them, with the glyph conflict warning; the lines around it stay live type.
+#[test]
+fn capitals_named_as_lowercase_by_their_actual_text_keep_their_outlines() {
+    let db = FontDb::global();
+    // Drawn in this order so the capitals' own characters are named before the tagged line.
+    let bytes = tagged_pdf(&[(40.0, "abc", "abc", EACH), (160.0, "ABC", "ABC", EACH), (100.0, "ABC", "abc", EACH)]);
+    let reference = glyph_ink(db, &import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document);
+    assert_eq!(reference.len(), 3, "the file draws three lines: {reference:?}");
+
+    let imported = import(&bytes);
+    let mut text: Vec<String> = texts(&imported.document).iter().map(|t| t.plain_text()).collect();
+    text.sort();
+    assert_eq!(text, ["ABC", "abc"], "the tagged line is not live type");
+    assert!(imported.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", imported.warnings);
+    let got = glyph_ink(db, &imported.document);
+    assert_eq!(got.len(), reference.len(), "{got:?}");
+    for (got, want) in got.iter().zip(&reference) {
+        let off = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(off < 0.25, "{got:?} is {off} pt from the file's {want:?}");
+    }
+    // Each glyph, not only each line's ink, is where the file draws it.
+    let want = glyph_boxes(db, &import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap().document);
+    assert_eq!(want.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 3], "the file draws three glyphs on each line: {want:?}");
+    let got = glyph_boxes(db, &imported.document);
+    assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3, 3], "{got:?}");
+    for (got, want) in got.iter().flatten().zip(want.iter().flatten()) {
+        let off = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(off < 0.25, "glyph {got:?} is {off} pt from the file's {want:?}");
+    }
+}
+
+/// A span whose ActualText names the characters its glyphs draw (two glyphs set as one cluster)
+/// stays live type in the font kept with the document; one whose ActualText names a character its
+/// glyphs don't draw comes in as outlines, since the kept font would draw that character too.
+#[test]
+fn a_span_keeps_its_type_only_when_its_glyphs_draw_its_actual_text() {
+    let cluster = tagged_pdf(&[(40.0, "ab", "ab", &[0..1, 1..2]), (100.0, "ab", "ab", &[0..2, 0..2])]);
+    let r = import(&cluster);
+    // The two lines share their left edge, font and size, so the import joins them into one object
+    // with a hard return between them (#12833).
+    let text: Vec<String> = texts(&r.document).iter().flat_map(|t| t.plain_text().split('\n').map(str::to_owned).collect::<Vec<_>>()).collect();
+    assert_eq!(text, ["ab", "ab"], "both lines stay live type");
+    assert!(texts(&r.document).iter().all(|t| t.file_fonts.is_some()), "in the file's font");
+    assert!(!r.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", r.warnings);
+
+    let longer = tagged_pdf(&[(40.0, "ab", "ab", &[0..1, 1..2]), (100.0, "a", "ab", std::slice::from_ref(&(0..2)))]);
+    let r = import(&longer);
+    let text: Vec<String> = texts(&r.document).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(text, ["ab"], "the line whose span names an undrawn `b` is not live type");
+    assert!(r.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", r.warnings);
+    let db = FontDb::global();
+    let outline = import_with_report(&longer, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let expected = glyph_boxes(db, &outline.document);
+    let actual = glyph_boxes(db, &r.document);
+    assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(actual.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1], "the conflicting line keeps its drawn glyph");
+    let (got, want) = (actual[1][0], expected[1][0]);
+    let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+    assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
+}
+
+#[test]
+fn an_actual_text_ligature_keeps_its_outline_when_the_file_font_has_no_mapping() {
+    let db = FontDb::global();
+    let bytes = tagged_pdf(&[(40.0, "fix", "fix", EACH), (100.0, "ﬁ", "fi", std::slice::from_ref(&(0..2))), (160.0, "ﬁx", "fix", &[0..3, 0..3])]);
+    let outline = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let expected = glyph_boxes(db, &outline.document);
+    let actual = glyph_boxes(db, &import(&bytes).document);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(actual.len(), 3);
+    assert_eq!(expected[2].len(), 2);
+    assert_eq!(actual[2].len(), expected[2].len(), "the ActualText line keeps its ligature as one glyph");
+    for (got, want) in actual[2].iter().zip(&expected[2]) {
+        let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
+    }
+}
+
+#[test]
+fn actual_text_keeps_blank_ink_and_nonstandard_spacing_in_a_file_font() {
+    let lines = [
+        (40.0, "abc ", "abc ", &[0..1, 1..2, 2..3, 3..4][..]),
+        (100.0, " ", "b", std::slice::from_ref(&(0..1))),
+        (160.0, "abc", "abc", &[0..3, 0..3, 0..3]),
+    ];
+    let bytes = tagged_pdf_with_spacing(&lines, |line, glyph| match (line, glyph) {
+        (2, 0) => 0.18,
+        (2, 1) => -0.07,
+        _ => 0.0,
+    });
+    let outline = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let imported = import(&bytes);
+    let db = FontDb::global();
+    let expected = glyph_boxes(db, &outline.document);
+    let actual = glyph_boxes(db, &imported.document);
+    assert_eq!(expected.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+    assert_eq!(actual.iter().map(Vec::len).collect::<Vec<_>>(), [3, 3]);
+    assert!(imported.warnings.iter().any(|warning| warning == CONFLICTING_GLYPHS_NOTE));
+    let editable_lines: usize =
+        texts(&imported.document).iter().map(|text| text.plain_text().lines().filter(|line| line.trim() == "abc").count()).sum();
+    assert_eq!(editable_lines, 2);
+    for (got, want) in actual[1].iter().zip(&expected[1]) {
+        let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
+    }
 }
 
 /// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:

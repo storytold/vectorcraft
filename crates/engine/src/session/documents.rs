@@ -93,6 +93,7 @@ impl Session {
             histories_seen: None,
             tool: vectorcraft_tools::create("selection"),
             lender: None,
+            returning_lender: None,
             back_to_painter: None,
             stop_pick: None,
             freeform_point_pick: None,

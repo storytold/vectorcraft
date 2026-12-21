@@ -151,6 +151,8 @@ pub struct Session {
     /// While Cmd lends `tool` (a selection tool) for a drag: the tool it was lent to, which comes
     /// back as it was at the release ([`Session::pointer`]).
     pub(crate) lender: Option<Box<dyn Tool>>,
+    /// The lender available to preview cancellation while the borrowed tool deactivates.
+    pub(crate) returning_lender: Option<Box<dyn Tool>>,
     /// While tool actions that end by switching back to a tool that paints with the chosen colors
     /// are applied (the Eyedropper's sample into a stop of the Live Paint Bucket's gradient), and
     /// while a tool such a tool lent is deactivated as it goes back, that tool's id: their paint

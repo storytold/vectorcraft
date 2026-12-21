@@ -45,6 +45,8 @@ pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_chan
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
+/// The shared craft-fonts manifest reader, also used by the web font loader.
+pub use craft_fonts_build::parse_manifest as parse_font_manifest;
 pub use features::{
     EXTRA_FEATURES, FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES,
     OtFeatures, explicit_ligatures, ligatures_suppressed_by,

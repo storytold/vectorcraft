@@ -8,9 +8,9 @@
 //! font program: Type 1, CFF or TrueType, simple or CID-keyed) with the width the file gives it, for
 //! the character the file says it shows (its `ToUnicode` map, or what the import reads from the
 //! font program). The first glyph of each character is kept; a line using a different glyph for
-//! that character is imported as outlines instead. A glyph the file says shows several characters
-//! (a ligature such as `fi`) is kept the same way for those characters, and the font draws it
-//! wherever they follow one another.
+//! that character is imported as outlines, as is a line whose ActualText names characters that
+//! its glyphs do not draw. The retained font can draw a glyph such as `fi` when the PDF maps it
+//! to several characters.
 
 use std::collections::{HashMap, HashSet};
 
