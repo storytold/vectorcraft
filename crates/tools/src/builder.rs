@@ -677,14 +677,15 @@ impl Tool for ShapeBuilderTool {
                 }
                 self.stroke = None;
                 let roots = sorted_roots(cx.doc, &cx.selection.objects);
-                let points = split.map_or(points, |q| vec![q]);
-                let pts: Vec<Value> = points.iter().map(|q| json!([q.x, q.y])).collect();
-                let mut params = json!({ "ids": json_ids(&roots), "points": pts, "erase": erase, "gap": self.gap() });
+                let mut params = json!({ "ids": json_ids(&roots), "points": null, "erase": erase, "gap": self.gap() });
                 if let Some((a, b)) = marquee
                     && let Some(o) = params.as_object_mut()
                 {
                     o.remove("points");
                     o.insert("rect".into(), json!([a.x, a.y, b.x - a.x, b.y - a.y]));
+                } else {
+                    let points = split.map_or(points, |q| vec![q]);
+                    params["points"] = Value::Array(points.iter().map(|q| json!([q.x, q.y])).collect());
                 }
                 if let Some(t) = Self::line_tol(cx, erase) {
                     params["tolerance"] = json!(t);
