@@ -350,9 +350,14 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
 /// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
+    check_bleed(doc, bleed, artboards, non_printing, false).0
+}
+
+/// Check both bleed concerns in the same walk of printable artwork.
+fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool, check_neighbours: bool) -> (usize, bool) {
     let bleed = bleed.map(|b| if b.is_finite() && b > EDGE_TOLERANCE { b } else { 0.0 });
     if bleed.iter().all(|b| *b == 0.0) {
-        return 0;
+        return (0, false);
     }
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
@@ -360,6 +365,15 @@ pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize
     };
     let symbols = doc.symbol_boxes();
     let mut count = 0;
+    let mut neighbours = false;
+    let mut check = |b: craft_geom::Rect| {
+        if b.area() > 0.0 {
+            count += usize::from(trims.iter().any(|t| stops_short(b, *t, bleed)));
+            if check_neighbours && !neighbours && doc.artboards.len() > 1 {
+                neighbours = neighbouring_bleed(b, &trims, doc, bleed);
+            }
+        }
+    };
     // Each object with the clipping path of the layers above it.
     let mut stack: Vec<(&Node, Option<craft_geom::Rect>)> = doc.layers.iter().map(|l| (&**l, None)).collect();
     while let Some((n, clip)) = stack.pop() {
@@ -377,9 +391,7 @@ pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize
                     && let Drawn::Bounds(b) = clip_paint_drawn(first, inner, &symbols)
                 {
                     let b = clip.map_or(b, |c| c.intersect(b));
-                    if b.area() > 0.0 && trims.iter().any(|t| stops_short(b, *t, bleed)) {
-                        count += 1;
-                    }
+                    check(b);
                 }
                 (Some(inner), children.get(1..).unwrap_or_default())
             } else {
@@ -390,12 +402,23 @@ pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize
         }
         let Drawn::Bounds(b) = drawn_bounds(n, &symbols) else { continue };
         let b = clip.map_or(b, |c| c.intersect(b));
-        if b.area() > 0.0 && trims.iter().any(|t| stops_short(b, *t, bleed)) {
-            count += 1;
-        }
+        check(b);
     }
-    count
+    (count, neighbours)
 }
+
+/// Art centred on an artboard whose bounds reach the bleed of a different page, but not its trim.
+/// Bounds can overstate painted pixels, so the warning describes a possible intrusion.
+fn neighbouring_bleed(b: craft_geom::Rect, trims: &[craft_geom::Rect], doc: &Document, [top, bottom, left, right]: [f64; 4]) -> bool {
+    if !doc.artboards.iter().any(|a| a.rect.contains(b.center())) {
+        return false;
+    }
+    trims.iter().any(|t| {
+        b.intersect(*t).area() == 0.0 && b.intersect(craft_geom::Rect::new(t.x0 - left, t.y0 - top, t.x1 + right, t.y1 + bottom)).area() > 0.0
+    })
+}
+
+pub const NEIGHBOURING_BLEED: &str = "Artwork from another artboard may appear in the bleed. Check the page before printing";
 
 /// What [`drawn_bounds`] finds an object draws.
 enum Drawn {
@@ -654,7 +677,11 @@ fn encode_carrying_at(
     // createLayers writes non-printing layers with /PrintState /OFF, so they count only with
     // includeNonPrinting, which writes them as printing art.
     let set = &opts.settings;
-    let short = if bleed_check { short_of_bleed(doc, page_bleed(&set.bleed, doc), opts.artboards.as_deref(), set.include_non_printing) } else { 0 };
+    let (short, neighbours) = if bleed_check {
+        check_bleed(doc, page_bleed(&set.bleed, doc), opts.artboards.as_deref(), set.include_non_printing, true)
+    } else {
+        (0, false)
+    };
     // The pages' background colors, behind the art (the editing data keeps them as colors).
     let pages = opts.artboards.clone().unwrap_or_else(|| (0..doc.artboards.len()).collect());
     let filled = super::export::with_artboard_fills(doc, p, pages).map_err(|e| bad(cmd, e))?;
@@ -673,6 +700,9 @@ fn encode_carrying_at(
     }
     // Art that reaches the trim edge but leaves part of the page's bleed empty.
     notes.extend(short_of_bleed_warning(short).map(Note::loss));
+    if neighbours {
+        notes.push(Note::loss(NEIGHBOURING_BLEED));
+    }
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
