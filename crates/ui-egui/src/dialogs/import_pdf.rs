@@ -633,7 +633,8 @@ fn offer_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<S
     // or are placed without the dialog. An encrypted file is told apart once it is unlocked
     // ([`State::unlock`]).
     let pdf = format == "pdf" && !opened.as_ref().is_ok_and(fileio::carries_copy);
-    let ai_preference = format == "ai" && place.and_then(|p| p.get("textAsDefaultForAi")).and_then(Value::as_bool).unwrap_or(app.session.prefs.pdf_text_as_for_ai);
+    let ai_preference =
+        format == "ai" && place.and_then(|p| p.get("textAsDefaultForAi")).and_then(Value::as_bool).unwrap_or(app.session.prefs.pdf_text_as_for_ai);
     let ai_default = ai_preference && (place.is_some() || !opened.as_ref().is_ok_and(fileio::carries_copy));
     let (pages, locked) = match opened.map(|o| o.page_count()) {
         Ok(count) if count > 1 => (count, false),
@@ -822,9 +823,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             p["password"] = json!(pw);
         }
         // A `textAs` left with the other params is one `file.place` refuses; null leaves it out.
-        if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null)
-            && (!s.ai_preference || s.text_as_given || s.text_as_picked)
-        {
+        if !s.places_linked() && p.get("textAs").is_none_or(Value::is_null) && (!s.ai_preference || s.text_as_given || s.text_as_picked) {
             p["textAs"] = json!(s.text_as.id());
         }
         crate::place::run_for_user(app, &p).map(|_| ())
