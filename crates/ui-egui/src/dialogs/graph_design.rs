@@ -22,6 +22,7 @@
 //! and `fractions`. Setting `selected` to a name finds its library itself.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
@@ -847,12 +848,14 @@ fn names(app: &VectorcraftApp) -> Result<Vec<String>, String> {
 /// is the one used), by library: its id, its name and the design names, libraries with none left
 /// out.
 fn library_designs(app: &VectorcraftApp) -> Vec<(String, String, Vec<String>)> {
-    let own = names(app).unwrap_or_default();
+    let own: HashSet<&str> = app.session.active().into_iter().flat_map(|st| st.doc.graph_designs.iter()).map(|g| g.name.as_str()).collect();
     app.session
         .graph_design_libraries
         .iter()
-        .map(|l| (l.id.clone(), l.name.clone(), l.doc.graph_designs.iter().map(|g| g.name.clone()).filter(|n| !own.contains(n)).collect::<Vec<_>>()))
-        .filter(|(.., names)| !names.is_empty())
+        .filter_map(|l| {
+            let names: Vec<_> = l.doc.graph_designs.iter().filter(|g| !own.contains(g.name.as_str())).map(|g| g.name.clone()).collect();
+            (!names.is_empty()).then(|| (l.id.clone(), l.name.clone(), names))
+        })
         .collect()
 }
 

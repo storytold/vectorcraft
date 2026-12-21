@@ -1000,6 +1000,12 @@ impl Tool for Box3dTool {
         self.start.is_some()
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.start.is_none() {
+            self.snap.clear();
+        }
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Move => {
@@ -1245,6 +1251,25 @@ impl Tool for Box3dTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_box_hover_guides_clear_when_leaving_canvas() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        use vectorcraft_doc::Selection;
+
+        let (doc, _) = doc_with_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = Box3dTool::default();
+        let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+    }
 
     #[test]
     fn customizing_a_sheared_live_rectangle_keeps_its_document_corners() {
