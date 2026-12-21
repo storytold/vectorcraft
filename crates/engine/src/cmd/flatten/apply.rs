@@ -2367,8 +2367,15 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     // Walk only pattern tiles reached by the artwork or its symbol definitions. The same
     // symbol scan, memoized definitions and shared node budget apply inside those tiles.
     // Newly encountered pattern references are queued once, including nested patterns.
+    if scan.patterns_pending.is_empty() {
+        return false;
+    }
+    let mut patterns = HashMap::new();
+    for pattern in &doc.patterns {
+        patterns.entry(pattern.name.as_str()).or_insert(pattern);
+    }
     while let Some(name) = scan.patterns_pending.pop() {
-        let Some(pattern) = doc.patterns.iter().find(|p| p.name == name) else { continue };
+        let Some(pattern) = patterns.get(name.as_str()) else { continue };
         if pattern.art.iter().any(|tile| o.shows_transparency(doc, tile) || o.draws_see_through_image(tile) || scan.draws_transparent_symbol(tile)) {
             return true;
         }
