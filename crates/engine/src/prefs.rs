@@ -78,6 +78,11 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
+    /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
+    /// plain path.
+    pub keep_ellipse_anchors_live: bool,
     /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
@@ -211,6 +216,11 @@ pub struct Prefs {
     /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
     /// `center`), and the instance count and radius stay the same.
     pub radial_repeat_center_handle: bool,
+    /// General › Repeat › Select Only the Shapes When Releasing a Repeater (VectorCraft's own, off
+    /// by default): the default of `object.repeat.release`'s `selectShapesOnly` param. On, Release
+    /// selects each Repeater's shapes and leaves its boundary unselected. Off, it selects the
+    /// shapes and the boundary, or the group that keeps the Repeater's effects or transparency.
+    pub repeater_release_selects_shapes: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -799,6 +809,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeat_preview_radial_mirror: false,
@@ -847,6 +858,7 @@ impl Default for Prefs {
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             radial_repeat_center_handle: false,
+            repeater_release_selects_shapes: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
