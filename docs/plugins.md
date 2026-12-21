@@ -1666,11 +1666,14 @@ error names the kind. An importer that lists no kinds is read as before, and the
 }
 ```
 
-- `"type": "type"` (kind `type`) is point type in the document's Normal Character Style with the face, size and fill
+- `"type": "type"` (kind `type`) uses the document's Normal Character Style with the face, size and fill
   it gives: `text` (at most 1,048,576 bytes of UTF-8, a `\n` between paragraphs, no control characters other than
   line breaks and tabs), `fontFamily`, `fontStyle` (left out: the family's regular style), `fontSize` (0.1–1296 pt),
   `fill` (a color or a gradient, in the filters' paint form; left out: black), `transform` and `name`. The first
-  baseline starts at the origin of the type's own space. A font that isn't installed keeps its name, and the open
+  baseline starts at the origin of the type's own space for point type. Supply `frame: [x, y, width, height]`
+  to create rectangular area type in that same local space. The frame must have positive dimensions and bounded
+  endpoints. The existing transform maps the frame into the document. Older hosts refuse the unknown `frame` field.
+  A font that isn't installed keeps its name, and the open
   reports it as missing. All the type of one output holds at most 16,777,216 bytes of text.
 - `"type": "image"` (kind `image`) is an image embedded in the document, stored as a PNG of its pixels: `pixelSize`
   (width and height, 1–16,384 each), `pixelsBase64` (straight RGBA, 8 bits a channel, rows from the top, exactly 4 ×
@@ -1877,7 +1880,7 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
   paints itself, importers
-  that make area type, type on a path or linked images (an importer at `api` 4 makes point type,
+  that make type on a path or linked images (an importer at `api` 4 makes point and rectangular area type,
   embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at

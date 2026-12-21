@@ -135,8 +135,8 @@ pub enum ImportObject {
     Image(OutImage),
 }
 
-/// Point type an importer returned: `{"type": "type", text, fontFamily, fontStyle?, fontSize,
-/// fill?, transform?, name?}`.
+/// Point or rectangular area type an importer returned: `{"type": "type", text, fontFamily, fontStyle?, fontSize,
+/// frame?, fill?, transform?, name?}`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutType {
     /// Its text, a line break (`\n`) between two paragraphs.
@@ -148,7 +148,9 @@ pub struct OutType {
     pub font_size: f64,
     /// `None`: the default fill (black).
     pub fill: Option<Paint>,
-    /// Maps the type's own space (the first baseline starts at its origin) into the document.
+    /// The local rectangle for area type, or none for point type.
+    pub frame: Option<Rect>,
+    /// Maps the type's own space into the document.
     pub transform: Affine,
     pub name: Option<String>,
 }
@@ -334,7 +336,7 @@ fn undeclared(kind: OutputKind) -> Error {
 }
 
 /// The keys a type object may have.
-const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSize", "fill", "transform", "name"];
+const TYPE_KEYS: &[&str] = &["type", "text", "fontFamily", "fontStyle", "fontSize", "frame", "fill", "transform", "name"];
 
 /// The keys an image object may have.
 const IMAGE_KEYS: &[&str] = &["type", "pixelSize", "pixelsBase64", "transform", "name"];
@@ -506,6 +508,7 @@ fn decode_type(v: &Value, at: &str) -> Result<OutType> {
         font_family,
         font_style,
         font_size,
+        frame: o.get("frame").map(|frame| decode_rect(Some(frame), "frame", at)).transpose()?,
         fill,
         transform: transform(o, "transform", at)?,
         name: name(o, "name", false, at)?,
@@ -627,18 +630,23 @@ fn decode_artboards(v: &Value) -> Result<Vec<OutArtboard>> {
             let shown = printable(&json!(name), 64);
             return Err(out_err(&at, format!("artboard name `{shown}` is used twice")));
         }
-        let wrong = || out_err(&at, format!("`rect` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0"));
-        let r = o.get("rect").and_then(Value::as_array).filter(|r| r.len() == 4).ok_or_else(wrong)?;
-        let n: Vec<f64> = r.iter().map(Value::as_f64).collect::<Option<_>>().ok_or_else(wrong)?;
-        let (x, y, w, h) = (n[0], n[1], n[2], n[3]);
-        let (x1, y1) = (x + w, y + h);
-        let inside = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
-        if !(w > 0.0 && h > 0.0 && x1 > x && y1 > y && inside(x) && inside(y) && inside(x1) && inside(y1)) {
-            return Err(wrong());
-        }
-        boards.push(OutArtboard { name, rect: Rect::new(x, y, x1, y1) });
+        let rect = decode_rect(o.get("rect"), "rect", &at)?;
+        boards.push(OutArtboard { name, rect });
     }
     Ok(boards)
+}
+
+/// A finite rectangle with positive dimensions and both endpoints inside the document limit.
+fn decode_rect(v: Option<&Value>, key: &str, at: &str) -> Result<Rect> {
+    let wrong = || out_err(at, format!("`{key}` must be [x, y, width, height]: finite numbers within ±{MAX_COORD}, width and height above 0"));
+    let Some([x, y, w, h]) = v.and_then(Value::as_array).map(Vec::as_slice) else { return Err(wrong()) };
+    let (Some(x), Some(y), Some(w), Some(h)) = (x.as_f64(), y.as_f64(), w.as_f64(), h.as_f64()) else { return Err(wrong()) };
+    let (x1, y1) = (x + w, y + h);
+    let inside = |v: f64| v.is_finite() && v.abs() <= MAX_COORD;
+    if !(w > 0.0 && h > 0.0 && x1 > x && y1 > y && inside(x) && inside(y) && inside(x1) && inside(y1)) {
+        return Err(wrong());
+    }
+    Ok(Rect::new(x, y, x1, y1))
 }
 
 /// The list `v`, the output's `key`, of 1 to `max` entries.
@@ -794,6 +802,21 @@ mod tests {
         let layered = format!(r#"{{"objects":[{SQUARE}],"layers":[{{"name":"A","objects":[0]}}]}}"#);
         assert!(decode(layered.as_bytes()).unwrap_err().to_string().contains("not `layers`"));
         assert!(decode(br#"{"objects":[],"artboards":[]}"#).unwrap_err().to_string().contains("not `artboards`"));
+    }
+
+    #[test]
+    fn type_frames_are_optional_and_must_be_bounded_rectangles() {
+        let output = |frame| rich_with(|v| v["objects"][0]["frame"] = frame);
+        let decoded = output(json!([15, 20, 80, 40])).unwrap();
+        let ImportObject::Type(text) = &decoded.objects[0] else { panic!("expected type output") };
+        assert_eq!(text.frame, Some(Rect::new(15.0, 20.0, 95.0, 60.0)));
+        let point = rich_with(|_| {}).unwrap();
+        let ImportObject::Type(text) = &point.objects[0] else { panic!("expected type output") };
+        assert_eq!(text.frame, None);
+        for invalid in [json!(null), json!([0, 0, 0, 20]), json!([3_999_999, 0, 10, 10]), json!([0, 0, "wide", 10])] {
+            let error = output(invalid).unwrap_err().to_string();
+            assert!(error.contains("objects[0]") && error.contains("`frame`"), "{error}");
+        }
     }
 
     /// Each limit refuses the whole output and names the limit.
