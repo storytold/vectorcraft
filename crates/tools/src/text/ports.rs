@@ -69,11 +69,10 @@ pub fn port_centre(t: &TextObject, port: Port, px: f64) -> Option<Point> {
 /// where a frame of its thread comes before (in) or after (out) it, else a red "+" in the out port
 /// of text that doesn't fit, else nothing.
 pub fn port_states(d: &vectorcraft_doc::Document, id: NodeId, overflow: bool) -> (PortState, PortState) {
-    let thread = d.text_threads.iter().find(|t| t.contains(&id));
-    let at = thread.and_then(|t| t.iter().position(|x| *x == id));
-    let input = if at.is_some_and(|i| i > 0) { PortState::Threaded } else { PortState::Empty };
-    let output = match (thread, at) {
-        (Some(t), Some(i)) if i + 1 < t.len() => PortState::Threaded,
+    let at = d.text_threads.iter().find_map(|t| t.iter().position(|x| *x == id).map(|i| (t, i)));
+    let input = if at.is_some_and(|(_, i)| i > 0) { PortState::Threaded } else { PortState::Empty };
+    let output = match at {
+        Some((t, i)) if i + 1 < t.len() => PortState::Threaded,
         _ if overflow => PortState::Overflow,
         _ => PortState::Empty,
     };
