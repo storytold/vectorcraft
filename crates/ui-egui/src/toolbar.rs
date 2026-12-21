@@ -13,7 +13,7 @@ use craft::behavior::geometry::BoxState;
 use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
-use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
+use craft::draw::ui::transform::{TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
 use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLook};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
@@ -21,7 +21,7 @@ use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
-use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
+use craft::ui::pickers::{Anchor9, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
 use craft::ui::runtime::env::{Env, with_env};
@@ -1088,20 +1088,21 @@ fn select_by_path_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Crop Image's cropping options: the cropped image's resolution (PPI: a list, with the
 /// resolutions above what the image allows disabled, or a typed value), the reference point, the
-/// box's X and Y (that point) and size (W, H) in the general unit with the link that keeps their
+/// box's X and Y (that point) and size (W, H) with the link that keeps their
 /// proportions, all set through the tool's options; then Apply (Enter) and Cancel (Escape).
 fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::panels::transform;
     use vectorcraft_tools::cropimage::{self as crop, PPI_CHOICES};
     let opts = app.session.tool_options();
     let set = opts["rect"].as_array().and_then(|v| match v.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..] {
         [x, y, w, h] => Some(craft_geom::Rect::new(x, y, x + w, y + h)),
         _ => None,
     });
-    let Some((r, image, own, max)) = app.session.active().and_then(|st| {
+    let Some((id, r, image, own, max)) = app.session.active().and_then(|st| {
         let (id, image, r) = crop::crop_box(&st.doc, &st.selection, set)?;
         let vectorcraft_doc::NodeKind::Image(im) = &st.doc.node(id)?.kind else { return None };
         let (own, max) = crop::image_ppi(im);
-        Some((r, image, own, max.min(2400.0)))
+        Some((id, r, image, own, max.min(2400.0)))
     }) else {
         return;
     };
@@ -1124,19 +1125,13 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     Divider::vertical().show(ui);
-    let rulers = crate::canvas::rulers::general_rulers(app);
     let pivot = craft_geom::reference_point(r, reference);
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
-    let out = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked))
-        .rulers(rulers)
-        .size_unit(SizeUnit::length(rulers.x, rulers.y))
-        .length_decimals(crate::canvas::rulers::length_decimals)
-        .reference_look(ReferencePointLook::Squares)
-        .groups(groups)
-        .bar()
-        .show(ui);
+    let fields = TransformFields::new(tl!("Crop Box"), Bind::given(TransformRow::new(state, 0.0)), r, Bind::given(linked)).groups(groups).bar();
+    let target = ("crop", transform::document_target(app), id);
+    let out = transform::show_fields(app, ui, fields, target);
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }
