@@ -71,6 +71,122 @@ fn chord(key: egui::Key, modifiers: Modifiers) -> Vec<egui::Event> {
     vec![egui::Event::ModifiersChanged(modifiers), k(true), k(false), egui::Event::ModifiersChanged(Modifiers::NONE)]
 }
 
+fn selected_count(app: &VectorcraftApp) -> usize {
+    app.session.active().map_or(0, |st| st.selection.objects.len())
+}
+
+/// The input of one 800 × 600 frame with `events`, 50 ms after the last one.
+fn frame_raw(ctx: &egui::Context, events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        focused: true,
+        time: Some(ctx.input(|i| i.time) + 0.05),
+        events,
+        ..Default::default()
+    }
+}
+
+/// One frame as the hosts run it, without the next frame's `frame_input`: `before` runs at the start of each pass,
+/// before the app's UI.
+fn frame_passes(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>, mut before: impl FnMut(&mut VectorcraftApp, &mut egui::Ui)) {
+    let mut raw = frame_raw(ctx, events);
+    app.adopt_context(ctx);
+    app.raw_input(ctx, &mut raw);
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+    let mut out = ctx.run_ui(raw, |ui| {
+        before(app, ui);
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// A command the board fires at the app runs in the frame of its key, so the frame's last pass shows it: Select All's
+/// keys select both squares before that pass draws, with no later frame.
+#[test]
+fn a_board_command_shows_in_the_frame_of_its_key() {
+    let (mut app, _) = one_square();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 10, "height": 10})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    key_frame(&mut app, &ctx, vec![]);
+    let mut at_pass_start = Vec::new();
+    frame_passes(&mut app, &ctx, chord(egui::Key::A, Modifiers::COMMAND), |app, _| at_pass_start.push(selected_count(app)));
+    assert_eq!(at_pass_start.first(), Some(&0), "the key's pass starts with nothing selected");
+    assert_eq!(at_pass_start.last(), Some(&2), "the frame's last pass draws both squares selected: {at_pass_start:?}");
+}
+
+/// A key's command runs after the window's Escape of the same frame, as it did in the next frame: with Escape Deselects
+/// on, Escape and then Select All's keys leave both squares selected.
+#[test]
+fn a_key_command_runs_after_the_escape_of_its_frame() {
+    let (mut app, _) = one_square();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 10, "height": 10})).unwrap();
+    app.session.prefs.escape_deselects = true;
+    let ctx = crate::testing::ui_context();
+    key_frame(&mut app, &ctx, vec![]);
+    let mut events = chord(egui::Key::Escape, Modifiers::NONE);
+    events.extend(chord(egui::Key::A, Modifiers::COMMAND));
+    frame_passes(&mut app, &ctx, events, |_, _| {});
+    assert_eq!(selected_count(&app), 2, "Select All ran after Escape deselected");
+}
+
+/// A command a menu row fires still runs before the next frame: the runtime acts on some of them between frames
+/// (Show or Hide Panels, the window commands).
+#[test]
+fn a_menu_command_runs_before_the_next_frame() {
+    use craft::keymap::CommandRef;
+    use craft::ui::runtime::commands::{FireSource, fire};
+    let (mut app, _) = one_square();
+    let ctx = crate::testing::ui_context();
+    key_frame(&mut app, &ctx, vec![]);
+    let mut fired = false;
+    frame_passes(&mut app, &ctx, vec![], |_, ui| {
+        if !fired {
+            fired = true;
+            assert!(fire(ui.ctx(), CommandRef::new("select.none"), FireSource::Menu), "Deselect is enabled");
+        }
+    });
+    assert_eq!(selected_count(&app), 1, "Deselect waits for the next frame");
+    crate::testing::run_fired(&mut app, &ctx);
+    assert_eq!(selected_count(&app), 0, "the next frame runs Deselect");
+}
+
+/// A tool key's press runs the frame's pass again to show the tool, and its repeats, which choose nothing while the
+/// tool is held, run no second pass.
+#[test]
+fn a_held_tool_keys_repeats_run_no_second_pass() {
+    let (mut app, _) = one_square();
+    let ctx = crate::testing::ui_context();
+    key_frame(&mut app, &ctx, vec![]);
+    let key = |repeat| egui::Event::Key { key: egui::Key::P, physical_key: Some(egui::Key::P), pressed: true, repeat, modifiers: Modifiers::NONE };
+    let mut passes = 0;
+    frame_passes(&mut app, &ctx, vec![key(false)], |_, _| passes += 1);
+    assert_eq!(app.session.tool_id(), "pen", "P chooses the Pen tool");
+    assert_eq!(passes, 2, "the press's pass runs again");
+    // The window lays the Pen tool's options out.
+    key_frame(&mut app, &ctx, vec![]);
+    passes = 0;
+    frame_passes(&mut app, &ctx, vec![key(true)], |_, _| passes += 1);
+    assert_eq!(app.session.tool_id(), "pen");
+    assert_eq!(passes, 1, "a repeat runs one pass");
+}
+
+/// The release of a tool key pressed a moment before keeps the tool it chose, so the release's frame runs one pass.
+#[test]
+fn a_tool_keys_release_that_keeps_the_tool_runs_no_second_pass() {
+    let (mut app, _) = one_square();
+    let ctx = crate::testing::ui_context();
+    key_frame(&mut app, &ctx, vec![]);
+    let key = |pressed| egui::Event::Key { key: egui::Key::P, physical_key: Some(egui::Key::P), pressed, repeat: false, modifiers: Modifiers::NONE };
+    key_frame(&mut app, &ctx, vec![key(true)]);
+    assert_eq!(app.session.tool_id(), "pen", "P chooses the Pen tool");
+    let mut passes = 0;
+    frame_passes(&mut app, &ctx, vec![key(false)], |_, _| passes += 1);
+    assert_eq!(app.session.tool_id(), "pen", "a quick release keeps the Pen tool");
+    assert_eq!(passes, 1, "the release runs one pass");
+}
+
 #[test]
 fn shift_arrow_nudges_ten_points_and_alt_arrow_copies() {
     let (mut app, id) = one_square();

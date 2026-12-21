@@ -4,6 +4,7 @@
 //! selected and what was left out. Everything goes through `addon.select.byLinkStatus`; the dialog
 //! lists what `links.list` reports.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, keyed};
@@ -31,7 +32,7 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, LinkInfo};
 use vectorcraft_engine::DocState;
 
 use super::{finished, label};
@@ -123,6 +124,61 @@ pub struct Present {
     source: Option<Source>,
     at: f64,
     pub has: [bool; 4],
+    original: Option<Original>,
+}
+
+#[derive(Clone, Debug)]
+struct Original {
+    source: Source,
+    selection: Vec<vectorcraft_doc::NodeId>,
+    path: Option<String>,
+    at: f64,
+    available: bool,
+}
+
+impl Original {
+    fn matches(&self, st: &DocState) -> bool {
+        self.source.matches(st) && self.selection == st.selection.objects
+    }
+}
+
+pub(crate) fn available(app: &VectorcraftApp, link: &LinkInfo) -> bool {
+    app.session.active().is_some_and(|st| {
+        original_for(app, st)
+            .filter(|original| original.path.as_ref() == Some(&link.path))
+            .map_or_else(|| app.session.edit_original_file_exists(&link.path), |original| original.available)
+    })
+}
+
+pub(crate) fn selection_original_available(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        original_for(app, st).map_or_else(
+            || crate::place::selected_original_link(st).is_some_and(|link| app.session.edit_original_file_exists(&link.path)),
+            |original| original.available,
+        )
+    })
+}
+
+fn original_for<'a>(app: &'a VectorcraftApp, st: &DocState) -> Option<&'a Original> {
+    app.ui.link_statuses.original.as_ref().filter(|original| original.matches(st))
+}
+
+fn refresh_original(app: &mut VectorcraftApp, now: f64) {
+    let Some(st) = app.session.active() else {
+        app.ui.link_statuses.original = None;
+        return;
+    };
+    let original = &mut app.ui.link_statuses.original;
+    if let Some(cache) = original.as_mut().filter(|cache| cache.matches(st)) {
+        if now - cache.at >= RECHECK {
+            cache.at = now;
+            cache.available = cache.path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+        }
+    } else {
+        let path = crate::place::selected_original_link(st).map(|link| link.path.clone());
+        let available = path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+        *original = Some(Original { source: Source::new(st), selection: st.selection.objects.clone(), path, at: now, available });
+    }
 }
 
 /// The statuses the rows of the `links.list` result `list` that can be selected hold, in
@@ -156,6 +212,7 @@ fn command_status(row: &Value) -> &str {
 /// asks the file system about every linked file), and every [`RECHECK`] seconds while it has
 /// linked files.
 pub fn refresh(app: &mut VectorcraftApp, now: f64) {
+    refresh_original(app, now);
     let active = app.session.active();
     let p = &app.ui.link_statuses;
     let linked = p.has.iter().zip(STATUSES).any(|(on, (status, ..))| *on && status != "embedded");
@@ -171,7 +228,8 @@ pub fn refresh(app: &mut VectorcraftApp, now: f64) {
     }
     let source = active.map(Source::new);
     let has = if source.is_some() { app.session.links_view_list(&json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
-    app.ui.link_statuses = Present { source, at: now, has };
+    let snapshot = &mut app.ui.link_statuses;
+    (snapshot.source, snapshot.at, snapshot.has) = (source, now, has);
 }
 
 /// Is menu item `status` (a [`STATUSES`] value) on: does an image or placed document have it?
@@ -268,7 +326,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let list = app.session.execute("links.list", &json!({})).unwrap_or_default();
     let rows = canvas_rows(&list);
-    let selected: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    let selected: HashSet<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
     let ids = rows.iter().filter_map(|r| r["id"].as_u64()).filter(|id| selected.contains(id)).collect();
     let fields = Fields { ids, show: "all".into(), search: String::new(), zoom: true };
     app.dialogs().ok_or("no window")?.with(|host| host.open(LinkStatusDialog { fields, rows }));
@@ -343,20 +401,19 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
             })
         })
         .collect();
-    let ids: Vec<u64> = lines.iter().map(|line| line.id).collect();
-    let on = fields.ids.clone();
+    let on: HashSet<_> = fields.ids.iter().copied().collect();
     let columns = vec![
         ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::sweepable()),
         ColumnSpec::new(NAME, label(tl!("Name")), ColumnWidth::fill(1.0)),
         ColumnSpec::new(STATUS, label(tl!("Status")), ColumnWidth::Content),
         ColumnSpec::new(FORMAT, label(tl!("Format")), ColumnWidth::Content),
     ];
-    let source = keyed(&ids, |id| *id).with_toggled(|id, column| *column == CHECK && on.contains(id));
+    let source = keyed(&lines, |line| line.id).with_toggled(|line, column| *column == CHECK && on.contains(&line.id));
     let out = Table::<u64>::new(label(tl!("Select by Link Status")), columns)
         .select(SelectMode::None)
         .empty(label(tl!("No images match.")))
         .max_rows(LIST_ROWS)
-        .show_items(ui, &source, &mut |id, item| match lines.iter().find(|line| line.id == *id) {
+        .show_items(ui, &source, &mut |id, item| match lines.get(item.at) {
             Some(line) => ListRow::new(line.name.clone())
                 .cells(item.cells())
                 .toggle(ToggleCell::check(CHECK, ToggleState::of(on.contains(id)), "{row}"))
@@ -373,9 +430,11 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(label(tl!("All"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, true);
         }
         if Button::new(label(tl!("None"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, false);
         }
         let count = crate::i18n::fmt(tl!("Chosen: {n} of {total}"), &[("n", &fields.ids.len().to_string()), ("total", &rows.len().to_string())]);

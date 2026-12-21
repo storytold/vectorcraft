@@ -90,6 +90,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if paths {
             v.push(c("Average…", "path.average"));
         }
+        v.extend([c("Expand…", "ui.expandDialog"), c("Expand Appearance", "effect.expandAppearance")]);
         // Outline Stroke turns strokes into filled art: offered when the command has a stroke to outline in its roots.
         if vectorcraft_engine::can_outline_stroke(st) {
             v.push(c("Outline Stroke", "object.path.outlineStroke"));

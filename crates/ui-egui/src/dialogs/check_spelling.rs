@@ -275,7 +275,7 @@ fn word_at(w: &Value) -> Option<Word> {
 /// document, which `ids` left out would check).
 fn check_params(app: &VectorcraftApp, w: &SpellingWalk, from: Option<(u64, usize)>, max: usize) -> Value {
     let exists = |id: &u64| app.session.doc().is_ok_and(|st| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some());
-    let scope = w.layer.map(|layer| vec![layer]).or_else(|| w.ids.clone());
+    let scope = w.layer.as_ref().map(std::slice::from_ref).or(w.ids.as_deref());
     let mut params = json!({ "max": max });
     if let Some(ids) = scope {
         params["ids"] = Value::Array(ids.iter().filter(|id| exists(id)).map(|&id| json!(id)).collect());
@@ -291,7 +291,6 @@ fn check_params(app: &VectorcraftApp, w: &SpellingWalk, from: Option<(u64, usize
 /// spell check when there is none. Past a check whose words were all skipped it lists [`page`]
 /// words at a time.
 fn advance(app: &mut VectorcraftApp, w: &mut SpellingWalk, mut from: Option<(u64, usize)>, mut max: usize) -> Result<(), String> {
-    let skipped = w.skipped.clone();
     loop {
         let params = check_params(app, w, from, max);
         let check_res = match app.run("text.spelling.check", params) {
@@ -308,7 +307,8 @@ fn advance(app: &mut VectorcraftApp, w: &mut SpellingWalk, mut from: Option<(u64
         let words: Vec<Word> = check_res.get("words").and_then(Value::as_array).map(|a| a.iter().filter_map(word_at).collect()).unwrap_or_default();
         let more = check_res.get("more").and_then(Value::as_bool).unwrap_or(false);
         let next_from = words.last().map(|w| (w.0, w.2));
-        let mut rest = words.into_iter().filter(|word| !is_skipped(&skipped, word));
+        let skipped = &w.skipped;
+        let mut rest = words.into_iter().filter(|word| !is_skipped(skipped, word));
         if let Some(word) = rest.next() {
             w.queue = rest.collect();
             w.queue.reverse();

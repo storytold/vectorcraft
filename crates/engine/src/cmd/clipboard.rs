@@ -491,6 +491,11 @@ impl Clipboard {
         }
         d.layers = vec![Arc::new(layer)];
         d.fix_next_id();
+        // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
+        // standard one, which older versions read.
+        if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
+            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        }
         d
     }
 
@@ -541,11 +546,11 @@ impl Clipboard {
     /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
     /// ([`super::colormgmt::convert_art_and_style_colors`]).
     /// Images keep their pixels.
-    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color) -> Self {
+    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color, initialize_dimension_inks: bool) -> Self {
         let mut d = self.own_document();
         // Not the stand-in document's own artboard and Document Setup colors: only what the
         // clipboard carries is mapped.
-        super::colormgmt::convert_art_and_style_colors(&mut d, conv);
+        super::colormgmt::convert_art_and_style_colors(&mut d, conv, initialize_dimension_inks);
         let mut clip = self.with_document(&d);
         // The background colors of copied artboards map too.
         for a in &mut clip.artboards {

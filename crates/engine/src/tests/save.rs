@@ -427,7 +427,7 @@ fn old_file(legacy: bool) -> Vec<u8> {
     let text = if legacy {
         text.replacen("\"format\":\"vectorcraft\"", "\"format\":\"drawcraft\"", 1)
     } else {
-        text.replacen(&format!("\"version\":{}", vectorcraft_format::VERSION), "\"version\":1", 1)
+        text.replacen(&format!("\"version\":{}", vectorcraft_format::LIVE_STAR_SINCE), "\"version\":1", 1)
     };
     text.into_bytes()
 }
