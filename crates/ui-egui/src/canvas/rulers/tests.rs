@@ -12,7 +12,7 @@ use std::rc::Rc;
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::Session;
 
-use super::{BodyKind, apply, guide, scales, strips, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
+use super::{BodyKind, apply, guide, scales, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;
 
 fn app() -> VectorcraftApp {
@@ -65,7 +65,7 @@ fn the_ruler_menu_distinguishes_feet_and_inches_from_feet() {
         shown_pos.set(egui::pos2(rect.center().x, rect.min.y + 4.0));
         let view = CanvasView::new(rect, Point::new(f64::from(rect.center().x), f64::from(rect.center().y)), 1.0);
         let (x, y, zero) = scales(&app);
-        let shown = Canvas::new("Document").view(view).rulers(x, y).with_rulers(Some(strips(zero, BodyKind::Live))).show(ui, |_, _| {});
+        let shown = Canvas::new("Document").view(view).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
         if let Some(out) = shown.output.rulers {
             apply(&mut app, ui, &out);
         }
