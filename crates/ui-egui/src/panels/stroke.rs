@@ -768,11 +768,13 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
     let scale_target = gesture_target(&mut app.ui.stroke_panel.scale_gesture, target.clone());
     let mut updated = false;
-    let custom: Vec<Arrowhead> = app.session.arrowheads.heads().iter().cloned().map(Arrowhead::Custom).collect();
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
-        .chain(custom.into_iter().map(Some))
-        .map(|a| Entry::new(a.clone(), arrow_name(a.as_ref())))
+        .chain(app.session.arrowheads.heads().iter().cloned().map(Arrowhead::Custom).map(Some))
+        .map(|a| {
+            let name = arrow_name(a.as_ref());
+            Entry::new(a, name)
+        })
         .collect();
     let heads = [
         (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
