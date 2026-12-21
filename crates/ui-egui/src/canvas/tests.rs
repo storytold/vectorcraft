@@ -9782,6 +9782,43 @@ fn a_first_frame_finished_within_the_wait() {
     assert_eq!(app.canvas.key.as_ref(), Some(&key));
 }
 
+/// A document's first frame that the worker finishes as its thread ends, before the canvas waits
+/// for it, still shows in the frame that queued it, and the next pass drops the worker.
+#[test]
+fn a_first_frame_landed_as_the_worker_ends_shows_in_the_frame_that_queued_it() {
+    keeping_color_settings(a_first_frame_landed_as_the_worker_ends);
+}
+
+fn a_first_frame_landed_as_the_worker_ends() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    let (worker, jobs, done_tx) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    // The worker thread finishes the job and ends, dropping both of its ends.
+    let answer = std::thread::spawn(move || {
+        let job = jobs.recv().expect("the first frame is queued on the worker");
+        done_tx.send(finished(&job)).unwrap();
+        job.key
+    });
+    // The canvas waits only after that thread has ended.
+    let key = std::rc::Rc::new(std::cell::RefCell::new(None));
+    super::raster::TEST_BEFORE_FIRST_FRAME_WAIT.with(|hook| {
+        let key = key.clone();
+        *hook.borrow_mut() = Some(Box::new(move || *key.borrow_mut() = Some(answer.join().expect("the worker thread ends"))));
+    });
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(200.0, 150.0))), ..Default::default() };
+    ctx.run_ui(raw.clone(), |ui| show(&mut app, ui)).textures_delta.clear();
+    assert!(super::raster::TEST_BEFORE_FIRST_FRAME_WAIT.with(|hook| hook.borrow().is_none()), "the first frame was waited for");
+    assert!(app.canvas.texture.is_some(), "shown in the frame that queued it");
+    assert!(app.canvas.from_worker, "the worker's frame, not one drawn on this thread");
+    assert_eq!(app.canvas.key.as_ref(), key.borrow().as_ref());
+    assert!(app.canvas.worker.as_ref().is_some_and(crate::render_worker::Worker::disconnected));
+    ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+    assert!(app.canvas.worker.is_none(), "dropped in the next pass");
+}
+
 /// A document with a group of two squares and a third square away from it, drawn on this thread,
 /// and the group's id.
 fn isolation_canvas(ctx: &egui::Context) -> (VectorcraftApp, serde_json::Value) {

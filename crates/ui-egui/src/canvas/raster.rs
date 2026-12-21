@@ -1131,6 +1131,9 @@ thread_local! {
     /// frame the test finished before it lands in the wait. A test that answers the job from
     /// another thread sets [`std::time::Duration::MAX`] to wait for that answer.
     pub(crate) static TEST_FIRST_FRAME_GRACE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// Run once in unit tests by the next wait for a document's first frame, after the job is
+    /// queued and before the wait: a test can finish the job and end the worker there.
+    pub(crate) static TEST_BEFORE_FIRST_FRAME_WAIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// The budget for making stacks' pixels a frame of the canvas has in unit tests
     /// ([`canvas_stack_budget`]). A test can set a small one to make the canvas defer stacks.
     pub(crate) static TEST_STACK_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_render::STACK_WORK_BUDGET) };
@@ -1160,9 +1163,13 @@ fn render_ms(_t0: f64) -> f64 {
     TEST_RENDER_MS.with(std::cell::Cell::get)
 }
 
-/// [`first_frame_grace`] in unit tests: the time [`TEST_FIRST_FRAME_GRACE`] holds.
+/// [`first_frame_grace`] in unit tests: the time [`TEST_FIRST_FRAME_GRACE`] holds, after running
+/// [`TEST_BEFORE_FIRST_FRAME_WAIT`].
 #[cfg(test)]
 fn first_frame_grace() -> std::time::Duration {
+    if let Some(before) = TEST_BEFORE_FIRST_FRAME_WAIT.with(|hook| hook.borrow_mut().take()) {
+        before();
+    }
     TEST_FIRST_FRAME_GRACE.with(std::cell::Cell::get)
 }
 
@@ -1350,7 +1357,9 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             if first && queued {
                 landed = worker.wait(first_frame_grace());
             }
-            worker.disconnected()
+            // This frame, landed as the worker ended, still shows; the next pass drops the worker.
+            // Any other frame is drawn here instead.
+            worker.disconnected() && landed.as_ref().is_none_or(|done| done.key != *key)
         }
         _ => true,
     };

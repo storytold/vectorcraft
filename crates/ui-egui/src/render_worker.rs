@@ -126,6 +126,11 @@ impl Queue {
         let _replaced = lock(&waiting).replace(job);
         !matches!(self.signal.try_send(()), Err(TrySendError::Disconnected(())))
     }
+
+    /// True once the worker thread's end of the jobs has been dropped: the thread has ended.
+    fn ended(&self) -> bool {
+        self.waiting.strong_count() == 0
+    }
 }
 
 /// The worker thread's end of the jobs: the one that waits, and a signal that one was put there.
@@ -244,6 +249,14 @@ impl Worker {
         self.disconnected = true;
     }
 
+    /// The completions' sending end has been dropped. The worker counts as disconnected only once
+    /// its thread's end of the jobs is gone too, since a controlled worker's jobs can outlive it.
+    fn completions_closed(&mut self) {
+        if self.tx.ended() {
+            self.mark_disconnected();
+        }
+    }
+
     /// The render thread has shut down; draw subsequent frames on the caller.
     pub(crate) fn disconnected(&self) -> bool {
         self.disconnected
@@ -260,7 +273,7 @@ impl Worker {
             Ok(first) => self.newest(Some(first)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                self.mark_disconnected();
+                self.completions_closed();
                 None
             }
         }
@@ -281,7 +294,7 @@ impl Worker {
                 Ok(d) => last = Some(d),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.mark_disconnected();
+                    self.completions_closed();
                     break;
                 }
             }
