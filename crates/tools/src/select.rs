@@ -2615,7 +2615,7 @@ impl SelectionTool {
             && let Some((id, center)) = hit_center(cx, p, cx.point_tol())
         {
             let several = cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty();
-            let (deselect, key) = if m.shift { (Some(id), None) } else { (None, (several && !m.alt).then_some(id)) };
+            let (deselect, key) = if m.shift { (Some(id), None) } else { (None, several.then_some(id)) };
             self.state = State::Moving { start: p, press: p, hold: center, grip: Grip::Point, began: false, deselect, key, exclude: None };
             return vec![];
         }
@@ -2643,7 +2643,7 @@ impl SelectionTool {
                 if m.shift {
                     (deselect, exclude) = shift_press(cx, &h, top, &mut out);
                 } else if let Some(picked) = selected_under(cx, &h, top) {
-                    if (cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty()) && !m.cmd && !m.alt {
+                    if (cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty()) && !m.cmd {
                         key = Some(picked);
                     }
                 } else {
